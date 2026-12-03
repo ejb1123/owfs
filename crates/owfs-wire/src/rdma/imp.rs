@@ -1321,6 +1321,7 @@ impl Server {
                             continue;
                         }
                     };
+                    let expires_in = limit.as_ref().map(|l| l.remaining());
                     if let Role::Server { on_request, .. } = &conn.role {
                         let (backend, rt) = (backend.clone(), rt.clone());
                         let f: OnRequest = Box::new(move |conn: &Arc<Conn>, msg: Vec<u8>| {
@@ -1352,6 +1353,18 @@ impl Server {
                         continue;
                     }
                     conn.established();
+                    if let Some(left) = expires_in {
+                        // A capability connection ends when its capability
+                        // does: QP to error, handlers aborted, the client
+                        // reconnects (TCP handshake with a fresh one).
+                        let weak = Arc::downgrade(&conn);
+                        rt.spawn(async move {
+                            tokio::time::sleep(left).await;
+                            if let Some(c) = weak.upgrade() {
+                                c.close();
+                            }
+                        });
+                    }
                     tracing::debug!(version, "RDMA connection accepted");
                     conns.0.insert(conn.id.id as usize, conn);
                 }

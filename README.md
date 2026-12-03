@@ -164,9 +164,9 @@ tenant token (in `/etc/owfs/token`) sees only that tenant's filesystems:
 other tenants' volumes don't exist for it. Volume names take `fs/vol`
 anywhere (owfs-nbd, the Proxmox plugin), or set `OWFS_FS`. Roles: `admin`
 (manage the tenant's filesystems and tokens), `user`, `readonly`. See
-[docs/design-tenancy.md](docs/design-tenancy.md). Not yet: chunk servers
-still take only the cluster token, so volume I/O from a host holding just a
-tenant token needs the data-path capabilities that are in progress.
+[docs/design-tenancy.md](docs/design-tenancy.md). Chunk servers never see
+tenant tokens: clients trade theirs for short-lived signed capabilities
+that only reach their own filesystems' data.
 
 ## Security
 

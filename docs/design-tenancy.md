@@ -252,36 +252,38 @@ machine changes):
    metashard's route/MetaClient rework lands, or have the rework take an
    `Extension<Principal>` on each handler.
 
-## Round 4: data path in detail (needs perf + rdma OK)
+## Round 4: data path (implemented; reviewed by perf and rdma)
 
-Server side (owfs-wire, `serve_conn_advertising` and the RDMA `serve`):
+owfs-wire knows nothing about signatures: `owfs_wire::limits` holds a
+process-wide verifier hook, which the chunk server installs at startup
+(`owfs_chunkserver::accept_capabilities`, checking `owfs_auth::Capability`
+with the cluster token). So owfs-wire gains no dependency.
 
-1. **Handshake (TCP).** Today: `ok = token.is_none_or(|t| ct_eq(t, presented))`.
-   New: if that fails and `presented` starts with `cap1.`, verify it with
-   `owfs_auth::Capability::verify(presented, token, now)`. Valid ⇒ the
-   connection is *limited* to that capability. The server also records
-   `sha256("owfs-rdma-token\0" || presented) -> capability` in a small
-   per-process table (`CapTable`, pruned at expiry), so the RDMA connect that
-   follows can be matched by the digest it carries. No new message, no PROTO
-   bump: old clients send the cluster token as before.
-2. **Per request** (only on limited connections; unlimited ones take the
-   existing path untouched): `cap.allows_inode(chunk.stripe.inode)` and, for
-   PUT/DELETE, `!cap.read_only`; otherwise reply `Status::Denied`. Past
-   `expires` the server closes the connection after in-flight requests.
-   Cost: one branch on an `Option` for cluster connections.
-3. **RDMA connect.** If the digest isn't the cluster token's, look it up in
-   `CapTable`; found and unexpired ⇒ limited connection as above.
-4. **HTTP** on chunk servers stays cluster-token only (admin endpoints).
+Server (TCP, `serve_conn`): the cluster-token compare runs first and
+unchanged; only when it fails and the token starts with `cap1.` is the
+verifier asked. A verified capability makes the connection *limited*: per
+request, `ChunkId.inode >> 40` must be in its filesystem set and PUT/DELETE
+need a read-write capability, else a `Denied` reply (through the
+FrameSink like any reply). Unlimited connections pay one `Option` check.
+Past expiry the server stops reading, finishes in-flight requests, drains
+and closes. Every verified capability is also recorded by its RDMA token
+digest (pruned at expiry).
 
-Client side (owfs-client): with a tenant token (`owfs1.*`) configured, the
-data client asks the metadata service for a capability
-(`POST /auth/capability`) and uses it as the wire token; a background task
-refreshes it at half its lifetime. `WireClient` takes a token *source*
-(`Arc<dyn Fn() -> Option<String>>`) read on every (re)connect, instead of a
-fixed string, so connections closed at expiry come back with the fresh one.
+Server (RDMA): a connect whose digest isn't the cluster token's is
+admitted if a TCP handshake recorded it; same per-request checks in
+`handle()`; a timer closes the connection at expiry (QP to error).
 
-Dependency: owfs-wire gains `owfs-auth` (for `Capability`), which the client
-side already links.
+Client: `WireClient` reads its token from a `TokenSource` on every
+(re)connect. A capability connection *retires* (takes no new requests) at
+3/4 of its remaining life, so it is replaced with a fresh capability well
+before the server would close it; in-flight requests finish on it. Every
+RDMA (re)connect first does (or reuses) a TCP handshake and presents that
+handshake's exact token, so a restarted chunk server relearns the
+capability and the digest always matches. Tenant hosts get the source from
+`MetaClient::capability_source()` (fetched at start, refreshed at half
+life); `Volumes::connect` sets it up when the configured token is a tenant
+token. Merge note: @security's TLS record-budget retirement should share
+the `Conn::usable()` path.
 
 ## Rounds
 

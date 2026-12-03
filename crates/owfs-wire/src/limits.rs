@@ -28,6 +28,19 @@ pub struct Grant {
     pub ttl: Duration,
 }
 
+/// Tokens that may be capabilities start with this (`owfs_auth::Capability`
+/// format: `cap1.<tenant>.<fs-fs-...>.<ro>.<expires unix s>.<mac>`; a
+/// chunk server test checks the two crates agree). Others are refused
+/// without calling the verifier.
+pub const CAPABILITY_PREFIX: &str = "cap1.";
+
+/// Expiry (unix seconds) of a capability token, read without verifying
+/// it: the client uses it to retire connections before the server would
+/// close them.
+pub fn capability_expiry(token: &str) -> Option<u64> {
+    token.strip_prefix(CAPABILITY_PREFIX)?.split('.').nth(3)?.parse().ok()
+}
+
 /// Decides whether a presented (non-cluster) token grants limited access.
 pub type Verifier = Box<dyn Fn(&str) -> Option<Grant> + Send + Sync>;
 
@@ -78,6 +91,11 @@ impl Limit {
     pub fn expired(&self) -> bool {
         Instant::now() >= self.expires
     }
+
+    /// Time left until the grant runs out.
+    pub fn remaining(&self) -> Duration {
+        self.expires.saturating_duration_since(Instant::now())
+    }
 }
 
 /// Grants seen on TCP handshakes, by RDMA token digest.
@@ -86,10 +104,19 @@ fn by_digest() -> &'static Mutex<HashMap<[u8; 32], Limit>> {
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Forget every recorded grant (tests: what a chunk server restart does).
+#[cfg(test)]
+pub(crate) fn forget_all() {
+    by_digest().lock().unwrap().clear();
+}
+
 /// Verify a TCP handshake token that isn't the cluster token.
 pub(crate) fn verify(presented: &[u8]) -> Option<Limit> {
     let v = VERIFIER.get()?;
     let token = std::str::from_utf8(presented).ok()?;
+    if !token.starts_with(CAPABILITY_PREFIX) {
+        return None;
+    }
     let limit = Limit::new(v(token)?);
     let mut m = by_digest().lock().unwrap();
     m.retain(|_, l| !l.expired());
@@ -103,9 +130,45 @@ pub fn for_digest(digest: &[u8; 32]) -> Option<Limit> {
     by_digest().lock().unwrap().get(digest).filter(|l| !l.expired()).cloned()
 }
 
+/// Tests: a verifier that trusts capability-shaped tokens without a MAC
+/// (`cap1.<tenant>.<fs-fs|none>.<ro 0/1>.<expires unix s>.x`), and makes them.
+#[cfg(test)]
+pub(crate) mod test_caps {
+    use super::*;
+
+    fn now() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    pub(crate) fn install() {
+        set_verifier(Box::new(|t: &str| {
+            let mut f = t.strip_prefix(CAPABILITY_PREFIX)?.split('.');
+            let _tenant = f.next()?;
+            let fs = f.next()?;
+            let filesystems = if fs == "none" { vec![] } else { fs.split('-').map(|x| x.parse().ok()).collect::<Option<Vec<u32>>>()? };
+            let read_only = f.next()? == "1";
+            let expires: u64 = f.next()?.parse().ok()?;
+            (expires > now()).then(|| Grant { filesystems, read_only, ttl: Duration::from_secs(expires - now()) })
+        }));
+    }
+
+    /// A token for filesystem `fs` valid for `secs` more seconds.
+    pub(crate) fn token(fs: u32, read_only: bool, secs: u64) -> String {
+        format!("{CAPABILITY_PREFIX}1.{fs}.{}.{}.x", read_only as u8, now() + secs)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiry_is_readable_without_verifying() {
+        assert_eq!(capability_expiry("cap1.3.1-5.0.1000.abcd"), Some(1000));
+        assert_eq!(capability_expiry("cap1.3.none.1.77.x"), Some(77));
+        assert_eq!(capability_expiry("the-cluster-token"), None);
+        assert_eq!(capability_expiry("owfs1.4.secret"), None);
+    }
 
     #[test]
     fn limits_confine_and_expire() {

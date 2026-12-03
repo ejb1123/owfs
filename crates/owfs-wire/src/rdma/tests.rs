@@ -174,25 +174,90 @@ async fn token_is_enforced() {
     assert_eq!(good.transport().await.unwrap(), Transport::Rdma);
 }
 
+fn fs_cid(fs: u64, i: u64) -> ChunkId {
+    ChunkId { stripe: StripeId { inode: (fs << 40) | 7, stripe: i }, version: 3, index: 1 }
+}
+
 /// A tenant capability verified on the TCP handshake also admits the RDMA
 /// connection (matched by token digest), with the same limits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn capabilities_carry_over_to_rdma() {
     let (ip, _g) = rdma_test!();
-    crate::limits::set_verifier(Box::new(|t: &str| {
-        (t == "cap-fs3").then(|| crate::limits::Grant { filesystems: vec![3], read_only: false, ttl: Duration::from_secs(60) })
-    }));
+    crate::limits::test_caps::install();
     let srv = start(ip, Some("secret"), Mem::default(), 0, 0, 1 << 20).await;
     // Never shown on TCP: refused on RDMA.
-    let err = ClientConn::connect(srv.rdma, Some("cap-fs3"), &small()).await.err().expect("no TCP handshake yet");
+    let unseen = crate::limits::test_caps::token(9, false, 60);
+    let err = ClientConn::connect(srv.rdma, Some(&unseen), &small()).await.err().expect("no TCP handshake yet");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
-    let c = client(&srv.tcp, Some("cap-fs3"), RdmaPolicy::Require);
-    let mine = ChunkId { stripe: StripeId { inode: (3 << 40) | 5, stripe: 1 }, version: 1, index: 1 };
-    assert_eq!(c.put(&mine, vec![1u8; 4096]).await.unwrap(), Status::Ok);
-    assert_eq!(c.get(&mine).await.unwrap(), Ok(vec![1u8; 4096]));
+    let rw = client(&srv.tcp, Some(&crate::limits::test_caps::token(3, false, 60)), RdmaPolicy::Require);
+    assert_eq!(rw.put(&fs_cid(3, 1), vec![1u8; 4096]).await.unwrap(), Status::Ok);
+    assert_eq!(rw.get(&fs_cid(3, 1)).await.unwrap(), Ok(vec![1u8; 4096]));
+    assert_eq!(rw.transport().await.unwrap(), Transport::Rdma);
+    assert_eq!(rw.get(&cid(1)).await.unwrap(), Err(Status::Denied), "filesystem 0");
+    assert_eq!(rw.delete(&fs_cid(4, 1)).await.unwrap(), Status::Denied, "another filesystem");
+    let ro = client(&srv.tcp, Some(&crate::limits::test_caps::token(3, true, 60)), RdmaPolicy::Require);
+    assert_eq!(ro.get(&fs_cid(3, 1)).await.unwrap(), Ok(vec![1u8; 4096]));
+    assert_eq!(ro.transport().await.unwrap(), Transport::Rdma);
+    assert_eq!(ro.put(&fs_cid(3, 2), vec![1u8; 4096]).await.unwrap(), Status::Denied, "read-only");
+    assert_eq!(ro.delete(&fs_cid(3, 1)).await.unwrap(), Status::Denied, "read-only");
+}
+
+/// At expiry the server closes the RDMA connection; the client comes back
+/// over RDMA with a fresh capability from its token source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_capabilities_reconnect_with_fresh_ones() {
+    let (ip, _g) = rdma_test!();
+    crate::limits::test_caps::install();
+    let srv = start(ip, Some("secret"), Mem::default(), 0, 0, 1 << 20).await;
+    let issued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = issued.clone();
+    let src: crate::TokenSource = Arc::new(move || {
+        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(crate::limits::test_caps::token(3, false, 2))
+    });
+    let c = WireClient::new(srv.tcp.clone(), None).with_rdma(RdmaPolicy::Require, Some(small())).with_token_source(src);
+    assert_eq!(c.put(&fs_cid(3, 1), vec![2u8; 4096]).await.unwrap(), Status::Ok);
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    let mut ok = false;
+    for _ in 0..30 {
+        if let Ok(Ok(d)) = c.get(&fs_cid(3, 1)).await {
+            ok = d == vec![2u8; 4096];
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "reads work again after the first capability expired");
     assert_eq!(c.transport().await.unwrap(), Transport::Rdma);
-    assert_eq!(c.get(&cid(1)).await.unwrap(), Err(Status::Denied), "filesystem 0");
-    assert_eq!(c.delete(&cid(1)).await.unwrap(), Status::Denied);
+    assert!(issued.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+}
+
+/// A restarted chunk server has no recorded capabilities: the client's
+/// reconnect does a TCP handshake first, so RDMA comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_clients_reconnect_after_a_server_restart() {
+    let (ip, _g) = rdma_test!();
+    crate::limits::test_caps::install();
+    let mem = Mem::default();
+    let srv = start(ip, Some("secret"), mem.clone(), 0, 0, 1 << 20).await;
+    let (tcp, rdma) = (srv.tcp.clone(), srv.rdma);
+    let c = client(&tcp, Some(&crate::limits::test_caps::token(3, false, 60)), RdmaPolicy::Require);
+    assert_eq!(c.put(&fs_cid(3, 1), vec![3u8; 5000]).await.unwrap(), Status::Ok);
+    assert_eq!(c.transport().await.unwrap(), Transport::Rdma);
+    drop(srv);
+    crate::limits::forget_all(); // what the restart does to the digest table
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let tcp_port: u16 = tcp.rsplit_once(':').unwrap().1.parse().unwrap();
+    let _srv = start(ip, Some("secret"), mem, tcp_port, rdma.port(), 1 << 20).await;
+    let mut ok = false;
+    for _ in 0..30 {
+        if let Ok(Ok(d)) = c.get(&fs_cid(3, 1)).await {
+            ok = d == vec![3u8; 5000];
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "client should reconnect to the restarted server");
+    assert_eq!(c.transport().await.unwrap(), Transport::Rdma, "over RDMA, not stuck on TCP");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
