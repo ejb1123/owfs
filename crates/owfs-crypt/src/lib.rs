@@ -23,6 +23,7 @@ pub mod kms;
 mod xts;
 
 pub use xts::UNIT;
+pub use zeroize;
 
 use ring::aead;
 use ring::rand::{SecureRandom, SystemRandom};

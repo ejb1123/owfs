@@ -1092,9 +1092,33 @@ mod wal_format_tests {
         v2[4..6].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(decode_record(&v2), WalDecode::TooNew);
         let mut flagged = b.clone();
-        flagged[6..8].copy_from_slice(&1u16.to_le_bytes());
+        flagged[6..8].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(decode_record(&flagged), WalDecode::TooNew);
         // Truncated: bad (a torn record ends the log).
         assert_eq!(decode_record(&b[..b.len() - 1]), WalDecode::Bad);
+    }
+
+    #[test]
+    fn encrypted_wal_records() {
+        let mut k = vec![0u8; 64];
+        k.iter_mut().enumerate().for_each(|(i, x)| *x = i as u8);
+        let c = owfs_crypt::VolumeCipher::new(owfs_crypt::FORMAT, [(1, zeroize_vec(k))]).unwrap();
+        let e = vec![(4096u64, b"secret bytes".to_vec())];
+        let sealed = seal_record(&c, 7, 2, 5, &encode_record(&e));
+        assert_eq!(u16::from_le_bytes([sealed[6], sealed[7]]), WAL_ENCRYPTED);
+        assert!(!sealed.windows(6).any(|w| w == b"secret"));
+        let aad = wal_aad(7, 2, 5);
+        assert_eq!(decode_record_with(&sealed, Some((&c, &aad))), WalDecode::Ok(e));
+        // No key: an error, never "end of log" (that would drop acked writes).
+        assert_eq!(decode_record(&sealed), WalDecode::NoKey);
+        // Another record's place, or a flipped bit: fails authentication.
+        assert_eq!(decode_record_with(&sealed, Some((&c, &wal_aad(7, 2, 6)))), WalDecode::Bad);
+        let mut bad = sealed.clone();
+        bad[20] ^= 1;
+        assert_eq!(decode_record_with(&bad, Some((&c, &aad))), WalDecode::Bad);
+    }
+
+    fn zeroize_vec(v: Vec<u8>) -> owfs_crypt::zeroize::Zeroizing<Vec<u8>> {
+        owfs_crypt::zeroize::Zeroizing::new(v)
     }
 }
