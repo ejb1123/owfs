@@ -107,10 +107,12 @@ impl Gen {
         let xts = xts::Xts::new(key).ok_or(CryptError::BadKey("XTS halves are equal"))?;
         let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"owfs");
         let prk = salt.extract(key);
-        let okm = prk.expand(&[b"owfs-wal-v1".as_slice()], &aead::AES_256_GCM).map_err(|_| CryptError::BadKey("hkdf"))?;
+        let wal_info = [b"owfs-wal-v1".as_slice()];
+        let okm = prk.expand(&wal_info, &aead::AES_256_GCM).map_err(|_| CryptError::BadKey("hkdf"))?;
         let wal = aead::LessSafeKey::new(aead::UnboundKey::from(okm));
         let mut tk = Zeroizing::new([0u8; 32]);
-        prk.expand(&[b"owfs-tag-v1".as_slice()], ring::hkdf::HKDF_SHA256)
+        let tag_info = [b"owfs-tag-v1".as_slice()];
+        prk.expand(&tag_info, ring::hkdf::HKDF_SHA256)
             .and_then(|o| o.fill(&mut tk[..]))
             .map_err(|_| CryptError::BadKey("hkdf"))?;
         use aes::cipher::KeyInit;

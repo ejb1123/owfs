@@ -165,6 +165,11 @@ fn write_file(path: &Path, data: &[u8], secret: bool) -> Result<(), CryptError> 
 
 // ------------------------------------------------------------------ vault
 
+#[allow(deprecated)] // ring has no post-quantum key exchange; fine for a KMS call
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 pub struct VaultKms {
     addr: String,
     mount: String,
@@ -203,7 +208,7 @@ impl VaultKms {
                 }
             }
         }
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
             .with_safe_default_protocol_versions()
             .map_err(kms_err)?
             .with_root_certificates(roots)
@@ -360,8 +365,8 @@ impl Kms {
     /// Re-wrap with the first provider's current KEK (KEK rotation). Vault
     /// to the same Vault key rewraps server-side, without the plaintext key.
     pub async fn rewrap(&self, ino: u64, w: &Wrapped) -> Result<Wrapped, CryptError> {
-        if let Provider::Vault(v) = &self.providers[0] {
-            if v.can_unwrap(w) {
+        if let p @ Provider::Vault(v) = &self.providers[0] {
+            if p.can_unwrap(w) {
                 return v.rewrap(w).await;
             }
         }

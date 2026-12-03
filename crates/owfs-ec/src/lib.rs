@@ -57,7 +57,7 @@ pub fn encode_parity(k: usize, m: usize, shards: &mut [Vec<u8>]) -> Result<(), E
 
 /// Encode `data` into `layout.width()` shards, each `layout.chunk_size()` long.
 pub fn encode_stripe(layout: &StripeLayout, data: &[u8]) -> Result<Vec<Vec<u8>>, EcError> {
-    encode_stripe_with(layout, data, |_, _| Ok(()))
+    encode_stripe_with(layout, data, |_, _| Ok::<(), std::convert::Infallible>(()))
 }
 
 /// `encode_stripe`, transforming each data shard in place after it is

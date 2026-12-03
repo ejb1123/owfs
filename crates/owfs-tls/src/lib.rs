@@ -53,6 +53,7 @@ impl From<Error> for io::Error {
 
 /// The crypto provider: ring, TLS 1.3 suites with AES-128-GCM first (the
 /// cheapest with AES-NI/VAES, and what NIC offloads support).
+#[allow(deprecated)] // ring's provider lacks post-quantum key exchange (aws-lc-rs needs cmake); revisit
 pub fn provider() -> Arc<CryptoProvider> {
     use rustls::crypto::ring::cipher_suite::*;
     let mut p = rustls::crypto::ring::default_provider();
@@ -218,7 +219,7 @@ impl Context {
     /// Server side: TLS handshake (when the first byte says TLS), or pass
     /// plaintext through / mark it refused according to the mode. With TLS
     /// off nothing is read.
-    pub async fn accept(&self, mut stream: TcpStream) -> io::Result<Incoming> {
+    pub async fn accept(&self, stream: TcpStream) -> io::Result<Incoming> {
         let Some(t) = &self.tls else {
             return Ok(Incoming::Plain(stream));
         };
