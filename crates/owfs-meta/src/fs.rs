@@ -160,6 +160,65 @@ pub struct SegLog {
     /// points into, which the cleaner then leaves alone).
     #[serde(default)]
     pub snapshots: Vec<SegSnap>,
+    /// Data reduction for new writes (docs/design-reduce.md). Absent = off.
+    #[serde(default, skip_serializing_if = "Reduce::is_off")]
+    pub reduce: Reduce,
+}
+
+/// Compression algorithm of a segment volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "alg", rename_all = "snake_case")]
+pub enum Compress {
+    #[default]
+    None,
+    Lz4,
+    /// zstd at `level` (1..=19).
+    Zstd { level: i32 },
+}
+
+/// A segment volume's data-reduction setting (`Op::SetReduce`). It applies
+/// to blocks written from then on (and to blocks the cleaner moves); every
+/// segment records how its own blocks are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reduce {
+    #[serde(default)]
+    pub compress: Compress,
+    /// Blocks (4 KiB) per compression unit, 1..=16. Bigger compresses
+    /// better; smaller reads less for a random 4 KiB read.
+    #[serde(default = "default_unit")]
+    pub unit: u8,
+    /// All-zero blocks are stored as holes.
+    #[serde(default)]
+    pub zeros: bool,
+    /// Blocks identical to one already stored reference it.
+    #[serde(default)]
+    pub dedup: bool,
+}
+
+fn default_unit() -> u8 {
+    8
+}
+
+impl Default for Reduce {
+    fn default() -> Self {
+        Self { compress: Compress::None, unit: default_unit(), zeros: false, dedup: false }
+    }
+}
+
+impl Reduce {
+    pub fn is_off(&self) -> bool {
+        self.compress == Compress::None && !self.zeros && !self.dedup
+    }
+    pub fn validate(&self) -> FsResult<()> {
+        let level_ok = match self.compress {
+            Compress::Zstd { level } => (1..=19).contains(&level),
+            _ => true,
+        };
+        if !(1..=16).contains(&self.unit) || !level_ok {
+            return Err(FsError::Invalid);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,6 +564,9 @@ pub enum Op {
     CredCreate { id: u32, tenant: u32, name: String, role: Role, hash: String, now: i64 },
     /// Revoke a credential. LEVEL_TENANCY.
     CredDelete { id: u32 },
+    /// Set a segment volume's data reduction (compression, zero blocks,
+    /// dedup) for new writes. `LEVEL_REDUCE`.
+    SetReduce { ino: u64, reduce: Reduce },
 }
 
 /// Highest cluster feature level this build understands.
@@ -526,7 +588,8 @@ pub enum Op {
 /// | 6     | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; new `Kind`s; `change` counting (`LEVEL_POSIX`) |
 /// | 7     | tenants, filesystems, credentials, quotas (`LEVEL_TENANCY`) |
 /// | 8     | `Create` with a non-default layout; `Create.layout` validated (`LEVEL_FILE_LAYOUT`) |
-pub const MAX_LEVEL: u32 = 8;
+/// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries and map checkpoints (`LEVEL_REDUCE`) |
+pub const MAX_LEVEL: u32 = 9;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
@@ -542,6 +605,10 @@ pub const LEVEL_DRAIN: u32 = 5;
 /// raised only once every binary understands per-file layouts.
 /// Placeholder number: assigned at merge (see LEVELS.md).
 pub const LEVEL_FILE_LAYOUT: u32 = 8;
+/// Cluster level of `SetReduce` (data reduction on segment volumes: v2
+/// segment summaries and map checkpoints). Placeholder number; the real one
+/// is assigned at merge time (see LEVELS.md).
+pub const LEVEL_REDUCE: u32 = 9;
 
 impl Op {
     /// Cluster feature level needed before this op may be committed.
@@ -569,6 +636,7 @@ impl Op {
             | Op::FsDelete { .. }
             | Op::CredCreate { .. }
             | Op::CredDelete { .. } => LEVEL_TENANCY,
+            Op::SetReduce { .. } => LEVEL_REDUCE,
             _ => 1,
         }
     }
@@ -1516,6 +1584,10 @@ impl Fs {
                 seg.snapshot(name).ok_or(FsError::NotFound)?;
                 self.check_not_seg_base(*ino, Some(name))?;
             }
+            Op::SetReduce { ino, reduce } => {
+                self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                reduce.validate()?;
+            }
             Op::UpdateEpochPlacement { ino, epoch, old, nodes } => {
                 let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
                 let cur = seg.nodes(*epoch).ok_or(FsError::NotFound)?;
@@ -1825,6 +1897,9 @@ impl Fs {
             Op::SegSnapshotDelete { ino, name } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
                 seg.snapshots.retain(|s| s.name != name);
+            }
+            Op::SetReduce { ino, reduce } => {
+                self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().reduce = reduce;
             }
             Op::EpochFree { ino, epoch } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();

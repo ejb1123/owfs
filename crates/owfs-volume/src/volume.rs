@@ -55,6 +55,9 @@ pub struct VolumeInfo {
     /// Shard (chunk) size in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_size: Option<u32>,
+    /// Data reduction of a segment volume (absent = off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduce: Option<owfs_meta::fs::Reduce>,
 }
 
 /// How to create a volume.
@@ -304,7 +307,25 @@ impl Volumes {
             return Err(map_err(full, e));
         }
         let (ec, chunk_size) = ec_of(&created);
-        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout, ec, chunk_size })
+        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout, ec, chunk_size, reduce: None })
+    }
+
+    /// Set a segment volume's data reduction (compression, zero blocks,
+    /// dedup) for new writes. A writer attached now picks it up when it
+    /// next reloads (lease handover, migration, `SIGHUP` to `owfs-ublk`).
+    pub async fn set_reduce(&self, name: &str, reduce: owfs_meta::fs::Reduce) -> Result<(), VolumeError> {
+        let i = self.get(name).await?;
+        if i.seg.is_none() {
+            return Err(VolumeError::Invalid(format!("volume {name:?}: data reduction needs a segment volume (--layout segments)")));
+        }
+        self.meta.seg_set_reduce(i.ino, reduce).await.map_err(|e| match e {
+            ClientError::Fs(FsError::NotSupported) => VolumeError::Invalid(
+                "data reduction needs a newer cluster feature level: upgrade every metadata server and client, then `owfsctl cluster upgrade`".into(),
+            ),
+            ClientError::Fs(FsError::Invalid) => VolumeError::Invalid("invalid reduction setting (unit 1-16, zstd level 1-19)".into()),
+            e => map_err(name, e),
+        })?;
+        Ok(())
     }
 
     pub async fn delete(&self, full: &str) -> Result<(), VolumeError> {
@@ -488,6 +509,7 @@ fn info_of(name: &str, i: &Inode, names: &std::collections::HashMap<u64, String>
         layout: if i.seg.is_some() { VolumeLayout::Segments } else { VolumeLayout::Stripes },
         ec: ec_of(i).0,
         chunk_size: ec_of(i).1,
+        reduce: i.seg.as_ref().map(|s| s.reduce).filter(|r| !r.is_off()),
     }
 }
 

@@ -19,6 +19,7 @@ pub mod cache;
 mod degraded;
 pub mod layouts;
 pub mod meta;
+pub mod reduce;
 pub mod seglog;
 
 pub use layouts::FileClients;

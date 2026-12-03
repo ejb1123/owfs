@@ -265,6 +265,10 @@ impl MetaClient {
         let _: Mutated = self.post("/seg/snapshot/delete", &owfs_meta::SnapReq { ino, name: name.into() }).await?;
         Ok(())
     }
+    /// Set a segment volume's data reduction (cluster level `LEVEL_REDUCE`).
+    pub async fn seg_set_reduce(&self, ino: u64, reduce: owfs_meta::fs::Reduce) -> Result<Mutated, ClientError> {
+        self.post("/seg/reduce", &owfs_meta::SegReduceReq { ino, reduce }).await
+    }
     /// Forget a segment epoch the cleaner emptied.
     pub async fn epoch_free(&self, ino: u64, epoch: u64) -> Result<(), ClientError> {
         let _: Mutated = self.post("/seg/epoch/free", &owfs_meta::EpochFreeReq { ino, epoch }).await?;
