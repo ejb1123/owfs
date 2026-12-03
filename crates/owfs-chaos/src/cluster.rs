@@ -255,6 +255,11 @@ impl ChaosCluster {
     /// registered); otherwise reopen what is on them (after a crash or a
     /// power-loss replay).
     pub async fn start_on(cfg: Config, meta_devs: Vec<PathBuf>, cs_devs: Vec<PathBuf>, format: bool) -> Self {
+        // Logs for test runs: RUST_LOG (default: warnings).
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+            .with_test_writer()
+            .try_init();
         assert_eq!(meta_devs.len(), cfg.metas);
         assert_eq!(cs_devs.len(), cfg.chunkservers);
         let net = runtime("chaos-net.");

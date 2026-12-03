@@ -81,6 +81,7 @@ async fn segments_ack_at_k_plus_1_kill_writer_lose_one() {
         })
         .await
         .unwrap();
+    eprintln!("step: first write acked; blackholing cs5");
     cluster.cs_proxy(5).set(Mode::Blackhole);
     let s2 = s.clone();
     p.run(move || async move { s2.write(BLOCK as u64, &encode(1, 1, 2, 1), true).await })
@@ -88,12 +89,15 @@ async fn segments_ack_at_k_plus_1_kill_writer_lose_one() {
         .unwrap()
         .expect("acknowledged at k+1");
     drop(s);
+    eprintln!("step: acked at k+1; crashing writer, losing cs0 and cs5");
     p.crash();
     cluster.kill_cs(5);
     cluster.kill_cs(0);
     // Takeover waits out the lease TTL.
     let w = Session::open(&vols, "v", 16).await.unwrap();
+    eprintln!("step: new writer opened");
     w.write(2 * BLOCK as u64, &encode(1, 2, 3, 2), true).await.expect("new writer");
+    eprintln!("step: new writer wrote");
     let got = w.read(0, 2 * BLOCK as u64).await.expect("k shards are enough");
     assert_eq!(decode(1, 0, &got[..BLOCK]), Seen::Version { version: 1, session: 1 });
     assert_eq!(decode(1, 1, &got[BLOCK..]), Seen::Version { version: 2, session: 1 }, "acked write lost on takeover");
