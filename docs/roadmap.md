@@ -50,11 +50,11 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 13 | later | Metadata | Metadata sharded over many Raft groups | scale past ~10 nodes; WEKA uses thousands of buckets |
 | 14 | later | Metadata | Cross-shard rename (distributed transaction) | needed once #13 lands |
 | 15 | later | Features | S3 tiering, snapshot-to-object | cold data and backup/DR |
-| 16 | later | Clients | NFS v3/v4, SMB, S3 front ends; full POSIX (locks, xattrs, ACLs) | |
-| 17 | later | Features | Multiple filesystems, quotas, tenants, encryption at rest | |
+| 16 | wip | Clients | NFS v3/v4, SMB, S3 front ends ([design](design-gateways.md)); full POSIX (locks, xattrs, ACLs) ([design](design-posixfs.md)) | POSIX metadata (owners, symlinks, special files, hard links, xattrs, POSIX ACLs, rename flags, stable readdir cookies), cluster-wide byte-range/flock locks with sessions and failover grace, open-unlinked files, `owfs-posix` library shared by FUSE and the gateways, concurrent FUSE (cluster level `LEVEL_POSIX`). Next: pjdfstest/xfstests through FUSE, files on segment logs (P3), FUSE writeback cache. Gateways: gateway agent Gateways: `owfs-nfsd` (NFSv3 + v4.1/4.2) and `owfs-s3d` (S3) pass the Linux kernel client and boto3 on an in-memory backend; SMB (`vfs_owfs` for Samba) written, build pending; next: the `owfs-posix` backend (posixfs), then cross-protocol tests on a cluster |
+| 17 | wip | Features | Multiple filesystems, quotas, tenants, encryption at rest | filesystems, quotas (provisioned bytes + inodes, per fs and tenant), tenants with scoped tokens and per-route isolation: branch tenancy, [design](design-tenancy.md); data-path capabilities next; encryption at rest: security |
 | 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | |
-| 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); online drive add/remove not yet |
-| 20 | later | Testing | Offline `fsck`, fault injection, Jepsen-style tests | |
+| 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); drives: `owfsctl node add` (probed), `node drain`/`remove` (manager copies everything off while it's readable; [design](design-drain-fsck.md)) |
+| 20 | wip | Testing | Offline `fsck`, fault injection, Jepsen-style tests | `owfs-fsck`: journals + chunk stores offline, safe `--repair`, `owfsctl fsck mark-lost` ([design](design-drain-fsck.md)); fault injection/Jepsen: chaos agent |
 | 21 | later | Clients | Kubernetes CSI driver | |
 | 22 | done | Clients | Online resize of attached disks | ublk grows live (UPDATE_SIZE, SIGHUP to re-check at once); QEMU's NBD client can't, so online resize needs `owfs-attach ublk`. Validated on real Proxmox |
 

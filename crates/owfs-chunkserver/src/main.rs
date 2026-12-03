@@ -152,6 +152,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         device = %args.device.display(),
         "chunk server up"
     );
+    owfs_chunkserver::accept_capabilities(owfs_auth::token());
     tokio::select! {
         r = owfs_chunkserver::serve_with_rdma(listener, store, owfs_auth::token(), rdma) => r?,
         _ = tokio::signal::ctrl_c() => {}
