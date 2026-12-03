@@ -2,6 +2,20 @@
 
 ## 2026-12-03
 
+**Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
+servers can be drained (`owfsctl node drain ID --wait --remove`): new data
+avoids them at once, the manager's drain pass copies stripe shards and
+segment epochs off while the node still serves reads (newest epochs and
+write-ahead logs under the volume's write lease), then `RemoveNode`
+unregisters it once metadata references nothing there; ids are never
+reused. `node add` probes the server first. New crate `owfs-fsck`: replays
+every metadata journal read-only, verifies every chunk's CRC on every
+device, cross-checks (missing, corrupt, misplaced, lost, orphans, segment
+decodability, map checkpoints, WAL replicas) and with `--repair` rebuilds in
+place and deletes orphans; lost stripes become holes online with `owfsctl
+fsck mark-lost`. Level 5 (placeholder `LEVEL_DRAIN`). Design:
+design-drain-fsck.md.
+
 **RDMA, round 3 (ublk + metrics):** `owfs-ublk` uses ublk user copy
 (pread/pwrite on the char device into the session's own buffers; tag-buffer
 mode stays as fallback / `OWFS_UBLK_COPY=kernel`), min(4, cores) queues by

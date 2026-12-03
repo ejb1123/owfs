@@ -3,6 +3,7 @@
 //! so every command can emit JSON.
 
 use clap::{Parser, Subcommand};
+use owfs_volume::nodeadmin;
 use owfs_volume::volume::{VolumeError, Volumes};
 
 #[derive(Parser)]
@@ -31,6 +32,9 @@ enum Cmd {
     /// Versions and upgrades.
     #[command(subcommand)]
     Cluster(ClusterCmd),
+    /// After an offline `owfs-fsck`.
+    #[command(subcommand)]
+    Fsck(FsckCmd),
     /// Data protection: how many stripes are degraded (a shard on a node
     /// that isn't Up, or not placed). The manager repairs them.
     Health,
@@ -50,16 +54,56 @@ enum ClusterCmd {
 }
 
 #[derive(Subcommand)]
+enum FsckCmd {
+    /// Turn the stripes `owfs-fsck --lost FILE` found unrecoverable into
+    /// holes (zeros) in the files that still use them, so reads stop
+    /// failing. Run with the cluster up; files in use are skipped.
+    MarkLost { file: std::path::PathBuf },
+}
+
+#[derive(Subcommand)]
 enum NodeCmd {
     /// List chunk servers and their states.
     List,
-    /// Register a new chunk server (the manager rebalances onto it).
+    /// Register a new chunk server (the manager rebalances onto it). Checks
+    /// first that it is reachable and its device and protocol are usable.
     Add {
         url: String,
         /// Failure domain (e.g. the server's hostname or a rack).
         #[arg(long)]
         domain: Option<String>,
+        /// Register without probing the server first.
+        #[arg(long)]
+        force: bool,
+        /// Wait, showing progress, until rebalance has moved data onto it.
+        #[arg(long)]
+        wait: bool,
     },
+    /// Move everything off a node while it stays readable (protection
+    /// never drops), e.g. to retire or replace a drive. The manager does
+    /// the moves; new data avoids the node at once.
+    Drain {
+        id: u32,
+        /// Skip the free-space check (never the protection check).
+        #[arg(long)]
+        force: bool,
+        /// Wait, showing progress, until nothing is left on it.
+        #[arg(long)]
+        wait: bool,
+        /// After waiting, unregister it (implies --wait).
+        #[arg(long)]
+        remove: bool,
+        /// With --wait: give up after this many seconds without progress.
+        #[arg(long, default_value_t = 600)]
+        stall_secs: u64,
+    },
+    /// Stop draining a node: it takes new data again (rebalance evens out).
+    Undrain { id: u32 },
+    /// Unregister a drained node, or an Out node whose data repair has
+    /// rebuilt elsewhere. Refused while anything still references it.
+    Remove { id: u32 },
+    /// What metadata still places on each node (drain progress).
+    Refs,
     /// Put a node in a failure domain ("" = its own). Stripes are spread
     /// so no domain holds more of a stripe than needed; the manager moves
     /// existing data to match.
@@ -172,21 +216,101 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 } else {
                     for n in nodes {
                         let d = if n.domain.is_empty() { "-" } else { n.domain.as_str() };
-                        println!("{:>4}  {:<5}  {:<16} {}", n.id, format!("{:?}", n.state).to_lowercase(), d, n.url);
+                        let state = format!("{:?}{}", n.state, if n.draining { ",draining" } else { "" }).to_lowercase();
+                        println!("{:>4}  {:<14}  {:<16} {}", n.id, state, d, n.url);
                     }
                 }
             }
             NodeCmd::Domain { id, domain } => meta.set_node_domain(*id, domain).await?,
-            NodeCmd::Add { url, domain } => {
+            NodeCmd::Add { url, domain, force, wait } => {
+                if !force {
+                    let p = nodeadmin::probe(url).await.map_err(|e| VolumeError::Invalid(format!("{e} (--force registers anyway)")))?;
+                    if p.chunks > 0 {
+                        eprintln!(
+                            "warning: {} already holds {} chunks ({} used); if the device comes from another cluster, reformat it",
+                            p.url,
+                            p.chunks,
+                            nodeadmin::human(p.used_bytes)
+                        );
+                    }
+                    if !cli.json {
+                        eprintln!("{}: owfs device v{}, {} of {} used, build {}", p.url, p.device_version, nodeadmin::human(p.used_bytes), nodeadmin::human(p.total_bytes), p.build);
+                    }
+                }
                 let mut n = meta.add_node(url).await?;
                 if let Some(d) = domain {
                     meta.set_node_domain(n.id, d).await?;
                     n.domain = d.clone();
                 }
                 if cli.json { println!("{}", serde_json::to_string(&n).unwrap()) } else { println!("added node {} ({})", n.id, n.url) }
+                if *wait {
+                    nodeadmin::wait_rebalanced(&meta, n.id, std::time::Duration::from_secs(120), cli.json).await.map_err(VolumeError::Invalid)?;
+                }
+            }
+            NodeCmd::Drain { id, force, wait, remove, stall_secs } => {
+                let check = nodeadmin::drain_check(&meta, *id).await?;
+                for w in &check.warnings {
+                    eprintln!("warning: {w}");
+                }
+                if !check.errors.is_empty() && !force {
+                    return Err(VolumeError::Invalid(format!("not draining node {id}: {}", check.errors.join("; "))));
+                }
+                meta.set_node_drain(*id, true).await.map_err(|e| match e {
+                    owfs_client::ClientError::Fs(owfs_meta::fs::FsError::Busy) => VolumeError::Invalid(format!(
+                        "not draining node {id}: too few other nodes would be left to hold a full stripe"
+                    )),
+                    e => e.into(),
+                })?;
+                if !cli.json {
+                    eprintln!("node {id} draining: new data avoids it; owfs-manager moves its shards off");
+                }
+                if *wait || *remove {
+                    nodeadmin::wait_drained(&meta, *id, std::time::Duration::from_secs(*stall_secs), cli.json).await.map_err(VolumeError::Invalid)?;
+                }
+                if *remove {
+                    meta.remove_node(*id).await?;
+                    if !cli.json {
+                        println!("node {id} removed");
+                    }
+                }
+            }
+            NodeCmd::Undrain { id } => meta.set_node_drain(*id, false).await?,
+            NodeCmd::Remove { id } => meta.remove_node(*id).await.map_err(|e| match e {
+                owfs_client::ClientError::Fs(owfs_meta::fs::FsError::Busy) => VolumeError::Invalid(format!(
+                    "node {id} still holds data (drain it first, or wait for it to finish: `owfsctl node refs`)"
+                )),
+                e => e.into(),
+            })?,
+            NodeCmd::Refs => {
+                let refs = meta.node_refs().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string(&refs).unwrap());
+                } else {
+                    println!("{:>4}  {:>12}  {:>12}  {:>5}", "node", "stripe", "seg-epoch", "wal");
+                    for (id, r) in refs {
+                        println!("{id:>4}  {:>12}  {:>12}  {:>5}", r.stripe_shards, r.epoch_shards, r.wals);
+                    }
+                }
             }
             NodeCmd::Out { id } => meta.set_node_state(*id, NodeState::Out).await?,
             NodeCmd::In { id } => meta.set_node_state(*id, NodeState::Up).await?,
+        }
+        return Ok(());
+    }
+    if let Cmd::Fsck(FsckCmd::MarkLost { file }) = &cli.cmd {
+        let text = std::fs::read(file).map_err(|e| VolumeError::Invalid(format!("{}: {e}", file.display())))?;
+        let lost: owfs_meta::offline::LostData =
+            serde_json::from_slice(&text).map_err(|e| VolumeError::Invalid(format!("{}: {e}", file.display())))?;
+        let done = nodeadmin::mark_lost(&meta, &lost).await?;
+        if cli.json {
+            println!("{}", serde_json::to_string(&done).unwrap());
+        } else {
+            for d in &done {
+                println!("{} stripe {}: {}", d.path, d.stripe, d.outcome);
+            }
+            for s in &lost.segments {
+                println!("{} segment {}/{}: lost (segment volumes: restore from a backup)", s.path, s.epoch, s.seg);
+            }
         }
         return Ok(());
     }
@@ -344,7 +468,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
         Cmd::Volume(VolCmd::Export { name }) => export(&vols, &name).await?,
         Cmd::Volume(VolCmd::Import { name, size, layout }) => import(&vols, &name, size, layout).await?,
-        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) => unreachable!(),
+        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) => unreachable!(),
         Cmd::Status => {
             let c = vols.capacity().await?;
             if cli.json {

@@ -136,6 +136,7 @@ leader, and reports why.
 | 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
 | 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
 | 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
+| 5 (`LEVEL_DRAIN`, placeholder until merge) | `SetNodeDrain`, `RemoveNode`, `UpdateWalPlacement` (online drain and removal of chunk servers); `NodeInfo.draining` and `FsSnapshot.node_floor`, both omitted when unset so snapshots without them encode exactly as before |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 

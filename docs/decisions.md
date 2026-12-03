@@ -143,3 +143,21 @@ addresses to an RDMA NIC. User copy (`UBLK_F_USER_COPY`) keeps one kernel
 copy but lets the daemon choose the destination, so the session's own
 buffer receives write data and read results go straight out: one userspace
 copy fewer each way (live seq read +16%, CPU per GiB −14%).
+
+### 2026-12-03 — Drain by copying under the write lease; fsck never rewrites metadata
+Retiring a drive by marking it Out rebuilds its shards from parity and runs
+degraded meanwhile. Draining instead copies everything off while the node
+still serves reads, so protection never drops. Data a writer may still be
+appending to (a volume's newest segment epoch, its write-ahead log) is moved
+under the volume's write lease, using the cooperative handover live
+migration already has, rather than teaching every writer to roll over.
+Removed node ids are never reused (`node_floor`), so nothing keyed by id can
+confuse a new drive with an old one.
+
+The offline fsck repairs only what needs no metadata change (rebuild in
+place, delete orphans): rewriting a Raft log offline, consistently on every
+replica, is how a checker destroys a cluster. Lost data is marked online,
+through the normal commit path, by `owfsctl fsck mark-lost`. Orphans are
+judged against the union of every replica's state at its commit hint and at
+its log end plus the ops in every log tail, so a lagging commit hint can
+never make committed data look like garbage.
