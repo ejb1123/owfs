@@ -27,6 +27,8 @@ pub struct Cluster {
     _dir: tempfile::TempDir,
     pub meta_url: String,
     pub s3srv: TestServer,
+    /// One data client for everything (clones share connection pools).
+    data: tokio::sync::OnceCell<Client>,
 }
 
 impl Cluster {
@@ -46,7 +48,7 @@ impl Cluster {
         let router = owfs_meta::router(Arc::new(svc));
         tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
         let s3srv = TestServer::start(Some((AK, SK)), &["bkt"]).await.unwrap();
-        let c = Self { _dir: dir, meta_url, s3srv };
+        let c = Self { _dir: dir, meta_url, s3srv, data: Default::default() };
         let t = TierTarget { endpoint: c.s3srv.endpoint(), bucket: "bkt".into(), region: String::new(), prefix: "c1/".into(), virtual_host: false };
         c.meta().tier_target_set("s3", Some(t)).await.unwrap();
         c
@@ -61,6 +63,10 @@ impl Cluster {
     }
 
     pub async fn data(&self) -> Client {
+        self.data.get_or_init(|| self.new_data()).await.clone()
+    }
+
+    async fn new_data(&self) -> Client {
         let meta = self.meta();
         let d = data_client(&meta.config().await.unwrap()).unwrap();
         let t = Arc::new(owfs_client::tier::TierReader::new(meta));

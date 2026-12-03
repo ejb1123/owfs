@@ -151,12 +151,17 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::EpochFree { ino, .. }
         | Op::SegSnapshot { ino, .. }
         | Op::SegSnapshotDelete { ino, .. }
-        | Op::MapCheckpoint { ino, .. } => Some(*ino),
+        | Op::MapCheckpoint { ino, .. }
+        | Op::TierPolicySet { ino, .. } => Some(*ino),
         Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
         Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
         | Op::SetNodeDomain { .. }
         | Op::Noop
-        | Op::SetLevel { .. } => None,
+        | Op::SetLevel { .. }
+        | Op::TierTargetSet { .. }
+        | Op::TierCopied { .. }
+        | Op::TierRelease { .. }
+        | Op::TierRehydrate { .. } => None,
     };
     Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
 }

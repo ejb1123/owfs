@@ -101,8 +101,10 @@ fn sha_hex(b: &[u8]) -> String {
     owfs_s3::sigv4::hex(&Sha256::digest(b))
 }
 
+/// Sortable by time (nanoseconds), unique by a random suffix.
 fn new_id() -> String {
-    format!("{}-{:06x}", owfs_s3::time::amz_date(owfs_s3::time::now_secs()), rand_u32() & 0xff_ffff)
+    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!("{}-{:09}-{:04x}", owfs_s3::time::amz_date(d.as_secs()), d.subsec_nanos(), rand_u32() & 0xffff)
 }
 
 fn rand_u32() -> u32 {

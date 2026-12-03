@@ -57,12 +57,12 @@ pub fn touch(id: &ChunkId) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let shard = (owfs_core::mix64(key.0 ^ key.1.rotate_left(29)) % SHARDS as u64) as usize;
     let mut m = h.shards[shard].lock().unwrap();
-    match m.get_mut(&key) {
-        Some(t) => *t = now,
-        None if m.len() >= MAX_KEYS / SHARDS => h.overflow.store(true, Ordering::Relaxed),
-        None => {
-            m.insert(key, now);
-        }
+    if let Some(t) = m.get_mut(&key) {
+        *t = now;
+    } else if m.len() >= MAX_KEYS / SHARDS {
+        h.overflow.store(true, Ordering::Relaxed);
+    } else {
+        m.insert(key, now);
     }
 }
 

@@ -71,7 +71,7 @@ impl TestServer {
             fail: AtomicU64::new(0),
             stats: Stats::default(),
         });
-        let app = axum::Router::new().fallback(handle).with_state(inner.clone());
+        let app = axum::Router::new().fallback(handle).layer(axum::extract::DefaultBodyLimit::max(1 << 30)).with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind(listen).await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(async move {

@@ -4,7 +4,7 @@
 
 use clap::{Parser, Subcommand};
 
-#[path = "owfsctl_tier.rs"]
+#[path = "../owfsctl_tier.rs"]
 mod tiercmd;
 use owfs_volume::volume::{VolumeError, Volumes};
 

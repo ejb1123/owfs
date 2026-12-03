@@ -273,6 +273,8 @@ impl Mover {
         }
         // Forget units that no longer exist (or lost their policy).
         self.units.retain(|k, _| seen.contains(k));
+        // GC needs every reference, including the objects this pass wrote.
+        let view = self.meta.tier_view().await?;
         if let Err(e) = self.compact_and_gc(&view, &mut rep).await {
             rep.errors.push(format!("gc: {e}"));
         }

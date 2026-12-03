@@ -234,7 +234,7 @@ async fn age_and_state_file() {
     drop(m);
     let mut m = c.mover(cfg).await;
     assert_eq!(m.unit_state(&(ino, 'g', 0)).unwrap().changed, changed, "state file reloaded");
-    m.advance_clock(1000 + 3600);
+    m.advance_clock(2800 + 3600); // a new mover's clock starts at 0 again
     assert_eq!(m.pass().await.unwrap().copied_units, 4, "cold now; nothing released (copy-only)");
     assert_eq!(m.pass().await.unwrap().released_units, 0);
 }
@@ -301,8 +301,8 @@ async fn backup_segment_volume_full_incremental_restore_prune() {
     assert_eq!(st.uploaded, 5 * backup::CHUNK);
 
     // Change one region, snapshot, incremental push.
-    w.write(20 << 20, &pattern(3000, 77)).await.unwrap();
-    image[20 << 20..(20 << 20) + 3000].copy_from_slice(&pattern(3000, 77));
+    w.write((16 << 20) + 100, &pattern(3000, 77)).await.unwrap();
+    image[(16 << 20) + 100..(16 << 20) + 3100].copy_from_slice(&pattern(3000, 77));
     w.snapshot("s2").await.unwrap();
     let changed = backup::changed_ranges(&c.meta(), &c.data().await, ino, "s1", "s2").await.unwrap().expect("s1 exists");
     let src = SegSource(SegVolume::open_snapshot(c.meta(), c.data().await, ino, "s2").await.unwrap());
@@ -310,7 +310,7 @@ async fn backup_segment_volume_full_incremental_restore_prune() {
     assert_eq!(st.read, backup::CHUNK, "only the changed chunk was read: {st:?}");
     assert_eq!(st.uploaded, backup::CHUNK);
     assert_eq!(m2.parent.as_deref(), Some(m1.id.as_str()));
-    assert_eq!(m2.chunks.len(), 6);
+    assert_eq!(m2.chunks.len(), 5, "one chunk replaced");
 
     // Without the parent snapshot: read everything, upload only new data.
     let (m3, st) = backup::push(&store, &src, "v", "s2", 0, "segments", Some(&m2), None).await.unwrap();
@@ -336,7 +336,8 @@ async fn backup_segment_volume_full_incremental_restore_prune() {
     assert_eq!(c.stripes(r2).await.read(0, size).await.unwrap(), image);
 
     // A corrupted chunk is detected on restore.
-    let victim = c.objects("c1/backup/v1/chunks/").into_iter().next().unwrap();
+    let h = &m2.chunks[0].1;
+    let victim = format!("c1/backup/v1/chunks/{}/{h}", &h[..2]);
     let good = c.s3srv.object("bkt", &victim).unwrap();
     c.s3srv.set_object("bkt", &victim, vec![1; good.len()]);
     let r3 = c.seg_volume("r3", size).await;
@@ -345,14 +346,14 @@ async fn backup_segment_volume_full_incremental_restore_prune() {
     c.s3srv.set_object("bkt", &victim, good);
     assert!(backup::verify(&store, &m2).await.unwrap().is_empty());
 
-    // Prune: deleting m1 frees nothing (m2/m3 share its chunks except the
-    // one m2 replaced); deleting everything but m3 frees exactly that one.
+    // Prune: deleting m1 frees the one chunk m2 replaced; m2 and m3 share
+    // everything else.
     store.delete("v", &m1.id).await.unwrap();
     let p = store.prune(0).await.unwrap();
     assert_eq!(p.deleted, 1, "{p:?}");
     store.delete("v", &m2.id).await.unwrap();
     assert_eq!(store.prune(0).await.unwrap().deleted, 0);
-    assert_eq!(c.objects("c1/backup/v1/chunks/").len(), 6);
+    assert_eq!(c.objects("c1/backup/v1/chunks/").len(), 5);
     // A push in progress blocks prune.
     c.s3().put("c1/backup/v1/pending/x", b"{}".to_vec()).await.unwrap();
     assert!(store.prune(0).await.is_err());
