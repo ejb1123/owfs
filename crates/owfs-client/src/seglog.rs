@@ -639,6 +639,11 @@ pub struct SegVolume {
     /// Serializes read-modify-write of partially written blocks, so two
     /// concurrent writes to different bytes of one block both land.
     rmw: tokio::sync::Mutex<()>,
+    /// Linked clone: the snapshot this volume was cloned from (the inode's
+    /// `origin`). Blocks this volume's own map has never seen (neither
+    /// written nor zeroed) read from it. A snapshot never changes, so it's
+    /// opened once.
+    base: Option<Arc<SegVolume>>,
 }
 
 impl Drop for SegVolume {
@@ -652,7 +657,13 @@ impl Drop for SegVolume {
 
 impl SegVolume {
     /// Open a segment-log volume (as a reader: the map is replayed).
-    pub async fn open(meta: MetaClient, data: Client, ino: u64) -> Result<Self, ClientError> {
+    /// Open a volume (replayed map). Boxed: a linked clone opens its base
+    /// snapshot, which may itself be a clone (recursion).
+    pub fn open(meta: MetaClient, data: Client, ino: u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, ClientError>> + Send>> {
+        Box::pin(Self::open_inner(meta, data, ino))
+    }
+
+    async fn open_inner(meta: MetaClient, data: Client, ino: u64) -> Result<Self, ClientError> {
         let l = *data.layout();
         let max_slots = l.data_shards() * (l.chunk_size() / BLOCK);
         let st = State {
@@ -695,9 +706,19 @@ impl SegVolume {
             panic_next_put: Default::default(),
             writer_dead: Default::default(),
         };
-        let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()) };
+        let origin = sh.meta.inode(ino).await?.origin;
+        let base = match origin {
+            Some(o) => Some(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?)),
+            None => None,
+        };
+        let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()), base };
         v.replay_all().await?;
         Ok(v)
+    }
+
+    /// A linked clone (reads fall through to the snapshot it came from).
+    pub fn is_clone(&self) -> bool {
+        self.base.is_some()
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1048,10 +1069,15 @@ impl SegVolume {
         let end = lba + n;
         // One consistent snapshot: durable runs, then (newer) cut segments,
         // then (newest) pending blocks and holes.
-        let (runs, cuts, pend, holes) = {
+        let (runs, cuts, pend, holes, gaps) = {
             let st = self.st();
             let mut runs: Vec<(u64, u64, Target, Vec<u32>)> = Vec::new();
+            // Never written nor zeroed here: a clone reads its base there.
+            let mut gaps: Vec<(u64, u64)> = Vec::new();
             for (s, len, t) in st.map.runs(lba, n) {
+                if t.is_none() && self.base.is_some() {
+                    gaps.push((s, len));
+                }
                 if let Some(t @ Target::At { epoch, .. }) = t {
                     let nodes = st.epochs.iter().find(|e| e.0 == epoch).map(|e| e.1.clone()).unwrap_or_default();
                     // Cap the size of one request.
@@ -1075,9 +1101,21 @@ impl SegVolume {
             let pend: Vec<(u64, BlockRef)> = st.pend.range(lba..end).map(|(&b, d)| (b, d.clone())).collect();
             let holes: Vec<(u64, u64)> =
                 st.pend_holes.runs(lba, n).into_iter().filter(|r| r.2.is_some()).map(|(s, l, _)| (s, l)).collect();
-            (runs, cuts, pend, holes)
+            (runs, cuts, pend, holes, gaps)
         };
         let mut out = vec![0u8; n as usize * BLOCK];
+        if let Some(base) = &self.base {
+            // Past the base's end reads as zeros (the clone was grown).
+            let base_blocks = base.size().div_ceil(BLOCK as u64);
+            let reads = gaps.into_iter().filter(|&(s, _)| s < base_blocks).map(|(s, len)| {
+                let len = len.min(base_blocks - s);
+                async move { base.read_blocks(s, len).await.map(|d| (s, d)) }
+            });
+            for (s, d) in futures::future::try_join_all(reads).await? {
+                let o = (s - lba) as usize * BLOCK;
+                out[o..o + d.len()].copy_from_slice(&d);
+            }
+        }
         {
             // Each run reads straight into its own part of `out` (runs are
             // disjoint and in LBA order).
