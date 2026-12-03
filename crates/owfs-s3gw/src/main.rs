@@ -1,0 +1,63 @@
+//! `owfs-s3d`: the S3 gateway daemon.
+
+use clap::Parser;
+use owfs_s3gw::{Gateway, Users};
+use owfs_vfs::{Caller, MemFs};
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(about = "S3 gateway for owfs")]
+struct Args {
+    #[arg(long, default_value = "127.0.0.1:9000")]
+    listen: String,
+    /// Directory (in the filesystem) whose subdirectories are the buckets.
+    #[arg(long, default_value = "/s3")]
+    root: String,
+    /// Users file: `<access> <secret> <uid> <gid> [groups]` per line.
+    #[arg(long)]
+    credentials: Option<String>,
+    /// Without --credentials: accept unsigned requests as this uid:gid.
+    #[arg(long)]
+    anonymous: Option<String>,
+    /// Backend. `mem` serves an in-memory filesystem (testing).
+    #[arg(long, default_value = "mem")]
+    backend: String,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let args = Args::parse();
+    let users = match &args.credentials {
+        Some(p) => Users::load(p)?,
+        None => Users::new(),
+    };
+    let anonymous = match &args.anonymous {
+        Some(s) => {
+            let (u, g) = s.split_once(':').ok_or("--anonymous wants uid:gid")?;
+            Some(Caller::new(u.parse()?, g.parse()?))
+        }
+        None => None,
+    };
+    if users.is_empty() && anonymous.is_none() {
+        return Err("give --credentials or --anonymous uid:gid".into());
+    }
+    let threads = std::env::var("OWFS_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+        tracing::info!(listen = %listener.local_addr()?, root = %args.root, "owfs-s3d serving");
+        match args.backend.as_str() {
+            "mem" => {
+                let gw = Gateway::new(Arc::new(MemFs::with_capacity(16 << 30)), &args.root, users, anonymous).await?;
+                tokio::select! {
+                    r = owfs_s3gw::serve(gw, listener) => r?,
+                    _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+                }
+            }
+            other => return Err(format!("unknown backend {other:?}").into()),
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+}

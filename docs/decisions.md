@@ -143,3 +143,220 @@ addresses to an RDMA NIC. User copy (`UBLK_F_USER_COPY`) keeps one kernel
 copy but lets the daemon choose the destination, so the session's own
 buffer receives write data and read results go straight out: one userspace
 copy fewer each way (live seq read +16%, CPU per GiB −14%).
+
+### 2026-12-03 — Metrics: our own tiny crate, sharded atomics
+`owfs-metrics` (std only) instead of the `prometheus`/`metrics` crates: no
+dependencies for `owfs-blockio`/`owfs-wire`, `const fn` statics, and a hot
+path that's one or two relaxed `fetch_add`s on a per-thread, cache-line
+padded shard (8 shards), so cores don't bounce one line per I/O. Log2
+histogram buckets (index = bit length) need no search or float math.
+Collectors run at scrape time for anything computed (Raft state, capacity).
+Per-instance registries keep in-process test clusters apart; process-wide
+library metrics go to `global()`.
+
+### 2026-12-03 — Cluster events live in the replicated metadata
+The event log is an `Op::Event` in the Raft log, kept as a bounded ring
+(10 000) in the state machine and snapshot, rather than a separate store:
+it survives failover and restarts for free and every reader sees the same
+sequence numbers. Gated by `LEVEL_EVENTS`. Node state changes and level
+raises are recorded by the metadata service itself (so any caller, manager
+or fsck, produces them); rebuild start/done comes from the manager's
+degraded-stripe count, so it needs no hooks in the repair code.
+
+### 2026-12-03 — The web UI is one embedded page on the manager
+The manager already polls the whole cluster, so it serves the UI and a
+small JSON API from its periodic status sample; the page is plain HTML/JS
+compiled in with `include_str!` (no build step, no CDN, works offline).
+### 2026-12-03 — Drain by copying under the write lease; fsck never rewrites metadata
+Retiring a drive by marking it Out rebuilds its shards from parity and runs
+degraded meanwhile. Draining instead copies everything off while the node
+still serves reads, so protection never drops. Data a writer may still be
+appending to (a volume's newest segment epoch, its write-ahead log) is moved
+under the volume's write lease, using the cooperative handover live
+migration already has, rather than teaching every writer to roll over.
+Removed node ids are never reused (`node_floor`), so nothing keyed by id can
+confuse a new drive with an old one.
+
+The offline fsck repairs only what needs no metadata change (rebuild in
+place, delete orphans): rewriting a Raft log offline, consistently on every
+replica, is how a checker destroys a cluster. Lost data is marked online,
+through the normal commit path, by `owfsctl fsck mark-lost`. Orphans are
+judged against the union of every replica's state at its commit hint and at
+its log end plus the ops in every log tail, so a lagging commit hint can
+never make committed data look like garbage.
+### 2026-12-03 — POSIX permission checks in the client library, not metadata
+`owfs-posix` checks modes, ACLs and the chown/chmod/sticky rules; the
+metadata service trusts authenticated clients (like an NFS server with
+AUTH_SYS). One implementation serves FUSE (where the kernel checks too) and
+the gateways. Cost: a client holding the cluster token can bypass them;
+tenancy's scoped tokens and root squash limit that.
+
+### 2026-12-03 — Locks and sessions as leader soft state with a grace period
+No Raft op per lock. A new leader starts empty and gives clients one lease
+TTL to reclaim (NFSv4-style); open references work the same way and decide
+whether an unlink orphans an open file. Cost: a client partitioned longer
+than the TTL loses its locks (its next lock call there fails with EIO).
+
+### 2026-12-03 — Readdir cookies are name hashes
+63-bit FNV-1a of the name, computed, not stored: stable while a directory
+changes (NFS/SMB need that), no format change. Cost: each page sorts the
+directory by hash (fine up to ~10^5 entries; huge directories wait for
+metashard's directory splitting).
+### 2026-12-03 — Protocol gateways: native NFS and S3, Samba for SMB
+See [design-gateways.md](design-gateways.md). NFS v3 and v4.1/4.2 are our
+own Rust server (hand-written ONC RPC/XDR): NFS is inode-handle based like
+owfs, v3 is small, and the v4.1 subset Linux needs (sessions, open/lock
+state, no delegations or pNFS) is bounded. nfs-ganesha was rejected: its
+FSAL API isn't packaged, is version-locked, and puts a second cache in front
+of owfs. S3 is our code on the `s3s` crate (SigV4, XML, routing), mapping
+buckets to directories and objects to files so all protocols share one
+namespace. SMB is Samba with our VFS module `vfs_owfs` over a C ABI
+(`libowfs_gw`), like vfs_ceph does with libcephfs: a native SMB server
+(auth, signing, leases, AD, Windows ACLs) is years of work. Cost: Samba's
+VFS ABI is tied to one Samba build, so the module is built inside a Samba
+source tree; the module is GPLv3 (Samba's licence), the rest stays
+Apache-2.0. All three sit on a dependency-free `owfs-vfs` trait that
+posixfs's `owfs-posix` is adapted to; an in-memory `MemFs` backs the tests.
+### 2026-12-03 — Inode numbers carry their filesystem
+`ino = fs << 40 | local`. Filesystem 0 is the existing namespace, unchanged.
+Anything holding an inode or chunk id knows its filesystem (and tenant)
+without a lookup: chunk servers can check a tenant's capability per request,
+metashard routes by (fs, bucket), quota accounting needs no per-inode field.
+Cost: 16 M filesystems of 1 T inodes each, and moving data between
+filesystems is a copy (rename/clone across them is EXDEV).
+
+### 2026-12-03 — Quotas count provisioned bytes, not physical
+A volume's size counts against the filesystem and tenant quota when it's
+created or grown (EDQUOT then), not as blocks get written. The metadata state
+machine knows provisioned size exactly at allocation, so enforcement is
+deterministic on every replica, and a guest never sees a quota failure in the
+middle of a write. Physical use (stripes referenced, incl. snapshots) is
+reported. Cost: thin provisioning can't overcommit a quota.
+
+### 2026-12-03 — Tenant tokens in metadata, cluster token stays admin
+Tenant credentials are replicated state (only a SHA-256 of a full-entropy
+secret), so revocation is one committed op and every metadata server can
+verify them. The existing cluster token is the cluster-admin principal, so
+existing deployments behave as before. Foreign inodes answer ENOENT, not
+EACCES, so tenants can't probe each other's namespaces.
+### 2026-12-03 — Erasure-coding layout per file, chosen at create time
+The inode already stored a layout; the data path ignored it. Now it is the
+source of truth for every reader, writer and repairer (`Client::for_inode`,
+cheap per-layout clones sharing node table and connections), set once at
+create and inherited by clones. Re-striping in place was rejected: a copy
+is simpler and cheaper to get right. Non-default layouts need a cluster
+feature level although metadata servers replay them fine, because older
+*clients* would decode a 16+2 file as 4+2. Limits stay WEKA's (3..=16 data,
+2..=4 parity); width beyond the nodes not out is refused at create.
+### 2026-12-03 — Data reduction in the segment log, map as the only reference count
+Compression, zero-block elimination and dedup happen where a cut becomes a
+segment (in the log writer's per-segment task, in parallel), so the write
+path, ordering and replay rules are unchanged. Units are aligned groups of
+up to 16 blocks, byte-packed after the plain slots and kept only when they
+save ≥ 1/8. Dedup references are ordinary map entries rebuilt from v2
+summaries; liveness stays "some map points here", so snapshots, clones,
+rollback and the cleaner need no reference counts. The dedup index is a
+per-volume, bounded, lossy cache whose hits are checked against the map;
+cross-volume dedup is out (it needs global reference counting; clones
+already share templates). BLAKE3-128, not xxh3: guest users must not be
+able to craft collisions. See docs/design-reduce.md.
+
+### 2026-12-03 — Integrity tags in the segment summary
+Per-block CRC32C of the logical data goes in the (erasure-coded) summary,
+apart from the data, to catch lost and misdirected writes (WEKA research
+notes). Written from `LEVEL_REDUCE` on for all segment volumes; verified by
+the read path (readpath).
+
+### 2026-12-03 — Reader caching with grants revoked on first write (W7)
+Clients keep file data cached (also after close, like NFS delegations)
+while they hold a grant from the leader; the first write elsewhere revokes
+it through a long poll. Chosen over shorter TTLs or always-revalidate
+because repeated reads then cost nothing, and correctness doesn't depend on
+clocks. Cost: a writer waits for every reader's revoke, up to one lease TTL
+(10 s) if a reader is unreachable; write grants wait out the grace period
+after a leader change.
+### 2026-12-03 — Kernel TLS for the data path
+The data protocol writes frames with non-blocking vectored writes from
+whichever task has them (FrameSink); a userspace TLS stream can't be written
+that way without reworking the hot path, and adds a copy. The handshake runs
+in rustls, read one TLS record at a time so no application byte is consumed,
+then the traffic keys go to the socket (`TCP_ULP tls`) and the code keeps a
+plain `TcpStream`. Servers send no session tickets (kTLS readers can't take
+post-handshake records). kTLS can't rekey through rustls, so a TLS data
+connection is retired after 2^23 records (AES-GCM's limit is 2^24.5) or an
+hour. HTTP clients use rustls in userspace. Linux-only by design.
+
+### 2026-12-03 — Encryption at rest: XTS with a physical tweak
+Length-preserving XTS-AES-256 per 4 KiB block keeps every format (shards,
+slots, GET_RANGE, CRCs) unchanged. The tweak is where the block is stored
+(owner inode, stripe, version, block), not its logical address: repair,
+rebalance and scrub move ciphertext without keys, rewrites never reuse a
+tweak (no equality leak over time), and the cleaner, which runs in the key
+holder's session, re-encrypts what it moves, which is also how old key
+generations go away. Stripe versions carry the key generation in their low
+byte, so no per-stripe metadata is added. Integrity tags (CRC of plaintext)
+stored in plaintext metadata are masked with a per-place PRF, since a bare
+CRC would confirm guesses of block contents.
+### 2026-12-03 — CSI bookkeeping in the namespace, no new metadata ops
+The CSI controller must remember attachments (single-node volumes stay on
+one node: owfs' write lease is handed over cooperatively, so it can't be
+the fence), a global snapshot-name index and volumes deleted while
+snapshots or clones still need them. Instead of new `Op`s (a feature level,
+a format change), these are files and directories under `/.csi`; "create
+if absent, with a payload" is a directory renamed onto the target, which
+POSIX rename makes atomic (ENOTEMPTY if already populated). Raft
+replicates it like any other namespace change, and the controller stays
+stateless.
+
+### 2026-12-03 — CSI device servers run as host systemd units
+An `owfs-ublk` server killed with the plugin's container would leave its
+ublk device without a server, which can wedge udev and `sync` on the host.
+The node plugin installs its own `owfs-ublk`/`owfs-nbd` under
+/var/lib/owfs-csi and starts each server with `systemd-run` in the host's
+namespaces (`hostPID`, `nsenter -t 1`), so plugin restarts and upgrades
+never touch mapped volumes. The image is built on Debian bookworm so the
+copied binaries run on any newer host glibc.
+### 2026-12-03 — Placement weighted by free space, not just hashed
+New stripes and segment epochs rank nodes by weighted rendezvous (weight =
+quantized free fraction x a load factor for nodes with far more writes in
+flight). Rejected: picking the k+m emptiest nodes outright (herds every
+writer onto the same nodes and loses rendezvous' spread and rebuild
+parallelism); a background-only rebalancer (fills full nodes first, then
+moves data, doubling the writes). Quantizing free space keeps placement
+identical to plain rendezvous on an even cluster.
+
+### 2026-12-03 — Layout limits widened to 1..=16 data, 1..=4 parity
+For two-server clusters (resil's small-cluster task) no server may hold
+more than `parity` shards of a stripe, so k <= m: 1+1 (mirroring) and 2+2
+are the natural layouts and WEKA's 3+2 minimum excludes them. Reed-Solomon
+handles k, m >= 1. This changes what `Create` accepts at LEVEL_FILE_LAYOUT
+(8), done before any cluster was raised to 8. A parity of 1 has no
+redundancy left after one failure; owfsctl documents the range, the
+choice stays the operator's.
+### 2026-12-03 — Tiering: copy, then release, by immutable unit
+Cold data moves to S3 in units that never change once written: sealed
+segment epochs, and groups of 256 stripes' versions (copy-on-write, so
+versions are immutable too). A unit is first copied (metadata records the
+object, SSD copy kept), then released: its node list becomes empty, so
+repair, rebalance and scrub skip it with no change and its chunks become
+orphans. Every step is a conditional metadata op, so the mover keeps no
+state that matters and races with the cleaner, repair or a second mover
+end in ESTALE, never in lost data. Objects hold decoded data only (no
+parity: the object store is the redundancy) plus a per-block CRC index.
+Rejected: tiering individual 4 KiB blocks or stripes (millions of tiny
+objects), and per-read metadata updates for heat (a Raft op per read).
+Heat comes from chunk servers instead (a drained in-memory map per
+process), and the mover's own state file only records when it first saw
+each unit, so a lost or moved mover tiers later, never earlier. Clients
+read S3 directly with local credentials (never stored in metadata).
+
+### 2026-12-03 — Backups: content-addressed 4 MiB chunks, self-contained manifests
+A push stores each non-zero 4 MiB chunk once under its SHA-256 and writes
+a manifest listing every chunk, so any manifest restores alone (no chain
+to replay), deleting a backup is deleting one manifest, and dedup works
+across pushes and volumes for free. Incrementals skip reading chunks that
+metadata proves unchanged (stripe versions, block-map locations), only if
+the parent's snapshot is still the same one (creation time recorded).
+Reads go through the volume session, so backups work for both layouts and
+need no cluster level. Rejected: shipping raw chunk-server shards (ties
+the backup to the layout and node set: useless for DR into another cluster).

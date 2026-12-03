@@ -1,0 +1,8 @@
+[package]
+name = "owfs-metrics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lock-free Prometheus metrics for owfs (std only)"
+
+[dependencies]
