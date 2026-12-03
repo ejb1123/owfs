@@ -10,6 +10,12 @@ package PVE::Storage::Custom::OwfsPlugin;
 # so there's no kernel block device on the VM I/O path. map_volume() can still
 # create a /dev/nbdX for host-side tools (and containers) via nbd-client.
 #
+# With "owfs-attach ublk" (Linux 6.0+, ublk_drv) disks are instead mapped to
+# /dev/ublkbN by owfs-ublk when activated, and QEMU opens the stable link
+# /dev/owfs/<volume>, like the RBD plugin's krbd mode. Faster for large I/O
+# (see docs/benchmarks.md). Deactivation writes back and releases the lease,
+# so live migration hands the disk over the same way as with NBD.
+#
 # Install on every node:
 #   /usr/share/perl5/PVE/Storage/Custom/OwfsPlugin.pm   (this file)
 #   /usr/bin/owfsctl, /usr/bin/owfs-nbd                  (owfs-nbd running as a service)
@@ -31,6 +37,9 @@ use base qw(PVE::Storage::Plugin);
 
 my $OWFSCTL = '/usr/bin/owfsctl';
 my $DEFAULT_SOCKET = '/run/owfs/nbd.sock';
+# Overridable for tests.
+our @UBLK = ('/usr/bin/owfs-ublk');
+our $DEV_DIR = '/dev/owfs';
 
 # Storage plugin API version. Proxmox refuses plugins outside
 # [APIVER - APIAGE, APIVER]; report the host's version when it's one we've
@@ -63,6 +72,12 @@ sub properties {
             type => 'string',
             optional => 1,
         },
+        'owfs-attach' => {
+            description => "How VMs attach disks: 'nbd' (QEMU's NBD client, default) or 'ublk' (/dev/ublkbN via owfs-ublk).",
+            type => 'string',
+            enum => [ 'nbd', 'ublk' ],
+            optional => 1,
+        },
     };
 }
 
@@ -70,6 +85,7 @@ sub options {
     return {
         'owfs-meta' => { fixed => 1 },
         'owfs-nbd-socket' => { optional => 1 },
+        'owfs-attach' => { optional => 1 },
         nodes => { optional => 1 },
         disable => { optional => 1 },
         content => { optional => 1 },
@@ -96,6 +112,44 @@ sub nbd_socket {
     return $scfg->{'owfs-nbd-socket'} // $DEFAULT_SOCKET;
 }
 
+sub use_ublk {
+    my ($scfg) = @_;
+    return ($scfg->{'owfs-attach'} // 'nbd') eq 'ublk';
+}
+
+sub export_name {
+    my ($class, $volname, $snapname) = @_;
+    my (undef, $name) = $class->parse_volname($volname);
+    return defined($snapname) ? "$name\@$snapname" : $name;
+}
+
+# Map an export with owfs-ublk (once) and keep a stable link to it.
+sub ublk_map {
+    my ($scfg, $export) = @_;
+    my $link = "$DEV_DIR/$export";
+    return readlink($link) if -l $link && -b $link;
+    unlink $link;
+    my $meta = $scfg->{'owfs-meta'} or die "owfs: 'owfs-meta' not configured\n";
+    my $dev = '';
+    run_command([ @UBLK, '--meta', $meta, 'map', $export ],
+        outfunc => sub { $dev = shift if $_[0] =~ m!^/dev/! },
+        errmsg => "owfs-ublk map $export failed");
+    die "owfs: owfs-ublk printed no device for $export\n" if $dev !~ m!^/dev/ublkb\d+$!;
+    PVE::Tools::mkdir_p($DEV_DIR);
+    symlink($dev, $link) or die "owfs: can't link $link -> $dev: $!\n";
+    return $dev;
+}
+
+sub ublk_unmap {
+    my ($export) = @_;
+    my $link = "$DEV_DIR/$export";
+    return 1 if !-l $link;
+    my $dev = readlink($link);
+    run_command([ @UBLK, 'unmap', $dev ], errmsg => "owfs-ublk unmap $dev failed") if -b $dev;
+    unlink $link;
+    return 1;
+}
+
 # ------------------------------------------------------------- volume names
 
 # Volume names: "vm-100-disk-0", "base-100-disk-0" (template), or a linked
@@ -112,9 +166,10 @@ sub parse_volname {
 sub path {
     my ($class, $scfg, $volname, $storeid, $snapname) = @_;
     my ($vtype, $name, $vmid) = $class->parse_volname($volname);
-    my $sock = nbd_socket($scfg);
     # Snapshots are exported read-only as "<volume>@<snapshot>".
-    my $export = defined($snapname) ? "$name\@$snapname" : $name;
+    my $export = $class->export_name($volname, $snapname);
+    return ("$DEV_DIR/$export", $vmid, $vtype) if use_ublk($scfg);
+    my $sock = nbd_socket($scfg);
     return ("nbd+unix:///$export?socket=$sock", $vmid, $vtype);
 }
 
@@ -265,6 +320,11 @@ sub status {
 
 sub activate_storage {
     my ($class, $storeid, $scfg, $cache) = @_;
+    if (use_ublk($scfg)) {
+        run_command([ 'modprobe', 'ublk_drv' ]) if !-e '/dev/ublk-control';
+        die "owfs: no /dev/ublk-control (kernel without ublk?)\n" if !-e '/dev/ublk-control';
+        return 1;
+    }
     my $sock = nbd_socket($scfg);
     die "owfs: owfs-nbd is not running (no socket at $sock)\n" if !-S $sock;
     return 1;
@@ -272,8 +332,19 @@ sub activate_storage {
 
 sub deactivate_storage { return 1; }
 
-sub activate_volume { return 1; }   # QEMU connects over NBD on its own
-sub deactivate_volume { return 1; }
+# NBD: QEMU connects on its own, nothing to do. ublk: map before QEMU opens
+# the path; unmap after it's done (writes back, releases the write lease).
+sub activate_volume {
+    my ($class, $storeid, $scfg, $volname, $snapname, $cache) = @_;
+    ublk_map($scfg, $class->export_name($volname, $snapname)) if use_ublk($scfg);
+    return 1;
+}
+
+sub deactivate_volume {
+    my ($class, $storeid, $scfg, $volname, $snapname, $cache) = @_;
+    ublk_unmap($class->export_name($volname, $snapname)) if use_ublk($scfg);
+    return 1;
+}
 
 # ----------------------------------------------- kernel block devices
 
@@ -281,6 +352,7 @@ my $MAP_DIR = '/run/owfs/map';
 
 sub map_volume {
     my ($class, $storeid, $scfg, $volname, $snapname) = @_;
+    return ublk_map($scfg, $class->export_name($volname, $snapname)) if use_ublk($scfg);
     my (undef, $name) = $class->parse_volname($volname);
     $name .= "\@$snapname" if defined($snapname);
     my $record = "$MAP_DIR/$name";
@@ -306,6 +378,7 @@ sub map_volume {
 
 sub unmap_volume {
     my ($class, $storeid, $scfg, $volname, $snapname) = @_;
+    return ublk_unmap($class->export_name($volname, $snapname)) if use_ublk($scfg);
     my (undef, $name) = $class->parse_volname($volname);
     $name .= "\@$snapname" if defined($snapname);
     my $record = "$MAP_DIR/$name";

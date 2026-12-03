@@ -60,3 +60,8 @@ Benchmark (`vm.sh bench-ublk`): 2× sequential read, 5.5× sequential write vs
 kernel NBD; QEMU on ublk beats QEMU's NBD client by 18% (write) / 49% (read).
 Small random I/O identical on every path: the limit is owfs's own read/write
 amplification, which sets the next priorities.
+
+**Proxmox ublk mode (done):** storage option `owfs-attach ublk`: activate maps
+via `owfs-ublk` and links `/dev/owfs/<export>`, `path` returns the link,
+deactivate unmaps (write-back + lease release, so live migration hands over).
+`proxmox/t/plugin-ublk.t` runs it against the real cluster in the volumes e2e.

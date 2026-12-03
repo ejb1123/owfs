@@ -71,6 +71,9 @@ export PATH="$BIN:$PATH"
 sudo ln -sf "$BIN/owfsctl" /usr/bin/owfsctl   # the plugin calls /usr/bin/owfsctl
 (cd proxmox && OWFS_META=http://127.0.0.1:7000 OWFS_NBD_SOCKET=$SOCK prove -I t/lib -I . t/plugin.t) \
   && pass "plugin test suite" || fail "plugin test suite"
+sudo modprobe ublk_drv
+(cd proxmox && OWFS_META=http://127.0.0.1:7000 OWFS_UBLK="sudo env OWFS_TOKEN=$OWFS_TOKEN $BIN/owfs-ublk" \
+  prove -I t/lib -I . t/plugin-ublk.t) && pass "plugin ublk mode (owfs-attach ublk)" || fail "plugin ublk mode"
 
 say "kernel block device: /dev/nbd0 + ext4"
 ctl volume create vm-300-disk-0 --size 2G >/dev/null

@@ -23,7 +23,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | Features | Snapshots, rollback, linked clones (refcounted stripes) | |
 | Features | Cluster-wide write leases with handover | live migration |
 | Clients | NBD server (QEMU + kernel), FUSE mount (Linux) | |
-| Clients | ublk block devices: `owfs-ublk map/unmap/list` | Linux 6.0+, `ublk_drv` |
+| Clients | ublk block devices: `owfs-ublk map/unmap/list`; Proxmox `owfs-attach ublk` | Linux 6.0+, `ublk_drv` |
 | Clients | Proxmox storage plugin (API 10–12) | tested with stand-in PVE modules |
 | Ops | `.deb` packages, systemd units, single-node setup script | |
 | Security | Cluster token auth on every API | no encryption yet |
@@ -56,6 +56,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 19 | later | Ops | Rolling upgrades (uses #2), online drive add/remove | |
 | 20 | later | Testing | Offline `fsck`, fault injection, Jepsen-style tests | |
 | 21 | later | Clients | Kubernetes CSI driver | |
+| 22 | later | Clients | Online resize of attached disks (NBD and ublk keep the old size until reattached; ublk has UPDATE_SIZE) | Proxmox resize of a running VM |
 
 ## Known limits today
 
