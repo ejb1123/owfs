@@ -71,19 +71,23 @@ echo "== $ACKS acknowledged flushes; $CUTS cut points"
 
 fails=0
 rnd=$SEED
-next_rand() { rnd=$(( (rnd * 1103515245 + 12345) % 2147483648 )); echo $rnd; }
+# Sets R (no subshell: $(...) would lose the state).
+next_rand() { rnd=$(( (rnd * 1103515245 + 12345) % 2147483648 )); R=$(( rnd >> 8 )); }
 for c in $(seq 1 "$CUTS"); do
-  k=$(( $(next_rand) % (ACKS - 1) + 1 ))
+  next_rand; k=$(( R % (ACKS - 1) + 1 ))
+  # CONTROL=1: negative control. Devices are replayed only to an earlier
+  # flush than the one verified, so the checker must report lost data.
+  rk=$k; [ -n "${CONTROL:-}" ] && { [ "$k" -le 20 ] && k=$((k + 20)); rk=$((k - 20)); }
   drop=""
-  [ $(( $(next_rand) % 2 )) -eq 0 ] && drop="--drop-unflushed $(next_rand)"
+  next_rand; if [ $(( R % 2 )) -eq 0 ]; then next_rand; drop="--drop-unflushed $R"; fi
   RM=(); RC=()
   for spec in "${devs[@]}"; do
     n=${spec%%:*}; mb=${spec##*:}
     t="$RUN/$n.replay"; rm -f "$t"; truncate -s "${mb}M" "$t"
     log=$(cat "$RUN/$n.logdev")
-    span=$("$BIN" replay --log "$log" --target "$t" --mark "ack-$k" --count-to "ack-$((k+1))")
-    extra=$(( span > 0 ? $(next_rand) % (span + 1) : 0 ))
-    "$BIN" replay --log "$log" --target "$t" --mark "ack-$k" --extra "$extra" --until "ack-$((k+1))" $drop 2>/dev/null
+    span=$("$BIN" replay --log "$log" --target "$t" --mark "ack-$rk" --count-to "ack-$((rk+1))")
+    next_rand; extra=$(( span > 0 ? R % (span + 1) : 0 ))
+    "$BIN" replay --log "$log" --target "$t" --mark "ack-$rk" --extra "$extra" --until "ack-$((rk+1))" $drop 2>/dev/null
     case $n in meta*) RM+=("$t");; cs*) RC+=("$t");; esac
   done
   echo "-- cut $c: through ack-$k + random extra per device ${drop:+(unflushed writes dropped)}"

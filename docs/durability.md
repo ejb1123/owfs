@@ -39,7 +39,7 @@ older lease generation (design-fencing.md); chunk servers need no check.
 
 | Assumption | Test | Status |
 |---|---|---|
-| Chunk store (v3 index, chunk data), Raft journal, segment data and WAL records survive power loss at any point after their ack, on drives that drop unflushed writes | `scripts/chaos/powerloss.sh` (dm-log-writes, every prefix) | untested |
+| 3a. Chunk store (v3 index, chunk data), Raft journal, segment data and WAL records survive power loss at any point after their ack, on drives that drop unflushed writes | `sudo scripts/chaos/powerloss.sh <stripes\|segments> <secs> <cuts> <seed>` (3 metadata + 6 chunk servers on dm-log-writes; each cut: every device replayed to a random point between two acknowledged flushes, half the cuts also drop writes a volatile cache could lose; the cluster is reopened and every block checked). `CONTROL=1` is the negative control (must fail) | **holds**: 2026-12-03, 20 cuts each for stripes (493 flushes) and segments (1203 flushes), seed 7: nothing acknowledged lost; control reports the planted loss. Replayer validated against the kernel (`scripts/chaos/replay-selftest.sh`) |
 
 ## 4. Write patience
 
