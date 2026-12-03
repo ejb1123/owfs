@@ -44,7 +44,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 7a | done | Data | Partial-chunk reads (GET_RANGE, wire v2) | small reads fetch only their 4 KiB blocks, verified end to end |
 | 8 | later | Data | SPDK userspace NVMe backend, core pinning | remove the kernel from the drive path |
 | 9 | later | Security | TLS between nodes | token auth doesn't encrypt |
-| 10 | later | Data | Wider stripes (16+2, 16+4), per-filesystem layout | capacity efficiency at scale |
+| 10 | wip | Data | Wider stripes (16+2, 16+4), per-filesystem layout ([design](design-wide-stripes.md)) | capacity efficiency at scale. **Per-file layouts done** (`owfsctl volume create --ec 16+2`, cluster level `LEVEL_FILE_LAYOUT`): stripes and segment volumes, degraded and partial reads, snapshots/clones, domain-aware placement, tested on 18-24 chunk servers; next: manager repair per file (with resil), EC numbers, per-filesystem default (tenancy) |
 | 11 | later | Healing | Rebuild priority (2-lost before 1-lost) | shortens the window of risk |
 | 12 | later | Metadata | Raft membership changes (add/remove servers online) | |
 | 13 | later | Metadata | Metadata sharded over many Raft groups | scale past ~10 nodes; WEKA uses thousands of buckets |

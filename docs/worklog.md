@@ -284,3 +284,12 @@ Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
 the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
+
+**Wide stripes, round 1 (widestripe):** per-file erasure coding. The inode's
+layout now drives every reader, writer and the stripe/segment open paths;
+`owfsctl volume create --ec 16+2 [--chunk-size 16K]`, gated by cluster
+level `LEVEL_FILE_LAYOUT`. `Client::read_range_degraded` rebuilds just the
+needed 4 KiB rows of a lost shard from k others (16+2, 64 KiB chunks: a
+degraded 4 KiB read moves ~68 KiB, not 1 MiB). owfsctl health judges each
+stripe by its own parity. Tests on 18-24 in-process chunk servers.
+Design: design-wide-stripes.md.

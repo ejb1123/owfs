@@ -37,6 +37,22 @@ pub struct VolumeInfo {
     /// How the data is laid out.
     #[serde(default)]
     pub layout: VolumeLayout,
+    /// Erasure coding, e.g. "16+2" (absent from older servers' answers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ec: Option<String>,
+    /// Shard (chunk) size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_size: Option<u32>,
+}
+
+/// How to create a volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VolumeOptions {
+    pub layout: VolumeLayout,
+    /// Erasure-coding layout of its own (e.g. 16+2; chunk size 0 = the
+    /// cluster's). None: the cluster default. Needs cluster feature level
+    /// `LEVEL_FILE_LAYOUT` unless it equals the default.
+    pub ec: Option<owfs_meta::fs::Layout>,
 }
 
 /// Data layout of a volume.
@@ -158,12 +174,23 @@ impl Volumes {
 
     /// Create a sparse volume with the given data layout.
     pub async fn create_with(&self, name: &str, size: u64, layout: VolumeLayout) -> Result<VolumeInfo, VolumeError> {
+        self.create_opts(name, size, VolumeOptions { layout, ec: None }).await
+    }
+
+    /// Create a sparse volume with the given data layout and erasure coding.
+    pub async fn create_opts(&self, name: &str, size: u64, opts: VolumeOptions) -> Result<VolumeInfo, VolumeError> {
+        let layout = opts.layout;
         check_name(name)?;
         if size == 0 {
             return Err(VolumeError::Invalid("size must be > 0".into()));
         }
         let dir = self.dir().await?;
-        let ino = self.meta.create(dir, name, 0o600).await.map_err(|e| map_err(name, e))?.inode.unwrap().ino;
+        let created = match opts.ec {
+            None => self.meta.create(dir, name, 0o600).await,
+            Some(ec) => self.meta.create_with_layout(dir, name, 0o600, ec).await,
+        };
+        let created = created.map_err(|e| map_err(name, e))?.inode.unwrap();
+        let ino = created.ino;
         if layout == VolumeLayout::Segments {
             if let Err(e) = self.meta.seg_init(ino).await {
                 let _ = self.meta.unlink(dir, name).await;
@@ -176,7 +203,8 @@ impl Volumes {
             }
         }
         self.meta.setattr(SetAttrReq { ino, size: Some(size), ..Default::default() }).await?;
-        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout })
+        let (ec, chunk_size) = ec_of(&created);
+        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout, ec, chunk_size })
     }
 
     pub async fn delete(&self, name: &str) -> Result<(), VolumeError> {
@@ -322,7 +350,9 @@ impl Volumes {
         Ok(VolumeInfo { size, ..info_of(name, &i, &names) })
     }
 
-    /// Capacity across chunk servers, scaled to user bytes by the EC ratio.
+    /// Capacity across chunk servers, scaled to user bytes by the default
+    /// layout's EC ratio (volumes with a layout of their own use more or
+    /// less raw space per byte; this is an estimate).
     pub async fn capacity(&self) -> Result<Capacity, VolumeError> {
         #[derive(Deserialize)]
         struct Usage {
@@ -358,5 +388,11 @@ fn info_of(name: &str, i: &Inode, names: &std::collections::HashMap<u64, String>
         ino: i.ino,
         origin: i.origin.as_ref().map(|o| VolumeOrigin { volume: names.get(&o.ino).cloned(), snapshot: o.snapshot.clone() }),
         layout: if i.seg.is_some() { VolumeLayout::Segments } else { VolumeLayout::Stripes },
+        ec: ec_of(i).0,
+        chunk_size: ec_of(i).1,
     }
+}
+
+fn ec_of(i: &Inode) -> (Option<String>, Option<u32>) {
+    (i.layout.map(|l| l.to_string()), i.layout.map(|l| l.chunk_size))
 }

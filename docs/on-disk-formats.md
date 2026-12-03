@@ -136,6 +136,7 @@ leader, and reports why.
 | 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
 | 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
 | 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
+| 5 (placeholder `LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), and `Create.layout` validated (3..=16 data, 2..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -241,6 +242,10 @@ size needed. The same version range and status codes as TCP apply.
 
 JSON over HTTP. Additive fields use serde defaults (for example
 `RaftStatus.max_level` and `build`), so mixed versions read each other.
+`POST /create` takes an optional `layout: {data, parity, chunk_size}`
+(chunk 0 = the default's); older servers ignore it, so clients check the
+returned inode's layout. Requests the server can't honor as asked answer
+422 `EINVAL: <message>`.
 Errors: `{"error": "<ERRNO>", "leader"?: url}`; upgrade problems are HTTP 412
 with `EUPGRADE: <message>`.
 

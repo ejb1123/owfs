@@ -143,3 +143,13 @@ addresses to an RDMA NIC. User copy (`UBLK_F_USER_COPY`) keeps one kernel
 copy but lets the daemon choose the destination, so the session's own
 buffer receives write data and read results go straight out: one userspace
 copy fewer each way (live seq read +16%, CPU per GiB −14%).
+
+### 2026-12-03 — Erasure-coding layout per file, chosen at create time
+The inode already stored a layout; the data path ignored it. Now it is the
+source of truth for every reader, writer and repairer (`Client::for_inode`,
+cheap per-layout clones sharing node table and connections), set once at
+create and inherited by clones. Re-striping in place was rejected: a copy
+is simpler and cheaper to get right. Non-default layouts need a cluster
+feature level although metadata servers replay them fine, because older
+*clients* would decode a 16+2 file as 4+2. Limits stay WEKA's (3..=16 data,
+2..=4 parity); width beyond the nodes not out is refused at create.

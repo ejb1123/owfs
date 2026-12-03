@@ -82,6 +82,8 @@ enum VolCmd {
         /// or shrinking yet).
         #[arg(long, default_value = "stripes")]
         layout: owfs_volume::volume::VolumeLayout,
+        #[command(flatten)]
+        ec: EcArgs,
     },
     /// Delete a volume and free its data.
     Delete { name: String },
@@ -112,7 +114,35 @@ enum VolCmd {
         size: Option<u64>,
         #[arg(long, default_value = "stripes")]
         layout: owfs_volume::volume::VolumeLayout,
+        #[command(flatten)]
+        ec: EcArgs,
     },
+}
+
+/// Erasure coding of a new volume.
+#[derive(clap::Args, Clone, Copy)]
+struct EcArgs {
+    /// Erasure coding DATA+PARITY of its own, e.g. 16+2 or 16+4 (3..=16
+    /// data, 2..=4 parity shards; needs at least DATA+PARITY chunk
+    /// servers). Default: the cluster's layout.
+    #[arg(long)]
+    ec: Option<owfs_meta::fs::Layout>,
+    /// Shard size for --ec (multiple of 4K, up to 1M). Default: the
+    /// cluster's chunk size. 16+2 with 16K keeps 256 KiB stripes.
+    #[arg(long, value_parser = parse_size, requires = "ec")]
+    chunk_size: Option<u64>,
+}
+
+impl EcArgs {
+    fn options(&self, layout: owfs_volume::volume::VolumeLayout) -> owfs_volume::volume::VolumeOptions {
+        let ec = self.ec.map(|mut l| {
+            if let Some(cs) = self.chunk_size {
+                l.chunk_size = cs.min(u32::MAX as u64) as u32;
+            }
+            l
+        });
+        owfs_volume::volume::VolumeOptions { layout, ec }
+    }
 }
 
 #[derive(Subcommand)]
@@ -227,15 +257,28 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         let dom: std::collections::HashMap<u32, String> = cfg.nodes.iter().map(|n| (n.id, n.domain_key())).collect();
         let domains: std::collections::HashSet<&String> =
             cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| &dom[&n.id]).collect();
-        let parity = cfg.layout.parity as usize;
-        let exposed = stripes
-            .iter()
-            .filter(|(_, _, l)| {
-                let live: Vec<u32> = l.nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
-                let lost = l.nodes.len() - live.len();
-                lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > parity
-            })
-            .count();
+        // Each file's own layout (wide 16+2 next to 4+2), looked up once per file.
+        let mut layouts: std::collections::HashMap<u64, owfs_meta::fs::Layout> = std::collections::HashMap::new();
+        for (ino, _, _) in &stripes {
+            if !layouts.contains_key(ino) {
+                let l = meta.inode(*ino).await.ok().and_then(|i| i.layout).unwrap_or(cfg.layout);
+                layouts.insert(*ino, l);
+            }
+        }
+        let placed: Vec<(owfs_meta::fs::Layout, &Vec<u32>)> = stripes.iter().map(|(ino, _, l)| (layouts[ino], &l.nodes)).collect();
+        let mut exposed = 0usize;
+        // Layouts with exposed stripes that have too few domains to ever spread.
+        let mut too_wide: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (layout, nodes) in &placed {
+            let live: Vec<u32> = nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
+            let lost = nodes.len() - live.len();
+            if lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > layout.parity as usize {
+                exposed += 1;
+                if domains.len() < layout.domains_for_domain_loss() {
+                    too_wide.insert(format!("{layout} needs {}", layout.domains_for_domain_loss()));
+                }
+            }
+        }
         // Data transport per chunk server (its /rdma counters; older
         // servers without the endpoint show as unknown).
         let http = owfs_auth::http_builder().timeout(std::time::Duration::from_secs(2)).build().ok();
@@ -281,10 +324,10 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 n => println!(
                     "{} failure domains; {n} stripes would become unreadable if one domain failed{}",
                     domains.len(),
-                    if domains.len() as u64 * cfg.layout.parity as u64 >= (cfg.layout.data + cfg.layout.parity) as u64 {
-                        " (the manager is spreading them)"
+                    if too_wide.is_empty() {
+                        " (the manager is spreading them)".to_string()
                     } else {
-                        " (too few domains for this layout)"
+                        format!(" (too few domains: {})", too_wide.into_iter().collect::<Vec<_>>().join(", "))
                     }
                 ),
             }
@@ -294,9 +337,9 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
     let vols = Volumes::connect(&cli.meta).await?;
     let json = |v: &dyn erased::Json| println!("{}", v.to_json());
     match cli.cmd {
-        Cmd::Volume(VolCmd::Create { name, size, layout }) => {
-            let v = vols.create_with(&name, size, layout).await?;
-            if cli.json { json(&v) } else { println!("created {} ({})", v.name, human(v.size)) }
+        Cmd::Volume(VolCmd::Create { name, size, layout, ec }) => {
+            let v = vols.create_opts(&name, size, ec.options(layout)).await?;
+            if cli.json { json(&v) } else { println!("created {} ({}, {})", v.name, human(v.size), ec_text(&v)) }
         }
         Cmd::Volume(VolCmd::Delete { name }) => {
             vols.delete(&name).await?;
@@ -310,13 +353,13 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 json(&list)
             } else {
                 for v in list {
-                    println!("{:<40} {:>12}", v.name, human(v.size));
+                    println!("{:<40} {:>12}  {}", v.name, human(v.size), ec_text(&v));
                 }
             }
         }
         Cmd::Volume(VolCmd::Info { name }) => {
             let v = vols.info(&name).await?;
-            if cli.json { json(&v) } else { println!("{}  {} ({} bytes)", v.name, human(v.size), v.size) }
+            if cli.json { json(&v) } else { println!("{}  {} ({} bytes)  {}", v.name, human(v.size), v.size, ec_text(&v)) }
         }
         Cmd::Volume(VolCmd::Resize { name, size }) => {
             let v = vols.resize(&name, size).await?;
@@ -343,7 +386,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
         Cmd::Volume(VolCmd::Export { name }) => export(&vols, &name).await?,
-        Cmd::Volume(VolCmd::Import { name, size, layout }) => import(&vols, &name, size, layout).await?,
+        Cmd::Volume(VolCmd::Import { name, size, layout, ec }) => import(&vols, &name, size, ec.options(layout)).await?,
         Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) => unreachable!(),
         Cmd::Status => {
             let c = vols.capacity().await?;
@@ -402,11 +445,23 @@ async fn export(vols: &Volumes, name: &str) -> Result<(), VolumeError> {
     Ok(())
 }
 
-async fn import(vols: &Volumes, name: &str, size: Option<u64>, layout: owfs_volume::volume::VolumeLayout) -> Result<(), VolumeError> {
+/// "stripes, 16+2, 64 KiB chunks"
+fn ec_text(v: &owfs_volume::volume::VolumeInfo) -> String {
+    let kind = match v.layout {
+        owfs_volume::volume::VolumeLayout::Stripes => "stripes",
+        owfs_volume::volume::VolumeLayout::Segments => "segments",
+    };
+    match (&v.ec, v.chunk_size) {
+        (Some(ec), Some(cs)) => format!("{kind}, {ec}, {} chunks", human(cs as u64)),
+        _ => kind.to_string(),
+    }
+}
+
+async fn import(vols: &Volumes, name: &str, size: Option<u64>, opts: owfs_volume::volume::VolumeOptions) -> Result<(), VolumeError> {
     use tokio::io::AsyncReadExt;
     if vols.info(name).await.is_err() {
         let size = size.ok_or_else(|| VolumeError::Invalid(format!("{name} doesn't exist: give --size to create it")))?;
-        vols.create_with(name, size, layout).await?;
+        vols.create_opts(name, size, opts).await?;
     }
     let s = open_session(vols, name).await?;
     let size = s.size().await;

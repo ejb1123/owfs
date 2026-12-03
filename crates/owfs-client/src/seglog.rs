@@ -664,6 +664,9 @@ impl SegVolume {
     }
 
     async fn open_inner(meta: MetaClient, data: Client, ino: u64) -> Result<Self, ClientError> {
+        // The volume's own layout (k, m, segment size), not the cluster's.
+        let inode = meta.inode(ino).await?;
+        let data = data.for_inode(&inode)?;
         let l = *data.layout();
         let max_slots = l.data_shards() * (l.chunk_size() / BLOCK);
         let st = State {
@@ -706,7 +709,7 @@ impl SegVolume {
             panic_next_put: Default::default(),
             writer_dead: Default::default(),
         };
-        let origin = sh.meta.inode(ino).await?.origin;
+        let origin = inode.origin;
         let base = match origin {
             Some(o) => Some(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?)),
             None => None,
