@@ -103,7 +103,7 @@ impl Manager {
     }
 
     async fn healthy(&self, n: &NodeInfo) -> bool {
-        let probe = self.http.get(format!("{}/health", n.url)).timeout(Duration::from_secs(2)).send();
+        let probe = self.http.get(format!("{}/health", owfs_auth::url(&n.url))).timeout(Duration::from_secs(2)).send();
         matches!(probe.await, Ok(r) if r.status().is_success())
     }
 
@@ -575,7 +575,7 @@ impl Manager {
 
         // 1. Checksums: nodes drop corrupt chunks and report them.
         for n in &up {
-            if let Ok(r) = self.http.post(format!("{}/scrub", n.url)).timeout(Duration::from_secs(600)).send().await {
+            if let Ok(r) = self.http.post(format!("{}/scrub", owfs_auth::url(&n.url))).timeout(Duration::from_secs(600)).send().await {
                 let bad: Vec<[u64; 4]> = r.json().await.unwrap_or_default();
                 report.corrupt += bad.len();
             }
@@ -594,7 +594,7 @@ impl Manager {
         let mut present: HashSet<(u32, ShardKey)> = HashSet::new();
         let mut scanned: HashSet<u32> = HashSet::new();
         for n in &up {
-            let Ok(r) = self.http.get(format!("{}/inventory", n.url)).send().await else { continue };
+            let Ok(r) = self.http.get(format!("{}/inventory", owfs_auth::url(&n.url))).send().await else { continue };
             let Ok(inv) = r.json::<Vec<[u64; 4]>>().await else { continue };
             scanned.insert(n.id);
             for [ino, stripe, version, index] in inv {

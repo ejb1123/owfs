@@ -350,3 +350,40 @@ processes, v3 writes seen by v4.2) and `scripts/gateway/s3-client-test.sh`
 listing, pagination, copy, tagging, bad signatures, per-user permissions):
 all pass. A gateway-created S3 root is mode 1777 so any S3 user can create
 buckets.
+**Wide stripes, round 1 (widestripe):** per-file erasure coding. The inode's
+layout now drives every reader, writer and the stripe/segment open paths;
+`owfsctl volume create --ec 16+2 [--chunk-size 16K]`, gated by cluster
+level `LEVEL_FILE_LAYOUT`. `Client::read_range_degraded` rebuilds just the
+needed 4 KiB rows of a lost shard from k others (16+2, 64 KiB chunks: a
+degraded 4 KiB read moves ~68 KiB, not 1 MiB). owfsctl health judges each
+stripe by its own parity. Tests on 18-24 in-process chunk servers.
+Design: design-wide-stripes.md.
+## 2026-12-03 — Data reduction for segment volumes (reduce)
+Per-volume compression (lz4/zstd on aligned units of 1–16 blocks, kept when
+they save ≥ 1/8, byte-packed after the plain slots), zero blocks as holes,
+and dedup (BLAKE3-128, a bounded per-volume index checked against the map;
+references are ordinary map entries, so no reference counts). Built in the
+log writer's per-segment task off the async workers. Segment summary v2
+(packed units, references, per-block integrity tags from the WEKA notes)
+and map checkpoint v2, both versioned; `Op::SetReduce` at `LEVEL_REDUCE`.
+`owfsctl volume create ... --compress lz4 --dedup`, `volume reduce`.
+Design: design-reduce.md. Tests: tests/reduce.rs (6 settings, degraded
+reads, randomized model with cleaner/snapshots/clone). Found on the way:
+after the server reboot the 1024 fd limit makes the in-process cluster
+tests flaky (EMFILE), on phase2 too.
+
+**Security round 1 (branch security, in progress):** docs/design-security.md;
+new crates owfs-tls (TLS 1.3 mTLS, cluster CA via `owfsctl tls`, certificates
+reloaded on change, kernel TLS) and owfs-crypt (XTS-AES-256, WAL AES-GCM,
+file and Vault-transit key providers). TLS in http_builder / meta listener /
+chunk server / wire connect (`OWFS_TLS=off|on|mixed`, `OWFS_TLS_DATA`);
+encrypted stripe volumes (`owfsctl volume create --encrypt`, `volume rekey
+[--kek]`), `Op::SetVolumeKeys` at `LEVEL_ENCRYPTION`. Untested: server
+rebooted before the first run.
+**W5, placement by free space and load (widestripe):** new stripes and
+segment epochs go preferentially to emptier and less busy nodes (weighted
+rendezvous over `GET /usage` free fractions and in-flight writes, domain
+spreading unchanged; identical to before on an even cluster). Test: 12
+nodes, 4 of them 75% full, take well under half the shards each of the
+empty ones. Also: filesystem default layouts follow the per-file layout
+rules (finishing widestripe x tenancy).

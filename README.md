@@ -216,3 +216,13 @@ The journal is compacted automatically (`--compact-after`, default 50k
 changes): a namespace snapshot is written to the journal's other region and
 made active atomically; followers too far behind receive the snapshot.
 Not yet: adding/removing metadata servers online.
+
+## License
+
+owfs is free software: you can redistribute it and/or modify it under the
+terms of the GNU Lesser General Public License, version 3, as published by
+the Free Software Foundation (`LGPL-3.0-only`). See [COPYING.LESSER](COPYING.LESSER)
+and [COPYING](COPYING) (the GNU GPL v3, which the LGPL builds on).
+
+owfs is an independent project. It is not affiliated with or endorsed by
+WEKA (WekaIO); "WEKA" is used only to describe the kind of system this is.

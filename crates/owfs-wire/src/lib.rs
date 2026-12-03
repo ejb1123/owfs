@@ -575,6 +575,8 @@ struct Conn {
     sink: Arc<FrameSink>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
     alive: Arc<AtomicBool>,
+    /// Under TLS: how much this connection's keys have encrypted.
+    budget: Option<TlsBudget>,
     /// The handshake token (the RDMA connect must present the same one).
     token: Option<String>,
     /// A capability connection takes no new requests from here on (3/4 of
@@ -583,10 +585,58 @@ struct Conn {
     retire_at: Option<std::time::Instant>,
 }
 
+/// TLS 1.3 with AES-GCM must not encrypt more than 2^24.5 records under
+/// one key (RFC 8446 §5.5), and kernel TLS can't rekey through rustls, so a
+/// TLS connection is retired (no new requests; in-flight ones finish) well
+/// before that, and after an hour (so rotated certificates take over).
+/// Records are over-counted: every frame may be split across two writes
+/// (two records) plus one record per 16 KiB.
+struct TlsBudget {
+    tx: AtomicU64,
+    rx: AtomicU64,
+    born: std::time::Instant,
+}
+
+/// Records per direction before a TLS connection is retired.
+pub const TLS_RECORD_BUDGET: u64 = 1 << 23;
+static RECORD_BUDGET: AtomicU64 = AtomicU64::new(TLS_RECORD_BUDGET);
+
+/// Lower the record budget (tests: exercise connection retirement).
+#[doc(hidden)]
+pub fn set_tls_record_budget(records: u64) {
+    RECORD_BUDGET.store(records, Ordering::Relaxed);
+}
+/// Longest a TLS data connection takes new requests.
+pub const TLS_MAX_AGE: Duration = Duration::from_secs(3600);
+
+impl TlsBudget {
+    fn records(bytes: usize) -> u64 {
+        2 + (bytes / 16384) as u64
+    }
+    fn spent(&self) -> bool {
+        let max = RECORD_BUDGET.load(Ordering::Relaxed);
+        self.tx.load(Ordering::Relaxed) >= max || self.rx.load(Ordering::Relaxed) >= max
+            || self.born.elapsed() >= TLS_MAX_AGE
+    }
+}
+
 impl Conn {
-    /// Usable for new requests.
+    /// Takes new requests: alive, under TLS within its key budget, and
+    /// with a tenant capability before its retirement time.
     fn usable(&self) -> bool {
-        self.alive.load(Ordering::Relaxed) && self.retire_at.is_none_or(|t| std::time::Instant::now() < t)
+        self.alive.load(Ordering::Relaxed)
+            && !self.budget.as_ref().is_some_and(|b| b.spent())
+            && self.retire_at.is_none_or(|t| std::time::Instant::now() < t)
+    }
+    fn charge_tx(&self, bytes: usize) {
+        if let Some(b) = &self.budget {
+            b.tx.fetch_add(TlsBudget::records(bytes), Ordering::Relaxed);
+        }
+    }
+    fn charge_rx(&self, bytes: usize) {
+        if let Some(b) = &self.budget {
+            b.rx.fetch_add(TlsBudget::records(bytes), Ordering::Relaxed);
+        }
     }
 }
 
@@ -608,10 +658,16 @@ fn broken(msg: &str) -> io::Error {
 
 impl Conn {
     async fn connect(addr: &str, token: Option<&str>) -> io::Result<Self> {
-        let stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
-        stream.set_nodelay(true)?;
+        // TLS below OWD1 when configured (kernel TLS: still a TcpStream),
+        // inside the same connect timeout.
+        let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+        let stream = tokio::time::timeout(Duration::from_secs(2), async {
+            let s = TcpStream::connect(addr).await?;
+            s.set_nodelay(true)?;
+            owfs_tls::global().connect_data(s, host).await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
         let (r, w) = stream.into_split();
         let mut r = BufReader::with_capacity(256 * 1024, r);
         let mut w = BufWriter::with_capacity(4096, w);
@@ -685,8 +741,13 @@ impl Conn {
             }
         });
 
+        let budget = owfs_tls::global().data_tls().then(|| TlsBudget {
+            tx: AtomicU64::new(0),
+            rx: AtomicU64::new(0),
+            born: std::time::Instant::now(),
+        });
         let retire_at = limits::retire_at(token);
-        Ok(Self { version, rdma, sink, pending, alive, token: token.map(String::from), retire_at })
+        Ok(Self { version, rdma, sink, pending, alive, budget, token: token.map(String::from), retire_at })
     }
 }
 
@@ -762,7 +823,8 @@ impl WireClient {
             next: AtomicUsize::new(0),
             ids: AtomicU64::new(1),
             timeout: Duration::from_secs(10),
-            policy: if rdma::client_enabled() { RdmaPolicy::Auto } else { RdmaPolicy::Off },
+            // RDMA isn't covered by TLS: with data TLS on, only if OWFS_TLS_RDMA=allow.
+            policy: if rdma::client_enabled() && owfs_tls::global().rdma_ok() { RdmaPolicy::Auto } else { RdmaPolicy::Off },
             rdma_cfg: rdma::RdmaConfig::from_env(),
             rdma: Mutex::new(RdmaState::Idle(None)),
             rdma_connecting: tokio::sync::Mutex::new(()),
@@ -802,6 +864,8 @@ impl WireClient {
 
     async fn conn(&self) -> io::Result<Arc<Conn>> {
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % POOL;
+        // A retired connection (TLS budget, capability age) counts as dead here: new requests dial a
+        // fresh one while the old one's in-flight requests finish.
         let live = |conns: &Vec<Option<Arc<Conn>>>| conns[slot].as_ref().filter(|c| c.usable()).cloned();
         if let Some(c) = live(&self.conns.read().unwrap()) {
             return Ok(c);
@@ -966,12 +1030,18 @@ impl WireClient {
         let (tx, rx) = oneshot::channel();
         conn.pending.lock().unwrap().insert(id, tx);
         let h = encode_req(op, chunk, id, payload.len() as u32);
+        conn.charge_tx(REQ_HDR + payload.len());
         if conn.sink.send(Frame::new(&h, payload, Vec::new())).is_err() {
             conn.pending.lock().unwrap().remove(&id);
             return Err(broken("connection closed"));
         }
         match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(r)) => r,
+            Ok(Ok(r)) => {
+                if let Ok((_, body)) = &r {
+                    conn.charge_rx(RESP_HDR + body.len());
+                }
+                r
+            }
             Ok(Err(_)) => Err(broken("connection lost")),
             Err(_) => {
                 conn.pending.lock().unwrap().remove(&id);
@@ -1118,6 +1188,18 @@ mod tests {
         }
     }
 
+    /// Accept like a chunk server: TLS when the process is configured for
+    /// it (OWFS_TLS=on runs this whole suite over kernel TLS).
+    async fn tls_accept(s: TcpStream) -> TcpStream {
+        match owfs_tls::global().accept(s).await.expect("TLS accept") {
+            owfs_tls::Incoming::Tls { stream, .. } | owfs_tls::Incoming::Plain(stream) | owfs_tls::Incoming::PlainRefused(stream) => stream,
+        }
+    }
+
+    async fn serve_tls<B: Backend>(s: TcpStream, b: B, token: Option<Arc<String>>, max: usize) -> io::Result<()> {
+        serve_conn(tls_accept(s).await, b, token, max).await
+    }
+
     async fn server(token: Option<&str>) -> (String, tokio::task::JoinHandle<()>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
@@ -1127,7 +1209,7 @@ mod tests {
             let mut conns = tokio::task::JoinSet::new();
             loop {
                 let (s, _) = l.accept().await.unwrap();
-                conns.spawn(serve_conn(s, mem.clone(), token.clone(), 1 << 20));
+                conns.spawn(serve_tls(s, mem.clone(), token.clone(), 1 << 20));
             }
         });
         (addr, h)
@@ -1235,7 +1317,7 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let (s, _) = l.accept().await.unwrap();
-                tokio::spawn(serve_conn(s, mem.clone(), None, 1 << 20));
+                tokio::spawn(serve_tls(s, mem.clone(), None, 1 << 20));
             }
         });
         let c = Arc::new(WireClient::new(addr, None));
@@ -1356,7 +1438,7 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let (s, _) = l.accept().await.unwrap();
-                tokio::spawn(serve_conn(s, Mem::default(), None, 1 << 20));
+                tokio::spawn(serve_tls(s, Mem::default(), None, 1 << 20));
             }
         });
         let mut ok = false;
@@ -1364,5 +1446,41 @@ mod tests {
             ok |= matches!(c.get(&cid(1)).await, Ok(Err(Status::NotFound)));
         }
         assert!(ok, "client should reconnect to the restarted server");
+    }
+
+    /// Under TLS, a connection past its record budget takes no new requests
+    /// (a fresh one is dialed) and its in-flight requests still complete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tls_connections_retire_without_failing_requests() {
+        if !owfs_tls::global().data_tls() {
+            return; // only meaningful with OWFS_TLS=on
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (mem, n) = (Mem::default(), accepted.clone());
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                n.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(serve_tls(s, mem.clone(), None, 1 << 20));
+            }
+        });
+        set_tls_record_budget(40);
+        let c = Arc::new(WireClient::new(addr, None));
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..400u64 {
+            let c = c.clone();
+            set.spawn(async move {
+                let data: Vec<u8> = (0..20000).map(|j: usize| (j as u64 + i) as u8).collect();
+                assert_eq!(c.put(&cid(i), data.clone()).await.unwrap(), Status::Ok);
+                assert_eq!(c.get(&cid(i)).await.unwrap().unwrap(), data);
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+        set_tls_record_budget(TLS_RECORD_BUDGET);
+        assert!(accepted.load(Ordering::Relaxed) > 2 * POOL, "connections were retired and replaced");
     }
 }

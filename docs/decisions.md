@@ -216,3 +216,80 @@ secret), so revocation is one committed op and every metadata server can
 verify them. The existing cluster token is the cluster-admin principal, so
 existing deployments behave as before. Foreign inodes answer ENOENT, not
 EACCES, so tenants can't probe each other's namespaces.
+### 2026-12-03 — Erasure-coding layout per file, chosen at create time
+The inode already stored a layout; the data path ignored it. Now it is the
+source of truth for every reader, writer and repairer (`Client::for_inode`,
+cheap per-layout clones sharing node table and connections), set once at
+create and inherited by clones. Re-striping in place was rejected: a copy
+is simpler and cheaper to get right. Non-default layouts need a cluster
+feature level although metadata servers replay them fine, because older
+*clients* would decode a 16+2 file as 4+2. Limits stay WEKA's (3..=16 data,
+2..=4 parity); width beyond the nodes not out is refused at create.
+### 2026-12-03 — Data reduction in the segment log, map as the only reference count
+Compression, zero-block elimination and dedup happen where a cut becomes a
+segment (in the log writer's per-segment task, in parallel), so the write
+path, ordering and replay rules are unchanged. Units are aligned groups of
+up to 16 blocks, byte-packed after the plain slots and kept only when they
+save ≥ 1/8. Dedup references are ordinary map entries rebuilt from v2
+summaries; liveness stays "some map points here", so snapshots, clones,
+rollback and the cleaner need no reference counts. The dedup index is a
+per-volume, bounded, lossy cache whose hits are checked against the map;
+cross-volume dedup is out (it needs global reference counting; clones
+already share templates). BLAKE3-128, not xxh3: guest users must not be
+able to craft collisions. See docs/design-reduce.md.
+
+### 2026-12-03 — Integrity tags in the segment summary
+Per-block CRC32C of the logical data goes in the (erasure-coded) summary,
+apart from the data, to catch lost and misdirected writes (WEKA research
+notes). Written from `LEVEL_REDUCE` on for all segment volumes; verified by
+the read path (readpath).
+
+### 2026-12-03 — Kernel TLS for the data path
+The data protocol writes frames with non-blocking vectored writes from
+whichever task has them (FrameSink); a userspace TLS stream can't be written
+that way without reworking the hot path, and adds a copy. The handshake runs
+in rustls, read one TLS record at a time so no application byte is consumed,
+then the traffic keys go to the socket (`TCP_ULP tls`) and the code keeps a
+plain `TcpStream`. Servers send no session tickets (kTLS readers can't take
+post-handshake records). kTLS can't rekey through rustls, so a TLS data
+connection is retired after 2^23 records (AES-GCM's limit is 2^24.5) or an
+hour. HTTP clients use rustls in userspace. Linux-only by design.
+
+### 2026-12-03 — Encryption at rest: XTS with a physical tweak
+Length-preserving XTS-AES-256 per 4 KiB block keeps every format (shards,
+slots, GET_RANGE, CRCs) unchanged. The tweak is where the block is stored
+(owner inode, stripe, version, block), not its logical address: repair,
+rebalance and scrub move ciphertext without keys, rewrites never reuse a
+tweak (no equality leak over time), and the cleaner, which runs in the key
+holder's session, re-encrypts what it moves, which is also how old key
+generations go away. Stripe versions carry the key generation in their low
+byte, so no per-stripe metadata is added. Integrity tags (CRC of plaintext)
+stored in plaintext metadata are masked with a per-place PRF, since a bare
+CRC would confirm guesses of block contents.
+### 2026-12-03 — CSI bookkeeping in the namespace, no new metadata ops
+The CSI controller must remember attachments (single-node volumes stay on
+one node: owfs' write lease is handed over cooperatively, so it can't be
+the fence), a global snapshot-name index and volumes deleted while
+snapshots or clones still need them. Instead of new `Op`s (a feature level,
+a format change), these are files and directories under `/.csi`; "create
+if absent, with a payload" is a directory renamed onto the target, which
+POSIX rename makes atomic (ENOTEMPTY if already populated). Raft
+replicates it like any other namespace change, and the controller stays
+stateless.
+
+### 2026-12-03 — CSI device servers run as host systemd units
+An `owfs-ublk` server killed with the plugin's container would leave its
+ublk device without a server, which can wedge udev and `sync` on the host.
+The node plugin installs its own `owfs-ublk`/`owfs-nbd` under
+/var/lib/owfs-csi and starts each server with `systemd-run` in the host's
+namespaces (`hostPID`, `nsenter -t 1`), so plugin restarts and upgrades
+never touch mapped volumes. The image is built on Debian bookworm so the
+copied binaries run on any newer host glibc.
+### 2026-12-03 — Placement weighted by free space, not just hashed
+New stripes and segment epochs rank nodes by weighted rendezvous (weight =
+quantized free fraction x a load factor for nodes with far more writes in
+flight). Rejected: picking the k+m emptiest nodes outright (herds every
+writer onto the same nodes and loses rendezvous' spread and rebuild
+parallelism); a background-only rebalancer (fills full nodes first, then
+moves data, doubling the writes). Quantizing free space keeps placement
+identical to plain rendezvous on an even cluster.
