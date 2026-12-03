@@ -23,6 +23,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mimalloc = { version = "0.1", default-features = false }
 owfs-chunkserver = { path = "../owfs-chunkserver" }
 owfs-blockio = { path = "../owfs-blockio" }
+owfs-manager = { path = "../owfs-manager" }
 axum = "0.8"
 tempfile = "3"
 

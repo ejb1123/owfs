@@ -171,6 +171,18 @@ fn main() {
                 }
             }
             s.flush().await.expect("flush");
+            // Renew the write lease as the front ends do (ublk/NBD tick every
+            // RENEW_EVERY); without it durable writes stop being acknowledged.
+            let ticker = {
+                let s = s.clone();
+                tokio::spawn(async move {
+                    let mut t = tokio::time::interval(owfs_volume::session::RENEW_EVERY);
+                    loop {
+                        t.tick().await;
+                        s.tick().await;
+                    }
+                })
+            };
             println!("== {layout}: {name}, session qd 1 (no block device), meta {meta}");
             for j in jobs.split(',') {
                 let label = format!("{layout} {j}");
@@ -185,6 +197,7 @@ fn main() {
                     other => panic!("unknown job {other}"),
                 }
             }
+            ticker.abort();
             s.close().await;
             drop(s);
             vols.delete(&name).await.expect("delete");
