@@ -139,7 +139,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(listen = %args.listen, replicated, "metadata service up");
-    axum::serve(listener, owfs_auth::protect(router(svc), owfs_auth::token()))
+    // Cluster token = cluster admin; tenant tokens (owfs1.*) are checked
+    // against the replicated credentials.
+    let app = owfs_auth::protect_with(router(svc.clone()), owfs_auth::token(), owfs_meta::access::verifier(svc));
+    axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

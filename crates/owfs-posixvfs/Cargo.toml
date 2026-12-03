@@ -1,0 +1,25 @@
+[package]
+name = "owfs-posixvfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "owfs-vfs::Vfs over owfs-posix::PosixFs: the gateways' backend on a real cluster"
+
+[dependencies]
+owfs-vfs = { path = "../owfs-vfs" }
+owfs-posix = { path = "../owfs-posix" }
+owfs-meta = { path = "../owfs-meta" }
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+libc = "0.2"
+tracing = "0.1"
+
+[dev-dependencies]
+owfs-blockio = { path = "../owfs-blockio" }
+owfs-chunkserver = { path = "../owfs-chunkserver" }
+owfs-client = { path = "../owfs-client" }
+owfs-nfs = { path = "../owfs-nfs" }
+owfs-s3gw = { path = "../owfs-s3gw" }
+axum = "0.8"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
