@@ -168,7 +168,7 @@ suite_vm() {  # storage base-id
     "on $B 'qm clone $B $C --full 1 --storage $S --name owfs-t$C' && on $C 'qm set $C --ipconfig0 ip=$(guest_ip "$C")/24,gw=$NET_PREFIX.1' && vm_start $C && guest_io $(guest_ip "$C")"
   vm_stop "$C" >/dev/null 2>&1
   step "$S-template" "$S: convert $C to a template" "on $C 'qm template $C' && echo RESULT \$(on $C 'qm config $C | grep ^scsi0')"
-  EXPECT_FAIL=$seg step "$S-clone-linked" "$S: linked clone of template $C -> $L, boot (segments: not offered)" \
+  step "$S-clone-linked" "$S: linked clone of template $C -> $L, boot" \
     "on $C 'qm clone $C $L --name owfs-t$L' && on $L 'qm config $L | grep ^scsi0' && on $L 'qm set $L --ipconfig0 ip=$(guest_ip "$L")/24,gw=$NET_PREFIX.1' && vm_start $L && guest_io $(guest_ip "$L")"
   step "$S-status" "$S: pvesm status / list" "on $B 'pvesm status --storage $S && pvesm list $S' && echo RESULT \$(on $B 'pvesm list $S | tail -n +2 | wc -l') volumes"
   step "$S-destroy" "$S: destroy $L $R $C $B, volumes gone" "destroy_vms $L $R $C $B && ! nssh ${NODES[0]} 'pvesm list $S' | grep -E 'vm-($B|$L|$C|$R)-' && echo RESULT ok"
