@@ -198,7 +198,7 @@ async fn finds_and_repairs_damage_across_stripes_segments_and_logs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reports_lost_stripes_with_their_users_and_unchecked_nodes() {
-    let mut c = Cluster::start(6).await;
+    let c = Cluster::start(6).await;
     let meta = c.meta();
     let dc = data_client(&meta.config().await.unwrap()).unwrap().with_quorum(WriteQuorum::All).unwrap();
     let f = meta.create(ROOT, "vm-disk", 0o644).await.unwrap().inode.unwrap().ino;

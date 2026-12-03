@@ -110,7 +110,7 @@ async fn drain_moves_everything_off_then_remove() {
     meta.seg_init(sv).await.unwrap();
     meta.setattr(owfs_meta::SetAttrReq { ino: sv, size: Some(8 << 20), ..Default::default() }).await.unwrap();
     let (a, b) = (sample(2 << 20, 2), sample(1 << 20, 3));
-    let w = c.segvol(sv, true).await;
+    let mut w = c.segvol(sv, true).await;
     w.write(0, &a).await.unwrap();
     w.flush().await.unwrap();
     w.checkpoint().await.unwrap();
