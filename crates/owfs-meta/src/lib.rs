@@ -167,6 +167,7 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::SegSnapshot { ino, .. }
         | Op::SegSnapshotDelete { ino, .. }
         | Op::MapCheckpoint { ino, .. }
+        | Op::SetReduce { ino, .. }
         | Op::UpdateWalPlacement { ino, .. }
         | Op::MkNode { ino, .. }
         | Op::Link { ino, .. }
@@ -420,6 +421,12 @@ impl MetaService {
     pub async fn mkdir(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
         self.mutate(|now| Op::Mkdir { parent, name: name.into(), ino: ALLOCATE, mode, now }).await
     }
+    /// Layout for a new file in directory `parent`: its filesystem's
+    /// default, else the server's.
+    pub(crate) async fn fs_layout(&self, parent: u64) -> Layout {
+        self.fs.lock().await.tenancy().filesystem(tenancy::fs_of(parent)).ok().and_then(|f| f.layout).unwrap_or(self.layout)
+    }
+
     pub async fn create(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
         self.create_with_layout(parent, name, mode, None).await
     }
@@ -574,6 +581,11 @@ impl MetaService {
     }
     pub async fn seg_snapshot_delete(&self, ino: u64, name: &str) -> Result<Mutated, MetaError> {
         self.mutate(|_| Op::SegSnapshotDelete { ino, name: name.into() }).await
+    }
+
+    /// Set a segment volume's data reduction (see the op).
+    pub async fn seg_set_reduce(&self, ino: u64, reduce: fs::Reduce) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::SetReduce { ino, reduce }).await
     }
 
     /// Forget an epoch the cleaner emptied (see the op).
@@ -776,6 +788,12 @@ pub struct SegSnapshotReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegReduceReq {
+    pub ino: u64,
+    pub reduce: fs::Reduce,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpochFreeReq {
     pub ino: u64,
     pub epoch: u64,
@@ -944,22 +962,33 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         )
         .route(
             "/nodes/drain",
-            post(|State(s): Svc, Json(r): Json<NodeDrainReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeDrainReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.set_node_drain(r.id, r.drain).await?;
                 R::Ok(Json(()))
             }),
         )
         .route(
             "/nodes/remove",
-            post(|State(s): Svc, Json(r): Json<NodeIdReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeIdReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.remove_node(r.id).await?;
                 R::Ok(Json(()))
             }),
         )
-        .route("/nodes/refs", get(|State(s): Svc| async move { R::Ok(Json(s.node_refs().await?)) }))
+        .route(
+            "/nodes/refs",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.node_refs().await?))
+            }),
+        )
         .route(
             "/wal/placement",
-            post(|State(s): Svc, Json(r): Json<WalPlacementReq>| async move { R::Ok(Json(s.update_wal_placement(r).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<WalPlacementReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.update_wal_placement(r).await?))
+            }),
         )
         .route(
             "/nodes/domain",
@@ -1067,6 +1096,13 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             post(|State(s): Svc, c: Caller, Json(r): Json<SegSnapshotReq>| async move {
                 s.allow(&c, Write(r.ino)).await?;
                 R::Ok(Json(s.seg_snapshot(r).await?))
+            }),
+        )
+        .route(
+            "/seg/reduce",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SegReduceReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.seg_set_reduce(r.ino, r.reduce).await?))
             }),
         )
         .route(

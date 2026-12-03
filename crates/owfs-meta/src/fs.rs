@@ -160,6 +160,65 @@ pub struct SegLog {
     /// points into, which the cleaner then leaves alone).
     #[serde(default)]
     pub snapshots: Vec<SegSnap>,
+    /// Data reduction for new writes (docs/design-reduce.md). Absent = off.
+    #[serde(default, skip_serializing_if = "Reduce::is_off")]
+    pub reduce: Reduce,
+}
+
+/// Compression algorithm of a segment volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "alg", rename_all = "snake_case")]
+pub enum Compress {
+    #[default]
+    None,
+    Lz4,
+    /// zstd at `level` (1..=19).
+    Zstd { level: i32 },
+}
+
+/// A segment volume's data-reduction setting (`Op::SetReduce`). It applies
+/// to blocks written from then on (and to blocks the cleaner moves); every
+/// segment records how its own blocks are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reduce {
+    #[serde(default)]
+    pub compress: Compress,
+    /// Blocks (4 KiB) per compression unit, 1..=16. Bigger compresses
+    /// better; smaller reads less for a random 4 KiB read.
+    #[serde(default = "default_unit")]
+    pub unit: u8,
+    /// All-zero blocks are stored as holes.
+    #[serde(default)]
+    pub zeros: bool,
+    /// Blocks identical to one already stored reference it.
+    #[serde(default)]
+    pub dedup: bool,
+}
+
+fn default_unit() -> u8 {
+    8
+}
+
+impl Default for Reduce {
+    fn default() -> Self {
+        Self { compress: Compress::None, unit: default_unit(), zeros: false, dedup: false }
+    }
+}
+
+impl Reduce {
+    pub fn is_off(&self) -> bool {
+        self.compress == Compress::None && !self.zeros && !self.dedup
+    }
+    pub fn validate(&self) -> FsResult<()> {
+        let level_ok = match self.compress {
+            Compress::Zstd { level } => (1..=19).contains(&level),
+            _ => true,
+        };
+        if !(1..=16).contains(&self.unit) || !level_ok {
+            return Err(FsError::Invalid);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,6 +564,9 @@ pub enum Op {
     CredCreate { id: u32, tenant: u32, name: String, role: Role, hash: String, now: i64 },
     /// Revoke a credential. LEVEL_TENANCY.
     CredDelete { id: u32 },
+    /// Set a segment volume's data reduction (compression, zero blocks,
+    /// dedup) for new writes. `LEVEL_REDUCE`.
+    SetReduce { ino: u64, reduce: Reduce },
 }
 
 /// Highest cluster feature level this build understands.
@@ -526,7 +588,8 @@ pub enum Op {
 /// | 6     | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; new `Kind`s; `change` counting (`LEVEL_POSIX`) |
 /// | 7     | tenants, filesystems, credentials, quotas (`LEVEL_TENANCY`) |
 /// | 8     | `Create` with a non-default layout; `Create.layout` validated (`LEVEL_FILE_LAYOUT`) |
-pub const MAX_LEVEL: u32 = 8;
+/// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries and map checkpoints (`LEVEL_REDUCE`) |
+pub const MAX_LEVEL: u32 = 9;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
@@ -542,6 +605,10 @@ pub const LEVEL_DRAIN: u32 = 5;
 /// raised only once every binary understands per-file layouts.
 /// Placeholder number: assigned at merge (see LEVELS.md).
 pub const LEVEL_FILE_LAYOUT: u32 = 8;
+/// Cluster level of `SetReduce` (data reduction on segment volumes: v2
+/// segment summaries and map checkpoints). Placeholder number; the real one
+/// is assigned at merge time (see LEVELS.md).
+pub const LEVEL_REDUCE: u32 = 9;
 
 impl Op {
     /// Cluster feature level needed before this op may be committed.
@@ -569,6 +636,7 @@ impl Op {
             | Op::FsDelete { .. }
             | Op::CredCreate { .. }
             | Op::CredDelete { .. } => LEVEL_TENANCY,
+            Op::SetReduce { .. } => LEVEL_REDUCE,
             _ => 1,
         }
     }
@@ -1145,7 +1213,7 @@ impl Fs {
                 Op::CredCreate { id: self.tenancy.next_cred, tenant, name, role, hash, now }
             }
             Op::MkNode { parent, name, ino: ALLOCATE, kind, mode, umask, uid, gid, rdev, target, now, layout } => {
-                Op::MkNode { parent, name, ino: self.next_ino, kind, mode, umask, uid, gid, rdev, target, now, layout }
+                Op::MkNode { ino: self.alloc_ino(fs_of(parent), parent), parent, name, kind, mode, umask, uid, gid, rdev, target, now, layout }
             }
             Op::AddNode { id: ALLOCATE_NODE, url } => Op::AddNode { id: self.next_node_id(), url },
             op => op,
@@ -1191,7 +1259,13 @@ impl Fs {
             | Op::Clone { ino, .. }
             | Op::SetAttr { ino, .. }
             | Op::CommitStripes { ino, .. }
-            | Op::Rollback { ino, .. } => vec![*ino],
+            | Op::Rollback { ino, .. }
+            | Op::MkNode { ino, .. }
+            | Op::SetAttrs { ino, .. }
+            | Op::Reap { ino } => vec![*ino],
+            // A replaced target goes (or becomes an orphan, still counted
+            // until reaped); an exchange changes nothing.
+            Op::Rename2 { new_parent, new_name, .. } => self.lookup(*new_parent, new_name).map(|i| vec![i.ino]).unwrap_or_default(),
             Op::Unlink { parent, name, .. } | Op::Rmdir { parent, name, .. } => {
                 self.lookup(*parent, name).map(|i| vec![i.ino]).unwrap_or_default()
             }
@@ -1209,10 +1283,30 @@ impl Fs {
         }
     }
 
+    /// Filesystem boundaries and quotas for the POSIX ops (posixfs's
+    /// `check_posix` does the rest).
+    fn check_posix_tenancy(&self, op: &Op) -> FsResult<()> {
+        let cross = |a: u64, b: u64| if fs_of(a) != fs_of(b) { Err(FsError::CrossDevice) } else { Ok(()) };
+        match op {
+            Op::MkNode { parent, ino, .. } => {
+                self.check_new_ino(*parent, *ino)?;
+                self.tenancy.check_quota(fs_of(*parent), Usage { bytes: 0, inodes: 1 })
+            }
+            Op::Link { ino, parent, .. } => cross(*ino, *parent),
+            Op::Rename2 { parent, new_parent, .. } => cross(*parent, *new_parent),
+            Op::SetAttrs { ino, size, .. } => match self.inodes.get(ino) {
+                Some(i) => self.check_grow(i, *size),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
     pub fn check(&self, op: &Op) -> FsResult<()> {
         if op.min_level() > self.level {
             return Err(FsError::NotSupported);
         }
+        self.check_posix_tenancy(op)?;
         match op {
             Op::MkNode { .. }
             | Op::Link { .. }
@@ -1526,6 +1620,10 @@ impl Fs {
                 seg.snapshot(name).ok_or(FsError::NotFound)?;
                 self.check_not_seg_base(*ino, Some(name))?;
             }
+            Op::SetReduce { ino, reduce } => {
+                self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                reduce.validate()?;
+            }
             Op::UpdateEpochPlacement { ino, epoch, old, nodes } => {
                 let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
                 let cur = seg.nodes(*epoch).ok_or(FsError::NotFound)?;
@@ -1835,6 +1933,9 @@ impl Fs {
             Op::SegSnapshotDelete { ino, name } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
                 seg.snapshots.retain(|s| s.name != name);
+            }
+            Op::SetReduce { ino, reduce } => {
+                self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().reduce = reduce;
             }
             Op::EpochFree { ino, epoch } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
@@ -2446,6 +2547,76 @@ mod tests {
         exec(fs, Op::SetAttr { ino, size: Some(size), mode: None, mtime_ns: None, now: 2 })
     }
 
+    fn mknode(fs: &mut Fs, parent: u64, name: &str, kind: Kind, target: Option<&str>) -> u64 {
+        let op = Op::MkNode {
+            parent,
+            name: name.into(),
+            ino: ALLOCATE,
+            kind,
+            mode: 0o644,
+            umask: 0,
+            uid: 0,
+            gid: 0,
+            rdev: if kind == Kind::CharDev { 0x0103 } else { 0 },
+            target: target.map(String::from),
+            now: 1,
+            layout: None,
+        };
+        match exec(fs, op).unwrap() {
+            Op::MkNode { ino, .. } => ino,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn fsck_knows_special_files_orphans_and_filesystems() {
+        let mut fs = tenancy_fs();
+        let link = mknode(&mut fs, ROOT, "link", Kind::Symlink, Some("/somewhere/else"));
+        mknode(&mut fs, ROOT, "fifo", Kind::Fifo, None);
+        mknode(&mut fs, ROOT, "null", Kind::CharDev, None);
+        let f = mk(&mut fs, ROOT, "open-file", false).unwrap();
+        size(&mut fs, f, 12345).unwrap();
+        run(&mut fs, Op::Orphan { parent: ROOT, name: "open-file".into(), now: 5 }).unwrap();
+        let t = new_tenant(&mut fs, "acme", Quota::default());
+        let a = new_filesystem(&mut fs, t, "vms", Quota::default()).unwrap();
+        let d = mk(&mut fs, fs_root(a), "dir", true).unwrap();
+        let g = mk(&mut fs, d, "disk", false).unwrap();
+        size(&mut fs, g, 1 << 20).unwrap();
+
+        // Quota usage is checked below with injected drift; here it's left
+        // out so this test is about tree, kinds and ids only (MkNode/Link
+        // accounting is tenancy/posixfs follow-up #2).
+        let found: Vec<Problem> = fs.fsck().into_iter().filter(|p| p.kind != "usage").collect();
+        let kinds: Vec<&str> = found.iter().map(|p| p.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["orphan-inode"], "only the orphan is noted: {found:?}");
+        assert_eq!(fs.path_of(g), "vms:/dir/disk");
+        assert_eq!(fs.path_of(fs_root(a)), "vms:/");
+        let no_usage = |fs: &Fs| fs.fsck().into_iter().filter(|p| p.kind != "usage").collect::<Vec<_>>();
+        assert_eq!(no_usage(&Fs::restore(fs.snapshot())), found, "same after a snapshot round trip");
+        // Restoring recounts usage, so a restored state agrees with itself.
+        assert!(Fs::restore(fs.snapshot()).fsck().iter().all(|p| p.kind != "usage"));
+
+        // Reaped: nothing left to note.
+        run(&mut fs, Op::Reap { ino: f }).unwrap();
+        assert_eq!(no_usage(&fs), vec![]);
+        let mut fs = Fs::restore(fs.snapshot());
+
+        // Damage: a symlink without a target, a FIFO with data, a counter
+        // behind its inodes, drifted usage, a filesystem without a root.
+        fs.inodes.get_mut(&link).unwrap().posix.target = None;
+        let fifo = fs.lookup(ROOT, "fifo").unwrap().ino;
+        fs.maps.insert(fifo, BTreeMap::from([(0, (g, 1))]));
+        fs.fs_next.insert(a, 2);
+        fs.tenancy.usage.entry(a).or_default().bytes += 7;
+        let ghost = new_filesystem(&mut fs, t, "ghost", Quota::default()).unwrap();
+        fs.inodes.remove(&fs_root(ghost));
+        fs.dirs.remove(&fs_root(ghost));
+        let kinds: Vec<String> = fs.fsck().into_iter().map(|p| format!("{}: {}", p.kind, p.detail)).collect();
+        for want in ["kind: symlink /link has no target", "kind: Fifo /fifo has file data", "ids: inode", "usage: filesystem", "tenancy: filesystem"] {
+            assert!(kinds.iter().any(|k| k.starts_with(want)), "{want:?} not in {kinds:#?}");
+        }
+    }
+
     #[test]
     fn tenancy_ops_need_the_level() {
         let mut fs = new_fs();
@@ -2608,5 +2779,62 @@ mod tests {
         assert_eq!(back.dump(), fs.dump());
         assert_eq!(back.tenancy().fs_usage(0), Usage { bytes: 777, inodes: 2 });
         assert_eq!(back.tenancy().filesystem(0).unwrap().name, "default");
+    }
+
+    #[test]
+    fn posix_ops_respect_filesystems_and_quotas() {
+        let mut fs = tenancy_fs();
+        let t = new_tenant(&mut fs, "acme", Quota { bytes: Some(100), inodes: None });
+        let a = new_filesystem(&mut fs, t, "a", Quota { bytes: None, inodes: Some(4) }).unwrap();
+        let b = new_filesystem(&mut fs, t, "b", Quota::default()).unwrap();
+        let (ra, rb) = (fs_root(a), fs_root(b));
+        let node = |parent: u64, name: &str, kind: Kind| Op::MkNode {
+            parent,
+            name: name.into(),
+            ino: ALLOCATE,
+            kind,
+            mode: 0o644,
+            umask: 0,
+            uid: 1,
+            gid: 1,
+            rdev: 0,
+            target: (kind == Kind::Symlink).then(|| "x".into()),
+            now: 1,
+            layout: Some(L),
+        };
+        let ino = |op: Op| match op {
+            Op::MkNode { ino, .. } => ino,
+            _ => unreachable!(),
+        };
+        let f = ino(exec(&mut fs, node(ra, "f", Kind::File)).unwrap());
+        assert_eq!(f, ra + 1, "numbered in its filesystem");
+        let l = ino(exec(&mut fs, node(ra, "l", Kind::Symlink)).unwrap());
+        assert_eq!(l, ra + 2);
+        let g = ino(exec(&mut fs, node(rb, "g", Kind::File)).unwrap());
+        // Links and renames stay inside a filesystem.
+        assert_eq!(exec(&mut fs, Op::Link { ino: f, parent: rb, name: "x".into(), now: 2 }), Err(FsError::CrossDevice));
+        let r2 = |p, n: &str, np, nn: &str| Op::Rename2 { parent: p, name: n.into(), new_parent: np, new_name: nn.into(), flags: 0, now: 3 };
+        assert_eq!(exec(&mut fs, r2(ra, "f", rb, "f")), Err(FsError::CrossDevice));
+        // A hard link is one more name, not one more inode.
+        exec(&mut fs, Op::Link { ino: f, parent: ra, name: "f2".into(), now: 2 }).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(a), Usage { bytes: 0, inodes: 3 });
+        exec(&mut fs, node(ra, "p", Kind::Fifo)).unwrap();
+        assert_eq!(exec(&mut fs, node(ra, "q", Kind::Fifo)), Err(FsError::QuotaExceeded));
+        // Growing through SetAttrs counts against the tenant's bytes.
+        let grow = |ino, size| Op::SetAttrs { ino, mode: None, uid: None, gid: None, size: Some(size), atime_ns: None, mtime_ns: None, now: 4 };
+        exec(&mut fs, grow(f, 60)).unwrap();
+        assert_eq!(exec(&mut fs, grow(g, 41)), Err(FsError::QuotaExceeded));
+        exec(&mut fs, grow(g, 40)).unwrap();
+        // Replacing by rename frees the victim; orphan + reap frees too.
+        exec(&mut fs, r2(ra, "p", ra, "l")).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(a), Usage { bytes: 60, inodes: 3 });
+        exec(&mut fs, Op::Unlink { parent: ra, name: "f2".into(), now: 5 }).unwrap();
+        exec(&mut fs, Op::Orphan { parent: ra, name: "f".into(), now: 5 }).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(a), Usage { bytes: 60, inodes: 3 }, "an orphan still holds its space");
+        exec(&mut fs, Op::Reap { ino: f }).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(a), Usage { bytes: 0, inodes: 2 });
+        // Same usage after snapshot/restore.
+        let back = Fs::restore(fs.snapshot());
+        assert_eq!(back.dump(), fs.dump());
     }
 }
