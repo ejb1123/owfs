@@ -5,6 +5,7 @@
 #   scripts/remote.sh test -p owfs-client  # any cargo test args
 #   scripts/remote.sh cargo build --release
 #   scripts/remote.sh run 'any shell command'   # in the synced tree
+#   scripts/remote.sh e2e volumes|heal|ha|fuse   # an end-to-end suite (release build, sudo)
 #
 # The current working tree (whichever git worktree you run it from) is
 # copied to ~/dev/<dir name>/ on the server, with its own target dir, so
@@ -28,7 +29,12 @@ case "$cmd" in
   test)  remote="cargo test ${JOBS:+-j $JOBS} $*" ;;
   cargo) remote="cargo $*" ;;
   run)   remote="$*" ;;
-  *) echo "usage: $0 {test [args]|cargo <args>|run <cmd>}" >&2; exit 2 ;;
+  e2e)   # Real processes on 127.0.0.1 (the live cluster listens elsewhere);
+         # the metadata "device" is an image file.
+         remote="cargo build --release -q && truncate -s 256M /tmp/owfs-e2e-meta-\$\$.img && \
+           LC_ALL=C.UTF-8 scripts/e2e-${1:?suite}.sh /tmp/owfs-e2e-meta-\$\$.img; \
+           rc=\$?; rm -f /tmp/owfs-e2e-meta-\$\$.img; exit \$rc" ;;
+  *) echo "usage: $0 {test [args]|cargo <args>|run <cmd>|e2e <suite>}" >&2; exit 2 ;;
 esac
 # -tt only when we have a terminal (colors, Ctrl-C reaches the remote side).
 TT=; [ -t 1 ] && TT=-tt

@@ -43,7 +43,14 @@ Notable integration tests:
 | `owfs-manager/tests/repair.rs` | rebuild, rebalance, scrub, scrub keeps live WAL records, failed WAL append retires the epoch safely |
 | `proxmox/t/plugin.t` | 39 plugin tests against stand-in PVE modules (`prove -Iproxmox -Iproxmox/t/lib proxmox/t`) |
 
-## End-to-end (real processes, inside the VM)
+## End-to-end (real processes)
+
+On the dev server: `scripts/remote.sh e2e volumes|heal|ha|fuse` (release
+build; processes on 127.0.0.1 while the live cluster listens on the storage
+address; the metadata device is an image file). The Lima VM (`scripts/vm.sh`)
+still works for offline use.
+
+### Suites
 
 | Command | Script | What it does |
 |---|---|---|
