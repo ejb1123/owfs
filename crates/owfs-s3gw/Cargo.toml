@@ -1,0 +1,30 @@
+[package]
+name = "owfs-s3gw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "S3 front end for owfs: buckets are directories, objects are files (on the s3s crate)"
+
+[dependencies]
+owfs-vfs = { path = "../owfs-vfs" }
+s3s = "0.17"
+async-trait = "0.1"
+futures = "0.3"
+bytes = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2"] }
+md-5 = "0.11"
+hex = "0.4"
+time = "0.3"
+rand = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+
+[[bin]]
+name = "owfs-s3d"
+path = "src/main.rs"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false }

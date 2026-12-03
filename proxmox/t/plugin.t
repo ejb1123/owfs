@@ -35,7 +35,10 @@ ok(!eval { $P->alloc_image($sid, $scfg, 100, 'raw', 'vm-200-disk-8', 1024); 1 },
 
 my $mine = $P->list_images($sid, $scfg, 100);
 is_deeply([ sort map { $_->{volid} } @$mine ], [ "$sid:vm-100-disk-0", "$sid:vm-100-disk-1" ], 'list_images filters by vmid');
-is(scalar(@{ $P->list_images($sid, $scfg, undef) }), 3, 'list_images all');
+# The cluster is shared (other tests, agents, the Proxmox lab): count only
+# this test's VM ids.
+sub ours { [ grep { $_->{vmid} =~ /^(100|200|300)$/ } @{ $P->list_images($sid, $scfg, undef) } ] }
+is(scalar(@{ ours() }), 3, 'list_images all');
 is($P->volume_size_info($scfg, $sid, $d0), 64 << 20, 'volume_size_info (bytes)');
 
 $P->volume_resize($scfg, $sid, $d0, 128 << 20, 0);
@@ -105,6 +108,6 @@ is($ci->{parent}, "$sid:base-100-disk-0", 'with its parent');
 
 # --- cleanup
 $P->free_image($sid, $scfg, $_) for ($clone, $base, $d1, 'vm-200-disk-7');
-is(scalar(@{ $P->list_images($sid, $scfg, undef) }), 0, 'free_image removes volumes');
+is(scalar(@{ ours() }), 0, 'free_image removes volumes');
 
 done_testing();

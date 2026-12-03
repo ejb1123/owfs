@@ -1,11 +1,12 @@
 //! Cluster exposure, as `owfsctl health` reports it: what is degraded now,
 //! and what would become unreadable if one failure domain failed. Counts
-//! stripes and segment-volume epochs alike.
+//! stripes and segment-volume epochs alike, each against its own file's
+//! layout (a 16+2 file next to 4+2 ones).
 
 use crate::meta::MetaClient;
 use crate::ClientError;
-use owfs_meta::fs::{NodeState, NO_NODE};
-use std::collections::{HashMap, HashSet};
+use owfs_meta::fs::{Layout, NodeState, NO_NODE};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Exposure {
@@ -20,18 +21,11 @@ pub struct Exposure {
     pub domain_exposed: usize,
     /// Failure domains with an Up node.
     pub domains: usize,
-    /// The layout can't survive losing a domain on this many domains at
-    /// all (domains × parity < width): no placement fixes it.
+    /// Some exposed group's layout can't survive losing a domain on this
+    /// many domains at all (domains × parity < width): no placement fixes it.
     pub too_few_domains: bool,
-}
-
-/// One group's (lost now, lost if its worst domain fails) given node
-/// states and domains.
-fn assess(nodes: &[u32], state: &HashMap<u32, NodeState>, dom: &HashMap<u32, String>) -> (usize, usize) {
-    let live: Vec<u32> = nodes.iter().copied().filter(|n| *n != NO_NODE && state.get(n) == Some(&NodeState::Up)).collect();
-    let lost = nodes.len() - live.len();
-    let worst = owfs_core::placement::max_per_domain(live, |n| dom.get(&n).cloned().unwrap_or_default());
-    (lost, lost + worst)
+    /// Those layouts, as "4+2 needs 3".
+    pub too_wide: Vec<String>,
 }
 
 pub async fn exposure(meta: &MetaClient) -> Result<Exposure, ClientError> {
@@ -39,34 +33,45 @@ pub async fn exposure(meta: &MetaClient) -> Result<Exposure, ClientError> {
     let state: HashMap<u32, NodeState> = cfg.nodes.iter().map(|n| (n.id, n.state)).collect();
     let dom: HashMap<u32, String> = cfg.nodes.iter().map(|n| (n.id, n.domain_key())).collect();
     let domains: HashSet<&String> = cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| &dom[&n.id]).collect();
-    let parity = cfg.layout.parity as usize;
-    let width = (cfg.layout.data + cfg.layout.parity) as usize;
-    let mut e = Exposure {
-        domains: domains.len(),
-        too_few_domains: domains.len() * parity < width,
-        ..Default::default()
-    };
-    let mut add = |nodes: &[u32]| {
-        let (lost, if_domain_fails) = assess(nodes, &state, &dom);
+    let mut e = Exposure { domains: domains.len(), ..Default::default() };
+    let mut too_wide = BTreeSet::new();
+    let mut add = |layout: Layout, nodes: &[u32], e: &mut Exposure| {
+        let live: Vec<u32> = nodes.iter().copied().filter(|n| *n != NO_NODE && state.get(n) == Some(&NodeState::Up)).collect();
+        let lost = nodes.len() - live.len();
+        let worst = owfs_core::placement::max_per_domain(live, |n| dom.get(&n).cloned().unwrap_or_default());
         e.groups += 1;
         e.degraded += usize::from(lost > 0);
-        e.domain_exposed += usize::from(if_domain_fails > parity);
+        if lost + worst > layout.parity as usize {
+            e.domain_exposed += 1;
+            if domains.len() < layout.domains_for_domain_loss() {
+                too_wide.insert(format!("{layout} needs {}", layout.domains_for_domain_loss()));
+            }
+        }
     };
     let stripes = meta.all_stripes().await?;
-    for (_, _, l) in &stripes {
-        add(&l.nodes);
+    let seglogs = meta.seglogs().await?;
+    // Each file's own layout, looked up once per file.
+    let mut layouts: HashMap<u64, Layout> = HashMap::new();
+    for ino in stripes.iter().map(|(i, _, _)| *i).chain(seglogs.iter().map(|(i, _)| *i)) {
+        if !layouts.contains_key(&ino) {
+            let l = meta.inode(ino).await.ok().and_then(|i| i.layout).unwrap_or(cfg.layout);
+            layouts.insert(ino, l);
+        }
     }
-    let mut epochs = 0;
-    for (_, seg) in meta.seglogs().await? {
+    for (ino, _, l) in &stripes {
+        add(layouts[ino], &l.nodes, &mut e);
+    }
+    for (ino, seg) in &seglogs {
         for (_, nodes) in &seg.epochs {
             if nodes.is_empty() {
                 continue; // released to a tier: no shards on nodes
             }
-            add(nodes);
-            epochs += 1;
+            add(layouts[ino], nodes, &mut e);
+            e.epochs += 1;
         }
     }
     e.stripes = stripes.len();
-    e.epochs = epochs;
+    e.too_few_domains = !too_wide.is_empty();
+    e.too_wide = too_wide.into_iter().collect();
     Ok(e)
 }

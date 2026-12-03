@@ -1039,6 +1039,10 @@ pub struct ClientConn {
     version: u16,
     max_payload: usize,
     watcher: tokio::task::JoinHandle<()>,
+    /// Connected with a tenant capability: stop taking new requests at 3/4
+    /// of its life (like TCP connections), so a fresh connection takes over
+    /// before the server closes this one at expiry.
+    retire_at: Option<std::time::Instant>,
 }
 
 impl ClientConn {
@@ -1121,11 +1125,13 @@ impl ClientConn {
             version: accept.version,
             max_payload: accept.max_payload as usize,
             watcher,
+            retire_at: crate::limits::retire_at(token),
         })
     }
 
+    /// Usable for new requests (connected, and not retired).
     pub fn alive(&self) -> bool {
-        self.conn.alive()
+        self.conn.alive() && self.retire_at.is_none_or(|t| std::time::Instant::now() < t)
     }
     pub fn version(&self) -> u16 {
         self.version
@@ -1286,7 +1292,10 @@ impl Server {
                         reject(&id, Status::BadRequest);
                         continue;
                     };
-                    let token_ok = token.is_none() || crate::constant_time_eq(&req.digest, &digest);
+                    let mut token_ok = token.is_none() || crate::constant_time_eq(&req.digest, &digest);
+                    // A tenant capability verified on this client's TCP handshake.
+                    let limit = if token_ok { None } else { crate::limits::for_digest(&req.digest).map(Arc::new) };
+                    token_ok |= limit.is_some();
                     let version = negotiate((req.min, req.max), (PROTO_MIN, PROTO_MAX));
                     let version = match (token_ok, version) {
                         (false, _) => {
@@ -1318,16 +1327,17 @@ impl Server {
                             continue;
                         }
                     };
+                    let expires_in = limit.as_ref().map(|l| l.remaining());
                     if let Role::Server { on_request, .. } = &conn.role {
                         let (backend, rt) = (backend.clone(), rt.clone());
                         let f: OnRequest = Box::new(move |conn: &Arc<Conn>, msg: Vec<u8>| {
                             let Role::Server { tasks, .. } = &conn.role else { return };
-                            let (c, b) = (conn.clone(), backend.clone());
+                            let (c, b, limit) = (conn.clone(), backend.clone(), limit.clone());
                             let mut tasks = tasks.lock().unwrap();
                             while tasks.try_join_next().is_some() {} // reap finished ones
                             tasks.spawn_on(
                                 async move {
-                                    if let Err(e) = handle(&c, &b, &msg, version, max_payload).await {
+                                    if let Err(e) = handle(&c, &b, &msg, version, max_payload, limit.as_deref()).await {
                                         tracing::debug!(error = %e, "RDMA request failed");
                                     }
                                 },
@@ -1349,6 +1359,18 @@ impl Server {
                         continue;
                     }
                     conn.established();
+                    if let Some(left) = expires_in {
+                        // A capability connection ends when its capability
+                        // does: QP to error, handlers aborted, the client
+                        // reconnects (TCP handshake with a fresh one).
+                        let weak = Arc::downgrade(&conn);
+                        rt.spawn(async move {
+                            tokio::time::sleep(left).await;
+                            if let Some(c) = weak.upgrade() {
+                                c.close();
+                            }
+                        });
+                    }
                     tracing::debug!(version, "RDMA connection accepted");
                     conns.0.insert(conn.id.id as usize, conn);
                 }
@@ -1364,11 +1386,31 @@ impl Server {
     }
 }
 
-async fn handle<B: Backend>(conn: &Conn, backend: &B, msg: &[u8], version: u16, max_payload: usize) -> io::Result<()> {
+async fn handle<B: Backend>(
+    conn: &Conn,
+    backend: &B,
+    msg: &[u8],
+    version: u16,
+    max_payload: usize,
+    limit: Option<&crate::limits::Limit>,
+) -> io::Result<()> {
     COUNTERS.requests.fetch_add(1, Ordering::Relaxed);
     let (h, desc, inline) = proto::decode_request(msg).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad request message"))?;
     let id = u64_at(&h, 8);
     let chunk = ChunkId { stripe: StripeId { inode: u64_at(&h, 16), stripe: u64_at(&h, 24) }, version: u64_at(&h, 32), index: h[1] };
+    if let Some(l) = limit {
+        match l.check(h[0], chunk.stripe.inode) {
+            crate::limits::Verdict::Allow => {}
+            crate::limits::Verdict::Deny => return conn.send_msg(&proto::encode_response(id, Status::Denied, 0)).await,
+            crate::limits::Verdict::Expired => {
+                // No reply: Denied would read as a real refusal. The pending
+                // request fails as an aborted connection, which the client
+                // retries (TCP, then a fresh RDMA connection).
+                conn.close();
+                return Ok(());
+            }
+        }
+    }
     // GET_RANGE replies are assembled in the slot (`n | crcs | data`)
     // instead of in an intermediate body.
     if h[0] == 4 && version >= 2 && inline.len() == 8 {

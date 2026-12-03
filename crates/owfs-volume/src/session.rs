@@ -77,6 +77,7 @@ pub struct Session {
     holding: Arc<AtomicBool>,
     /// `WriteLease::valid_until` (see module docs).
     valid_until: Arc<AtomicU64>,
+    stats: Arc<crate::metrics::VolumeStats>,
 }
 
 /// Milliseconds on a process-wide monotonic clock.
@@ -163,6 +164,12 @@ impl Data {
             Data::Segments(v) => v.destage(false).await,
         }
     }
+    fn set_fence(&mut self, gen: Option<u64>) {
+        match self {
+            Data::Stripes(c) => c.set_fence(gen),
+            Data::Segments(v) => v.set_fence(gen),
+        }
+    }
     /// Segment logs take writes through `&self`.
     fn shared(&self) -> Option<&SegVolume> {
         match self {
@@ -219,6 +226,7 @@ impl Session {
                 lease: Mutex::new(lease),
                 holding,
                 valid_until,
+                stats: crate::metrics::volume(export),
             });
         }
         let cache = match snap {
@@ -243,6 +251,7 @@ impl Session {
             lease: Mutex::new(lease),
             holding,
             valid_until,
+            stats: crate::metrics::volume(export),
         })
     }
 
@@ -286,11 +295,41 @@ impl Session {
     }
 
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
-        self.cache.read().await.read(off, len).await
+        use crate::metrics::Op;
+        let op = self.stats.start(Op::Read);
+        let r = self.cache.read().await.read(off, len).await;
+        op.done(len, r.is_ok());
+        r
     }
 
     /// Write; with `fua`, durable before returning.
     pub async fn write(&self, off: u64, data: &[u8], fua: bool) -> Result<(), ClientError> {
+        let op = self.stats.start(crate::metrics::Op::Write);
+        let r = self.write_inner(off, data, fua).await;
+        let r = self.fenced_off(r);
+        op.done(data.len() as u64, r.is_ok());
+        r
+    }
+
+    /// Zero a range (TRIM, WRITE_ZEROES, DISCARD).
+    pub async fn zero(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
+        let op = self.stats.start(crate::metrics::Op::Zero);
+        let r = self.zero_inner(off, len, fua).await;
+        let r = self.fenced_off(r);
+        op.done(len, r.is_ok());
+        r
+    }
+
+    /// Make every completed write durable.
+    pub async fn flush(&self) -> Result<(), ClientError> {
+        let op = self.stats.start(crate::metrics::Op::Flush);
+        let r = self.flush_inner().await;
+        let r = self.fenced_off(r);
+        op.done(0, r.is_ok());
+        r
+    }
+
+    async fn write_inner(&self, off: u64, data: &[u8], fua: bool) -> Result<(), ClientError> {
         let shared = {
             let c = self.cache.read().await;
             match c.shared().filter(|_| self.holding.load(Ordering::Acquire)) {
@@ -319,8 +358,7 @@ impl Session {
         Ok(())
     }
 
-    /// Zero a range (TRIM, WRITE_ZEROES, DISCARD).
-    pub async fn zero(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
+    async fn zero_inner(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
         let shared = {
             let c = self.cache.read().await;
             match c.shared().filter(|_| self.holding.load(Ordering::Acquire)) {
@@ -349,10 +387,9 @@ impl Session {
         Ok(())
     }
 
-    /// Make every completed write durable.
     /// A session that isn't the writer has nothing of its own to flush;
     /// one that lost the lease with writes buffered must not claim them.
-    pub async fn flush(&self) -> Result<(), ClientError> {
+    async fn flush_inner(&self) -> Result<(), ClientError> {
         {
             let c = self.cache.read().await;
             if let Some(v) = c.shared() {
@@ -371,6 +408,18 @@ impl Session {
         }
         // No locks held here: the renewal tick needs them.
         self.wait_fenced().await
+    }
+
+    /// Metadata refused us as a stale writer (ESTALE on a fenced op): the
+    /// lease is someone else's now. Stop acknowledging at once.
+    fn fenced_off<T>(&self, r: Result<T, ClientError>) -> Result<T, ClientError> {
+        if let Err(ClientError::Fs(FsError::Stale)) = &r {
+            if self.holding.swap(false, Ordering::AcqRel) {
+                self.valid_until.store(0, Ordering::Release);
+                tracing::error!(volume = %self.name, "fenced off: another client holds the write lease");
+            }
+        }
+        r
     }
 
     /// Acknowledge only under a valid lease. If renewal is merely late (the
@@ -408,7 +457,9 @@ impl Session {
         let mut l = self.lease.lock().await;
         // Renew without the cache lock: with the metadata service restarting
         // the renewal can take a while, and I/O shouldn't stall behind it.
-        let Some(renewal) = l.renew().await else { return };
+        let renewal = l.renew().await;
+        self.stats.lease_held.set(self.holding.load(Ordering::Acquire) as i64);
+        let Some(renewal) = renewal else { return };
         l.after_renewal(renewal, &mut *self.cache.write().await).await;
     }
 
@@ -416,14 +467,29 @@ impl Session {
     /// *promised* durable after a flush, but there's no reason to drop them.
     pub async fn close(&self) {
         let mut l = self.lease.lock().await;
+        // Write back only while the lease is certainly ours. A writer that
+        // was paused past its TTL may have been replaced: its write-back
+        // would land over the new writer's data (durability.md, 2). Its
+        // acknowledged writes are in the log, which the new writer replayed.
+        if l.holding() && self.fenced().is_err() {
+            if let Some(r) = l.renew().await {
+                if r.is_err() {
+                    tracing::error!(volume = %self.name, "write lease lost before close: not writing back");
+                    l.set_holding(false);
+                }
+            }
+        }
         let mut c = self.cache.write().await;
-        if c.dirty() {
+        if c.dirty() && !l.holding() {
+            tracing::error!(volume = %self.name, "closing without the write lease: unflushed writes dropped");
+        } else if c.dirty() {
             if let Err(e) = c.destage().await {
                 tracing::error!(volume = %self.name, error = %e, "failed to write back on close");
             }
         }
         drop(c);
         l.release().await;
+        self.stats.lease_held.set(0);
     }
 }
 
@@ -487,10 +553,10 @@ impl WriteLease {
             return Ok(());
         }
         let deadline = Instant::now() + ACQUIRE_WAIT;
-        let sent = loop {
+        let (sent, gen) = loop {
             let sent = now_ms();
             match self.meta.lease_acquire(self.ino, &self.holder, false).await {
-                Ok(_) => break sent,
+                Ok(r) => break (sent, r.gen),
                 Err(ClientError::Fs(FsError::Busy)) if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
@@ -498,6 +564,9 @@ impl WriteLease {
             }
         };
         self.renewed(sent);
+        // Everything we send as the writer carries the lease generation, so
+        // once the lease moves on, metadata refuses us (design-fencing.md).
+        cache.set_fence(gen);
         // The previous writer may have changed stripes since we loaded, or
         // crashed with acknowledged writes only in its log: take them over.
         cache.reload(true).await?;
@@ -532,8 +601,13 @@ impl WriteLease {
             Ok(_) => {
                 // Idle-ish: fold logged writes into stripes so logs stay short.
                 if cache.dirty() {
-                    if let Err(e) = cache.idle_writeback().await {
-                        tracing::warn!(error = %e, "background write-back failed; will retry");
+                    match cache.idle_writeback().await {
+                        Ok(()) => {}
+                        Err(e @ ClientError::Fs(FsError::Stale)) => {
+                            tracing::error!(holder = %self.holder, error = %e, "write-back fenced off: lease lost");
+                            self.set_holding(false);
+                        }
+                        Err(e) => tracing::warn!(error = %e, "background write-back failed; will retry"),
                     }
                 }
                 if let Err(e) = cache.maintain().await {

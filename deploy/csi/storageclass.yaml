@@ -1,0 +1,33 @@
+# Default: copy-on-write stripes with a write-ahead log.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: owfs
+provisioner: csi.owfs.io
+parameters:
+  layout: stripes
+  csi.storage.k8s.io/fstype: ext4
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+---
+# Segment log: 4 KiB redirect-on-write, much faster random writes
+# (needs owfs cluster feature level 3, linked clones level 4).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: owfs-segments
+provisioner: csi.owfs.io
+parameters:
+  layout: segments
+  csi.storage.k8s.io/fstype: xfs
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: WaitForFirstConsumer
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: owfs
+driver: csi.owfs.io
+deletionPolicy: Delete

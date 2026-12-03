@@ -467,14 +467,27 @@ sub volume_has_feature {
     my (undef, undef, undef, undef, undef, $isBase) = $class->parse_volname($volname);
     my $key = defined($snapname) ? 'snap' : $isBase ? 'base' : 'current';
     return undef if !($FEATURES->{$feature} && $FEATURES->{$feature}->{$key});
-    # Segment volumes can't be linked-cloned yet (Proxmox then offers a
-    # full clone). Templates are only useful for linked clones, so the same.
+    # Linked clones of segment volumes need cluster feature level 4 (older
+    # clusters: Proxmox falls back to a full clone). Templates are only
+    # useful for linked clones, so the same.
     if ($feature eq 'clone' || $feature eq 'template') {
         my (undef, $name) = $class->parse_volname($volname);
         my $info = eval { owfsctl($scfg, 'volume', 'info', $name) };
-        return undef if $info && ($info->{layout} // 'stripes') eq 'segments';
+        return undef if $info && ($info->{layout} // 'stripes') eq 'segments' && cluster_level($scfg) < 4;
     }
     return 1;
+}
+
+# The cluster's feature level (cached for a minute per process).
+my %LEVEL;
+sub cluster_level {
+    my ($scfg) = @_;
+    my $key = $scfg->{'owfs-meta'} // '';
+    my $c = $LEVEL{$key};
+    return $c->[0] if $c && time() - $c->[1] < 60;
+    my $level = eval { owfsctl($scfg, 'cluster', 'level')->{level} } // 0;
+    $LEVEL{$key} = [ $level, time() ];
+    return $level;
 }
 
 sub volume_snapshot {

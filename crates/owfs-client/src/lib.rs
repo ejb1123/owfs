@@ -16,16 +16,25 @@
 //! `meta::MetaClient` talks to the metadata service.
 
 pub mod cache;
+pub mod crypt;
+mod degraded;
 pub mod health;
+pub mod layouts;
+pub mod load;
 pub mod meta;
+pub mod obs;
 pub mod pace;
+pub mod reduce;
 pub mod seglog;
+pub mod tier;
+
+pub use layouts::FileClients;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_core::layout::StripeLayout;
-use owfs_core::placement::{rank_nodes, spread_domains, PlacementError};
+use owfs_core::placement::{rank_nodes, rank_weighted, spread_domains, PlacementError};
 use owfs_core::{ChunkId, NodeId, StripeId};
-use owfs_ec::{decode_stripe, encode_stripe, reconstruct_all, EcError};
+use owfs_ec::{decode_stripe, encode_stripe, encode_stripe_with, reconstruct_all, EcError};
 use owfs_meta::fs::{FreedStripe, NodeInfo, NodeState, StripeLoc, StripeWrite, NO_NODE};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -56,6 +65,8 @@ pub enum ClientError {
     ReadOnly(String),
     #[error("{0}: written by a newer owfs; upgrade this client")]
     TooNew(String),
+    #[error("encryption: {0}")]
+    Crypt(String),
 }
 
 /// How many shards of a stripe must be durably stored before a write is
@@ -113,6 +124,8 @@ struct NodeTable {
     state: HashMap<u32, NodeState>,
     /// Failure domain per node (absent/empty = its own).
     domain: HashMap<u32, String>,
+    /// Nodes being drained: readable, but never chosen for new data.
+    draining: std::collections::HashSet<u32>,
 }
 
 impl NodeTable {
@@ -127,11 +140,22 @@ pub struct Client {
     /// Binary data-protocol connection pools, per node (keyed with its URL
     /// so a node that moves gets a fresh pool).
     wire: Arc<RwLock<HashMap<u32, (String, Arc<owfs_wire::WireClient>)>>>,
+    /// Free space and write load per node, for placement (load.rs).
+    load: Arc<load::LoadTable>,
     layout: StripeLayout,
     quorum: WriteQuorum,
     http: reqwest::Client,
     /// Shard bytes received from chunk servers (reads), for metrics/tests.
     shard_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Reads tiered data back from object storage (installed by the first
+    /// volume opened with this client; shared by its clones).
+    tier: Arc<RwLock<Option<Arc<tier::TierReader>>>>,
+    /// Keys of the encrypted volumes this client has open, by file inode
+    /// (docs/design-security.md). Shared by clones of the client.
+    ciphers: Arc<RwLock<HashMap<u64, Arc<owfs_crypt::VolumeCipher>>>>,
+    /// Data-path handshake token, if not the cluster token (a tenant's
+    /// refreshed capability; see `MetaClient::capability_source`).
+    wire_token: Arc<RwLock<Option<owfs_wire::TokenSource>>>,
 }
 
 impl Client {
@@ -153,18 +177,105 @@ impl Client {
             .build()?;
         let mut t = NodeTable::default();
         for n in nodes {
-            t.urls.insert(n.id.0, n.url.trim_end_matches('/').to_string());
+            t.urls.insert(n.id.0, owfs_auth::url(n.url.trim_end_matches('/')));
             t.state.insert(n.id.0, NodeState::Up);
         }
-        Ok(Self { nodes: Arc::new(RwLock::new(t)), wire: Arc::default(), layout, quorum: WriteQuorum::All, http, shard_bytes: Arc::default() })
+        Ok(Self {
+            nodes: Arc::new(RwLock::new(t)),
+            wire: Arc::default(),
+            load: Arc::default(),
+            layout,
+            quorum: WriteQuorum::All,
+            http,
+            shard_bytes: Arc::default(),
+            ciphers: Arc::default(),
+            wire_token: Arc::default(),
+            tier: Arc::default(),
+        })
+    }
+
+    /// The tier reader, if one is installed.
+    pub fn tier(&self) -> Option<Arc<tier::TierReader>> {
+        self.tier.read().unwrap().clone()
+    }
+
+    /// Install a tier reader (replacing any).
+    pub fn set_tier(&self, t: Arc<tier::TierReader>) {
+        *self.tier.write().unwrap() = Some(t);
+    }
+
+    /// Install a tier reader backed by this metadata service, unless one is
+    /// already there.
+    pub fn ensure_tier(&self, meta: &meta::MetaClient) {
+        let mut t = self.tier.write().unwrap();
+        if t.is_none() {
+            *t = Some(Arc::new(tier::TierReader::new(meta.clone())));
+        }
+    }
+
+    // ------------------------------------------------ encryption at rest
+
+    /// Encrypt (and decrypt) the stripes of file `ino` with `c` (None: plain).
+    pub fn set_cipher(&self, ino: u64, c: Option<Arc<owfs_crypt::VolumeCipher>>) {
+        let mut m = self.ciphers.write().unwrap();
+        match c {
+            Some(c) => m.insert(ino, c),
+            None => m.remove(&ino),
+        };
+    }
+
+    pub fn cipher(&self, ino: u64) -> Option<Arc<owfs_crypt::VolumeCipher>> {
+        self.ciphers.read().unwrap().get(&ino).cloned()
+    }
+
+    /// A fresh stripe version for file `ino`: for an encrypted volume its
+    /// low byte names the key generation new data is written with.
+    pub fn new_version_for(&self, ino: u64) -> u64 {
+        match self.cipher(ino) {
+            Some(c) => owfs_crypt::version_with_gen(new_version(), c.current()),
+            None => new_version(),
+        }
+    }
+
+    /// 4 KiB blocks per data shard.
+    fn shard_blocks(&self) -> u32 {
+        (self.layout.chunk_size() / owfs_crypt::UNIT) as u32
+    }
+
+    /// Decrypt, in place, blocks `first..` of data shard `c` (stored under
+    /// its owner inode `c.stripe.inode`) read for file `ino`. No-op for
+    /// plain volumes.
+    pub fn decrypt_shard(&self, ino: u64, c: &ChunkId, first_block: u32, buf: &mut [u8]) -> Result<(), ClientError> {
+        let Some(cipher) = self.cipher(ino) else { return Ok(()) };
+        let fam = owfs_crypt::Family { ino: c.stripe.inode, stripe: c.stripe.stripe, version: c.version };
+        let block = c.index as u32 * self.shard_blocks() + first_block;
+        cipher
+            .decrypt_blocks(owfs_crypt::gen_of_version(c.version), fam, block, buf)
+            .map_err(|e| ClientError::Crypt(e.to_string()))
+    }
+
+    /// Encode a stripe of file `ino`, encrypting its data shards first when
+    /// the volume is encrypted (the version carries the key generation).
+    fn encode(&self, ino: u64, stripe: u64, version: u64, bytes: &[u8]) -> Result<Vec<Vec<u8>>, ClientError> {
+        let Some(cipher) = self.cipher(ino) else { return Ok(encode_stripe(&self.layout, bytes)?) };
+        let fam = owfs_crypt::Family { ino, stripe, version };
+        let gen = owfs_crypt::gen_of_version(version);
+        let per = self.shard_blocks();
+        Ok(encode_stripe_with(&self.layout, bytes, |i, shard| cipher.encrypt_blocks(gen, fam, i as u32 * per, shard))?)
     }
 
     /// Replace the node table (from the metadata service's cluster config).
     pub fn update_nodes(&self, infos: &[NodeInfo]) {
         let mut t = self.nodes.write().unwrap();
-        t.urls = infos.iter().map(|n| (n.id, n.url.trim_end_matches('/').to_string())).collect();
+        t.urls = infos.iter().map(|n| (n.id, owfs_auth::url(n.url.trim_end_matches('/')))).collect();
         t.state = infos.iter().map(|n| (n.id, n.state)).collect();
         t.domain = infos.iter().map(|n| (n.id, n.domain.clone())).collect();
+        t.draining = infos.iter().filter(|n| n.draining).map(|n| n.id).collect();
+    }
+
+    /// Is this node being drained (readable, but takes no new data)?
+    pub fn is_draining(&self, id: u32) -> bool {
+        self.nodes.read().unwrap().draining.contains(&id)
     }
 
     /// Failure domain key of a node (see `NodeInfo::domain_key`).
@@ -179,6 +290,13 @@ impl Client {
     }
 
     /// Replace the HTTP client (e.g. custom timeouts or connection pooling).
+    /// Use `source` instead of the cluster token for data-path connections
+    /// (shared with clones of this client; existing connections are dropped).
+    pub fn set_wire_token_source(&self, source: owfs_wire::TokenSource) {
+        *self.wire_token.write().unwrap() = Some(source);
+        self.wire.write().unwrap().clear();
+    }
+
     pub fn with_http(mut self, http: reqwest::Client) -> Self {
         self.http = http;
         self
@@ -189,15 +307,24 @@ impl Client {
     }
 
     /// Placement candidates for a stripe: rendezvous order over nodes that
-    /// aren't Out, with Up nodes before Down ones, each group spread over
+    /// aren't Out or draining, with Up nodes before Down ones, each group spread over
     /// failure domains (every domain's best node first, then the
     /// second-best...). The first `width` are the preferred placement; the
     /// rest are fallbacks.
     pub fn candidates(&self, sid: StripeId) -> Vec<u32> {
         let t = self.nodes.read().unwrap();
         let ids: Vec<NodeId> =
-            t.state.iter().filter(|(_, s)| **s != NodeState::Out).map(|(&id, _)| NodeId(id)).collect();
-        let ranked: Vec<u32> = rank_nodes(sid.key(), &ids).into_iter().map(|n| n.0).collect();
+            t.state.iter().filter(|(id, s)| **s != NodeState::Out && !t.draining.contains(id)).map(|(&id, _)| NodeId(id)).collect();
+        // By free space and write load when they differ (load.rs), else
+        // plain rendezvous.
+        self.maybe_refresh_load();
+        let ranked: Vec<u32> = match self.load.weights(&ids) {
+            Some(w) => rank_weighted(sid.key(), &ids, |n| w[&n.0]),
+            None => rank_nodes(sid.key(), &ids),
+        }
+        .into_iter()
+        .map(|n| n.0)
+        .collect();
         let (up, down): (Vec<u32>, Vec<u32>) = ranked.into_iter().partition(|id| t.state[id] == NodeState::Up);
         let mut out = spread_domains(&up, |n| t.domain_key(n));
         out.extend(spread_domains(&down, |n| t.domain_key(n)));
@@ -224,7 +351,11 @@ impl Client {
         match pools.get(&node) {
             Some((u, w)) if *u == url => Some(w.clone()),
             _ => {
-                let w = Arc::new(owfs_wire::WireClient::from_url(&url, owfs_auth::token()));
+                let mut w = owfs_wire::WireClient::from_url(&url, owfs_auth::token());
+                if let Some(src) = self.wire_token.read().unwrap().clone() {
+                    w = w.with_token_source(src);
+                }
+                let w = Arc::new(w);
                 pools.insert(node, (url, w.clone()));
                 Some(w)
             }
@@ -239,6 +370,7 @@ impl Client {
 
     pub async fn put_shard(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> bool {
         let Some(w) = self.wire(node) else { return false };
+        let _busy = self.load.start_write(node);
         matches!(w.put(c, data).await, Ok(owfs_wire::Status::Ok))
     }
 
@@ -294,7 +426,7 @@ impl Client {
     pub async fn write(&self, inode: u64, data: &[u8]) -> Result<Vec<StripeWrite>, ClientError> {
         let mut out = Vec::new();
         for (stripe, chunk) in data.chunks(self.layout.stripe_bytes()).enumerate() {
-            let version = new_version();
+            let version = self.new_version_for(inode);
             let nodes = self.write_stripe(inode, stripe as u64, version, chunk).await?;
             out.push(StripeWrite { stripe: stripe as u64, version, nodes });
         }
@@ -335,7 +467,7 @@ impl Client {
         assert_ne!(version, 0, "version 0 means hole");
         let sid = StripeId { inode, stripe };
         let width = self.layout.width();
-        let shards = encode_stripe(&self.layout, bytes)?;
+        let shards = self.encode(inode, stripe, version, bytes)?;
         let cands = self.candidates(sid);
         let mut placement = vec![NO_NODE; width];
 
@@ -364,7 +496,7 @@ impl Client {
 
         // Fallbacks: retry each failed shard on the remaining candidates.
         let mut next = width.min(cands.len());
-        let shards = if failed.is_empty() { Vec::new() } else { encode_stripe(&self.layout, bytes)? };
+        let shards = if failed.is_empty() { Vec::new() } else { self.encode(inode, stripe, version, bytes)? };
         for i in failed {
             while next < cands.len() {
                 let node = cands[next];
@@ -390,7 +522,7 @@ impl Client {
     /// Read `len` bytes of a file given its stripe map.
     pub async fn read(&self, inode: u64, map: &[(u64, StripeLoc)], len: usize) -> Result<Vec<u8>, ClientError> {
         let locs: HashMap<u64, &StripeLoc> = map.iter().map(|(s, l)| (*s, l)).collect();
-        let hole = StripeLoc { ino: inode, version: 0, nodes: vec![] };
+        let hole = StripeLoc { ino: inode, version: 0, nodes: vec![], tier: None };
         let sb = self.layout.stripe_bytes();
         let mut out = Vec::with_capacity(len);
         let mut stripe = 0u64;
@@ -404,6 +536,12 @@ impl Client {
 
     /// Fetch shards of a stripe version, stopping once `want` have arrived.
     async fn fetch_shards(&self, sid: StripeId, loc: &StripeLoc, want: usize) -> Vec<Option<Vec<u8>>> {
+        // A placement of another width belongs to a file with another
+        // layout: this client can't decode it (callers see too few shards).
+        if loc.nodes.len() != self.layout.width() {
+            tracing::warn!(ino = sid.inode, stripe = sid.stripe, shards = loc.nodes.len(), layout_width = self.layout.width(), "stripe read with a client of another layout");
+            return vec![None; self.layout.width()];
+        }
         let mut gets: FuturesUnordered<_> = loc
             .nodes
             .iter()
@@ -438,12 +576,43 @@ impl Client {
         }
         let need = self.layout.data_shards();
         let _ = inode; // chunks live under the owner inode (differs for clones)
-        let shards = self.fetch_shards(StripeId { inode: loc.ino, stripe }, loc, need).await;
-        let got = shards.iter().filter(|s| s.is_some()).count();
-        if got < need {
-            return Err(ClientError::Unreadable { stripe, got, needed: need });
-        }
-        Ok(decode_stripe(&self.layout, shards, len)?)
+        // Encrypted: decode (or fetch) whole blocks, decrypt in one pass, cut.
+        let cipher = self.cipher(inode);
+        let whole = match &cipher {
+            Some(_) => len.next_multiple_of(owfs_crypt::UNIT).min(self.layout.stripe_bytes()),
+            None => len,
+        };
+        let mut out = if let (true, Some(r)) = (loc.nodes.is_empty(), &loc.tier) {
+            // Released to an object store: only the object has it (as stored:
+            // ciphertext for an encrypted volume).
+            self.read_tiered_stripe(stripe, r, whole).await?
+        } else {
+            let shards = self.fetch_shards(StripeId { inode: loc.ino, stripe }, loc, need).await;
+            let got = shards.iter().filter(|s| s.is_some()).count();
+            if got >= need {
+                decode_stripe(&self.layout, shards, whole)?
+            } else if let Some(r) = &loc.tier {
+                // Copied to an object store as well: read it from there.
+                self.read_tiered_stripe(stripe, r, whole).await?
+            } else {
+                return Err(ClientError::Unreadable { stripe, got, needed: need });
+            }
+        };
+        let Some(cipher) = cipher else { return Ok(out) };
+        let fam = owfs_crypt::Family { ino: loc.ino, stripe, version: loc.version };
+        cipher
+            .decrypt_blocks(owfs_crypt::gen_of_version(loc.version), fam, 0, &mut out)
+            .map_err(|e| ClientError::Crypt(e.to_string()))?;
+        out.truncate(len);
+        Ok(out)
+    }
+
+    async fn read_tiered_stripe(&self, stripe: u64, r: &owfs_meta::fs::TierRef, len: usize) -> Result<Vec<u8>, ClientError> {
+        let Some(t) = self.tier() else {
+            tracing::warn!(stripe, key = %r.key, "stripe is tiered but this client has no tier reader");
+            return Err(ClientError::Unreadable { stripe, got: 0, needed: self.layout.data_shards() });
+        };
+        t.read_stripe(r, len).await
     }
 
     /// All `width` shards of a stripe version, regenerating missing ones from
