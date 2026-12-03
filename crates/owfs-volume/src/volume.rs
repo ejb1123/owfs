@@ -182,7 +182,12 @@ impl Volumes {
     pub async fn delete(&self, name: &str) -> Result<(), VolumeError> {
         check_name(name)?;
         let dir = self.dir().await?;
-        let m = self.meta.unlink(dir, name).await.map_err(|e| map_err(name, e))?;
+        let m = self.meta.unlink(dir, name).await.map_err(|e| match e {
+            ClientError::Fs(FsError::Busy) => {
+                VolumeError::Invalid(format!("volume {name:?} has linked clones of its snapshots; delete those first"))
+            }
+            e => map_err(name, e),
+        })?;
         self.data.delete_freed(&m.freed).await?;
         Ok(())
     }
@@ -218,7 +223,12 @@ impl Volumes {
         let i = self.get(name).await?;
         if i.seg.is_some() {
             // Its blocks are reclaimed by the writer's cleaner.
-            return self.meta.seg_snapshot_delete(i.ino, snap).await.map_err(|e| map_err(&format!("{name}@{snap}"), e));
+            return self.meta.seg_snapshot_delete(i.ino, snap).await.map_err(|e| match e {
+                ClientError::Fs(FsError::Busy) => {
+                    VolumeError::Invalid(format!("snapshot {name}@{snap} has linked clones; delete those first"))
+                }
+                e => map_err(&format!("{name}@{snap}"), e),
+            });
         }
         let m = self.meta.delete_snapshot(i.ino, snap).await.map_err(|e| map_err(&format!("{name}@{snap}"), e))?;
         self.data.delete_freed(&m.freed).await?;
@@ -280,6 +290,9 @@ impl Volumes {
         let req = CloneReq { src: s.ino, snapshot: snap.into(), parent: dir, name: dst.into(), mode: 0o600 };
         let m = self.meta.clone_file(req).await.map_err(|e| match e {
             ClientError::Fs(FsError::NotFound) => VolumeError::NotFound(format!("{src}@{snap}")),
+            ClientError::Fs(FsError::NotSupported) if s.seg.is_some() => VolumeError::Invalid(
+                "linked clones of segment volumes need cluster feature level 4 (owfsctl cluster upgrade)".into(),
+            ),
             e => map_err(dst, e),
         })?;
         let i = m.inode.unwrap();
