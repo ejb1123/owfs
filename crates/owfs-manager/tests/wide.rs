@@ -276,3 +276,33 @@ async fn layouts_are_checked_at_create() {
     meta.set_node_state(17, NodeState::Out).await.unwrap();
     assert!(meta.create_with_layout(ROOT, "z", 0o644, Layout { data: 16, parity: 2, chunk_size: 0 }).await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filesystem_default_layout_applies_to_its_files() {
+    let c = Cluster::start(18).await;
+    let meta = c.meta();
+    let wide = Layout { data: 16, parity: 2, chunk_size: 0 };
+    let req = owfs_meta::access::FsCreateReq { tenant: None, name: "wide".into(), layout: Some(wide), volume_layout: None, quota: Default::default() };
+    let f = meta.fs_create(&req).await.unwrap();
+    let resolved = Layout { chunk_size: DEFAULT.chunk_size, ..wide };
+    assert_eq!(f.fs.layout, Some(resolved), "chunk size 0 = the server's");
+
+    // A file in it gets 16+2 without asking; an explicit layout wins.
+    let ino = meta.create(f.root, "data", 0o644).await.unwrap().inode.unwrap().ino;
+    assert_eq!(meta.inode(ino).await.unwrap().layout, Some(resolved));
+    let own = Layout { data: 8, parity: 2, chunk_size: 8192 };
+    let other = meta.create_with_layout(f.root, "other", 0o644, own).await.unwrap().inode.unwrap();
+    assert_eq!(other.layout, Some(own));
+    // Files elsewhere keep the server default.
+    let plain = meta.create(ROOT, "plain", 0o644).await.unwrap().inode.unwrap();
+    assert_eq!(plain.layout, Some(DEFAULT));
+
+    let data = sample(2 * 16 * 16384 + 777, 5);
+    c.write_file(ino, 0, &data).await;
+    assert!(c.placements(ino).await.iter().all(|p| p.len() == 18));
+    assert_eq!(c.read_file(ino, 0, data.len() as u64).await, data);
+
+    // Too wide for the cluster: refused for filesystems too.
+    let req = owfs_meta::access::FsCreateReq { layout: Some(Layout { data: 16, parity: 4, chunk_size: 0 }), name: "w2".into(), ..req };
+    assert!(meta.fs_create(&req).await.is_err());
+}

@@ -1392,12 +1392,22 @@ impl Fs {
             Op::TenantUpdate { id, name, .. } => self.tenancy.check_tenant_update(*id, name)?,
             Op::TenantDelete { id } => self.tenancy.check_tenant_delete(*id)?,
             Op::FsCreate { id, tenant, name, layout, .. } => {
+                // A filesystem default layout makes new files non-default:
+                // only once every client honors per-file layouts.
+                if layout.is_some() && self.level < LEVEL_FILE_LAYOUT {
+                    return Err(FsError::NotSupported);
+                }
                 self.tenancy.check_fs_create(*id, *tenant, name, layout)?;
                 if self.inodes.contains_key(&fs_root(*id)) {
                     return Err(FsError::Exists);
                 }
             }
-            Op::FsUpdate { id, name, layout, .. } => self.tenancy.check_fs_update(*id, name, layout)?,
+            Op::FsUpdate { id, name, layout, .. } => {
+                if layout.is_some() && self.level < LEVEL_FILE_LAYOUT {
+                    return Err(FsError::NotSupported);
+                }
+                self.tenancy.check_fs_update(*id, name, layout)?
+            }
             Op::FsDelete { id } => {
                 self.tenancy.filesystem(*id)?;
                 if *id == tenancy::DEFAULT_FS {
@@ -2383,6 +2393,26 @@ mod tests {
         fs.apply(&op);
         Ok(op)
     }
+    #[test]
+    fn filesystem_layouts_need_the_file_layout_level() {
+        let mut fs = tenancy_fs();
+        assert!(LEVEL_TENANCY < LEVEL_FILE_LAYOUT, "test assumes tenancy comes first");
+        let t = new_tenant(&mut fs, "t", Quota::default());
+        let wide = Layout { data: 16, parity: 2, chunk_size: 16384 };
+        let create = |layout| Op::FsCreate { id: ALLOCATE_ID, tenant: t, name: "w".into(), layout, volume_layout: VolumeLayout::Stripes, quota: Quota::default(), now: 1 };
+        assert_eq!(exec(&mut fs, create(Some(wide))).err(), Some(FsError::NotSupported));
+        let id = new_filesystem(&mut fs, t, "plain", Quota::default()).unwrap();
+        let update = |layout| Op::FsUpdate { id, name: None, layout, clear_layout: false, volume_layout: None, quota: None };
+        assert_eq!(exec(&mut fs, update(Some(wide))).err(), Some(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: LEVEL_FILE_LAYOUT }).unwrap();
+        exec(&mut fs, create(Some(wide))).unwrap();
+        exec(&mut fs, update(Some(wide))).unwrap();
+        assert_eq!(fs.tenancy().filesystem(id).unwrap().layout, Some(wide));
+        // Limits are the file limits.
+        let bad = Layout { data: 40, parity: 1, chunk_size: 4096 };
+        assert_eq!(exec(&mut fs, update(Some(bad))).err(), Some(FsError::Invalid));
+    }
+
     fn tenancy_fs() -> Fs {
         let mut fs = new_fs();
         run(&mut fs, Op::SetLevel { level: LEVEL_TENANCY }).unwrap();
