@@ -1,0 +1,207 @@
+//! Online drain and removal of chunk servers against an in-process cluster:
+//! everything moves off a draining node while it stays readable (stripes,
+//! sealed and newest segment epochs, write-ahead logs), then it can be
+//! removed and switched off without losing any protection.
+
+use owfs_blockio::blockdev::FileDevice;
+use owfs_blockio::ioq::{IoEngine, IoOptions};
+use owfs_chunkserver::store::ChunkStore;
+use owfs_client::cache::StripeCache;
+use owfs_client::meta::{data_client, MetaClient};
+use owfs_client::seglog::SegVolume;
+use owfs_client::{ClientError, WriteQuorum};
+use owfs_manager::{Manager, ManagerConfig};
+use owfs_meta::fs::{FsError, Layout, ROOT};
+use owfs_meta::MetaService;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
+
+struct Cluster {
+    _dir: TempDir,
+    meta_url: String,
+    servers: Vec<(String, JoinHandle<()>)>,
+}
+
+async fn serve(router: axum::Router) -> (String, JoinHandle<()>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    (url, tokio::spawn(async move { axum::serve(l, router).await.unwrap() }))
+}
+
+impl Cluster {
+    async fn start(n: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut servers = Vec::new();
+        for i in 0..n {
+            let store = ChunkStore::create_image(dir.path().join(format!("cs{i}.img")), 48 << 20, 16384).await.unwrap();
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            servers.push((url, tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() })));
+        }
+        let urls: Vec<String> = servers.iter().map(|s| s.0.clone()).collect();
+        let io = IoEngine::start(FileDevice::create_image(dir.path().join("meta.img"), 8 << 20).unwrap(), IoOptions::default()).unwrap();
+        let svc = MetaService::format(io, Layout { data: 4, parity: 2, chunk_size: 16384 }, &urls).await.unwrap();
+        let (meta_url, _) = serve(owfs_meta::router(Arc::new(svc))).await;
+        Self { _dir: dir, meta_url, servers }
+    }
+
+    async fn kill(&mut self, i: usize) {
+        self.servers[i].1.abort();
+        let _ = (&mut self.servers[i].1).await;
+    }
+
+    fn meta(&self) -> MetaClient {
+        MetaClient::new(&self.meta_url).unwrap()
+    }
+
+    async fn manager(&self) -> Manager {
+        let cfg = ManagerConfig { down_out: Duration::from_secs(600), orphan_grace: Duration::ZERO, max_moves: 1000 };
+        Manager::connect(&self.meta_url, cfg).await.unwrap()
+    }
+
+    async fn write_file(&self, name: &str, data: &[u8]) -> u64 {
+        let meta = self.meta();
+        let ino = meta.create(ROOT, name, 0o644).await.unwrap().inode.unwrap().ino;
+        let dc = data_client(&meta.config().await.unwrap()).unwrap().with_quorum(WriteQuorum::All).unwrap();
+        let mut c = StripeCache::open(meta, dc, ino, true, 1000).await.unwrap();
+        c.write(0, data).await.unwrap();
+        c.flush().await.unwrap();
+        ino
+    }
+
+    async fn read_file(&self, ino: u64, off: u64, len: u64) -> Vec<u8> {
+        let meta = self.meta();
+        let dc = data_client(&meta.config().await.unwrap()).unwrap();
+        StripeCache::open(meta, dc, ino, false, 64).await.unwrap().read(off, len).await.unwrap()
+    }
+
+    async fn segvol(&self, ino: u64, writer: bool) -> SegVolume {
+        let meta = self.meta();
+        let dc = data_client(&meta.config().await.unwrap()).unwrap();
+        let mut v = SegVolume::open(meta, dc, ino).await.unwrap();
+        if writer {
+            v.reload(true).await.unwrap();
+        }
+        v
+    }
+
+    async fn refs(&self, id: u32) -> u64 {
+        self.meta().node_refs().await.unwrap().into_iter().find(|(n, _)| *n == id).map_or(0, |(_, r)| r.total())
+    }
+}
+
+fn sample(n: usize, seed: usize) -> Vec<u8> {
+    (0..n).map(|i| ((i + seed).wrapping_mul(2654435761) >> 11) as u8).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_moves_everything_off_then_remove() {
+    let mut c = Cluster::start(8).await;
+    let meta = c.meta();
+
+    // Stripes.
+    let fdata = sample(1_000_000, 1);
+    let f = c.write_file("f", &fdata).await;
+
+    // A segment volume with a sealed epoch and a newest one.
+    let sv = meta.create(ROOT, "segvol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.seg_init(sv).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino: sv, size: Some(8 << 20), ..Default::default() }).await.unwrap();
+    let (a, b) = (sample(2 << 20, 2), sample(1 << 20, 3));
+    let mut w = c.segvol(sv, true).await;
+    w.write(0, &a).await.unwrap();
+    w.flush().await.unwrap();
+    w.checkpoint().await.unwrap();
+    drop(w);
+    let w = c.segvol(sv, true).await;
+    w.write(4 << 20, &b).await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+
+    // A stripe volume whose writer crashed with data only in its log.
+    let wv = meta.create(ROOT, "walvol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.setattr(owfs_meta::SetAttrReq { ino: wv, size: Some(4 << 20), ..Default::default() }).await.unwrap();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let mut w = StripeCache::open(meta.clone(), dc.clone(), wv, false, 64).await.unwrap();
+    w.enable_wal();
+    w.write(7000, b"only in the log").await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+
+    // Drain a node that holds part of the log and of the newest epoch.
+    let wal = meta.inode(wv).await.unwrap().wal.unwrap();
+    let seg = meta.inode(sv).await.unwrap().seg.unwrap();
+    let newest = seg.epochs.last().unwrap().1.clone();
+    let victim = *wal.nodes.iter().find(|n| newest.contains(n)).unwrap_or(&wal.nodes[0]);
+    assert!(c.refs(victim).await > 0);
+
+    // Removing it before draining is refused; so is draining below 6 nodes
+    // that take data (tested separately). Drain it.
+    assert!(matches!(meta.remove_node(victim).await, Err(ClientError::Fs(FsError::Busy))));
+    meta.set_node_drain(victim, true).await.unwrap();
+
+    // New data avoids it at once.
+    let g = c.write_file("g", &sample(500_000, 4)).await;
+    for (_, l) in meta.stripes(g).await.unwrap() {
+        assert!(!l.nodes.contains(&victim), "new stripe placed on a draining node: {:?}", l.nodes);
+    }
+
+    // A writer holding the WAL volume's lease delays the log move until it
+    // hands over.
+    meta.lease_acquire(wv, "vm", false).await.unwrap();
+    let mut m = c.manager().await;
+    let r = m.drain_pass().await.unwrap();
+    assert!(r.stripe_shards_moved > 0 && r.waiting_for_lease >= 1, "{r:?}");
+    assert!(meta.lease_acquire(wv, "vm", true).await.unwrap().release_requested, "holder asked to hand over");
+    meta.lease_release(wv, "vm").await.unwrap();
+
+    let mut passes = 0;
+    while c.refs(victim).await > 0 {
+        passes += 1;
+        assert!(passes < 10, "drain doesn't converge: {:?}", m.drain_pass().await.unwrap());
+        m.drain_pass().await.unwrap();
+    }
+    let r = m.drain_pass().await.unwrap();
+    assert_eq!((r.moved(), r.remaining), (0, 0), "idempotent: {r:?}");
+    assert!(meta.inode(wv).await.unwrap().wal.unwrap().nodes.iter().all(|&n| n != victim));
+
+    // Rebalance and repair don't move anything back onto it.
+    m.rebalance_pass().await.unwrap();
+    m.repair_pass().await.unwrap();
+    assert_eq!(c.refs(victim).await, 0);
+
+    // Remove it, switch it off, and lose two more nodes: everything reads.
+    meta.remove_node(victim).await.unwrap();
+    assert!(meta.config().await.unwrap().nodes.iter().all(|n| n.id != victim));
+    c.kill(victim as usize).await;
+    let others: Vec<u32> = newest.iter().copied().filter(|&n| n != victim).take(2).collect();
+    for n in &others {
+        c.kill(*n as usize).await;
+    }
+    assert_eq!(c.read_file(f, 0, fdata.len() as u64).await, fdata);
+    assert_eq!(c.read_file(wv, 7000, 15).await, b"only in the log");
+    let r = c.segvol(sv, false).await;
+    assert_eq!(r.read(0, a.len() as u64).await.unwrap(), a);
+    assert_eq!(r.read(4 << 20, b.len() as u64).await.unwrap(), b);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_keeps_enough_nodes_for_a_stripe() {
+    let c = Cluster::start(7).await;
+    let meta = c.meta();
+    meta.set_node_drain(6, true).await.unwrap();
+    // 4+2 needs 6 nodes taking data: no second drain.
+    assert!(matches!(meta.set_node_drain(5, true).await, Err(ClientError::Fs(FsError::Busy))));
+    // Undrain, then the other one can go.
+    meta.set_node_drain(6, false).await.unwrap();
+    meta.set_node_drain(5, true).await.unwrap();
+    // Empty and draining: removable right away; ids are not reused.
+    meta.remove_node(5).await.unwrap();
+    let n = meta.add_node("http://127.0.0.1:1").await.unwrap();
+    assert_eq!(n.id, 7, "removed id 5 (and anything below the old maximum) never comes back");
+    assert!(matches!(meta.remove_node(0).await, Err(ClientError::Fs(FsError::Busy))), "not draining");
+    let check = owfs_volume::nodeadmin::drain_check(&meta, 0).await.unwrap();
+    assert!(check.errors.is_empty(), "{check:?}");
+}

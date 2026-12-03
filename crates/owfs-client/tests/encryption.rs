@@ -1,0 +1,223 @@
+//! Encrypted stripe volumes end to end (in-process cluster, file KEK):
+//! data and write-ahead-log records reach the chunk servers only as
+//! ciphertext, read back through every path (whole stripe, range reads,
+//! log overlay, snapshot), and survive a key rotation.
+
+use owfs_blockio::blockdev::FileDevice;
+use owfs_blockio::ioq::{IoEngine, IoOptions};
+use owfs_chunkserver::store::ChunkStore;
+use owfs_client::cache::StripeCache;
+use owfs_client::meta::{data_client, MetaClient};
+use owfs_meta::fs::{FsError, Layout, ROOT};
+use owfs_meta::MetaService;
+use std::sync::{Arc, OnceLock};
+
+const CS: usize = 16 * 1024;
+const STRIPE: usize = 4 * CS;
+
+/// One file KEK directory for the whole test binary (OWFS_KMS is read once).
+fn kms_dir() -> &'static std::path::Path {
+    static D: OnceLock<tempfile::TempDir> = OnceLock::new();
+    D.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        owfs_crypt::kms::FileKms::generate(d.path()).unwrap();
+        std::env::set_var("OWFS_KMS", format!("file:{}", d.path().display()));
+        d
+    })
+    .path()
+}
+
+struct Cluster {
+    _dir: tempfile::TempDir,
+    meta_url: String,
+}
+
+impl Cluster {
+    async fn start() -> Self {
+        kms_dir();
+        owfs_client::set_write_patience(std::time::Duration::from_secs(1));
+        let dir = tempfile::tempdir().unwrap();
+        let mut urls = Vec::new();
+        for i in 0..6 {
+            let store = ChunkStore::create_image(dir.path().join(format!("cs{i}.img")), 64 << 20, CS).await.unwrap();
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}", l.local_addr().unwrap()));
+            tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() });
+        }
+        let io = IoEngine::start(FileDevice::create_image(dir.path().join("meta.img"), 16 << 20).unwrap(), IoOptions::default())
+            .unwrap();
+        let svc = MetaService::format(io, Layout { data: 4, parity: 2, chunk_size: CS as u32 }, &urls).await.unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let meta_url = format!("http://{}", l.local_addr().unwrap());
+        let router = owfs_meta::router(Arc::new(svc));
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        Self { _dir: dir, meta_url }
+    }
+
+    fn meta(&self) -> MetaClient {
+        MetaClient::new(&self.meta_url).unwrap()
+    }
+
+    async fn cache(&self, ino: u64) -> StripeCache {
+        let meta = self.meta();
+        let dc = data_client(&meta.config().await.unwrap()).unwrap();
+        StripeCache::open(meta, dc, ino, true, 4).await.unwrap()
+    }
+
+    /// A new, empty, encrypted file.
+    async fn encrypted_file(&self, name: &str) -> u64 {
+        let meta = self.meta();
+        let ino = meta.create(ROOT, name, 0o644).await.unwrap().inode.unwrap().ino;
+        let crypt = owfs_client::crypt::new_crypt_with(owfs_client::crypt::kms().unwrap(), ino).await.unwrap();
+        let m = meta.set_volume_keys(ino, vec![], crypt).await.unwrap();
+        assert_eq!(m.inode.unwrap().crypt.unwrap().gens(), vec![1]);
+        ino
+    }
+}
+
+/// Recognizable plaintext: a marker every 64 bytes.
+fn marked(n: usize, seed: u8) -> Vec<u8> {
+    (0..n).map(|i| if i % 64 < 8 { b"SECRET!!"[i % 8] } else { (i as u8).wrapping_mul(31).wrapping_add(seed) }).collect()
+}
+
+fn has_marker(b: &[u8]) -> bool {
+    b.windows(8).any(|w| w == b"SECRET!!")
+}
+
+/// Every shard of every stripe of `ino`, raw from the chunk servers.
+async fn raw_shards(c: &Cluster, ino: u64) -> Vec<Vec<u8>> {
+    let meta = c.meta();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let mut out = Vec::new();
+    for (stripe, loc) in meta.stripes(ino).await.unwrap() {
+        for (i, &node) in loc.nodes.iter().enumerate() {
+            let id = owfs_core::ChunkId { stripe: owfs_core::StripeId { inode: loc.ino, stripe }, version: loc.version, index: i as u8 };
+            out.push(dc.get_raw(node, &id).await.expect("shard present"));
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn data_is_ciphertext_on_chunk_servers_and_reads_back() {
+    let c = Cluster::start().await;
+    let ino = c.encrypted_file("vol").await;
+    let size = 8 * STRIPE;
+    let image = marked(size, 1);
+    let mut w = c.cache(ino).await;
+    w.write(0, &image).await.unwrap();
+    w.destage().await.unwrap();
+    w.flush().await.unwrap();
+
+    let shards = raw_shards(&c, ino).await;
+    assert_eq!(shards.len(), 8 * 6);
+    assert!(!shards.iter().any(|s| has_marker(s)), "plaintext reached a chunk server");
+    // Versions carry the key generation.
+    for (_, loc) in c.meta().stripes(ino).await.unwrap() {
+        assert_eq!(loc.version as u8, 1);
+    }
+
+    // A fresh reader: whole stripes and small (range-read) pieces.
+    let r = c.cache(ino).await;
+    assert_eq!(r.read(0, size as u64).await.unwrap(), image);
+    for (off, len) in [(5u64, 100u64), (4090, 20), (CS as u64 * 3 + 7, 9000), (size as u64 - 4096, 4096)] {
+        assert_eq!(r.read(off, len).await.unwrap(), &image[off as usize..(off + len) as usize], "piece {off}+{len}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_ahead_log_is_sealed_and_replays() {
+    let c = Cluster::start().await;
+    let ino = c.encrypted_file("wal").await;
+    let mut w = c.cache(ino).await;
+    w.enable_wal();
+    let base = marked(2 * STRIPE, 2);
+    w.write(0, &base).await.unwrap();
+    w.destage().await.unwrap();
+    w.flush().await.unwrap();
+    // A small synced write goes to the log only.
+    let small = b"SECRET!!-small-synced-write".to_vec();
+    w.write(1000, &small).await.unwrap();
+    w.flush().await.unwrap();
+    let wal = c.meta().inode(ino).await.unwrap().wal.expect("log in use");
+    let dc = data_client(&c.meta().config().await.unwrap()).unwrap();
+    let mut seen = 0;
+    for (replica, &node) in wal.nodes.iter().enumerate() {
+        let id = owfs_core::ChunkId { stripe: owfs_core::StripeId { inode: ino, stripe: 1 << 63 | wal.epoch }, version: wal.applied + 1, index: replica as u8 };
+        if let Some(rec) = dc.get_raw(node, &id).await {
+            assert_eq!(&rec[..4], b"OWWL");
+            assert_eq!(u16::from_le_bytes([rec[6], rec[7]]) & 1, 1, "encrypted flag");
+            assert!(!has_marker(&rec), "log record holds plaintext");
+            seen += 1;
+        }
+    }
+    assert!(seen >= 2);
+    // The writer "crashes" (dropped without write-back); a reader overlays
+    // the log, and the next writer replays it.
+    std::mem::forget(w);
+    let mut expect = base.clone();
+    expect[1000..1000 + small.len()].copy_from_slice(&small);
+    let r = c.cache(ino).await;
+    assert_eq!(r.read(0, expect.len() as u64).await.unwrap(), expect);
+    let mut w2 = c.cache(ino).await;
+    w2.enable_wal();
+    w2.reload(true).await.unwrap();
+    assert_eq!(w2.read(0, expect.len() as u64).await.unwrap(), expect);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rekey_new_generation_and_kek_rotation() {
+    let c = Cluster::start().await;
+    let ino = c.encrypted_file("rk").await;
+    let a = marked(2 * STRIPE, 3);
+    let mut w = c.cache(ino).await;
+    w.write(0, &a).await.unwrap();
+    w.destage().await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+
+    let meta = c.meta();
+    let kms = owfs_client::crypt::kms().unwrap();
+    let cur = meta.inode(ino).await.unwrap().crypt.unwrap();
+    // Volume key rotation: generation 2 for new data.
+    let next = owfs_client::crypt::add_generation_with(kms, ino, &cur).await.unwrap();
+    meta.set_volume_keys(ino, cur.gens(), next.clone()).await.unwrap();
+    // A stale conditional update is refused.
+    assert!(matches!(meta.set_volume_keys(ino, cur.gens(), next.clone()).await, Err(owfs_client::ClientError::Fs(FsError::Stale))));
+    // Dropping generation 1 while stripes use it is refused.
+    let mut only2 = next.clone();
+    only2.keys.retain(|k| k.gen == 2);
+    assert!(matches!(meta.set_volume_keys(ino, next.gens(), only2).await, Err(owfs_client::ClientError::Fs(FsError::Busy))));
+
+    let mut w = c.cache(ino).await;
+    let b = marked(STRIPE, 4);
+    w.write(STRIPE as u64, &b).await.unwrap(); // rewrite stripe 1 only
+    w.destage().await.unwrap();
+    w.flush().await.unwrap();
+    let gens: Vec<u8> = meta.stripes(ino).await.unwrap().into_iter().map(|(_, l)| l.version as u8).collect();
+    assert_eq!(gens, vec![1, 2], "old stripe keeps gen 1, rewritten one uses gen 2");
+
+    // KEK rotation: new master key, rewrap; data untouched and readable.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    owfs_crypt::kms::FileKms::generate(kms_dir()).unwrap();
+    let cur = meta.inode(ino).await.unwrap().crypt.unwrap();
+    let rewrapped = owfs_client::crypt::rewrap_with(kms, ino, &cur).await.unwrap();
+    assert_ne!(rewrapped.keys[0].kek, cur.keys[0].kek);
+    meta.set_volume_keys(ino, cur.gens(), rewrapped).await.unwrap();
+    let mut expect = a.clone();
+    expect[STRIPE..2 * STRIPE].copy_from_slice(&b);
+    assert_eq!(c.cache(ino).await.read(0, expect.len() as u64).await.unwrap(), expect);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plaintext_files_cant_be_switched_to_encrypted() {
+    let c = Cluster::start().await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "plain", 0o644).await.unwrap().inode.unwrap().ino;
+    let mut w = c.cache(ino).await;
+    w.write(0, &marked(STRIPE, 5)).await.unwrap();
+    w.destage().await.unwrap();
+    w.flush().await.unwrap();
+    let crypt = owfs_client::crypt::new_crypt_with(owfs_client::crypt::kms().unwrap(), ino).await.unwrap();
+    assert!(matches!(meta.set_volume_keys(ino, vec![], crypt).await, Err(owfs_client::ClientError::Fs(FsError::Invalid))));
+}

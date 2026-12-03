@@ -2,6 +2,59 @@
 
 ## 2026-12-03
 
+**posixfs W7 (reader caching, revoke on first write):** cache grants in
+the leader (read shared, write exclusive), revokes delivered by long poll,
+FUSE keep_cache while granted + inval_inode on revoke, cached after close
+up to 4096 files, write grants wait out a new leader's grace. First FUSE
+run caught a real bug: the grant was given back at close, so a later write
+revoked nobody and the next open reused stale kernel pages; grants now
+outlive the open. pjdfstest still 8798/8798, two-mount checks pass, 254
+workspace tests green.
+**Tenancy, round 4 (data path) + integration:** chunk servers accept
+tenant capabilities on TCP and RDMA as limited connections (own
+filesystems only, read-only honoured, closed at expiry); clients retire
+capability connections early and reconnect with refreshed ones. POSIX and
+lock routes authorize like the rest (a tenant token could reach other
+tenants' files through them), MkNode/Link/Rename2/SetAttrs/Reap follow
+filesystems and quotas, fsck understands filesystems and checks tenancy
+state.
+
+**Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
+servers can be drained (`owfsctl node drain ID --wait --remove`): new data
+avoids them at once, the manager's drain pass copies stripe shards and
+segment epochs off while the node still serves reads (newest epochs and
+write-ahead logs under the volume's write lease), then `RemoveNode`
+unregisters it once metadata references nothing there; ids are never
+reused. `node add` probes the server first. New crate `owfs-fsck`: replays
+every metadata journal read-only, verifies every chunk's CRC on every
+device, cross-checks (missing, corrupt, misplaced, lost, orphans, segment
+decodability, map checkpoints, WAL replicas) and with `--repair` rebuilds in
+place and deletes orphans; lost stripes become holes online with `owfsctl
+fsck mark-lost`. Level 5 (placeholder `LEVEL_DRAIN`). Design:
+design-drain-fsck.md.
+**posixfs, rounds 1–2 (POSIX metadata, locks, owfs-posix):** design in
+design-posixfs.md (P3 files on segment logs, locks, the shared file API) and
+design-kernel-client.md. Metadata (`LEVEL_POSIX`): owners, atime, change
+counter, generation, symlinks and special files, hard links, xattrs, POSIX
+ACLs (chmod keeps the mask, default-ACL inheritance, setgid directories),
+renameat2 flags, readdir cookies stable under change, orphans for files
+unlinked while open. Leader soft state: client sessions, POSIX/flock locks
+(split/merge, blocking waits, EDEADLK, reclaim during a grace period after a
+leader change), open references. New crate `owfs-posix` (the file API FUSE
+and the gateways share; Linux permission rules); `owfs-fuse` rewritten over
+it: requests run concurrently (was one at a time on the FUSE thread), FUSE
+ABI 7.31 (was 7.8), every op incl. locks. Tests: 48 owfs-meta unit tests,
+7 multi-client integration tests. Found: the server's root fs at 100% made
+unrelated tests fail with ENOSPC (cleaned incremental dirs).
+**Tenancy, rounds 1–3 (roadmap #17):** filesystems as first-class objects
+(own root, inode range `fs<<40`, default EC and volume layout, quota),
+quotas on provisioned bytes and inodes per filesystem and tenant (EDQUOT in
+`check`), tenants with tokens `owfs1.<id>.<secret>` (admin/user/readonly),
+every metadata route authorized (foreign inodes ENOENT, cluster routes
+EACCES), volumes in a filesystem (`fs/vol`, `$OWFS_FS`), `owfsctl
+fs|tenant|token|whoami`. One new level (LEVEL_TENANCY). Design agreed with
+metashard ([design-tenancy.md](design-tenancy.md)).
+
 **RDMA, round 3 (ublk + metrics):** `owfs-ublk` uses ublk user copy
 (pread/pwrite on the char device into the session's own buffers; tag-buffer
 mode stays as fallback / `OWFS_UBLK_COPY=kernel`), min(4, cores) queues by
@@ -284,6 +337,86 @@ Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
 the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
+
+**Protocol gateways, round 1 (agent gateway):** design in
+[design-gateways.md](design-gateways.md). New crates: `owfs-vfs`
+(protocol-neutral inode API + in-memory `MemFs` with POSIX permissions,
+sticky/setgid rules, links, xattrs, byte-range locks, open-unlinked files),
+`owfs-nfs` (`owfs-nfsd`: own ONC RPC/XDR; MOUNT v3; all NFSv3 procedures;
+NFSv4.1/4.2 with sessions and an exactly-once reply cache, open/lock state,
+share reservations, a pseudo filesystem over the exports, grace period with
+`--state-dir`), `owfs-s3gw` (`owfs-s3d` on the `s3s` crate: buckets =
+directories, objects = files, metadata in `user.s3.*` xattrs, multipart
+uploads in a hidden directory, listing that walks directories in key
+order), `owfs-capi` (`libowfs_gw.so`, C ABI) and `samba/vfs_owfs.c`.
+Real clients on the dev server, in-memory backend:
+`scripts/gateway/nfs-client-test.sh` (Linux kernel client, NFS v3, v4.1,
+v4.2: random I/O vs a reference file, links, symlinks, fifos, 600-entry
+readdir, unprivileged/sticky permission checks, fcntl locks between
+processes, v3 writes seen by v4.2) and `scripts/gateway/s3-client-test.sh`
+(boto3: SigV4, 40 MiB multipart + parallel ranged download, delimiter
+listing, pagination, copy, tagging, bad signatures, per-user permissions):
+all pass. A gateway-created S3 root is mode 1777 so any S3 user can create
+buckets.
+**Wide stripes, round 1 (widestripe):** per-file erasure coding. The inode's
+layout now drives every reader, writer and the stripe/segment open paths;
+`owfsctl volume create --ec 16+2 [--chunk-size 16K]`, gated by cluster
+level `LEVEL_FILE_LAYOUT`. `Client::read_range_degraded` rebuilds just the
+needed 4 KiB rows of a lost shard from k others (16+2, 64 KiB chunks: a
+degraded 4 KiB read moves ~68 KiB, not 1 MiB). owfsctl health judges each
+stripe by its own parity. Tests on 18-24 in-process chunk servers.
+Design: design-wide-stripes.md.
+## 2026-12-03 — Data reduction for segment volumes (reduce)
+Per-volume compression (lz4/zstd on aligned units of 1–16 blocks, kept when
+they save ≥ 1/8, byte-packed after the plain slots), zero blocks as holes,
+and dedup (BLAKE3-128, a bounded per-volume index checked against the map;
+references are ordinary map entries, so no reference counts). Built in the
+log writer's per-segment task off the async workers. Segment summary v2
+(packed units, references, per-block integrity tags from the WEKA notes)
+and map checkpoint v2, both versioned; `Op::SetReduce` at `LEVEL_REDUCE`.
+`owfsctl volume create ... --compress lz4 --dedup`, `volume reduce`.
+Design: design-reduce.md. Tests: tests/reduce.rs (6 settings, degraded
+reads, randomized model with cleaner/snapshots/clone). Found on the way:
+after the server reboot the 1024 fd limit makes the in-process cluster
+tests flaky (EMFILE), on phase2 too.
+
+**Security round 1 (branch security, in progress):** docs/design-security.md;
+new crates owfs-tls (TLS 1.3 mTLS, cluster CA via `owfsctl tls`, certificates
+reloaded on change, kernel TLS) and owfs-crypt (XTS-AES-256, WAL AES-GCM,
+file and Vault-transit key providers). TLS in http_builder / meta listener /
+chunk server / wire connect (`OWFS_TLS=off|on|mixed`, `OWFS_TLS_DATA`);
+encrypted stripe volumes (`owfsctl volume create --encrypt`, `volume rekey
+[--kek]`), `Op::SetVolumeKeys` at `LEVEL_ENCRYPTION`. Untested: server
+rebooted before the first run.
+**W5, placement by free space and load (widestripe):** new stripes and
+segment epochs go preferentially to emptier and less busy nodes (weighted
+rendezvous over `GET /usage` free fractions and in-flight writes, domain
+spreading unchanged; identical to before on an even cluster). Test: 12
+nodes, 4 of them 75% full, take well under half the shards each of the
+empty ones. Also: filesystem default layouts follow the per-file layout
+rules (finishing widestripe x tenancy).
+
+
+**Chaos testing (chaos).** New crates: `owfs-fault` (failpoints, compiled
+out of release builds) and `owfs-chaos` (fault proxies, an in-process
+cluster whose nodes can be killed, restarted and partitioned, client
+"processes" that can be frozen or crashed, a history checker, a nemesis,
+and dm-log-writes power-loss tools). docs/durability.md lists every "when is
+a write done" assumption with its test. First findings: a writer frozen
+past its lease TTL could still commit an old stripe write-back over the
+new writer's flushed data (open; fencing proposal in design-fencing.md), and
+`Session::close()` wrote a stale cache back after the lease was lost (fixed).
+**Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
+new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
+in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
+chunk servers' new `/heat`, age state file, copy of sealed epochs and stripe
+groups into one object each, release = empty node list, compaction of
+mostly-dead stripe-group objects, GC of unreferenced objects, rehydrate;
+`owfs-tier` daemon; backups: content-addressed 4 MiB chunks, manifests,
+incremental from metadata diffs, restore, verify, prune). Cluster level 12
+ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
+Clients read released data straight from S3 (`owfs_client::tier`, LRU
+cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.
 **Offbox round 1 (clients off the storage server):** the benchmark scripts
 can put clients elsewhere: `scripts/bench-clients.sh` (sourced by
 bench-cpu.sh and bench-aggregate.sh, defaults unchanged) runs ublk + fio on

@@ -7,7 +7,8 @@ license.workspace = true
 # Linux only for now: pure-Rust mount via fusermount3 (no libfuse needed).
 # macOS would need macFUSE + fuser's "libfuse" feature.
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = { version = "0.15", default-features = false }
+fuser = { version = "0.15", default-features = false, features = ["abi-7-31"] }
+owfs-posix = { path = "../owfs-posix" }
 owfs-client = { path = "../owfs-client" }
 owfs-meta = { path = "../owfs-meta" }
 tokio = { version = "1", features = ["rt-multi-thread"] }

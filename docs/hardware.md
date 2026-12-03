@@ -1,6 +1,6 @@
 # Hardware and deployment plan
 
-## Actual server: dev-server (dev-server)
+## Actual server: the dev server
 
 - Ubuntu 26.04, kernel 7.0, 32 cores, 247 GB RAM.
 - Data: 6 × KIOXIA CD6 7.68 TB. **nvme0n1 (KCD61LUL7T68, fw 8001) is faulty or
