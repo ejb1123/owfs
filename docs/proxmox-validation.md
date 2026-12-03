@@ -219,3 +219,12 @@ Takeaway: the segments/ublk path rides out chunk-server restarts; the
 stripes/NBD path did not (lease lost after handover, write-back on close
 failed, NBD device left connected). Reported to the main session with the
 log lines. Re-run of `owfs` + LXC planned once the cluster is quiet.
+
+### Round 5: 2026-12-03 20:52, phase2 `5ef899e` (cluster level 4), stripes/NBD only
+
+The ublk ban was in force on the server after a reboot (wedged ublk devices),
+so only `owfs`, LXC on `owfs` and the storage suite ran: **26 PASS + online
+resize refused as designed, no leaks**. A first attempt at 20:44 died
+mid-run because the server's root filesystem filled up (libvirt paused pve1:
+`vda: no space`); `validate.sh` now refuses to start with less than 10 GiB
+free.
