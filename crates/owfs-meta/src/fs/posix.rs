@@ -11,7 +11,7 @@ use crate::acl::{Acl, ACL_ACCESS, ACL_DEFAULT};
 
 /// Cluster level of the POSIX metadata ops (placeholder: the main session
 /// assigns the real number at merge, see LEVELS.md).
-pub const LEVEL_POSIX: u32 = 5;
+pub const LEVEL_POSIX: u32 = 6;
 
 /// Longest symlink target.
 pub const MAX_TARGET: usize = 4095;
@@ -407,7 +407,7 @@ impl Fs {
                     self.inodes.get_mut(&parent).unwrap().nlink += 1;
                 }
                 self.link(parent, name, ino, now);
-                self.next_ino = self.next_ino.max(ino + 1);
+                self.note_ino(ino); // per-filesystem counter (tenancy)
             }
             Op::Link { ino, parent, name, now } => {
                 self.link(parent, name, ino, now);

@@ -41,6 +41,7 @@ impl Errno {
     pub const EBUSY: Errno = Errno(libc::EBUSY);
     pub const EEXIST: Errno = Errno(libc::EEXIST);
     pub const EXDEV: Errno = Errno(libc::EXDEV);
+    pub const EDQUOT: Errno = Errno(libc::EDQUOT);
     pub const ENOTDIR: Errno = Errno(libc::ENOTDIR);
     pub const EISDIR: Errno = Errno(libc::EISDIR);
     pub const EINVAL: Errno = Errno(libc::EINVAL);
@@ -87,6 +88,8 @@ impl From<FsError> for Errno {
             FsError::NoSpace => Errno::ENOSPC,
             FsError::TooManyLinks => Errno::EMLINK,
             FsError::Deadlock => Errno::EDEADLK,
+            FsError::CrossDevice => Errno::EXDEV,
+            FsError::QuotaExceeded => Errno::EDQUOT,
         }
     }
 }
