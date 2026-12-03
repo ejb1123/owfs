@@ -3,6 +3,8 @@
 //! so every command can emit JSON.
 
 use clap::{Parser, Subcommand};
+use owfs_volume::nodeadmin;
+use owfs_client::meta::MetaClient;
 use owfs_volume::volume::{VolumeError, Volumes};
 
 #[derive(Parser)]
@@ -14,6 +16,10 @@ struct Cli {
     /// Machine-readable output.
     #[arg(long, global = true)]
     json: bool,
+    /// Filesystem volume commands work in (`name`, or `tenant/name` with
+    /// the cluster token). Volume names may also be written `fs/vol`.
+    #[arg(long, global = true, env = "OWFS_FS")]
+    fs: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -31,9 +37,118 @@ enum Cmd {
     /// Versions and upgrades.
     #[command(subcommand)]
     Cluster(ClusterCmd),
+    /// After an offline `owfs-fsck`.
+    #[command(subcommand)]
+    Fsck(FsckCmd),
     /// Data protection: how many stripes are degraded (a shard on a node
     /// that isn't Up, or not placed). The manager repairs them.
     Health,
+    /// Filesystems: separate namespaces with their own layout and quota.
+    #[command(subcommand, name = "fs")]
+    Filesystem(FsCmd),
+    /// Tenants (organizations owning filesystems). Cluster token only.
+    #[command(subcommand)]
+    Tenant(TenantCmd),
+    /// Tenant credentials (tokens).
+    #[command(subcommand)]
+    Token(TokenCmd),
+    /// Show who the configured token authenticates as.
+    Whoami,
+}
+
+#[derive(Subcommand)]
+enum FsCmd {
+    /// Create a filesystem.
+    Create {
+        name: String,
+        /// Owning tenant (cluster token only; default: your own).
+        #[arg(long)]
+        tenant: Option<String>,
+        /// EC layout for new files, e.g. 4+2 (default: the cluster's).
+        #[arg(long)]
+        ec: Option<String>,
+        /// Chunk size with --ec (default: the cluster's).
+        #[arg(long, value_parser = parse_size)]
+        chunk_size: Option<u64>,
+        /// Default layout of new volumes: stripes or segments.
+        #[arg(long)]
+        volume_layout: Option<owfs_meta::tenancy::VolumeLayout>,
+        /// Capacity quota (sum of volume/file sizes), e.g. 10T.
+        #[arg(long, value_parser = parse_limit)]
+        max_bytes: Option<Limit>,
+        /// Object quota (files + directories).
+        #[arg(long, value_parser = parse_limit)]
+        max_inodes: Option<Limit>,
+    },
+    /// List filesystems you can see.
+    List,
+    /// Show one filesystem.
+    Info { name: String },
+    /// Usage against quotas.
+    Usage { name: String },
+    /// Change a filesystem.
+    Set {
+        name: String,
+        #[arg(long)]
+        rename: Option<String>,
+        /// EC layout for new files (e.g. 4+2), or "default".
+        #[arg(long)]
+        ec: Option<String>,
+        #[arg(long, value_parser = parse_size)]
+        chunk_size: Option<u64>,
+        #[arg(long)]
+        volume_layout: Option<owfs_meta::tenancy::VolumeLayout>,
+        /// Capacity quota, or "none".
+        #[arg(long, value_parser = parse_limit)]
+        max_bytes: Option<Limit>,
+        /// Object quota, or "none".
+        #[arg(long, value_parser = parse_limit)]
+        max_inodes: Option<Limit>,
+    },
+    /// Delete an empty filesystem.
+    Delete { name: String },
+}
+
+#[derive(Subcommand)]
+enum TenantCmd {
+    Create {
+        name: String,
+        #[arg(long, value_parser = parse_limit)]
+        max_bytes: Option<Limit>,
+        #[arg(long, value_parser = parse_limit)]
+        max_inodes: Option<Limit>,
+    },
+    List,
+    Info { name: String },
+    Set {
+        name: String,
+        #[arg(long)]
+        rename: Option<String>,
+        #[arg(long, value_parser = parse_limit)]
+        max_bytes: Option<Limit>,
+        #[arg(long, value_parser = parse_limit)]
+        max_inodes: Option<Limit>,
+    },
+    /// Delete a tenant without filesystems (and its tokens).
+    Delete { name: String },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Create a token; it's printed once (put it in /etc/owfs/token on the
+    /// tenant's hosts, or $OWFS_TOKEN).
+    Create {
+        name: String,
+        /// admin, user or readonly.
+        #[arg(long, default_value = "user")]
+        role: owfs_auth::Role,
+        /// Tenant (cluster token only; default: your own).
+        #[arg(long)]
+        tenant: Option<String>,
+    },
+    List,
+    /// Revoke a token by id (takes effect immediately).
+    Revoke { id: u32 },
 }
 
 #[derive(Subcommand)]
@@ -50,16 +165,56 @@ enum ClusterCmd {
 }
 
 #[derive(Subcommand)]
+enum FsckCmd {
+    /// Turn the stripes `owfs-fsck --lost FILE` found unrecoverable into
+    /// holes (zeros) in the files that still use them, so reads stop
+    /// failing. Run with the cluster up; files in use are skipped.
+    MarkLost { file: std::path::PathBuf },
+}
+
+#[derive(Subcommand)]
 enum NodeCmd {
     /// List chunk servers and their states.
     List,
-    /// Register a new chunk server (the manager rebalances onto it).
+    /// Register a new chunk server (the manager rebalances onto it). Checks
+    /// first that it is reachable and its device and protocol are usable.
     Add {
         url: String,
         /// Failure domain (e.g. the server's hostname or a rack).
         #[arg(long)]
         domain: Option<String>,
+        /// Register without probing the server first.
+        #[arg(long)]
+        force: bool,
+        /// Wait, showing progress, until rebalance has moved data onto it.
+        #[arg(long)]
+        wait: bool,
     },
+    /// Move everything off a node while it stays readable (protection
+    /// never drops), e.g. to retire or replace a drive. The manager does
+    /// the moves; new data avoids the node at once.
+    Drain {
+        id: u32,
+        /// Skip the free-space check (never the protection check).
+        #[arg(long)]
+        force: bool,
+        /// Wait, showing progress, until nothing is left on it.
+        #[arg(long)]
+        wait: bool,
+        /// After waiting, unregister it (implies --wait).
+        #[arg(long)]
+        remove: bool,
+        /// With --wait: give up after this many seconds without progress.
+        #[arg(long, default_value_t = 600)]
+        stall_secs: u64,
+    },
+    /// Stop draining a node: it takes new data again (rebalance evens out).
+    Undrain { id: u32 },
+    /// Unregister a drained node, or an Out node whose data repair has
+    /// rebuilt elsewhere. Refused while anything still references it.
+    Remove { id: u32 },
+    /// What metadata still places on each node (drain progress).
+    Refs,
     /// Put a node in a failure domain ("" = its own). Stripes are spread
     /// so no domain holds more of a stripe than needed; the manager moves
     /// existing data to match.
@@ -77,11 +232,21 @@ enum VolCmd {
         name: String,
         #[arg(long, value_parser = parse_size)]
         size: u64,
-        /// Data layout: stripes (default) or segments (4 KiB
-        /// redirect-on-write: much faster random writes; no linked clones
-        /// or shrinking yet).
-        #[arg(long, default_value = "stripes")]
-        layout: owfs_volume::volume::VolumeLayout,
+        /// Data layout: stripes or segments (4 KiB redirect-on-write: much
+        /// faster random writes). Default: the filesystem's volume layout.
+        #[arg(long)]
+        layout: Option<owfs_volume::volume::VolumeLayout>,
+        #[command(flatten)]
+        ec: EcArgs,
+        #[command(flatten)]
+        reduce: ReduceArgs,
+    },
+    /// Set a segment volume's data reduction for new writes (no flags =
+    /// off). Existing data keeps its form until rewritten or cleaned.
+    Reduce {
+        name: String,
+        #[command(flatten)]
+        reduce: ReduceArgs,
     },
     /// Delete a volume and free its data.
     Delete { name: String },
@@ -110,9 +275,79 @@ enum VolCmd {
         name: String,
         #[arg(long, value_parser = parse_size)]
         size: Option<u64>,
-        #[arg(long, default_value = "stripes")]
-        layout: owfs_volume::volume::VolumeLayout,
+        /// Data layout when creating it. Default: the filesystem's.
+        #[arg(long)]
+        layout: Option<owfs_volume::volume::VolumeLayout>,
+        #[command(flatten)]
+        ec: EcArgs,
     },
+}
+
+/// Erasure coding of a new volume.
+#[derive(clap::Args, Clone, Copy)]
+struct EcArgs {
+    /// Erasure coding DATA+PARITY of its own, e.g. 16+2 or 16+4 (3..=16
+    /// data, 2..=4 parity shards; needs at least DATA+PARITY chunk
+    /// servers). Default: the cluster's layout.
+    #[arg(long)]
+    ec: Option<owfs_meta::fs::Layout>,
+    /// Shard size for --ec (multiple of 4K, up to 1M). Default: the
+    /// cluster's chunk size. 16+2 with 16K keeps 256 KiB stripes.
+    #[arg(long, value_parser = parse_size, requires = "ec")]
+    chunk_size: Option<u64>,
+}
+
+impl EcArgs {
+    fn options(&self, layout: owfs_volume::volume::VolumeLayout) -> owfs_volume::volume::VolumeOptions {
+        let ec = self.ec.map(|mut l| {
+            if let Some(cs) = self.chunk_size {
+                l.chunk_size = cs.min(u32::MAX as u64) as u32;
+            }
+            l
+        });
+        owfs_volume::volume::VolumeOptions { layout, ec }
+    }
+}
+
+/// Data reduction of segment volumes (docs/design-reduce.md).
+#[derive(clap::Args, Debug, Default)]
+struct ReduceArgs {
+    /// Compression: none, lz4, zstd or zstd:LEVEL (1-19, default 3).
+    #[arg(long, value_parser = parse_compress)]
+    compress: Option<owfs_meta::fs::Compress>,
+    /// 4 KiB blocks per compression unit, 1-16 (default 8). Bigger
+    /// compresses better; smaller reads less on random 4 KiB reads.
+    #[arg(long)]
+    unit: Option<u8>,
+    /// Store all-zero blocks as holes.
+    #[arg(long)]
+    zeros: bool,
+    /// Store identical 4 KiB blocks once (within the volume).
+    #[arg(long)]
+    dedup: bool,
+}
+
+impl ReduceArgs {
+    fn given(&self) -> bool {
+        self.compress.is_some() || self.unit.is_some() || self.zeros || self.dedup
+    }
+    fn to_reduce(&self) -> owfs_meta::fs::Reduce {
+        let d = owfs_meta::fs::Reduce::default();
+        owfs_meta::fs::Reduce { compress: self.compress.unwrap_or(d.compress), unit: self.unit.unwrap_or(d.unit), zeros: self.zeros, dedup: self.dedup }
+    }
+}
+
+fn parse_compress(s: &str) -> Result<owfs_meta::fs::Compress, String> {
+    use owfs_meta::fs::Compress;
+    match s {
+        "none" | "off" => Ok(Compress::None),
+        "lz4" => Ok(Compress::Lz4),
+        "zstd" => Ok(Compress::Zstd { level: 3 }),
+        _ => match s.strip_prefix("zstd:").map(str::parse::<i32>) {
+            Some(Ok(level)) if (1..=19).contains(&level) => Ok(Compress::Zstd { level }),
+            _ => Err(format!("{s:?}: expected none, lz4, zstd or zstd:1..19")),
+        },
+    }
 }
 
 #[derive(Subcommand)]
@@ -134,6 +369,18 @@ fn parse_size(s: &str) -> Result<u64, String> {
         _ => (s, 1),
     };
     num.parse::<u64>().map(|n| n * mult).map_err(|e| format!("bad size {s:?}: {e}"))
+}
+
+/// A quota limit: a size, or "none" (unlimited).
+#[derive(Debug, Clone, Copy)]
+struct Limit(Option<u64>);
+
+fn parse_limit(s: &str) -> Result<Limit, String> {
+    if matches!(s, "none" | "unlimited") {
+        Ok(Limit(None))
+    } else {
+        parse_size(s).map(|n| Limit(Some(n)))
+    }
 }
 
 fn human(b: u64) -> String {
@@ -172,21 +419,101 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 } else {
                     for n in nodes {
                         let d = if n.domain.is_empty() { "-" } else { n.domain.as_str() };
-                        println!("{:>4}  {:<5}  {:<16} {}", n.id, format!("{:?}", n.state).to_lowercase(), d, n.url);
+                        let state = format!("{:?}{}", n.state, if n.draining { ",draining" } else { "" }).to_lowercase();
+                        println!("{:>4}  {:<14}  {:<16} {}", n.id, state, d, n.url);
                     }
                 }
             }
             NodeCmd::Domain { id, domain } => meta.set_node_domain(*id, domain).await?,
-            NodeCmd::Add { url, domain } => {
+            NodeCmd::Add { url, domain, force, wait } => {
+                if !force {
+                    let p = nodeadmin::probe(url).await.map_err(|e| VolumeError::Invalid(format!("{e} (--force registers anyway)")))?;
+                    if p.chunks > 0 {
+                        eprintln!(
+                            "warning: {} already holds {} chunks ({} used); if the device comes from another cluster, reformat it",
+                            p.url,
+                            p.chunks,
+                            nodeadmin::human(p.used_bytes)
+                        );
+                    }
+                    if !cli.json {
+                        eprintln!("{}: owfs device v{}, {} of {} used, build {}", p.url, p.device_version, nodeadmin::human(p.used_bytes), nodeadmin::human(p.total_bytes), p.build);
+                    }
+                }
                 let mut n = meta.add_node(url).await?;
                 if let Some(d) = domain {
                     meta.set_node_domain(n.id, d).await?;
                     n.domain = d.clone();
                 }
                 if cli.json { println!("{}", serde_json::to_string(&n).unwrap()) } else { println!("added node {} ({})", n.id, n.url) }
+                if *wait {
+                    nodeadmin::wait_rebalanced(&meta, n.id, std::time::Duration::from_secs(120), cli.json).await.map_err(VolumeError::Invalid)?;
+                }
+            }
+            NodeCmd::Drain { id, force, wait, remove, stall_secs } => {
+                let check = nodeadmin::drain_check(&meta, *id).await?;
+                for w in &check.warnings {
+                    eprintln!("warning: {w}");
+                }
+                if !check.errors.is_empty() && !force {
+                    return Err(VolumeError::Invalid(format!("not draining node {id}: {}", check.errors.join("; "))));
+                }
+                meta.set_node_drain(*id, true).await.map_err(|e| match e {
+                    owfs_client::ClientError::Fs(owfs_meta::fs::FsError::Busy) => VolumeError::Invalid(format!(
+                        "not draining node {id}: too few other nodes would be left to hold a full stripe"
+                    )),
+                    e => e.into(),
+                })?;
+                if !cli.json {
+                    eprintln!("node {id} draining: new data avoids it; owfs-manager moves its shards off");
+                }
+                if *wait || *remove {
+                    nodeadmin::wait_drained(&meta, *id, std::time::Duration::from_secs(*stall_secs), cli.json).await.map_err(VolumeError::Invalid)?;
+                }
+                if *remove {
+                    meta.remove_node(*id).await?;
+                    if !cli.json {
+                        println!("node {id} removed");
+                    }
+                }
+            }
+            NodeCmd::Undrain { id } => meta.set_node_drain(*id, false).await?,
+            NodeCmd::Remove { id } => meta.remove_node(*id).await.map_err(|e| match e {
+                owfs_client::ClientError::Fs(owfs_meta::fs::FsError::Busy) => VolumeError::Invalid(format!(
+                    "node {id} still holds data (drain it first, or wait for it to finish: `owfsctl node refs`)"
+                )),
+                e => e.into(),
+            })?,
+            NodeCmd::Refs => {
+                let refs = meta.node_refs().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string(&refs).unwrap());
+                } else {
+                    println!("{:>4}  {:>12}  {:>12}  {:>5}", "node", "stripe", "seg-epoch", "wal");
+                    for (id, r) in refs {
+                        println!("{id:>4}  {:>12}  {:>12}  {:>5}", r.stripe_shards, r.epoch_shards, r.wals);
+                    }
+                }
             }
             NodeCmd::Out { id } => meta.set_node_state(*id, NodeState::Out).await?,
             NodeCmd::In { id } => meta.set_node_state(*id, NodeState::Up).await?,
+        }
+        return Ok(());
+    }
+    if let Cmd::Fsck(FsckCmd::MarkLost { file }) = &cli.cmd {
+        let text = std::fs::read(file).map_err(|e| VolumeError::Invalid(format!("{}: {e}", file.display())))?;
+        let lost: owfs_meta::offline::LostData =
+            serde_json::from_slice(&text).map_err(|e| VolumeError::Invalid(format!("{}: {e}", file.display())))?;
+        let done = nodeadmin::mark_lost(&meta, &lost).await?;
+        if cli.json {
+            println!("{}", serde_json::to_string(&done).unwrap());
+        } else {
+            for d in &done {
+                println!("{} stripe {}: {}", d.path, d.stripe, d.outcome);
+            }
+            for s in &lost.segments {
+                println!("{} segment {}/{}: lost (segment volumes: restore from a backup)", s.path, s.epoch, s.seg);
+            }
         }
         return Ok(());
     }
@@ -227,15 +554,28 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         let dom: std::collections::HashMap<u32, String> = cfg.nodes.iter().map(|n| (n.id, n.domain_key())).collect();
         let domains: std::collections::HashSet<&String> =
             cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| &dom[&n.id]).collect();
-        let parity = cfg.layout.parity as usize;
-        let exposed = stripes
-            .iter()
-            .filter(|(_, _, l)| {
-                let live: Vec<u32> = l.nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
-                let lost = l.nodes.len() - live.len();
-                lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > parity
-            })
-            .count();
+        // Each file's own layout (wide 16+2 next to 4+2), looked up once per file.
+        let mut layouts: std::collections::HashMap<u64, owfs_meta::fs::Layout> = std::collections::HashMap::new();
+        for (ino, _, _) in &stripes {
+            if !layouts.contains_key(ino) {
+                let l = meta.inode(*ino).await.ok().and_then(|i| i.layout).unwrap_or(cfg.layout);
+                layouts.insert(*ino, l);
+            }
+        }
+        let placed: Vec<(owfs_meta::fs::Layout, &Vec<u32>)> = stripes.iter().map(|(ino, _, l)| (layouts[ino], &l.nodes)).collect();
+        let mut exposed = 0usize;
+        // Layouts with exposed stripes that have too few domains to ever spread.
+        let mut too_wide: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (layout, nodes) in &placed {
+            let live: Vec<u32> = nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
+            let lost = nodes.len() - live.len();
+            if lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > layout.parity as usize {
+                exposed += 1;
+                if domains.len() < layout.domains_for_domain_loss() {
+                    too_wide.insert(format!("{layout} needs {}", layout.domains_for_domain_loss()));
+                }
+            }
+        }
         // Data transport per chunk server (its /rdma counters; older
         // servers without the endpoint show as unknown).
         let http = owfs_auth::http_builder().timeout(std::time::Duration::from_secs(2)).build().ok();
@@ -281,22 +621,45 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 n => println!(
                     "{} failure domains; {n} stripes would become unreadable if one domain failed{}",
                     domains.len(),
-                    if domains.len() as u64 * cfg.layout.parity as u64 >= (cfg.layout.data + cfg.layout.parity) as u64 {
-                        " (the manager is spreading them)"
+                    if too_wide.is_empty() {
+                        " (the manager is spreading them)".to_string()
                     } else {
-                        " (too few domains for this layout)"
+                        format!(" (too few domains: {})", too_wide.into_iter().collect::<Vec<_>>().join(", "))
                     }
                 ),
             }
         }
         return Ok(());
     }
-    let vols = Volumes::connect(&cli.meta).await?;
+    if matches!(cli.cmd, Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami) {
+        return tenancy_cmd(&meta, cli).await;
+    }
+    let vols = Volumes::connect_fs(&cli.meta, cli.fs.as_deref()).await?;
     let json = |v: &dyn erased::Json| println!("{}", v.to_json());
     match cli.cmd {
-        Cmd::Volume(VolCmd::Create { name, size, layout }) => {
-            let v = vols.create_with(&name, size, layout).await?;
-            if cli.json { json(&v) } else { println!("created {} ({})", v.name, human(v.size)) }
+        Cmd::Volume(VolCmd::Create { name, size, layout, ec, reduce }) => {
+            let layout = match layout {
+                Some(l) => l,
+                None => vols.default_volume_layout(&name).await?,
+            };
+            if reduce.given() && layout != owfs_volume::volume::VolumeLayout::Segments {
+                return Err(VolumeError::Invalid("--compress/--unit/--zeros/--dedup need --layout segments".into()).into());
+            }
+            let mut v = vols.create_opts(&name, size, ec.options(layout)).await?;
+            if reduce.given() {
+                if let Err(e) = vols.set_reduce(&name, reduce.to_reduce()).await {
+                    let _ = vols.delete(&name).await;
+                    return Err(e.into());
+                }
+                v.reduce = Some(reduce.to_reduce());
+            }
+            if cli.json { json(&v) } else { println!("created {} ({}, {})", v.name, human(v.size), ec_text(&v)) }
+        }
+        Cmd::Volume(VolCmd::Reduce { name, reduce }) => {
+            vols.set_reduce(&name, reduce.to_reduce()).await?;
+            if !cli.json {
+                println!("{name}: data reduction {:?} (for new writes)", reduce.to_reduce());
+            }
         }
         Cmd::Volume(VolCmd::Delete { name }) => {
             vols.delete(&name).await?;
@@ -310,13 +673,20 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 json(&list)
             } else {
                 for v in list {
-                    println!("{:<40} {:>12}", v.name, human(v.size));
+                    println!("{:<40} {:>12}  {}", v.name, human(v.size), ec_text(&v));
                 }
             }
         }
         Cmd::Volume(VolCmd::Info { name }) => {
             let v = vols.info(&name).await?;
-            if cli.json { json(&v) } else { println!("{}  {} ({} bytes)", v.name, human(v.size), v.size) }
+            if cli.json {
+                json(&v)
+            } else {
+                println!("{}  {} ({} bytes)  {}", v.name, human(v.size), v.size, ec_text(&v));
+                if let Some(r) = v.reduce {
+                    println!("  reduction: compress {:?}, unit {} blocks, zeros {}, dedup {}", r.compress, r.unit, r.zeros, r.dedup);
+                }
+            }
         }
         Cmd::Volume(VolCmd::Resize { name, size }) => {
             let v = vols.resize(&name, size).await?;
@@ -343,8 +713,16 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
         Cmd::Volume(VolCmd::Export { name }) => export(&vols, &name).await?,
-        Cmd::Volume(VolCmd::Import { name, size, layout }) => import(&vols, &name, size, layout).await?,
-        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) => unreachable!(),
+        Cmd::Volume(VolCmd::Import { name, size, layout, ec }) => {
+            let layout = match layout {
+                Some(l) => l,
+                None => vols.default_volume_layout(&name).await?,
+            };
+            import(&vols, &name, size, ec.options(layout)).await?
+        }
+        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami => {
+            unreachable!()
+        }
         Cmd::Status => {
             let c = vols.capacity().await?;
             if cli.json {
@@ -362,6 +740,265 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
     }
     Ok(())
+}
+
+fn opt(v: Option<u64>) -> String {
+    v.map_or("-".into(), human)
+}
+
+fn count(v: Option<u64>) -> String {
+    v.map_or("-".into(), |n| n.to_string())
+}
+
+/// `--max-bytes`/`--max-inodes` onto an existing quota.
+fn quota(base: owfs_meta::tenancy::Quota, bytes: Option<Limit>, inodes: Option<Limit>) -> owfs_meta::tenancy::Quota {
+    owfs_meta::tenancy::Quota { bytes: bytes.map_or(base.bytes, |l| l.0), inodes: inodes.map_or(base.inodes, |l| l.0) }
+}
+
+/// `--ec D+P [--chunk-size N]` -> a layout (chunk size defaults to the cluster's).
+async fn ec_layout(meta: &MetaClient, ec: &str, chunk: Option<u64>) -> Result<owfs_meta::fs::Layout, VolumeError> {
+    let bad = || VolumeError::Invalid(format!("bad --ec {ec:?} (want DATA+PARITY, e.g. 4+2)"));
+    let (d, p) = ec.split_once('+').ok_or_else(bad)?;
+    let (data, parity) = (d.parse().map_err(|_| bad())?, p.parse().map_err(|_| bad())?);
+    let chunk_size = match chunk {
+        Some(c) => u32::try_from(c).map_err(|_| VolumeError::Invalid("chunk size too large".into()))?,
+        None => meta.config().await?.layout.chunk_size,
+    };
+    Ok(owfs_meta::fs::Layout { data, parity, chunk_size })
+}
+
+async fn tenant_id(meta: &MetaClient, name: &str) -> Result<u32, VolumeError> {
+    meta.tenants()
+        .await?
+        .into_iter()
+        .find(|t| t.tenant.name == name)
+        .map(|t| t.tenant.id)
+        .ok_or_else(|| VolumeError::NotFound(format!("tenant {name}")))
+}
+
+async fn fs_id(meta: &MetaClient, spec: &str) -> Result<u32, VolumeError> {
+    match meta.filesystem_by_name(spec).await {
+        Ok(f) => Ok(f.fs.id),
+        Err(owfs_client::ClientError::Fs(owfs_meta::fs::FsError::NotFound)) => Err(VolumeError::NoFilesystem(spec.into())),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn layout_text(l: Option<owfs_meta::fs::Layout>) -> String {
+    l.map_or("cluster default".into(), |l| format!("{}+{} {}", l.data, l.parity, human(l.chunk_size as u64)))
+}
+
+/// `owfsctl fs|tenant|token|whoami`.
+async fn tenancy_cmd(meta: &MetaClient, cli: Cli) -> Result<(), VolumeError> {
+    use owfs_meta::access::{CredCreateReq, FsCreateReq, FsUpdateReq, TenantCreateReq, TenantUpdateReq};
+    use owfs_meta::tenancy::Quota;
+    let json = |v: &dyn erased::Json| println!("{}", v.to_json());
+    match cli.cmd {
+        Cmd::Whoami => {
+            let p = meta.whoami().await?;
+            if cli.json {
+                json(&p)
+            } else {
+                match p {
+                    owfs_auth::Principal::Cluster => println!("cluster admin (cluster token)"),
+                    owfs_auth::Principal::Tenant { tenant, cred, role } => {
+                        let t = meta.tenant(tenant).await?;
+                        println!("tenant {} (id {tenant}), token {cred}, role {}", t.tenant.name, format!("{role:?}").to_lowercase())
+                    }
+                }
+            }
+        }
+        Cmd::Filesystem(FsCmd::Create { name, tenant, ec, chunk_size, volume_layout, max_bytes, max_inodes }) => {
+            let tenant = match tenant {
+                Some(t) => Some(tenant_id(meta, &t).await?),
+                None => None,
+            };
+            let layout = match ec {
+                Some(e) => Some(ec_layout(meta, &e, chunk_size).await?),
+                None => None,
+            };
+            let req = FsCreateReq { tenant, name, layout, volume_layout, quota: quota(Quota::default(), max_bytes, max_inodes) };
+            let f = meta.fs_create(&req).await.map_err(|e| fs_err(&req.name, e))?;
+            if cli.json { json(&f) } else { println!("created filesystem {}/{} (id {})", f.tenant_name, f.fs.name, f.fs.id) }
+        }
+        Cmd::Filesystem(FsCmd::List) => {
+            let list = meta.filesystems().await?;
+            if cli.json {
+                json(&list)
+            } else {
+                println!("{:>5}  {:<20} {:<16} {:>10} {:>10} {:>10} {:>10}  layout", "id", "name", "tenant", "used", "quota", "inodes", "max");
+                for f in list {
+                    println!(
+                        "{:>5}  {:<20} {:<16} {:>10} {:>10} {:>10} {:>10}  {} / {}",
+                        f.fs.id,
+                        f.fs.name,
+                        f.tenant_name,
+                        human(f.usage.bytes),
+                        opt(f.fs.quota.bytes),
+                        f.usage.inodes,
+                        count(f.fs.quota.inodes),
+                        layout_text(f.fs.layout),
+                        format!("{:?}", f.fs.volume_layout).to_lowercase()
+                    );
+                }
+            }
+        }
+        Cmd::Filesystem(FsCmd::Info { name }) => {
+            let f = meta.filesystem(fs_id(meta, &name).await?).await?;
+            if cli.json {
+                json(&f)
+            } else {
+                println!("filesystem {}/{} (id {}), root inode {}", f.tenant_name, f.fs.name, f.fs.id, f.root);
+                println!("  layout {}, new volumes: {}", layout_text(f.fs.layout), format!("{:?}", f.fs.volume_layout).to_lowercase());
+                println!("  {} in {} inodes; quota {} / {} inodes", human(f.usage.bytes), f.usage.inodes, opt(f.fs.quota.bytes), count(f.fs.quota.inodes));
+            }
+        }
+        Cmd::Filesystem(FsCmd::Usage { name }) => {
+            let u = meta.fs_usage(fs_id(meta, &name).await?).await?;
+            if cli.json {
+                json(&u)
+            } else {
+                println!("filesystem: {} of {}, {} of {} inodes", human(u.usage.bytes), opt(u.quota.bytes), u.usage.inodes, count(u.quota.inodes));
+                println!(
+                    "tenant:     {} of {}, {} of {} inodes",
+                    human(u.tenant_usage.bytes),
+                    opt(u.tenant_quota.bytes),
+                    u.tenant_usage.inodes,
+                    count(u.tenant_quota.inodes)
+                );
+                println!("stripe data referenced (before EC, incl. snapshots): {}", human(u.stripe_bytes));
+            }
+        }
+        Cmd::Filesystem(FsCmd::Set { name, rename, ec, chunk_size, volume_layout, max_bytes, max_inodes }) => {
+            let id = fs_id(meta, &name).await?;
+            let cur = meta.filesystem(id).await?;
+            let (layout, clear_layout) = match ec.as_deref() {
+                Some("default") => (None, true),
+                Some(e) => (Some(ec_layout(meta, e, chunk_size).await?), false),
+                None => (None, false),
+            };
+            let quota = (max_bytes.is_some() || max_inodes.is_some()).then(|| quota(cur.fs.quota, max_bytes, max_inodes));
+            let req = FsUpdateReq { name: rename, layout, clear_layout, volume_layout, quota };
+            let f = meta.fs_update(id, &req).await.map_err(|e| fs_err(&name, e))?;
+            if cli.json { json(&f) } else { println!("updated filesystem {}/{}", f.tenant_name, f.fs.name) }
+        }
+        Cmd::Filesystem(FsCmd::Delete { name }) => {
+            let id = fs_id(meta, &name).await?;
+            meta.fs_delete(id).await.map_err(|e| match e {
+                owfs_client::ClientError::Fs(owfs_meta::fs::FsError::NotEmpty) => {
+                    VolumeError::Invalid(format!("filesystem {name} isn't empty (delete its volumes and files first)"))
+                }
+                e => fs_err(&name, e),
+            })?;
+            if !cli.json {
+                println!("deleted filesystem {name}");
+            }
+        }
+        Cmd::Tenant(TenantCmd::Create { name, max_bytes, max_inodes }) => {
+            let t = meta
+                .tenant_create(&TenantCreateReq { name: name.clone(), quota: quota(Quota::default(), max_bytes, max_inodes) })
+                .await
+                .map_err(|e| fs_err(&name, e))?;
+            if cli.json { json(&t) } else { println!("created tenant {} (id {})", t.tenant.name, t.tenant.id) }
+        }
+        Cmd::Tenant(TenantCmd::List) => {
+            let list = meta.tenants().await?;
+            if cli.json {
+                json(&list)
+            } else {
+                println!("{:>5}  {:<20} {:>4} {:>10} {:>10} {:>10} {:>10}", "id", "name", "fs", "used", "quota", "inodes", "max");
+                for t in list {
+                    println!(
+                        "{:>5}  {:<20} {:>4} {:>10} {:>10} {:>10} {:>10}",
+                        t.tenant.id,
+                        t.tenant.name,
+                        t.filesystems,
+                        human(t.usage.bytes),
+                        opt(t.tenant.quota.bytes),
+                        t.usage.inodes,
+                        count(t.tenant.quota.inodes)
+                    );
+                }
+            }
+        }
+        Cmd::Tenant(TenantCmd::Info { name }) => {
+            let t = meta.tenant(tenant_id(meta, &name).await?).await?;
+            if cli.json {
+                json(&t)
+            } else {
+                println!("tenant {} (id {}): {} filesystems", t.tenant.name, t.tenant.id, t.filesystems);
+                println!("  {} in {} inodes; quota {} / {} inodes", human(t.usage.bytes), t.usage.inodes, opt(t.tenant.quota.bytes), count(t.tenant.quota.inodes));
+            }
+        }
+        Cmd::Tenant(TenantCmd::Set { name, rename, max_bytes, max_inodes }) => {
+            let id = tenant_id(meta, &name).await?;
+            let cur = meta.tenant(id).await?;
+            let quota = (max_bytes.is_some() || max_inodes.is_some()).then(|| quota(cur.tenant.quota, max_bytes, max_inodes));
+            let t = meta.tenant_update(id, &TenantUpdateReq { name: rename, quota }).await.map_err(|e| fs_err(&name, e))?;
+            if cli.json { json(&t) } else { println!("updated tenant {}", t.tenant.name) }
+        }
+        Cmd::Tenant(TenantCmd::Delete { name }) => {
+            let id = tenant_id(meta, &name).await?;
+            meta.tenant_delete(id).await.map_err(|e| match e {
+                owfs_client::ClientError::Fs(owfs_meta::fs::FsError::NotEmpty) => {
+                    VolumeError::Invalid(format!("tenant {name} still has filesystems"))
+                }
+                e => fs_err(&name, e),
+            })?;
+            if !cli.json {
+                println!("deleted tenant {name}");
+            }
+        }
+        Cmd::Token(TokenCmd::Create { name, role, tenant }) => {
+            let tenant = match tenant {
+                Some(t) => Some(tenant_id(meta, &t).await?),
+                None => None,
+            };
+            let c = meta.cred_create(&CredCreateReq { tenant, name: name.clone(), role }).await.map_err(|e| fs_err(&name, e))?;
+            if cli.json {
+                json(&c)
+            } else {
+                eprintln!("token {} (id {}, tenant {}): shown once, store it now", c.cred.name, c.cred.id, c.cred.tenant);
+                println!("{}", c.token);
+            }
+        }
+        Cmd::Token(TokenCmd::List) => {
+            let list = meta.credentials().await?;
+            if cli.json {
+                json(&list)
+            } else {
+                println!("{:>5}  {:<20} {:>6}  role", "id", "name", "tenant");
+                for c in list {
+                    println!("{:>5}  {:<20} {:>6}  {}", c.id, c.name, c.tenant, format!("{:?}", c.role).to_lowercase());
+                }
+            }
+        }
+        Cmd::Token(TokenCmd::Revoke { id }) => {
+            meta.cred_delete(id).await.map_err(|e| fs_err(&format!("token {id}"), e))?;
+            if !cli.json {
+                println!("revoked token {id}");
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+/// Readable errors for tenancy commands.
+fn fs_err(what: &str, e: owfs_client::ClientError) -> VolumeError {
+    use owfs_meta::fs::FsError;
+    match e {
+        owfs_client::ClientError::Fs(FsError::NotFound) => VolumeError::NotFound(what.into()),
+        owfs_client::ClientError::Fs(FsError::Exists) => VolumeError::Exists(what.into()),
+        owfs_client::ClientError::Fs(FsError::Invalid) => {
+            VolumeError::Invalid(format!("{what}: invalid (names: lowercase letters, digits, '.', '_', '-'; at most 63)"))
+        }
+        owfs_client::ClientError::Fs(FsError::Access) => VolumeError::Invalid(format!("{what}: permission denied for this token")),
+        owfs_client::ClientError::Fs(FsError::NotSupported) => VolumeError::Invalid(
+            "filesystems and tenants need a newer cluster feature level: upgrade every metadata server, then `owfsctl cluster upgrade`".into(),
+        ),
+        e => e.into(),
+    }
 }
 
 mod erased {
@@ -402,11 +1039,23 @@ async fn export(vols: &Volumes, name: &str) -> Result<(), VolumeError> {
     Ok(())
 }
 
-async fn import(vols: &Volumes, name: &str, size: Option<u64>, layout: owfs_volume::volume::VolumeLayout) -> Result<(), VolumeError> {
+/// "stripes, 16+2, 64 KiB chunks"
+fn ec_text(v: &owfs_volume::volume::VolumeInfo) -> String {
+    let kind = match v.layout {
+        owfs_volume::volume::VolumeLayout::Stripes => "stripes",
+        owfs_volume::volume::VolumeLayout::Segments => "segments",
+    };
+    match (&v.ec, v.chunk_size) {
+        (Some(ec), Some(cs)) => format!("{kind}, {ec}, {} chunks", human(cs as u64)),
+        _ => kind.to_string(),
+    }
+}
+
+async fn import(vols: &Volumes, name: &str, size: Option<u64>, opts: owfs_volume::volume::VolumeOptions) -> Result<(), VolumeError> {
     use tokio::io::AsyncReadExt;
     if vols.info(name).await.is_err() {
         let size = size.ok_or_else(|| VolumeError::Invalid(format!("{name} doesn't exist: give --size to create it")))?;
-        vols.create_with(name, size, layout).await?;
+        vols.create_opts(name, size, opts).await?;
     }
     let s = open_session(vols, name).await?;
     let size = s.size().await;

@@ -1,4 +1,5 @@
-//! The driver's bookkeeping, kept in the owfs namespace under `/.csi` so
+//! The driver's bookkeeping, kept in the owfs namespace under `.csi` (in
+//! the root of the filesystem the driver works in, next to `.volumes`) so
 //! the controller is stateless and every record is replicated by Raft.
 //! See docs/design-csi.md ("Bookkeeping in the namespace").
 //!
@@ -10,7 +11,7 @@
 
 use owfs_client::meta::MetaClient;
 use owfs_client::{Client, ClientError};
-use owfs_meta::fs::{FsError, Inode, ROOT};
+use owfs_meta::fs::{FsError, Inode};
 use owfs_volume::volume::{Volumes, VOLUME_DIR};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -126,13 +127,13 @@ impl Store {
     }
 
     async fn sub(&self, name: &str) -> Result<u64> {
-        let root = self.ensure_dir(ROOT, CSI_DIR).await?;
+        let root = self.ensure_dir(self.vols.root(), CSI_DIR).await?;
         self.ensure_dir(root, name).await
     }
 
-    /// The volume directory (`/.volumes`).
+    /// The volume directory (`.volumes` in the filesystem's root).
     pub async fn volume_dir(&self) -> Result<u64> {
-        self.ensure_dir(ROOT, VOLUME_DIR).await
+        self.ensure_dir(self.vols.root(), VOLUME_DIR).await
     }
 
     /// Entries of `parent/name`, or empty if it doesn't exist.

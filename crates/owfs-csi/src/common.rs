@@ -19,6 +19,8 @@ pub fn client_status(e: ClientError) -> Status {
         ClientError::Fs(FsError::NotSupported) => {
             Status::failed_precondition("needs a higher owfs cluster feature level (owfsctl cluster upgrade)")
         }
+        ClientError::Fs(FsError::QuotaExceeded) => Status::resource_exhausted("quota exceeded (owfsctl fs usage)"),
+        ClientError::Fs(FsError::CrossDevice) => Status::invalid_argument("volumes can't be cloned between filesystems"),
         ClientError::Fs(e @ (FsError::Invalid | FsError::NameTooLong)) => Status::invalid_argument(e.to_string()),
         e @ (ClientError::Http(_) | ClientError::Meta(_)) => Status::unavailable(format!("owfs metadata service: {e}")),
         e => Status::internal(e.to_string()),
@@ -31,6 +33,8 @@ pub fn volume_status(e: VolumeError) -> Status {
         VolumeError::Exists(m) => Status::already_exists(format!("volume {m} already exists")),
         VolumeError::BadName(m) => Status::not_found(format!("no volume {m:?} (not a valid owfs name)")),
         VolumeError::Invalid(m) => Status::failed_precondition(m),
+        VolumeError::NoFilesystem(f) => Status::failed_precondition(format!("owfs filesystem {f:?} not found")),
+        VolumeError::Quota => Status::resource_exhausted("owfs volume quota exceeded (owfsctl fs usage)"),
         VolumeError::Client(e) => client_status(e),
     }
 }

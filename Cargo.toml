@@ -10,8 +10,14 @@ members = [
     "crates/owfs-client",
     "crates/owfs-meta",
     "crates/owfs-fuse",
+    "crates/owfs-posix",
     "crates/owfs-volume",
     "crates/owfs-manager",
+    "crates/owfs-fsck",
+    "crates/owfs-vfs",
+    "crates/owfs-nfs",
+    "crates/owfs-s3gw",
+    "crates/owfs-capi",
     "crates/owfs-csi",
 ]
 
