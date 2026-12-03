@@ -88,3 +88,48 @@ all k + m shards (empty ones as zero-length chunks). Simpler and robust
 extra block and a few tiny puts per small segment. Revisit when tuning small
 synced writes on the NVMe server. Segment volumes are opt-in
 (`--layout segments`) until the cleaner and manager repair exist.
+
+### 2026-12-03 — RDMA: rdma-mummy-sys, discovery in the TCP handshake, no spin by default
+The RDMA transport uses `rdma-mummy-sys` (runtime-loaded rdma-core) with
+its own small safe layer rather than `sideway`'s, whose rdma_cm wrapper
+can't carry private data or reject: the handshake lives in the private data.
+The token travels as a SHA-256 digest (56 bytes of connect private data).
+Chunk servers advertise their RDMA endpoint in the TCP handshake (wire v3)
+and `/format` instead of the node table, so the metadata service is
+untouched and a client always has TCP to fall back on. The completion
+thread doesn't spin by default: spinning bought no throughput and up to
+2.4× the client CPU per GiB; it does buy qd-1 latency, so it's a knob
+(`OWFS_RDMA_SPIN=always`) for hosts that can dedicate a core. See
+[design-rdma.md](design-rdma.md#as-built).
+
+### 2026-12-03 — Pipelined segment log, sealed at the last durable segment
+The segment writer keeps up to 16 segments in flight. Order is kept by
+handing out positions in cut order and moving segments into the map only in
+order, so "a flush returns when every earlier segment is durable" still
+holds. Epochs may only be sealed at a durable boundary, so the writer drains
+before opening a new epoch (once per 256 segments, or on failure) instead of
+tracking holes. Takeover seals the previous writer's epoch immediately
+rather than at its first write, because a dead writer's in-flight shards can
+land after our replay. Rejected: one segment at a time (throughput = 1 /
+segment latency), or acknowledging out of order with a hole list in
+metadata (more metadata, harder replay).
+
+### 2026-12-03 — Stripe write-back in background batches, committed in order
+Batches of dirty stripes are written in the background; metadata commits
+stay in order and in the foreground. Flush waits for every batch, so no
+log record is appended while a batch is in flight and a batch's log mark
+can't cover data it doesn't hold. On failure, no later batch commits.
+
+### 2026-12-03 — Few async workers per daemon
+A host runs a chunk server per drive, three metadata servers and a ublk
+process per volume; a tokio worker per core in each made idle workers the
+biggest CPU cost for small I/O. Defaults are now small (4) and set with
+OWFS_THREADS.
+
+### 2026-12-03 — RDMA completions on the tokio runtime by default
+A per-device polling thread that sleeps on a shared completion channel
+hands every completion to tokio: at qd 1 that cost more than TCP's
+syscalls. Each connection now has its own completion channel watched with
+`AsyncFd` on its runtime, and server requests are spawned from the
+completion path. qd-1 latency beats TCP without a spinning core; the
+polling thread stays for `OWFS_RDMA_SPIN` (µs or `always`).

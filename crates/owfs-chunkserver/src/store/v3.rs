@@ -399,12 +399,62 @@ struct Tail {
     hs_counter: u64,
 }
 
+/// A record waiting to be appended to the index log, and where its seq (or
+/// the failure) goes.
+struct PendingRec {
+    kind: u8,
+    key: Key,
+    loc: Option<Loc>,
+    done: tokio::sync::oneshot::Sender<Result<u64, StoreError>>,
+}
+
+/// Block CRCs of recently written or read chunks, so a range read needs one
+/// device read (the data) instead of two (header, then data). Keyed by the
+/// chunk, its extent and its header CRC: a rewritten chunk never matches a
+/// stale entry. Two generations approximate LRU: lookups promote, and when
+/// the young one fills, the old one is dropped.
+struct CrcCache {
+    hot: HashMap<(Key, u64, u32), Arc<[u32]>>,
+    cold: HashMap<(Key, u64, u32), Arc<[u32]>>,
+}
+
+/// Entries per generation (~100 B each with 64 KiB chunks).
+const CRC_CACHE: usize = 32 * 1024;
+
+impl CrcCache {
+    fn get(&mut self, k: &Key, loc: &Loc) -> Option<Arc<[u32]>> {
+        let id = (*k, loc.start, loc.hcrc);
+        if let Some(c) = self.hot.get(&id) {
+            return Some(c.clone());
+        }
+        let c = self.cold.remove(&id)?;
+        self.insert_id(id, c.clone());
+        Some(c)
+    }
+    fn insert(&mut self, k: &Key, loc: &Loc, crcs: Arc<[u32]>) {
+        self.insert_id((*k, loc.start, loc.hcrc), crcs);
+    }
+    fn insert_id(&mut self, id: (Key, u64, u32), crcs: Arc<[u32]>) {
+        if self.hot.len() >= CRC_CACHE {
+            self.cold = std::mem::take(&mut self.hot);
+        }
+        self.hot.insert(id, crcs);
+    }
+}
+
+/// Records one log write may carry (16 blocks).
+const MAX_BATCH: usize = 16 * RECS_PER_BLOCK as usize;
+
 struct Inner {
     io: IoEngine,
     geo: Geometry,
     info: FormatInfo,
-    state: Mutex<State>,
+    /// Lookups (every read) share it; puts and deletes take it briefly.
+    state: std::sync::RwLock<State>,
     tail: tokio::sync::Mutex<Tail>,
+    /// Records queued for the next log write (group append).
+    queued: Mutex<Vec<PendingRec>>,
+    crcs: Mutex<CrcCache>,
 }
 
 #[derive(Clone)]
@@ -508,8 +558,10 @@ impl ExtentStore {
                 io,
                 geo,
                 info,
-                state: Mutex::new(State { map, alloc }),
+                state: std::sync::RwLock::new(State { map, alloc }),
                 tail: tokio::sync::Mutex::new(Tail { region, gen, pos, next_seq, chain, image, index, hs_counter: counter }),
+                queued: Mutex::new(Vec::new()),
+                crcs: Mutex::new(CrcCache { hot: HashMap::new(), cold: HashMap::new() }),
             }),
         })
     }
@@ -527,13 +579,13 @@ impl ExtentStore {
     }
 
     pub fn usage(&self) -> (u64, u64) {
-        let st = self.inner.state.lock().unwrap();
+        let st = self.inner.state.read().unwrap();
         let total = (self.inner.geo.data_end - self.inner.geo.data_off) / BLOCK as u64;
         ((total - st.alloc.free_blocks) * BLOCK as u64, total * BLOCK as u64)
     }
 
     pub fn chunks(&self) -> usize {
-        self.inner.state.lock().unwrap().map.len()
+        self.inner.state.read().unwrap().map.len()
     }
 
     fn writable(&self) -> Result<(), StoreError> {
@@ -545,37 +597,128 @@ impl ExtentStore {
 
     /// Append one record to the index log (written, not yet flushed).
     /// Compacts into the other region first if this one is full.
+    ///
+    /// **Group append.** The record is queued; whoever holds the tail next
+    /// writes every queued record with one device write (the log's tail
+    /// block and any blocks after it the batch fills). Concurrent puts then
+    /// share log writes instead of each waiting for its own, the same way
+    /// their flushes share one device flush.
     async fn append(&self, kind: u8, k: Key, loc: Option<Loc>) -> Result<u64, StoreError> {
+        let (done, rx) = tokio::sync::oneshot::channel();
+        self.inner.queued.lock().unwrap().push(PendingRec { kind, key: k, loc, done });
+        {
+            let mut t = self.inner.tail.lock().await;
+            loop {
+                let batch: Vec<PendingRec> = {
+                    let mut q = self.inner.queued.lock().unwrap();
+                    let n = q.len().min(MAX_BATCH);
+                    q.drain(..n).collect()
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                self.write_batch(&mut t, batch).await;
+            }
+        }
+        rx.await.unwrap_or_else(|_| Err(StoreError::Io(std::io::Error::other("index append abandoned"))))
+    }
+
+    /// Append `batch` to the log in order (one device write), answering
+    /// each record's waiter.
+    async fn write_batch(&self, t: &mut Tail, mut batch: Vec<PendingRec>) {
         let geo = &self.inner.geo;
-        let mut t = self.inner.tail.lock().await;
-        if t.pos + 1 > (geo.region_records() as f64 * COMPACT_AT) as u64 {
-            self.compact(&mut t).await?;
+        if t.pos + batch.len() as u64 > (geo.region_records() as f64 * COMPACT_AT) as u64 {
+            if let Err(e) = self.compact(t).await {
+                let (kind, msg) = match &e {
+                    StoreError::Io(io) => (io.kind(), io.to_string()),
+                    other => (std::io::ErrorKind::Other, other.to_string()),
+                };
+                for r in batch {
+                    let err = match &e {
+                        StoreError::NoSpace => StoreError::NoSpace,
+                        _ => StoreError::Io(std::io::Error::new(kind, msg.clone())),
+                    };
+                    let _ = r.done.send(Err(err));
+                }
+                return;
+            }
         }
-        if kind == PUT && !t.index.contains_key(&k) && (t.index.len() + 1) as f64 > geo.region_records() as f64 * INDEX_LIMIT {
-            return Err(StoreError::NoSpace); // index full (too many tiny chunks)
+        // Never past the region's end (a big batch right after compacting a
+        // small region): what doesn't fit goes back to the front of the
+        // queue, and the caller's next round compacts again first.
+        let fit = geo.region_records().saturating_sub(t.pos) as usize;
+        if fit == 0 {
+            for r in batch {
+                let _ = r.done.send(Err(StoreError::NoSpace)); // live index fills the region
+            }
+            return;
         }
-        let seq = t.next_seq;
-        let loc = loc.map(|l| Loc { seq, ..l }).unwrap_or(Loc { start: 0, len: 0, hcrc: 0, seq });
-        let rec = encode_record(&Record { kind, key: k, seq, loc }, t.chain);
-        let at = (t.pos % RECS_PER_BLOCK) as usize * REC;
-        t.image[at..at + REC].copy_from_slice(&rec);
-        let mut img = AlignedBuf::zeroed(BLOCK);
-        img.copy_from_slice(&t.image);
-        let blk_off = geo.region_off(t.region) + (t.pos / RECS_PER_BLOCK) * BLOCK as u64;
-        // Writes to one log block are serialized by holding the tail, so the
-        // device never sees an older image after a newer one.
-        self.inner.io.write(blk_off, img).await?;
-        t.chain = u32_at(&rec, 60);
-        t.pos += 1;
-        t.next_seq += 1;
-        if t.pos % RECS_PER_BLOCK == 0 {
+        if batch.len() > fit {
+            let rest = batch.split_off(fit);
+            self.inner.queued.lock().unwrap().splice(0..0, rest);
+        }
+        // Encode into a copy of the tail block plus as many blocks as needed;
+        // the tail state only advances once the write succeeded.
+        let first_blk = t.pos / RECS_PER_BLOCK;
+        let (mut pos, mut seq, mut chain) = (t.pos, t.next_seq, t.chain);
+        let span = ((pos % RECS_PER_BLOCK) as usize + batch.len()).div_ceil(RECS_PER_BLOCK as usize).max(1);
+        let mut buf = AlignedBuf::zeroed(span * BLOCK);
+        buf[..BLOCK].copy_from_slice(&t.image);
+        let mut accepted: Vec<(PendingRec, Loc, u64)> = Vec::with_capacity(batch.len());
+        let mut index_len = t.index.len();
+        let mut added: HashMap<Key, ()> = HashMap::new();
+        for r in batch {
+            if r.kind == PUT && !t.index.contains_key(&r.key) && !added.contains_key(&r.key) {
+                if (index_len + 1) as f64 > geo.region_records() as f64 * INDEX_LIMIT {
+                    let _ = r.done.send(Err(StoreError::NoSpace)); // index full (too many tiny chunks)
+                    continue;
+                }
+                index_len += 1;
+                added.insert(r.key, ());
+            }
+            let loc = r.loc.map(|l| Loc { seq, ..l }).unwrap_or(Loc { start: 0, len: 0, hcrc: 0, seq });
+            let rec = encode_record(&Record { kind: r.kind, key: r.key, seq, loc }, chain);
+            let at = ((pos - first_blk * RECS_PER_BLOCK) as usize) * REC;
+            buf[at..at + REC].copy_from_slice(&rec);
+            chain = u32_at(&rec, 60);
+            accepted.push((r, loc, seq));
+            pos += 1;
+            seq += 1;
+        }
+        if accepted.is_empty() {
+            return;
+        }
+        let used = (pos - first_blk * RECS_PER_BLOCK).div_ceil(RECS_PER_BLOCK) as usize;
+        let last_blk = (pos - 1) / RECS_PER_BLOCK;
+        let mut img = AlignedBuf::zeroed(used * BLOCK);
+        img.copy_from_slice(&buf[..used * BLOCK]);
+        let blk_off = geo.region_off(t.region) + first_blk * BLOCK as u64;
+        // Writes to the log are serialized by holding the tail, so the device
+        // never sees an older image of a block after a newer one.
+        if let Err(e) = self.inner.io.write(blk_off, img).await {
+            for (r, _, _) in accepted {
+                let _ = r.done.send(Err(StoreError::Io(std::io::Error::new(e.kind(), e.to_string()))));
+            }
+            return;
+        }
+        // The new tail image: the block holding `pos` (blank if `pos` starts one).
+        if pos % RECS_PER_BLOCK == 0 {
             t.image.fill(0);
+        } else {
+            let o = (last_blk - first_blk) as usize * BLOCK;
+            t.image.copy_from_slice(&buf[o..o + BLOCK]);
         }
-        match kind {
-            PUT => t.index.insert(k, loc),
-            _ => t.index.remove(&k),
-        };
-        Ok(seq)
+        t.pos = pos;
+        debug_assert!(t.pos <= geo.region_records(), "index log ran past its region");
+        t.next_seq = seq;
+        t.chain = chain;
+        for (r, loc, seq) in accepted {
+            match r.kind {
+                PUT => t.index.insert(r.key, loc),
+                _ => t.index.remove(&r.key),
+            };
+            let _ = r.done.send(Ok(seq));
+        }
     }
 
     /// Write the live index into the other region, then make it active.
@@ -615,7 +758,7 @@ impl ExtentStore {
         let _ = full;
         // Committed puts keep their place; the seq numbers changed, update them.
         {
-            let mut st = self.inner.state.lock().unwrap();
+            let mut st = self.inner.state.write().unwrap();
             for (k, l) in st.map.iter_mut() {
                 if let Some(n) = index.get(k) {
                     if n.start == l.start {
@@ -638,11 +781,11 @@ impl ExtentStore {
         let k = key(id);
         let len = payload.len() as u32;
         let nblocks = blocks_for(len);
-        let start = self.inner.state.lock().unwrap().alloc.alloc(1 + nblocks).ok_or(StoreError::NoSpace)?;
+        let start = self.inner.state.write().unwrap().alloc.alloc(1 + nblocks).ok_or(StoreError::NoSpace)?;
 
-        let mut buf = AlignedBuf::zeroed((1 + nblocks as usize) * BLOCK);
-        buf[BLOCK..BLOCK + payload.len()].copy_from_slice(payload);
-        let hcrc = encode_header(&k, len, &block_crcs(payload), &mut buf);
+        let mut buf = AlignedBuf::with_data((1 + nblocks as usize) * BLOCK, BLOCK, payload);
+        let crcs: Arc<[u32]> = block_crcs(payload).into();
+        let hcrc = encode_header(&k, len, &crcs, &mut buf);
         let loc = Loc { start, len, hcrc, seq: 0 };
 
         let commit = async {
@@ -659,12 +802,13 @@ impl ExtentStore {
                 // Never acknowledged. If the record made it to the log, a
                 // delete record keeps replay from resurrecting it.
                 let _ = self.append(DEL, k, None).await;
-                self.inner.state.lock().unwrap().alloc.release(start, 1 + nblocks);
+                self.inner.state.write().unwrap().alloc.release(start, 1 + nblocks);
                 return Err(e);
             }
         };
         let loc = Loc { seq, ..loc };
-        let mut st = self.inner.state.lock().unwrap();
+        self.inner.crcs.lock().unwrap().insert(&k, &loc, crcs); // segments are often read soon after
+        let mut st = self.inner.state.write().unwrap();
         let freed = match st.map.get(&k) {
             Some(cur) if cur.seq > seq => Some(loc), // a racing newer put won
             _ => st.map.insert(k, loc),
@@ -676,7 +820,7 @@ impl ExtentStore {
     }
 
     fn lookup(&self, k: &Key) -> Option<Loc> {
-        self.inner.state.lock().unwrap().map.get(k).copied()
+        self.inner.state.read().unwrap().map.get(k).copied()
     }
 
     pub async fn get(&self, id: &ChunkId) -> Result<Vec<u8>, StoreError> {
@@ -703,25 +847,43 @@ impl ExtentStore {
             }
             let io = &self.inner.io;
             let base = loc.start * BLOCK as u64;
-            let (hdr, data) = if first == 0 {
-                let b = io.read(base, (1 + count as usize) * BLOCK).await?;
-                (b[..BLOCK].to_vec(), b[BLOCK..].to_vec())
+            let (lo, hi) = (first as usize * BLOCK, ((first + count) as usize * BLOCK).min(loc.len as usize));
+            // Known block CRCs: just the data blocks, verified against them.
+            // A mismatch (or a stale entry) falls through to the full path,
+            // which re-reads the header from the device.
+            let cached = self.inner.crcs.lock().unwrap().get(&k, &loc);
+            if let Some(crcs) = cached {
+                let d = io.read(base + (1 + first as u64) * BLOCK as u64, count as usize * BLOCK).await?;
+                let data = &d[..hi - lo];
+                let mine = &crcs[first as usize..(first + count) as usize];
+                if data.chunks(BLOCK).map(crc32c::crc32c).eq(mine.iter().copied()) {
+                    return Ok(Range { data: data.to_vec(), crcs: mine.to_vec() });
+                }
+            }
+            // Header and data in one read when they're adjacent, else two;
+            // verified in place, the data copied out once.
+            let (one, two) = if first == 0 {
+                (io.read(base, (1 + count as usize) * BLOCK).await?, None)
             } else {
                 let (h, d) = tokio::join!(
                     io.read(base, BLOCK),
                     io.read(base + (1 + first as u64) * BLOCK as u64, count as usize * BLOCK)
                 );
-                (h?[..].to_vec(), d?[..].to_vec())
+                (h?, Some(d?))
             };
-            let checked = check_header(&hdr, &k, &loc).and_then(|crcs| {
-                let start = first as usize * BLOCK;
-                let end = (start + count as usize * BLOCK).min(loc.len as usize);
-                let data = &data[..end - start];
+            let (hdr, data): (&[u8], &[u8]) = match &two {
+                None => (&one[..BLOCK], &one[BLOCK..]),
+                Some(d) => (&one[..], &d[..]),
+            };
+            let checked = check_header(hdr, &k, &loc).and_then(|crcs| {
+                let data = &data[..hi - lo];
                 let mine = &crcs[first as usize..(first + count) as usize];
-                if block_crcs(data) != mine {
+                if data.chunks(BLOCK).map(crc32c::crc32c).ne(mine.iter().copied()) {
                     return Err(StoreError::Corrupt("block checksum mismatch"));
                 }
-                Ok(Range { data: data.to_vec(), crcs: mine.to_vec() })
+                let r = Range { data: data.to_vec(), crcs: mine.to_vec() };
+                self.inner.crcs.lock().unwrap().insert(&k, &loc, crcs.into());
+                Ok(r)
             });
             match checked {
                 Ok(r) => return Ok(r),
@@ -735,22 +897,22 @@ impl ExtentStore {
     pub async fn delete(&self, id: &ChunkId) -> Result<(), StoreError> {
         self.writable()?;
         let k = key(id);
-        let loc = self.inner.state.lock().unwrap().map.remove(&k).ok_or(StoreError::NotFound)?;
+        let loc = self.inner.state.write().unwrap().map.remove(&k).ok_or(StoreError::NotFound)?;
         let done = async {
             self.append(DEL, k, None).await?;
             self.inner.io.flush().await?; // a delete must not resurrect after a crash
             Ok::<(), StoreError>(())
         };
         if let Err(e) = done.await {
-            self.inner.state.lock().unwrap().map.entry(k).or_insert(loc);
+            self.inner.state.write().unwrap().map.entry(k).or_insert(loc);
             return Err(e);
         }
-        self.inner.state.lock().unwrap().alloc.release(loc.start, loc.blocks());
+        self.inner.state.write().unwrap().alloc.release(loc.start, loc.blocks());
         Ok(())
     }
 
     pub fn list_stripe(&self, stripe: &StripeId) -> Result<Vec<(u64, u8)>, StoreError> {
-        let st = self.inner.state.lock().unwrap();
+        let st = self.inner.state.read().unwrap();
         let lo = (stripe.inode, stripe.stripe, 0, 0);
         let hi = (stripe.inode, stripe.stripe, u64::MAX, u8::MAX);
         Ok(st.map.range(lo..=hi).map(|(k, _)| (k.2, k.3)).collect())
@@ -769,7 +931,7 @@ impl ExtentStore {
     }
 
     pub fn inventory(&self) -> Vec<ChunkId> {
-        self.inner.state.lock().unwrap().map.keys().map(chunk_id).collect()
+        self.inner.state.read().unwrap().map.keys().map(chunk_id).collect()
     }
 
     #[cfg(test)]
@@ -848,6 +1010,40 @@ mod tests {
 
     fn pattern(n: usize, seed: u8) -> Vec<u8> {
         (0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    /// Group append on the smallest index region (1024 records): thousands
+    /// of concurrent puts make batches bigger than the room left after a
+    /// compaction. They must be split, never written past the region.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn big_batches_on_a_tiny_index_region() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, p) = fresh(&dir, 8 << 20, Backend::Threads).await;
+        assert_eq!(s.inner.geo.region_records(), 1024);
+        let mut set = tokio::task::JoinSet::new();
+        // Empty chunks (one header block each), so 1500 at once fit the
+        // device while their index records overflow the region.
+        for round in 0..3 {
+            for i in 0..1500u64 {
+                let s = s.clone();
+                set.spawn(async move { s.put(&id(1, i % 60, round), &[]).await.unwrap() });
+            }
+            while let Some(r) = set.join_next().await {
+                r.unwrap();
+            }
+        }
+        for k in 0..60u64 {
+            s.put(&id(1, k, 0), &pattern(100, k as u8)).await.unwrap();
+            for round in 1..3 {
+                s.delete(&id(1, k, round)).await.unwrap();
+            }
+        }
+        drop(s);
+        let s = reopen(&p, Backend::Threads).await;
+        assert_eq!(s.chunks(), 60);
+        for k in 0..60u64 {
+            assert_eq!(s.get(&id(1, k, 0)).await.unwrap(), pattern(100, k as u8), "chunk {k}");
+        }
     }
 
     #[tokio::test]

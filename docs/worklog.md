@@ -2,6 +2,34 @@
 
 ## 2026-12-03
 
+**RDMA, round 2:** completions handled on tokio per connection (no
+thread hand-off; qd-1 RDMA now beats TCP without spinning), server requests
+spawned from the completion path, PUT stored straight from the registered
+buffer (`Backend::put_ref`), GET_RANGE assembled in / verified in the
+registered buffer. Profiled the full stack first (`PERF=1
+scripts/bench-cpu-rdma.sh`, frame-pointer build): on sequential read,
+memmove + memset were ~45% of all CPU, ~15 points of it in owfs-wire. Merged
+`perf` (its store/framing copy work overlapped) and `phase2`. Full stack on
+RDMA: seq write 5.7, seq read 4.1 CPU-s/GiB (TCP 8.8 / 5.7).
+
+**RDMA transport (roadmap #5):** `owfs-wire::rdma` (rdma_cm + RC queue
+pairs, handshake in private data, inline SEND/RECV control messages,
+payloads by RDMA READ/WRITE between per-connection registered pools, one
+completion thread per device), wire v3 advertises the endpoint, chunk
+server `--rdma-listen` (default auto), transparent choice and TCP fallback
+in `WireClient`. Tests on Soft-RoCE and mlx5. Transport: ~12 GiB/s vs
+4.6–7.4 on TCP at 1.5–4.5× less CPU per GiB for large I/O; full stack: +20–46% throughput,
+7–35% less CPU per GiB (benchmarks.md). Found on the way:
+- A 20 µs completion spin raised client CPU per GiB ~55% at store-bound
+  rates for nothing; default is now no spin. At qd 1 that makes RDMA slower
+  than TCP unless the poller spins (documented trade-off).
+- Every request SEND was signaled: two completion-thread wakeups per
+  request. Now every 16th.
+- The first full-stack RDMA run failed all shard writes: the TCP phase had
+  filled the throwaway cluster. The script now builds a fresh cluster per
+  transport.
+
+
 **Built (initial commit `d61f3cc`):** EC + placement, raw-device chunk store,
 io_uring engine, metadata state machine + journal, client, FUSE, copy-on-write
 stripes, cluster map, manager (repair/rebalance/scrub), NBD volumes, Proxmox
@@ -131,6 +159,35 @@ epochs' shards for failure domains and load; scrub keeps segment chunks only
 on their placement node. Test: epochs written on 6 nodes spread over 9 nodes
 in 3 domains, a planted stale copy is collected, a whole server can die.
 
+**Data-path performance (perf branch).** Measured with a new in-process
+benchmark (`volbench`, run on the NVMe server under the exclusive lock,
+CPU-seconds per GiB by thread group); numbers in benchmarks.md.
+- Segment log writer pipelined: 16 segments in flight, positions handed out
+  in cut order, applied to the map in order (flush still means every
+  earlier segment is durable); a failed segment is rewritten with everything
+  after it in a new epoch, and the epoch is sealed at its last durable
+  segment (the writer drains in-flight segments before switching epochs).
+  Session writes on segment volumes run concurrently (shared lock).
+- Crash/replay test found two takeover holes the pipeline widened: a dead
+  writer's in-flight shards landing after the next writer's replay (fixed:
+  takeover seals the old epoch right away), and tail segments left with
+  only k shards (fixed: the new writer rewrites their blocks).
+- Stripe cache: background, pipelined write-back (2 batches in flight,
+  commits in order; flush waits; a failure restores everything to dirty).
+- Chunk store v3: group append of index records. Review then found a batch
+  could run past a tiny index region after compaction: fixed + test.
+- SIMD Reed-Solomon (7x per core), codecs cached, encode in place.
+- I/O driver blocks in io_uring with an eventfd doorbell instead of
+  spinning; copies/zero-fills cut on the write path and range reads.
+- Daemons: OWFS_THREADS, defaults 4 (chunk server, metadata, ublk per
+  volume), 8 (nbd), 2 (manager), instead of one worker per core.
+- Review fixes: lease fencing (no flush/FUA ack after the lease could have
+  passed to another writer), log-writer panic fails flushes cleanly and
+  recovers.
+- Not fixed yet: random 4k reads still cost ~85 CPU-µs per I/O (per-message
+  syscalls and wakeups; see PERF_REPORT notes); `owfs-ublk map` defaults to
+  one queue.
+
 **Proxmox plugin completed (API 10–17):** volume_snapshot_info,
 volume_qemu_snapshot_method, rename_snapshot (refused), check_connection,
 `raw+size` export/import (`owfsctl volume export/import`), rootdir content,
@@ -150,3 +207,13 @@ existing mapping, and `free_image` disconnects NBD/ublk devices still
 serving the volume. Regression tests in plugin-ublk.t / plugin-api.t.
 Stripes + NBD storage passed the whole real-PVE VM matrix (live migration
 under fsync load, snapshots with RAM, vzdump/restore, move-disk, clones).
+
+**Integration:** perf + rdma + Proxmox fixes merged into phase2 (131 tests).
+**Proxmox round 2 fixes:** taint mode (`pct` runs `perl -T`): everything from
+command output, files, readlink or glob is validated before exec/unlink;
+owfs-meta validated; plugin tests now run with `prove -T`. Rollback detaches
+this node's NBD/ublk mapping first (stale page cache) or refuses if in use.
+Two storage entries on one cluster: each lists only its layout's volumes;
+disk names are chosen cluster-wide. owfs-ublk: kill_dev ran on a tokio
+worker; with today's 4-worker default an unmap right after map could hang in
+del_gendisk (1 in 8); now spawn_blocking (0 in 56).

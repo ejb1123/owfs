@@ -11,7 +11,7 @@ use PVE::Storage;
 use PVE::Storage::Custom::OwfsPlugin;
 
 my $P = 'PVE::Storage::Custom::OwfsPlugin';
-my $meta = $ENV{OWFS_META} or plan skip_all => 'set OWFS_META';
+my ($meta) = ($ENV{OWFS_META} // '') =~ /^(.+)$/ or plan skip_all => 'set OWFS_META';
 my $sid = 'owfs';
 
 for my $layout ('stripes', 'segments') {
@@ -74,7 +74,7 @@ for my $layout ('stripes', 'segments') {
     # disconnects the device instead of leaving it attached to nothing.
     SKIP: {
         skip 'needs root and nbd-client', 2 if $> != 0 || !-x '/usr/sbin/nbd-client';
-        local $scfg->{'owfs-nbd-socket'} = $ENV{OWFS_NBD_SOCKET} // '/run/owfs/nbd.sock';
+        local $scfg->{'owfs-nbd-socket'} = (($ENV{OWFS_NBD_SOCKET} // '/run/owfs/nbd.sock') =~ /^(.+)$/)[0];
         my $dev = $P->map_volume($sid, $scfg, "vm-$vmid-disk-1");
         like($dev, qr{^/dev/nbd\d+$}, "map_volume gave $dev");
         $P->free_image($sid, $scfg, "vm-$vmid-disk-1");

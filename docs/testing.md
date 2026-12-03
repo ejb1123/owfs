@@ -50,6 +50,24 @@ Notable integration tests:
 | `owfs-manager/tests/repair.rs` | rebuild, rebalance, scrub, scrub keeps live WAL records, failed WAL append retires the epoch safely |
 | `proxmox/t/plugin.t` | 39 plugin tests against stand-in PVE modules (`prove -Iproxmox -Iproxmox/t/lib proxmox/t`) |
 
+## RDMA
+
+The RDMA tests (`owfs-wire` `rdma::tests`, `owfs-client/tests/rdma.rs`) need
+an active RDMA device with an IPv4 address and skip (pass) without one:
+
+```sh
+scripts/remote.sh run 'sudo scripts/rdma-rxe-setup.sh'   # Soft-RoCE on a dummy netdev (10.233.0.1), once per boot
+scripts/remote.sh test -p owfs-wire                       # uses the rxe device by itself
+scripts/remote.sh run 'source ~/.cargo/env; OWFS_RDMA_TEST_IP=172.16.1.12 cargo test -p owfs-wire rdma::'   # real mlx5
+```
+
+They keep registered pools small and run one at a time, because registered
+memory counts against `ulimit -l` (8 MiB for a normal login on the server).
+Benchmarks run as root: `scripts/bench-rdma.sh` (transport alone) and
+`scripts/bench-cpu-rdma.sh` (full stack on a throwaway cluster), both via
+`remote.sh bench`. Last run (2026-12-03): all RDMA tests pass on rxe and on
+mlx5; whole workspace passes.
+
 ## End-to-end (real processes)
 
 On the dev server: `scripts/remote.sh e2e volumes|heal|ha|fuse` (release

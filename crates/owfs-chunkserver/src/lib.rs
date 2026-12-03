@@ -13,6 +13,8 @@
 //! The same port also speaks the binary data protocol (`owfs-wire`), which
 //! clients use for shard I/O; `serve` tells the two apart by the first bytes
 //! of each connection. HTTP remains for admin, scrub and debugging (curl).
+//! With an RDMA listener (`serve_with_rdma`) the same requests are also
+//! served over RDMA; the TCP handshake and `/format` advertise it.
 //!
 //! A corrupt chunk is reported as 500 with `x-owfs-error: corrupt`, so the
 //! client can treat it as a lost shard and rebuild it from parity.
@@ -32,14 +34,21 @@ use owfs_core::{ChunkId, StripeId};
 use store::{ChunkStore, StoreError};
 
 pub fn router(store: ChunkStore) -> Router {
+    router_with(store, None)
+}
+
+/// `router`, with the RDMA endpoint to report in `/format` (`ip:port`, or
+/// `:port` for "the host you reached over TCP").
+pub fn router_with(store: ChunkStore, rdma: Option<String>) -> Router {
     let max_body = store.max_chunk();
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route(
             "/format",
-            get(|State(store): State<ChunkStore>| async move {
+            get(move |State(store): State<ChunkStore>| async move {
                 axum::Json(serde_json::json!({
                     "device": store.format_info(),
+                    "rdma": rdma,
                     "supports": { "oldest": store::SUPPORT.oldest, "current": store::SUPPORT.current },
                     "wire": { "min": owfs_wire::PROTO_MIN, "max": owfs_wire::PROTO_MAX },
                     "build": owfs_core::format::BUILD,
@@ -201,6 +210,9 @@ impl owfs_wire::Backend for WireBackend {
     async fn put(&self, id: ChunkId, data: Vec<u8>) -> owfs_wire::Status {
         self.0.put(&id, &data).await.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
+    async fn put_ref(&self, id: ChunkId, data: &[u8]) -> owfs_wire::Status {
+        self.0.put(&id, data).await.err().map_or(owfs_wire::Status::Ok, wire_status)
+    }
     async fn get(&self, id: ChunkId) -> Result<Vec<u8>, owfs_wire::Status> {
         self.0.get(&id).await.map_err(wire_status)
     }
@@ -216,19 +228,53 @@ impl owfs_wire::Backend for WireBackend {
 /// HTTP API on the same port. Every connection is owned by this future, so
 /// dropping/aborting it stops the node completely.
 pub async fn serve(listener: tokio::net::TcpListener, store: ChunkStore, token: Option<String>) -> std::io::Result<()> {
+    serve_with_rdma(listener, store, token, None).await
+}
+
+/// `serve`, plus the data protocol over RDMA on `rdma` (advertised to
+/// clients in the TCP handshake and `/format`).
+pub async fn serve_with_rdma(
+    listener: tokio::net::TcpListener,
+    store: ChunkStore,
+    token: Option<String>,
+    rdma: Option<owfs_wire::rdma::Server>,
+) -> std::io::Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::service::TowerToHyperService;
 
-    let app = owfs_auth::protect(router(store.clone()), token.clone());
+    // A wildcard RDMA address means "the host clients reached over TCP".
+    let endpoint = rdma.as_ref().map(|r| {
+        let a = r.local_addr();
+        let host = if a.ip().is_unspecified() { String::new() } else { a.ip().to_string() };
+        owfs_wire::RdmaEndpoint { host, port: a.port() }
+    });
+    let app = owfs_auth::protect(
+        router_with(store.clone(), endpoint.as_ref().map(|e| format!("{}:{}", e.host, e.port))),
+        token.clone(),
+    );
     let token = token.map(std::sync::Arc::new);
     let max_payload = store.max_chunk();
+    let rdma_serve = async {
+        match rdma {
+            Some(r) => r.serve(WireBackend(store.clone()), token.clone(), max_payload).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(rdma_serve);
+    let mut rdma_stopped = false;
     let mut conns = tokio::task::JoinSet::new();
     loop {
         let (stream, _) = tokio::select! {
             r = listener.accept() => r?,
+            r = &mut rdma_serve, if !rdma_stopped => {
+                // The TCP side keeps serving; clients fall back to it.
+                tracing::error!(error = ?r.err(), "RDMA listener stopped");
+                rdma_stopped = true;
+                continue;
+            }
             Some(_) = conns.join_next(), if !conns.is_empty() => continue,
         };
-        let (app, store, token) = (app.clone(), store.clone(), token.clone());
+        let (app, store, token, endpoint) = (app.clone(), store.clone(), token.clone(), endpoint.clone());
         conns.spawn(async move {
             // Peek (don't consume) the first bytes to pick the protocol.
             let mut magic = [0u8; 4];
@@ -242,7 +288,7 @@ pub async fn serve(listener: tokio::net::TcpListener, store: ChunkStore, token: 
                 }
             }
             if &magic == owfs_wire::MAGIC {
-                if let Err(e) = owfs_wire::serve_conn(stream, WireBackend(store), token, max_payload).await {
+                if let Err(e) = owfs_wire::serve_conn_advertising(stream, WireBackend(store), token, max_payload, endpoint).await {
                     tracing::debug!(error = %e, "wire connection closed");
                 }
             } else {

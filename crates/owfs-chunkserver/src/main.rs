@@ -29,6 +29,13 @@ struct Args {
     /// Busy-poll a full core for completions (lowest latency, WEKA-style).
     #[arg(long)]
     spin: bool,
+    /// RDMA (RoCE/InfiniBand) listen address for the data protocol: `auto`
+    /// (the TCP address's IP, port + 1000, if an RDMA device serves it;
+    /// never on loopback), `off`, or `ip:port`. Clients use it when they can
+    /// and fall back to TCP otherwise. Needs a locked-memory limit of at
+    /// least OWFS_RDMA_POOL_MB (default 32) MiB per client connection.
+    #[arg(long, default_value = "auto")]
+    rdma_listen: String,
     /// Print the device's on-disk format and usage as JSON, then exit
     /// (the chunk server for that device must be stopped).
     #[arg(long, conflicts_with = "format")]
@@ -56,8 +63,40 @@ fn parse_size(s: &str) -> Result<u64, String> {
     num.parse::<u64>().map(|n| n * mult).map_err(|e| format!("bad size {s:?}: {e}"))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn rdma_listener(spec: &str, tcp: std::net::SocketAddr) -> Result<Option<owfs_wire::rdma::Server>, String> {
+    use owfs_wire::rdma::{device_count, RdmaConfig, Server};
+    let cfg = RdmaConfig::from_env();
+    match spec {
+        "off" | "none" => Ok(None),
+        "auto" => {
+            if tcp.ip().is_loopback() || device_count() == 0 {
+                return Ok(None);
+            }
+            let Some(port) = tcp.port().checked_add(1000) else { return Ok(None) };
+            match Server::bind(std::net::SocketAddr::new(tcp.ip(), port), cfg) {
+                Ok(s) => Ok(Some(s)),
+                Err(e) => {
+                    tracing::info!(error = %e, "no RDMA listener (pass --rdma-listen ip:port to require one)");
+                    Ok(None)
+                }
+            }
+        }
+        addr => {
+            let a: std::net::SocketAddr = addr.parse().map_err(|e| format!("--rdma-listen {addr:?}: {e}"))?;
+            Server::bind(a, cfg).map(Some).map_err(|e| format!("RDMA listener on {a}: {e}"))
+        }
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(owfs_core::worker_threads(4))
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -106,9 +145,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
-    tracing::info!(listen = %args.listen, device = %args.device.display(), "chunk server up");
+    let rdma = rdma_listener(&args.rdma_listen, listener.local_addr()?)?;
+    tracing::info!(
+        listen = %args.listen,
+        rdma = %rdma.as_ref().map_or("off".to_string(), |r| r.local_addr().to_string()),
+        device = %args.device.display(),
+        "chunk server up"
+    );
     tokio::select! {
-        r = owfs_chunkserver::serve(listener, store, owfs_auth::token()) => r?,
+        r = owfs_chunkserver::serve_with_rdma(listener, store, owfs_auth::token(), rdma) => r?,
         _ = tokio::signal::ctrl_c() => {}
     }
     Ok(())

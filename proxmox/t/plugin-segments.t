@@ -11,9 +11,9 @@ use PVE::Storage;
 use PVE::Storage::Custom::OwfsPlugin;
 
 my $P = 'PVE::Storage::Custom::OwfsPlugin';
-my $meta = $ENV{OWFS_META} or plan skip_all => 'set OWFS_META';
+my ($meta) = ($ENV{OWFS_META} // '') =~ /^(.+)$/ or plan skip_all => 'set OWFS_META';
 my $scfg = { 'owfs-meta' => $meta, 'owfs-layout' => 'segments',
-             'owfs-nbd-socket' => $ENV{OWFS_NBD_SOCKET} // '/run/owfs/nbd.sock' };
+             'owfs-nbd-socket' => (($ENV{OWFS_NBD_SOCKET} // '/run/owfs/nbd.sock') =~ /^(.+)$/)[0] };
 my $sid = 'owfs';
 sub sh { my $out = `@_ 2>&1`; return ($? >> 8, $out); }
 

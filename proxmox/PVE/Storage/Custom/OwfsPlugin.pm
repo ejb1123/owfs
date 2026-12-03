@@ -113,7 +113,7 @@ sub options {
 
 sub owfsctl {
     my ($scfg, @args) = @_;
-    my $meta = $scfg->{'owfs-meta'} or die "owfs: 'owfs-meta' not configured\n";
+    my $meta = meta_urls($scfg);
     my $out = '';
     run_command(
         [ $OWFSCTL, '--meta', $meta, '--json', @args ],
@@ -121,6 +121,23 @@ sub owfsctl {
         errmsg => "owfsctl @args failed",
     );
     return $out =~ /\S/ ? decode_json($out) : undef;
+}
+
+# `pct` runs with taint checks (perl -T): anything read from command
+# output, files, readlink or glob must be validated before exec/unlink.
+# The metadata URL list, validated (it ends up in exec arguments).
+sub meta_urls {
+    my ($scfg) = @_;
+    my $m = $scfg->{'owfs-meta'} or die "owfs: 'owfs-meta' not configured\n";
+    my ($ok) = $m =~ m!^((?:https?://[A-Za-z0-9.:\[\]_-]+/?)(?:,https?://[A-Za-z0-9.:\[\]_-]+/?)*)$!
+        or die "owfs: invalid owfs-meta '$m'\n";
+    return $ok;
+}
+
+sub untaint_dev {
+    my ($dev) = @_;
+    my ($ok) = ($dev // '') =~ m!^(/dev/(?:ublkb|nbd)\d+)$!;
+    return $ok;
 }
 
 sub nbd_socket {
@@ -146,7 +163,7 @@ sub ublk_mappings {
     my $map = {};
     eval {
         run_command([ @UBLK, 'list' ], outfunc => sub {
-            my ($dev, $export) = $_[0] =~ m!^(/dev/ublkb\d+)\s+(\S+)!;
+            my ($dev, $export) = $_[0] =~ m!^(/dev/ublkb\d+)\s+([A-Za-z0-9._@-]+)\s!;
             push @{ $map->{$export} }, $dev if $dev;
         });
     };
@@ -156,17 +173,20 @@ sub ublk_mappings {
 sub ublk_map {
     my ($scfg, $export) = @_;
     my $link = "$DEV_DIR/$export";
-    return readlink($link) if -l $link && -b $link;
+    if (-l $link && -b $link) {
+        my $dev = untaint_dev(readlink($link));
+        return $dev if $dev;
+    }
     unlink $link;
     # Already mapped (e.g. the link step failed earlier): reuse it.
     my ($dev) = @{ ublk_mappings()->{$export} // [] };
     if (!$dev) {
-        my $meta = $scfg->{'owfs-meta'} or die "owfs: 'owfs-meta' not configured\n";
+        my $meta = meta_urls($scfg);
         $dev = '';
         run_command([ @UBLK, '--meta', $meta, 'map', $export ],
             outfunc => sub { $dev = shift if $_[0] =~ m!^/dev/! },
             errmsg => "owfs-ublk map $export failed");
-        die "owfs: owfs-ublk printed no device for $export\n" if $dev !~ m!^/dev/ublkb\d+$!;
+        $dev = untaint_dev($dev) // die "owfs: owfs-ublk printed no device for $export\n";
     }
     eval {
         make_path($DEV_DIR);
@@ -185,8 +205,8 @@ sub ublk_unmap {
     my $link = "$DEV_DIR/$export";
     my @devs;
     if (-l $link) {
-        my $dev = readlink($link);
-        push @devs, $dev if -b $dev;
+        my $dev = untaint_dev(readlink($link));
+        push @devs, $dev if $dev && -b $dev;
     } else {
         # No link: look for a mapping anyway (a failed map, a lost link).
         @devs = @{ ublk_mappings()->{$export} // [] };
@@ -242,10 +262,11 @@ sub free_image {
     my (undef, $name) = $class->parse_volname($volname);
     # Disconnect host block devices still attached to it (or its snapshots)
     # on this node, so nothing keeps serving a deleted volume.
-    for my $record (glob("$MAP_DIR/$name"), glob("$MAP_DIR/$name\@*")) {
+    for my $found (glob("$MAP_DIR/$name"), glob("$MAP_DIR/$name\@*")) {
+        my ($record) = $found =~ m!^(\Q$MAP_DIR\E/[A-Za-z0-9._@-]+)$! or next;
         next if !-f $record;
-        chomp(my $dev = eval { PVE::Tools::file_get_contents($record) } // '');
-        eval { run_command([ 'nbd-client', '-d', $dev ]) } if $dev =~ m!^/dev/nbd\d+$! && -b $dev;
+        my $dev = untaint_dev(eval { PVE::Tools::file_get_contents($record) } =~ s/\s+$//r);
+        eval { run_command([ 'nbd-client', '-d', $dev ]) } if $dev && $dev =~ m!/nbd! && -b $dev;
         unlink $record;
     }
     if (use_ublk($scfg)) {
@@ -258,12 +279,28 @@ sub free_image {
     return undef;
 }
 
+# Disk names are unique per cluster, not per storage entry.
+sub find_free_diskname {
+    my ($class, $storeid, $scfg, $vmid, $fmt, $add_fmt_suffix) = @_;
+    my %used = map { $_->{name} => 1 } @{ owfsctl($scfg, 'volume', 'list') // [] };
+    for my $i (0 .. 999) {
+        my $name = "vm-$vmid-disk-$i";
+        return $name if !$used{$name};
+    }
+    die "owfs: no free disk name for VM $vmid\n";
+}
+
 sub list_images {
     my ($class, $storeid, $scfg, $vmid, $vollist, $cache) = @_;
     my $vols = owfsctl($scfg, 'volume', 'list') // [];
     my %wanted = map { $_ => 1 } @{ $vollist // [] };
     my $res = [];
+    # Several storage entries may point at one cluster (one per layout):
+    # each lists only volumes of its own layout, so Proxmox never sees a disk
+    # twice. (Free names are still checked cluster-wide: find_free_diskname.)
+    my $layout = $scfg->{'owfs-layout'} // 'stripes';
     for my $v (@$vols) {
+        next if ($v->{layout} // 'stripes') ne $layout;
         my ($owner) = $v->{name} =~ m/^(?:vm|base)-(\d+)-/ or next; # not a Proxmox disk
         next if defined($vmid) && $owner != $vmid;
         my $volname = $v->{name};
@@ -304,7 +341,7 @@ sub volume_resize {
     owfsctl($scfg, 'volume', 'resize', $name, '--size', $size);
     if ($running) {
         my $link = "$DEV_DIR/" . $class->export_name($volname);
-        my $dev = readlink($link) // die "owfs: $volname is not mapped\n";
+        my $dev = untaint_dev(readlink($link)) // die "owfs: $volname is not mapped\n";
         my ($blk) = $dev =~ m!/dev/(ublkb\d+)$! or die "owfs: unexpected device $dev\n";
         for (1 .. 150) {
             my $sectors = eval { PVE::Tools::file_get_contents("/sys/block/$blk/size") } // 0;
@@ -369,7 +406,7 @@ sub volume_export {
     my (undef, $name) = $class->parse_volname($volname);
     my $size = owfsctl($scfg, 'volume', 'info', $name)->{size};
     syswrite($fh, pack('Q<', $size), 8) == 8 or die "owfs: export header write failed: $!\n";
-    my $meta = $scfg->{'owfs-meta'};
+    my $meta = meta_urls($scfg);
     run_command([ $OWFSCTL, '--meta', $meta, 'volume', 'export', $export ],
         output => '>&' . fileno($fh), errmsg => "owfs: export of $export failed");
     return;
@@ -382,13 +419,13 @@ sub volume_import {
     my (undef, $name, $vmid) = $class->parse_volname($volname);
     my $hdr = '';
     sysread($fh, $hdr, 8) == 8 or die "owfs: import header read failed\n";
-    my $size = unpack('Q<', $hdr);
+    my ($size) = unpack('Q<', $hdr) =~ /^(\d+)$/ or die "owfs: bad import header\n";
     if (eval { owfsctl($scfg, 'volume', 'info', $name) }) {
         die "owfs: volume $name already exists\n" if !$allow_rename;
         $name = $class->find_free_diskname($storeid, $scfg, $vmid, 'raw');
     }
     my @layout = $scfg->{'owfs-layout'} ? ('--layout', $scfg->{'owfs-layout'}) : ();
-    my $meta = $scfg->{'owfs-meta'};
+    my $meta = meta_urls($scfg);
     run_command([ $OWFSCTL, '--meta', $meta, 'volume', 'import', $name, '--size', $size, @layout ],
         input => '<&' . fileno($fh), errmsg => "owfs: import into $name failed");
     return "$storeid:$name";
@@ -430,8 +467,31 @@ sub volume_snapshot {
 sub volume_snapshot_rollback {
     my ($class, $scfg, $storeid, $volname, $snap) = @_;
     my (undef, $name) = $class->parse_volname($volname);
+    # A host block device still attached on this node (a stopped container's
+    # rootfs, a failed deactivation) would keep serving pre-rollback data from
+    # the kernel's page cache: detach it first, or refuse if it's in use.
+    for my $dev ($class->host_mappings($scfg, $name)) {
+        my ($blk) = $dev =~ m!/dev/(\w+)$!;
+        my @holders = glob("/sys/block/$blk/holders/*");
+        my $mounted = grep { m!^\Q$dev\E\s! } split(/\n/, eval { PVE::Tools::file_get_contents('/proc/mounts') } // '');
+        die "owfs: $volname is in use on this node ($dev); stop the guest first\n" if @holders || $mounted;
+    }
+    $class->unmap_volume(undef, $scfg, $volname);
     owfsctl($scfg, 'volume', 'snapshot', 'rollback', $name, $snap);
     return undef;
+}
+
+# Host block devices currently serving volume `name` on this node.
+sub host_mappings {
+    my ($class, $scfg, $name) = @_;
+    my @devs;
+    if (use_ublk($scfg)) {
+        push @devs, @{ ublk_mappings()->{$name} // [] };
+    } elsif (-f "$MAP_DIR/$name") {
+        my $dev = untaint_dev(PVE::Tools::file_get_contents("$MAP_DIR/$name") =~ s/\s+$//r);
+        push @devs, $dev if $dev && -b $dev;
+    }
+    return @devs;
 }
 
 sub volume_snapshot_delete {
@@ -522,8 +582,8 @@ sub map_volume {
     $name .= "\@$snapname" if defined($snapname);
     my $record = "$MAP_DIR/$name";
     if (-f $record) {
-        chomp(my $dev = PVE::Tools::file_get_contents($record));
-        return $dev if -b $dev;
+        my $dev = untaint_dev(PVE::Tools::file_get_contents($record) =~ s/\s+$//r);
+        return $dev if $dev && -b $dev;
     }
     run_command([ 'modprobe', 'nbd' ]);
     my $dev;
@@ -555,8 +615,8 @@ sub unmap_volume {
     $name .= "\@$snapname" if defined($snapname);
     my $record = "$MAP_DIR/$name";
     return 1 if !-f $record;
-    chomp(my $dev = PVE::Tools::file_get_contents($record));
-    run_command([ 'nbd-client', '-d', $dev ], errmsg => "nbd-client -d $dev failed");
+    my $dev = untaint_dev(PVE::Tools::file_get_contents($record) =~ s/\s+$//r);
+    run_command([ 'nbd-client', '-d', $dev ], errmsg => "nbd-client -d $dev failed") if $dev && -b $dev;
     unlink $record;
     return 1;
 }

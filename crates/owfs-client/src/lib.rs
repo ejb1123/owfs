@@ -124,7 +124,7 @@ pub struct Client {
     nodes: Arc<RwLock<NodeTable>>,
     /// Binary data-protocol connection pools, per node (keyed with its URL
     /// so a node that moves gets a fresh pool).
-    wire: Arc<std::sync::Mutex<HashMap<u32, (String, Arc<owfs_wire::WireClient>)>>>,
+    wire: Arc<RwLock<HashMap<u32, (String, Arc<owfs_wire::WireClient>)>>>,
     layout: StripeLayout,
     quorum: WriteQuorum,
     http: reqwest::Client,
@@ -206,8 +206,19 @@ impl Client {
 
     /// The binary-protocol client for a node.
     fn wire(&self, node: u32) -> Option<Arc<owfs_wire::WireClient>> {
-        let url = self.nodes.read().unwrap().urls.get(&node)?.clone();
-        let mut pools = self.wire.lock().unwrap();
+        // Every shard request comes through here: shared locks only, no
+        // allocation, unless the node is new or moved.
+        let url = {
+            let t = self.nodes.read().unwrap();
+            let url = t.urls.get(&node)?;
+            if let Some((u, w)) = self.wire.read().unwrap().get(&node) {
+                if u == url {
+                    return Some(w.clone());
+                }
+            }
+            url.clone()
+        };
+        let mut pools = self.wire.write().unwrap();
         match pools.get(&node) {
             Some((u, w)) if *u == url => Some(w.clone()),
             _ => {
@@ -218,6 +229,12 @@ impl Client {
         }
     }
 
+    /// The data-path transport to a node (connecting if needed): RDMA when
+    /// both sides can, else TCP. None if the node is unknown or unreachable.
+    pub async fn shard_transport(&self, node: u32) -> Option<owfs_wire::Transport> {
+        self.wire(node)?.transport().await.ok()
+    }
+
     pub async fn put_shard(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> bool {
         let Some(w) = self.wire(node) else { return false };
         matches!(w.put(c, data).await, Ok(owfs_wire::Status::Ok))
@@ -226,7 +243,7 @@ impl Client {
     /// A shard's bytes, or None if the node is down, lacks it, or it's corrupt.
     pub async fn get_shard(&self, node: u32, c: &ChunkId) -> Option<Vec<u8>> {
         let w = self.wire(node)?;
-        match w.get(c).await {
+        match w.get_sized(c, Some(self.layout.chunk_size())).await {
             Ok(Ok(body)) if body.len() == self.layout.chunk_size() => {
                 self.count(body.len());
                 Some(body)
@@ -237,7 +254,7 @@ impl Client {
 
     /// `count` 4 KiB blocks of a shard from block `first`, each verified
     /// end to end against the CRC stored with it. None if unavailable.
-    pub async fn get_shard_range(&self, node: u32, c: &ChunkId, first: u32, count: u32) -> Option<Vec<u8>> {
+    pub async fn get_shard_range(&self, node: u32, c: &ChunkId, first: u32, count: u32) -> Option<owfs_wire::RangeData> {
         match self.wire(node)?.get_range(c, first, count).await {
             Ok(Ok(body)) => {
                 self.count(body.len());
@@ -298,11 +315,12 @@ impl Client {
         let cands = self.candidates(sid);
         let mut placement = vec![NO_NODE; width];
 
-        // First round, in parallel: shard i -> i-th candidate.
+        // First round, in parallel: shard i -> i-th candidate (each shard
+        // moves into its put; a fallback re-encodes, which is rare).
         let mut puts: FuturesUnordered<_> = shards
-            .iter()
+            .into_iter()
             .enumerate()
-            .filter_map(|(i, shard)| cands.get(i).map(|&n| (i, n, shard.clone())))
+            .filter_map(|(i, shard)| cands.get(i).map(|&n| (i, n, shard)))
             .map(|(i, node, shard)| async move {
                 let c = ChunkId { stripe: sid, version, index: i as u8 };
                 (i, node, self.put_shard(node, &c, shard).await)
@@ -322,6 +340,7 @@ impl Client {
 
         // Fallbacks: retry each failed shard on the remaining candidates.
         let mut next = width.min(cands.len());
+        let shards = if failed.is_empty() { Vec::new() } else { encode_stripe(&self.layout, bytes)? };
         for i in failed {
             while next < cands.len() {
                 let node = cands[next];

@@ -4,10 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["rdma"]
+# RDMA (RoCE v2 / InfiniBand) transport. Linux only; rdma-core is loaded at
+# run time, so binaries still start (and use TCP) on hosts without it.
+# Building needs cmake and libclang.
+rdma = ["dep:rdma-mummy-sys", "dep:libc"]
+
 [dependencies]
 owfs-core.workspace = true
 crc32c = "0.6"
+sha2 = "0.10"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rdma-mummy-sys = { version = "0.2.4", optional = true }
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

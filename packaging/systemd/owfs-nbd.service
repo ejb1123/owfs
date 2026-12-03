@@ -14,6 +14,7 @@ RestartSec=1
 RuntimeDirectory=owfs
 RuntimeDirectoryPreserve=yes
 RuntimeDirectoryMode=0755
+LimitMEMLOCK=infinity
 NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=yes

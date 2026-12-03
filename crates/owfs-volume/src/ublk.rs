@@ -152,7 +152,11 @@ struct Req {
 }
 
 fn serve(o: MapOpts) -> i32 {
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(owfs_core::worker_threads(4)) // one process per volume
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
     let opened = rt.block_on(async {
         let vols = Volumes::connect(&o.meta).await.map_err(|e| e.to_string())?;
         let s = Session::open(&vols, &o.export, o.max_dirty).await.map_err(|e| e.to_string())?;
@@ -272,9 +276,15 @@ fn serve(o: MapOpts) -> i32 {
             _ = tokio::signal::ctrl_c() => {}
         }
         tracing::info!("stopping device");
-        if let Ok(c) = UblkCtrl::new_simple(id) {
-            let _ = c.kill_dev();
-        }
+        // kill_dev blocks until the kernel has drained the device, which
+        // needs in-flight requests answered by this runtime: never block a
+        // worker on it.
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(c) = UblkCtrl::new_simple(id) {
+                let _ = c.kill_dev();
+            }
+        })
+        .await;
     });
     let result = ctrl.run_target(tgt_init, q_fn, on_ready);
     drop(ctrl); // deletes the device

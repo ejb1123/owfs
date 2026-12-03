@@ -9,6 +9,10 @@
  owfs-manager (health, repair, rebalance, scrub) ───────────┘
 ```
 
+The data protocol runs over TCP or, when both ends have an RDMA device, over
+RDMA (RoCE v2): chunk servers advertise an RDMA endpoint and clients move
+their shard I/O there, falling back to TCP ([design-rdma.md](design-rdma.md)).
+
 ## Components
 
 | Process | Role |

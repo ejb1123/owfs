@@ -198,6 +198,7 @@ acknowledged writes.
 ```
 handshake  C->S  "OWD1" | token_len u16 | token | min_ver u16 | max_ver u16
            S->C  status u8 | version u16 (chosen, or the server's max if no overlap)
+                 [v3+, status ok: rdma_port u16 (0 = none) | host_len u8 | host]
 request    C->S  op u8 | index u8 | 0u16 | len u32 | id u64 | inode u64 | stripe u64 | version u64 | payload
 response   S->C  id u64 | status u8 | 0u8 x3 | len u32 | payload
 ```
@@ -207,13 +208,33 @@ Ops: 1 PUT, 2 GET, 3 DELETE (v1); 4 GET_RANGE (v2): payload
 being those stored with each 4 KiB block; the client checks them (end to end).
 Against a v1 server the client falls back to GET and slices.
 
-Both sides speak a range (`PROTO_MIN..=PROTO_MAX`, currently 1..=2) and use
+Version 3 adds the RDMA endpoint to a successful handshake reply (empty host
+= the host the client reached over TCP). Nothing else changes over TCP.
+
+Both sides speak a range (`PROTO_MIN..=PROTO_MAX`, currently 1..=3) and use
 the highest version in common, so mixed releases interoperate during a
 rolling upgrade. No overlap → status 9 `Unsupported` with a message naming
 both ranges.
 
 Status codes: 0 ok, 1 not found, 2 corrupt, 3 too large, 4 no space, 5 I/O,
 6 denied, 7 bad request, 8 read-only, 9 unsupported.
+
+### Over RDMA (`owfs-wire::rdma`, RC queue pairs via rdma_cm)
+
+```
+connect private data  C->S  "OWD1" | min_ver u16 | max_ver u16 | 0u8 x2 | sha256("owfs-rdma-token\0" + token) [32]
+accept private data   S->C  0u8 | version u16 | recv_depth u16 | max_payload u32
+reject private data   S->C  status u8 | server max version u16
+request  (SEND)       C->S  request header [40, len = inline bytes] | addr u64 | rkey u32 | len u32 | inline [len]
+response (SEND)       S->C  response header [16, len = body bytes written]
+```
+
+The descriptor names a region of the client's registered pool: PUT's data
+(the server RDMA-READs it), or where GET / GET_RANGE bodies go (the server
+RDMA-WRITEs them, then SENDs the response; RC ordering makes the data
+visible first). Bodies are the TCP ones (GET_RANGE: `n | crcs | data`). A
+GET whose chunk exceeds the offered capacity gets status 3 with `len` = the
+size needed. The same version range and status codes as TCP apply.
 
 ## Metadata HTTP API
 

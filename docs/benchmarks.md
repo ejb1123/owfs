@@ -51,6 +51,78 @@ Reads use ~28 cores (saturated). One 100G port (~11 GiB/s) on ~24 cores
 needs ≤ 2 CPU-s/GiB end to end: 3–5× better. Writes use only ~14 cores, so
 they're also limited by latency/serialization, not just CPU.
 
+## RDMA vs TCP (2026-12-03)
+
+Data-path transport (roadmap #5, [design](design-rdma.md)). Same host:
+client and server talk through 172.16.1.12 (`mlx5_0`), so RDMA runs through
+the NIC's loopback and TCP through the kernel's; no second machine yet.
+CPU-seconds per GiB from each process's utime + stime over the timed phase.
+
+**Transport alone** (`scripts/bench-rdma.sh`: one `wirebench` server with an
+in-memory backend, one client process, 8 s per run, default settings):
+
+| Job | TCP GiB/s | RDMA GiB/s | TCP CPU-s/GiB client / server | RDMA CPU-s/GiB client / server |
+|---|---|---|---|---|
+| PUT 1M qd32 | 5.79 | **11.67** | 0.69 / 0.49 | 0.36 / 0.26 |
+| GET 1M qd32 | 7.44 | **11.72** | 0.41 / 0.71 | 0.09 / 0.28 |
+| PUT 64K qd64 | 4.55 | **12.14** | 1.06 / 0.57 | 0.48 / 0.38 |
+| GET 64K qd64 | 4.58 | **12.60** | 0.85 / 0.94 | 0.27 / 0.45 |
+| GET_RANGE 4K qd64 | 172k IOPS | **456k IOPS** | 5.89 / 5.46 | 2.30 / 5.68 |
+
+RDMA runs at the port's line rate (~100 Gb/s) where TCP tops out at
+4.6–7.4 GiB/s. The client's CPU per GiB includes the benchmark's own buffer
+copies (same for both). With a real chunk store on a file in /var/tmp
+behind the server, PUTs are store-bound (~1.2 GiB/s either way); GET 64K
+goes 2.90 → 4.82 GiB/s and its client CPU 0.91 → 0.30 CPU-s/GiB.
+
+Completion-thread spin (`OWFS_RDMA_SPIN`), RDMA PUT 64K qd64, store-bound:
+client CPU-s/GiB 0.70 (no spin, the default), 0.80 (5 µs), 1.09 (20 µs),
+1.65 (always), throughput unchanged at ~0.9 GiB/s. Latency is the other
+side of it, queue depth 1:
+
+| qd 1, 64K | TCP | RDMA, no spin | RDMA, spin always |
+|---|---|---|---|
+| GET_RANGE 4K | 29.8k IOPS | 20.9k | **33.7k** |
+| GET | 18.9k IOPS | 18.7k | **27.0k** |
+| PUT | 18.6k IOPS | 12.9k | **20.4k** |
+
+Without spinning, each request crosses the completion thread's sleep/wake
+and a hand-off to tokio (twice on the server for PUT), which costs more than
+TCP's syscalls at qd 1. Spinning costs ~1.5 cores per process.
+
+**Full stack** (`scripts/bench-cpu-rdma.sh 4`: this tree's binaries, a
+throwaway cluster with 5 chunk servers on tmpfs images, 3+2, 64 KiB chunks,
+4 segment volumes through ublk, a fresh cluster per transport, pidstat per
+process type):
+
+| Job | TCP | RDMA | TCP CPU-s/GiB (ublk / chunk servers) | RDMA CPU-s/GiB (ublk / chunk servers) |
+|---|---|---|---|---|
+| Seq write 1M qd32 | 0.55 GiB/s | **0.74** | 12.60 (5.14 / 7.46) | **8.62** (2.49 / 6.14) |
+| Seq read 1M qd32 | 3.58 GiB/s | **4.34** | 5.99 (3.31 / 2.69) | **5.60** (2.98 / 2.62) |
+| Rand read 4k qd64 | 0.76 GiB/s | **1.11** | 28.43 (14.02 / 14.41) | **18.60** (8.42 / 10.18) |
+| Rand write 4k qd64 | 0.58 GiB/s | **0.80** | 18.30 (10.04 / 8.26) | **13.13** (6.24 / 6.88) |
+
+RDMA takes 7–35% off the CPU per GiB and adds 20–46% throughput, but the
+total stays far from the ≤ 2 CPU-s/GiB target: most of the cost is owfs
+itself (session, segment log, EC, chunk store), not the transport. The
+transport's share is visible in the first table: ~0.4–0.7 CPU-s/GiB both
+sides together on RDMA for large I/O.
+
+**After merging `perf`, with completions on tokio** (same scripts, same
+day; `perf` brings the store/EC/framing CPU work, so TCP improved too):
+
+| Job | TCP | RDMA | TCP CPU-s/GiB (ublk / chunk servers) | RDMA CPU-s/GiB (ublk / chunk servers) |
+|---|---|---|---|---|
+| Seq write 1M qd32 | 0.95 GiB/s | **1.05** | 8.81 (3.46 / 5.35) | **5.71** (2.09 / 3.62) |
+| Seq read 1M qd32 | 4.19 GiB/s | **5.20** | 5.74 (2.85 / 2.89) | **4.10** (2.12 / 1.99) |
+| Rand read 4k qd64 | 0.78 GiB/s | **1.22** | 28.06 (13.63 / 14.43) | **16.46** (7.68 / 8.77) |
+| Rand write 4k qd64 | 1.36 GiB/s | **1.74** | 13.22 (7.47 / 5.74) | **9.12** (5.28 / 3.84) |
+
+qd 1, 64K, default settings: TCP GET_RANGE 29.5k / GET 19.7k / PUT 20.1k
+IOPS; RDMA 34.4k / 27.3k / 22.1k at ~0.3 cores per process (was 20.9k /
+18.7k / 12.9k before completions moved onto tokio). Spinning always no
+longer helps (33.9k / 26.8k / 20.2k) and costs ~1.5 cores.
+
 Load average 36 on 32 cores during the run: **CPU-bound** (clients, ublk
 daemons and chunk servers share the box). The next limit is CPU per byte,
 not the drives or the layout.
@@ -65,6 +137,48 @@ profiling.
 
 The sixth drive (nvme0n1, model KCD61LUL7T68, fw 8001) does 3.3k IOPS / 13
 MB/s raw with 2383 error-log entries: excluded. See hardware.md.
+
+## Data path, in-process cluster on the server (perf branch, 2026-12-03)
+
+**Not end-to-end numbers.** `crates/owfs-volume/examples/volbench.rs`: five
+v3 chunk servers + one metadata server + a volume `Session`, all in one
+process on dev-server, drive images in `/dev/shm` (tmpfs, buffered: no
+NVMe, so io_uring falls back to kernel worker threads), 3+2, 64 KiB chunks,
+4 GiB volume, no ublk/NBD. Driven like ublk drives a session (512 KiB
+sequential = ublk's max_io, qd32; random 4k qd128; 10 s per random job).
+Run alone on the box (`scripts/volbench-server.sh`, exclusive lock). CPU is
+the whole process (client + servers + I/O threads) per GiB moved or per
+I/O, from `/proc/self/task/*/stat`. "Before" = the branch start (commit
+dd1cd29) with today's benchmark; "after" = perf branch at 9239749.
+
+Workers per runtime: 32+32 (one per core, what every daemon used) and 4
+client + 8 server (closest to the new daemon defaults, `OWFS_THREADS`).
+
+| Job | before, 32+32 | after, 32+32 | before, 4+8 | after, 4+8 |
+|---|---|---|---|---|
+| segments seq write | 350 MiB/s, 9.4 s/GiB | 1178 MiB/s, 8.2 s/GiB | 332 MiB/s, 9.3 s/GiB | **1265 MiB/s, 6.8 s/GiB** |
+| segments seq read | 3573 MiB/s, 5.9 s/GiB | 3482 MiB/s, 4.4 s/GiB | 2780 MiB/s, 3.9 s/GiB | **3278 MiB/s, 3.5 s/GiB** |
+| segments rand write 4k | 66k IOPS, 43 µs/IO | 133k IOPS, 90 µs/IO | 70k IOPS, 40 µs/IO | **167k IOPS, 34 µs/IO** |
+| segments 4k write+FUA qd32 | 5.1k IOPS | **23.3k IOPS** | 5.3k IOPS | 17.2k IOPS |
+| segments rand read 4k | 202k IOPS, 86 µs/IO | 193k IOPS, 90 µs/IO | 166k IOPS, 81 µs/IO | 173k IOPS, 84 µs/IO |
+| stripes seq write | 421 MiB/s, 10.5 s/GiB | 733 MiB/s, 9.4 s/GiB | 423 MiB/s, 10.3 s/GiB | **1383 MiB/s, 6.8 s/GiB** |
+| stripes rand write 4k | 1.4k IOPS | 2.6k IOPS | 1.4k IOPS | 2.3k IOPS |
+
+Reading:
+- Writes: the segment log writes 16 segments at once (was one at a time),
+  stripe write-back runs in the background, chunk stores group their index
+  writes, erasure coding is SIMD. Throughput 2.5–3.8x.
+- CPU per byte: copies, zero-fills and the I/O driver's busy-wait are gone
+  from the write path (about 30% of samples were memcpy/memset/page faults).
+  What's left is mostly kernel: loopback TCP (with nftables evaluated on
+  every packet), syscalls with SRSO mitigation, futex wakeups.
+- **Worker threads matter as much as code**: with 32 workers the pipelined
+  segment writer costs 90 µs CPU per random write (2x the old sequential
+  one); with 4 it costs 34 µs at higher IOPS. Hence the new defaults.
+- Random reads are unchanged at ~85 CPU-µs per I/O: ~8 syscalls and ~7
+  cross-thread wakeups per request (client task -> wire writer -> server
+  reader -> handler -> I/O driver x2 -> reply writer -> client reader).
+  That is the next structural target (see PERF notes in worklog).
 
 **Caveat for everything below:** measured in a Lima VM on a MacBook, with
 image files as drives. Until 2026-12-03 those files sat in the VM's `/tmp`,
