@@ -18,8 +18,14 @@
 //!   `seqwrite,seqread,randread,randwrite,fsync,randread64k`.
 //! - `QD_RAND` (128), `QD_SEQ` (32), `BS_SEQ` (524288, ublk's max_io).
 //! - `MAX_DIRTY`: stripe write-back buffer in stripes (64, ublk's default).
+//! - `CLIENT_THREADS`, `SERVER_THREADS`: tokio workers (default: one per core).
 //!
 //! Numbers are only meaningful as before/after on the same machine.
+//!
+//! On Linux each job also reports CPU time from `/proc/self/task/*/stat`,
+//! split by thread: `client` (the volume session's runtime), `server` (chunk
+//! servers + metadata runtime), `io` (chunk store I/O threads), as CPU-seconds
+//! per GiB moved and CPU-microseconds per I/O.
 
 use owfs_blockio::blockdev::FileDevice;
 use owfs_blockio::ioq::{IoEngine, IoOptions};
@@ -57,7 +63,11 @@ fn start_cluster(cfg: &Cfg, dir: &std::path::Path) -> String {
     let (nodes, cs, drive, k, m) = (cfg.nodes, cfg.cs, cfg.drive, cfg.k, cfg.m);
     let dir = dir.to_path_buf();
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("server").build().unwrap();
+        let mut b = tokio::runtime::Builder::new_multi_thread();
+        if let Some(n) = std::env::var("SERVER_THREADS").ok().and_then(|v| v.parse().ok()) {
+            b.worker_threads(n);
+        }
+        let rt = b.enable_all().thread_name("server").build().unwrap();
         rt.block_on(async move {
             let mut urls = Vec::new();
             for i in 0..nodes {
@@ -92,6 +102,44 @@ struct Stats {
     bytes: u64,
     secs: f64,
     lat: Vec<u32>, // microseconds
+    /// CPU seconds: (client, server, io, other).
+    cpu: [f64; 4],
+}
+
+/// CPU seconds used so far by this process's threads, by group (Linux;
+/// zeros elsewhere). Threads that already exited are counted in `other`
+/// through the process total.
+fn cpu_now() -> [f64; 4] {
+    let mut g = [0f64; 4];
+    let Ok(dir) = std::fs::read_dir("/proc/self/task") else { return g };
+    let tick = 100.0; // USER_HZ
+    let parse = |stat: &str| -> Option<(String, f64)> {
+        let (l, r) = (stat.find('(')?, stat.rfind(')')?);
+        let comm = stat[l + 1..r].to_string();
+        let f: Vec<&str> = stat[r + 2..].split_whitespace().collect();
+        // Fields after the comm start at field 3 (state): utime is 14, stime 15.
+        Some((comm, (f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?) / tick))
+    };
+    let mut threads = 0.0;
+    for e in dir.flatten() {
+        let Ok(st) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        let Some((comm, t)) = parse(&st) else { continue };
+        let i = if comm.starts_with("client") {
+            0
+        } else if comm.starts_with("server") {
+            1
+        } else if comm.starts_with("owfs-io") {
+            2
+        } else {
+            3
+        };
+        g[i] += t;
+        threads += t;
+    }
+    if let Some((_, total)) = std::fs::read_to_string("/proc/self/stat").ok().as_deref().and_then(parse) {
+        g[3] += (total - threads).max(0.0);
+    }
+    g
 }
 
 fn rng(seed: u64) -> impl FnMut() -> u64 {
@@ -111,6 +159,7 @@ async fn run(s: Arc<Session>, kind: Kind, bs: usize, qd: usize, random: bool, li
     let blocks = size / bs as u64;
     let cursor = Arc::new(AtomicU64::new(0));
     let deadline = Instant::now() + Duration::from_secs_f64(secs);
+    let cpu0 = cpu_now();
     let t0 = Instant::now();
     let mut set = tokio::task::JoinSet::new();
     for w in 0..qd {
@@ -153,19 +202,29 @@ async fn run(s: Arc<Session>, kind: Kind, bs: usize, qd: usize, random: bool, li
         s.flush().await.expect("flush");
     }
     let secs = t0.elapsed().as_secs_f64();
+    let cpu1 = cpu_now();
+    let cpu = [0, 1, 2, 3].map(|i| cpu1[i] - cpu0[i]);
     let ops = lat.len() as u64;
-    Stats { ops, bytes: ops * bs as u64, secs, lat }
+    Stats { ops, bytes: ops * bs as u64, secs, lat, cpu }
 }
 
 fn report(layout: &str, name: &str, mut st: Stats) {
     st.lat.sort_unstable();
     let p = |q: f64| st.lat.get(((st.lat.len() as f64 * q) as usize).min(st.lat.len().saturating_sub(1))).copied().unwrap_or(0);
+    let cpu: f64 = st.cpu.iter().sum();
+    let gib = st.bytes as f64 / (1u64 << 30) as f64;
     println!(
-        "{layout:<9} {name:<26} {:>9.0} MiB/s {:>9.0} IOPS   p50 {:>7} us  p99 {:>7} us",
+        "{layout:<9} {name:<26} {:>9.0} MiB/s {:>9.0} IOPS   p50 {:>7} us  p99 {:>7} us   cpu {:>6.2} s/GiB {:>6.1} us/IO (client {:.1} server {:.1} io {:.1} other {:.1} s)",
         st.bytes as f64 / st.secs / (1 << 20) as f64,
         st.ops as f64 / st.secs,
         p(0.5),
         p(0.99),
+        cpu / gib.max(1e-9),
+        cpu * 1e6 / (st.ops.max(1) as f64),
+        st.cpu[0],
+        st.cpu[1],
+        st.cpu[2],
+        st.cpu[3],
     );
 }
 
@@ -243,7 +302,11 @@ fn main() {
             return;
         }
     };
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("client").build().unwrap();
+    let mut b = tokio::runtime::Builder::new_multi_thread();
+    if let Some(n) = std::env::var("CLIENT_THREADS").ok().and_then(|v| v.parse().ok()) {
+        b.worker_threads(n);
+    }
+    let rt = b.enable_all().thread_name("client").build().unwrap();
     let meta = start_cluster(&cfg, &dir);
     rt.block_on(bench(&cfg, &meta, layout));
     for i in 0..cfg.nodes {
