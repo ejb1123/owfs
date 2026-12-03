@@ -416,8 +416,22 @@ impl Session {
     /// *promised* durable after a flush, but there's no reason to drop them.
     pub async fn close(&self) {
         let mut l = self.lease.lock().await;
+        // Write back only while the lease is certainly ours. A writer that
+        // was paused past its TTL may have been replaced: its write-back
+        // would land over the new writer's data (durability.md, 2). Its
+        // acknowledged writes are in the log, which the new writer replayed.
+        if l.holding() && self.fenced().is_err() {
+            if let Some(r) = l.renew().await {
+                if r.is_err() {
+                    tracing::error!(volume = %self.name, "write lease lost before close: not writing back");
+                    l.set_holding(false);
+                }
+            }
+        }
         let mut c = self.cache.write().await;
-        if c.dirty() {
+        if c.dirty() && !l.holding() {
+            tracing::error!(volume = %self.name, "closing without the write lease: unflushed writes dropped");
+        } else if c.dirty() {
             if let Err(e) = c.destage().await {
                 tracing::error!(volume = %self.name, error = %e, "failed to write back on close");
             }

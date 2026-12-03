@@ -284,3 +284,13 @@ Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
 the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
+
+**Chaos testing (chaos).** New crates: `owfs-fault` (failpoints, compiled
+out of release builds) and `owfs-chaos` (fault proxies, an in-process
+cluster whose nodes can be killed, restarted and partitioned, client
+"processes" that can be frozen or crashed, a history checker, a nemesis,
+and dm-log-writes power-loss tools). docs/durability.md lists every "when is
+a write done" assumption with its test. First findings: a writer frozen
+past its lease TTL could still commit an old stripe write-back over the
+new writer's flushed data (open; fencing proposal in design-fencing.md), and
+`Session::close()` wrote a stale cache back after the lease was lost (fixed).
