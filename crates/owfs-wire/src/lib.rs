@@ -156,25 +156,36 @@ impl RdmaEndpoint {
 
 // ---------------------------------------------------------------- framing
 
+/// A reply body owned by whatever produced it (a Vec, or the store's
+/// aligned read buffer), sent from where it is.
+pub type Body = Box<dyn AsRef<[u8]> + Send + Sync>;
+
 /// One outgoing frame: a header and up to two body parts, sent without
 /// copying them into one buffer.
 struct Frame {
     hdr: [u8; REQ_HDR],
     hlen: usize,
     a: Vec<u8>,
-    b: Vec<u8>,
+    b: Option<Body>,
 }
 
 impl Frame {
-    fn new(hdr: &[u8], a: Vec<u8>, b: Vec<u8>) -> Self {
+    fn new(hdr: &[u8], a: Vec<u8>, b: Option<Body>) -> Self {
         let mut h = [0u8; REQ_HDR];
         h[..hdr.len()].copy_from_slice(hdr);
         Self { hdr: h, hlen: hdr.len(), a, b }
     }
     fn slices(&self) -> impl Iterator<Item = &[u8]> {
-        [&self.hdr[..self.hlen], &self.a[..], &self.b[..]].into_iter().filter(|s| !s.is_empty())
+        let b: &[u8] = self.b.as_ref().map_or(&[], |b| (**b).as_ref());
+        [&self.hdr[..self.hlen], &self.a[..], b].into_iter().filter(|s| !s.is_empty())
     }
 }
+
+/// Socket read buffer. Small, on purpose: tokio's BufReader reads straight
+/// into the destination when it is empty and the read is bigger than its
+/// buffer, so bodies (shards, ranges) skip a copy; headers and small frames
+/// are still read many per syscall.
+const READ_BUF: usize = 16 * 1024;
 
 /// Frames that fit in one writev (IOV_MAX is 1024; three slices a frame).
 const SINK_BATCH: usize = 256;
@@ -414,6 +425,11 @@ pub trait Backend: Clone + Send + Sync + 'static {
     fn put_ref<'a>(&'a self, id: ChunkId, data: &'a [u8]) -> impl Future<Output = Status> + Send + 'a {
         async move { self.put(id, data.to_vec()).await }
     }
+    /// `get_range`, the data in whatever buffer the store read it into
+    /// (sent from there, no copy). Default: `get_range`'s Vec.
+    fn get_range_body(&self, id: ChunkId, first: u32, count: u32) -> impl Future<Output = Result<(Body, Vec<u32>), Status>> + Send {
+        async move { self.get_range(id, first, count).await.map(|(d, c)| (Box::new(d) as Body, c)) }
+    }
     /// `count` 4 KiB blocks from block `first`, with each block's stored
     /// CRC32C. Default: whole GET, sliced (CRCs computed here).
     fn get_range(&self, id: ChunkId, first: u32, count: u32) -> impl Future<Output = Result<(Vec<u8>, Vec<u32>), Status>> + Send {
@@ -450,7 +466,7 @@ pub async fn serve_conn_advertising<B: Backend>(
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (r, w) = stream.into_split();
-    let mut r = BufReader::with_capacity(256 * 1024, r);
+    let mut r = BufReader::with_capacity(READ_BUF, r);
     let mut w = BufWriter::with_capacity(4096, w);
 
     // Handshake.
@@ -504,32 +520,33 @@ pub async fn serve_conn_advertising<B: Backend>(
             let (backend, tx) = (backend.clone(), tx.clone());
             let op = h[0];
             tasks.spawn(async move {
-                let (status, head, body) = match op {
-                    1 => (backend.put(chunk, payload).await, vec![], vec![]),
+                let (status, head, body): (Status, Vec<u8>, Option<Body>) = match op {
+                    1 => (backend.put(chunk, payload).await, vec![], None),
                     2 => match backend.get(chunk).await {
-                        Ok(d) => (Status::Ok, vec![], d),
-                        Err(s) => (s, vec![], vec![]),
+                        Ok(d) => (Status::Ok, vec![], Some(Box::new(d))),
+                        Err(s) => (s, vec![], None),
                     },
-                    3 => (backend.delete(chunk).await, vec![], vec![]),
+                    3 => (backend.delete(chunk).await, vec![], None),
                     4 if version >= 2 && payload.len() == 8 => {
-                        match backend.get_range(chunk, u32_at(&payload, 0), u32_at(&payload, 4)).await {
+                        match backend.get_range_body(chunk, u32_at(&payload, 0), u32_at(&payload, 4)).await {
                             Ok((data, crcs)) => {
                                 let mut head = Vec::with_capacity(4 + crcs.len() * 4);
                                 head.extend_from_slice(&(crcs.len() as u32).to_le_bytes());
                                 for c in &crcs {
                                     head.extend_from_slice(&c.to_le_bytes());
                                 }
-                                (Status::Ok, head, data)
+                                (Status::Ok, head, Some(data))
                             }
-                            Err(s) => (s, vec![], vec![]),
+                            Err(s) => (s, vec![], None),
                         }
                     }
-                    _ => (Status::BadRequest, vec![], vec![]),
+                    _ => (Status::BadRequest, vec![], None),
                 };
+                let blen = body.as_ref().map_or(0, |b| (**b).as_ref().len());
                 let mut rh = [0u8; RESP_HDR];
                 rh[0..8].copy_from_slice(&id.to_le_bytes());
                 rh[8] = status as u8;
-                rh[12..16].copy_from_slice(&((head.len() + body.len()) as u32).to_le_bytes());
+                rh[12..16].copy_from_slice(&((head.len() + blen) as u32).to_le_bytes());
                 let _ = tx.send(Frame::new(&rh, head, body));
                 drop(permit);
             });
@@ -582,7 +599,7 @@ impl Conn {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
         stream.set_nodelay(true)?;
         let (r, w) = stream.into_split();
-        let mut r = BufReader::with_capacity(256 * 1024, r);
+        let mut r = BufReader::with_capacity(READ_BUF, r);
         let mut w = BufWriter::with_capacity(4096, w);
         let t = token.unwrap_or("").as_bytes();
         w.write_all(MAGIC).await?;
@@ -918,7 +935,7 @@ impl WireClient {
         let (tx, rx) = oneshot::channel();
         conn.pending.lock().unwrap().insert(id, tx);
         let h = encode_req(op, chunk, id, payload.len() as u32);
-        if conn.sink.send(Frame::new(&h, payload, Vec::new())).is_err() {
+        if conn.sink.send(Frame::new(&h, payload, None)).is_err() {
             conn.pending.lock().unwrap().remove(&id);
             return Err(broken("connection closed"));
         }

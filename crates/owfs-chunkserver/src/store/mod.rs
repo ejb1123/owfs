@@ -200,6 +200,15 @@ impl ChunkStore {
         }
     }
 
+    /// `get_range` without copying the data out of the read buffer (v3;
+    /// v2 copies as before). Returns the data and each block's CRC.
+    pub async fn get_range_body(&self, id: &ChunkId, first: u32, count: u32) -> Result<(Box<dyn AsRef<[u8]> + Send + Sync>, Vec<u32>), StoreError> {
+        match &self.0 {
+            Kind::V3(s) => s.get_range_buf(id, first, count).await.map(|(d, c)| (Box::new(d) as Box<dyn AsRef<[u8]> + Send + Sync>, c)),
+            Kind::V2(_) => self.get_range(id, first, count).await.map(|r| (Box::new(r.data) as Box<dyn AsRef<[u8]> + Send + Sync>, r.crcs)),
+        }
+    }
+
     pub async fn delete(&self, id: &ChunkId) -> Result<(), StoreError> {
         each!(self, s => s.delete(id).await)
     }

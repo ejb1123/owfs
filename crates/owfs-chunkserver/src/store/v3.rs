@@ -55,7 +55,7 @@
 //! RAM: one map entry per chunk (~80 B) plus the free-extent map.
 
 use super::{block_crcs, chunk_id, key, FormatInfo, Key, Range, StoreError, SUPPORT};
-use owfs_blockio::blockdev::{round_up, AlignedBuf, BLOCK};
+use owfs_blockio::blockdev::{round_up, AlignedBuf, AlignedSlice, BLOCK};
 use owfs_blockio::ioq::IoEngine;
 use owfs_core::format::{self, Access, Features};
 use owfs_core::{ChunkId, StripeId};
@@ -838,6 +838,13 @@ impl ExtentStore {
     }
 
     pub async fn get_range(&self, id: &ChunkId, first: u32, count: u32) -> Result<Range, StoreError> {
+        let (data, crcs) = self.get_range_buf(id, first, count).await?;
+        Ok(Range { data: data.to_vec(), crcs })
+    }
+
+    /// `get_range`, the data left in the buffer it was read into (to be sent
+    /// from there).
+    pub async fn get_range_buf(&self, id: &ChunkId, first: u32, count: u32) -> Result<(AlignedSlice, Vec<u32>), StoreError> {
         let k = key(id);
         loop {
             let loc = self.lookup(&k).ok_or(StoreError::NotFound)?;
@@ -848,20 +855,19 @@ impl ExtentStore {
             let io = &self.inner.io;
             let base = loc.start * BLOCK as u64;
             let (lo, hi) = (first as usize * BLOCK, ((first + count) as usize * BLOCK).min(loc.len as usize));
+            let range = first as usize..(first + count) as usize;
             // Known block CRCs: just the data blocks, verified against them.
             // A mismatch (or a stale entry) falls through to the full path,
             // which re-reads the header from the device.
             let cached = self.inner.crcs.lock().unwrap().get(&k, &loc);
             if let Some(crcs) = cached {
                 let d = io.read(base + (1 + first as u64) * BLOCK as u64, count as usize * BLOCK).await?;
-                let data = &d[..hi - lo];
-                let mine = &crcs[first as usize..(first + count) as usize];
-                if data.chunks(BLOCK).map(crc32c::crc32c).eq(mine.iter().copied()) {
-                    return Ok(Range { data: data.to_vec(), crcs: mine.to_vec() });
+                if d[..hi - lo].chunks(BLOCK).map(crc32c::crc32c).eq(crcs[range.clone()].iter().copied()) {
+                    return Ok((AlignedSlice::new(d, 0, hi - lo), crcs[range].to_vec()));
                 }
             }
             // Header and data in one read when they're adjacent, else two;
-            // verified in place, the data copied out once.
+            // verified in place.
             let (one, two) = if first == 0 {
                 (io.read(base, (1 + count as usize) * BLOCK).await?, None)
             } else {
@@ -872,21 +878,25 @@ impl ExtentStore {
                 (h?, Some(d?))
             };
             let (hdr, data): (&[u8], &[u8]) = match &two {
-                None => (&one[..BLOCK], &one[BLOCK..]),
-                Some(d) => (&one[..], &d[..]),
+                None => (&one[..BLOCK], &one[BLOCK..BLOCK + hi - lo]),
+                Some(d) => (&one[..], &d[..hi - lo]),
             };
             let checked = check_header(hdr, &k, &loc).and_then(|crcs| {
-                let data = &data[..hi - lo];
-                let mine = &crcs[first as usize..(first + count) as usize];
-                if data.chunks(BLOCK).map(crc32c::crc32c).ne(mine.iter().copied()) {
+                if data.chunks(BLOCK).map(crc32c::crc32c).ne(crcs[range.clone()].iter().copied()) {
                     return Err(StoreError::Corrupt("block checksum mismatch"));
                 }
-                let r = Range { data: data.to_vec(), crcs: mine.to_vec() };
+                let mine = crcs[range.clone()].to_vec();
                 self.inner.crcs.lock().unwrap().insert(&k, &loc, crcs.into());
-                Ok(r)
+                Ok(mine)
             });
             match checked {
-                Ok(r) => return Ok(r),
+                Ok(crcs) => {
+                    let data = match two {
+                        None => AlignedSlice::new(one, BLOCK, BLOCK + hi - lo),
+                        Some(d) => AlignedSlice::new(d, 0, hi - lo),
+                    };
+                    return Ok((data, crcs));
+                }
                 Err(StoreError::Corrupt(why)) if self.lookup(&k) == Some(loc) => return Err(StoreError::Corrupt(why)),
                 Err(StoreError::Corrupt(_)) => continue,
                 Err(e) => return Err(e),

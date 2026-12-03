@@ -86,6 +86,33 @@ impl AlignedBuf {
     }
 }
 
+/// Part of an `AlignedBuf`, owned (e.g. the data of a read sent on as is).
+pub struct AlignedSlice {
+    buf: AlignedBuf,
+    start: usize,
+    end: usize,
+}
+
+impl AlignedSlice {
+    pub fn new(buf: AlignedBuf, start: usize, end: usize) -> Self {
+        assert!(start <= end && end <= buf.len());
+        Self { buf, start, end }
+    }
+}
+
+impl AsRef<[u8]> for AlignedSlice {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+}
+
+impl Deref for AlignedSlice {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.start..self.end]
+    }
+}
+
 impl Deref for AlignedBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {

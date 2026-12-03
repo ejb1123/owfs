@@ -240,6 +240,9 @@ impl owfs_wire::Backend for WireBackend {
     async fn get_range(&self, id: ChunkId, first: u32, count: u32) -> Result<(Vec<u8>, Vec<u32>), owfs_wire::Status> {
         self.0.get_range(&id, first, count).await.map(|r| (r.data, r.crcs)).map_err(wire_status)
     }
+    async fn get_range_body(&self, id: ChunkId, first: u32, count: u32) -> Result<(owfs_wire::Body, Vec<u32>), owfs_wire::Status> {
+        self.0.get_range_body(&id, first, count).await.map_err(wire_status)
+    }
 }
 
 /// Serve a chunk server on `listener`: the binary data protocol and the
