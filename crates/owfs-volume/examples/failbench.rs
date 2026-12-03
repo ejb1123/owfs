@@ -13,7 +13,7 @@
 //!
 //! Per case it prints the healthy p50/p99, the longest request, how many
 //! requests took over 10x the healthy p99, how long after the fault the
-//! last slow one (> 2x healthy p99, at least 1 ms) finished ("back to full
+//! last slow one (> 5x healthy p99, at least 5 ms) finished ("back to full
 //! speed"), errors, and the stages (owfs_core::lat) that held the slow
 //! requests: their slowest calls show which timeout they waited on.
 //!
@@ -24,7 +24,8 @@
 //! FUA), `FAULTS` ("kill blackhole"), `HEALTHY_SECS` (3), `OBSERVE_SECS`
 //! (75: longest wait after the fault), `QUIET_SECS` (5: stop once this long
 //! passes with no slow request), `DIR` (drive images; default /dev/shm or
-//! a temp dir), `OWFS_WRITE_PATIENCE` (s, client default 60).
+//! a temp dir), `DRIVE_MB` per chunk server (4096; each synced 4k write is
+//! a segment, so small drives fill up), `OWFS_WRITE_PATIENCE` (s, client default 60).
 
 use owfs_blockio::blockdev::FileDevice;
 use owfs_blockio::ioq::{IoEngine, IoOptions};
@@ -124,7 +125,7 @@ async fn cluster() -> Cluster {
     let dir = tempfile::tempdir_in(base).unwrap();
     let (mut urls, mut proxies, mut servers) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..6 {
-        let store = ChunkStore::create_image(dir.path().join(format!("cs{i}.img")), 512 << 20, 65536).await.unwrap();
+        let store = ChunkStore::create_image(dir.path().join(format!("cs{i}.img")), env::<u64>("DRIVE_MB", 4096) << 20, 65536).await.unwrap();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend = l.local_addr().unwrap().to_string();
         servers.push(tokio::spawn(async move {
@@ -224,7 +225,7 @@ async fn case(layout: &str, op: &str, fault: &str) {
         }
         if let Some(f) = fault_at {
             let p99 = pct(log.iter().filter(|e| e.0 < f).map(|e| e.1).collect(), 0.99);
-            let slow = (2.0 * p99).max(0.001);
+            let slow = (5.0 * p99).max(0.005);
             let last_slow = log.iter().filter(|e| e.0 + e.1 >= f && e.1 > slow).map(|e| e.0 + e.1).fold(f, f64::max);
             if now - f >= observe || now - last_slow.max(f) >= quiet {
                 break;
@@ -258,7 +259,7 @@ async fn case(layout: &str, op: &str, fault: &str) {
     let f = fault_at.unwrap();
     let healthy_lat: Vec<f64> = log.iter().filter(|e| e.0 < f).map(|e| e.1).collect();
     let (p50, p99) = (pct(healthy_lat.clone(), 0.5), pct(healthy_lat, 0.99));
-    let slow = (2.0 * p99).max(0.001);
+    let slow = (5.0 * p99).max(0.005);
     let post: Vec<_> = log.iter().filter(|e| e.0 + e.1 >= f).collect();
     let longest = post.iter().map(|e| e.1).fold(0.0, f64::max);
     let n10 = post.iter().filter(|e| e.1 > (10.0 * p99).max(0.001)).count();
@@ -303,6 +304,10 @@ async fn case(layout: &str, op: &str, fault: &str) {
 }
 
 fn main() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "off".into()))
+        .init();
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build().unwrap();
     let layouts: String = env("LAYOUTS", "segments stripes".to_string());
     let ops: String = env("OPS", "read write".to_string());
