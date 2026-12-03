@@ -30,6 +30,9 @@ const X: u32 = 1;
 struct IoHandle {
     h: Handle,
     last: Instant,
+    /// The inode's change counter when we last synced with it (open, our
+    /// own commits). Anything else means another client changed the file.
+    change: u64,
 }
 
 pub struct PosixVfs {
@@ -164,16 +167,45 @@ impl PosixVfs {
         &self.fs
     }
 
-    /// The I/O handle for `ino`, opening one if needed.
+    /// The I/O handle for `ino`, opening one if needed. A handle whose
+    /// file was changed by another client (another gateway, a FUSE mount)
+    /// is closed and reopened, so cached data never goes stale: S3 needs
+    /// read-after-write across gateways. Costs one metadata read per call.
     async fn io(&self, ino: Ino) -> Result<Handle> {
-        let mut io = self.io.lock().await;
-        if let Some(h) = io.get_mut(&ino) {
-            h.last = Instant::now();
-            return Ok(h.h);
+        let now = self.fs.getattr(ino).await.map_err(err)?.change;
+        let stale = {
+            let mut io = self.io.lock().await;
+            match io.get_mut(&ino) {
+                Some(h) if h.change == now => {
+                    h.last = Instant::now();
+                    return Ok(h.h);
+                }
+                Some(_) => io.remove(&ino).map(|h| h.h),
+                None => None,
+            }
+        };
+        if let Some(h) = stale {
+            // Commits anything we buffered, then drops the stale cache.
+            let _ = self.fs.release(h).await;
         }
         let h = self.fs.open(&PCaller::root(), ino, libc::O_RDWR).await.map_err(err)?;
-        io.insert(ino, IoHandle { h, last: Instant::now() });
+        let change = self.fs.getattr(ino).await.map_err(err)?.change;
+        let mut io = self.io.lock().await;
+        if let Some(other) = io.get(&ino) {
+            let o = other.h;
+            drop(io);
+            let _ = self.fs.release(h).await;
+            return Ok(o);
+        }
+        io.insert(ino, IoHandle { h, last: Instant::now(), change });
         Ok(h)
+    }
+
+    /// We committed: our view is current again.
+    async fn synced(&self, ino: Ino, change: u64) {
+        if let Some(h) = self.io.lock().await.get_mut(&ino) {
+            h.change = change;
+        }
     }
 
     /// Close idle I/O handles (and all of them with `all`).
@@ -310,7 +342,9 @@ impl Vfs for PosixVfs {
         let (a, committed) = if stable == Stable::Unstable {
             (self.fs.getattr(ino).await.map_err(err)?, Stable::Unstable)
         } else {
-            (self.fs.commit(h).await.map_err(err)?, Stable::FileSync)
+            let a = self.fs.commit(h).await.map_err(err)?;
+            self.synced(ino, a.change).await;
+            (a, Stable::FileSync)
         };
         Ok(WriteResult { count: r.written, committed, attr: attr(&a) })
     }
@@ -318,7 +352,11 @@ impl Vfs for PosixVfs {
     async fn commit(&self, _c: &Caller, ino: Ino) -> Result<Attr> {
         let h = self.io.lock().await.get(&ino).map(|h| h.h);
         match h {
-            Some(h) => self.fs.commit(h).await.map(|a| attr(&a)).map_err(err),
+            Some(h) => {
+                let a = self.fs.commit(h).await.map_err(err)?;
+                self.synced(ino, a.change).await;
+                Ok(attr(&a))
+            }
             None => {
                 self.fs.flush_file(ino).await.map_err(err)?;
                 self.getattr(ino).await
@@ -347,7 +385,7 @@ impl Vfs for PosixVfs {
                 let mut io = self.io.lock().await;
                 match io.entry(a.ino) {
                     std::collections::hash_map::Entry::Vacant(v) => {
-                        v.insert(IoHandle { h, last: Instant::now() });
+                        v.insert(IoHandle { h, last: Instant::now(), change: a.change });
                     }
                     std::collections::hash_map::Entry::Occupied(_) => {
                         drop(io);
