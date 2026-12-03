@@ -1034,20 +1034,30 @@ impl SegVolume {
             (runs, cuts, pend, holes)
         };
         let mut out = vec![0u8; n as usize * BLOCK];
-        let mut inflight = FuturesUnordered::new();
-        let mut todo = runs.into_iter();
-        loop {
-            while inflight.len() < READ_PARALLELISM {
-                let Some((s, len, t, nodes)) = todo.next() else { break };
-                inflight.push(async move { (s, self.sh.read_run(t, len, nodes).await) });
+        {
+            // Each run reads straight into its own part of `out` (runs are
+            // disjoint and in LBA order).
+            let mut parts = Vec::with_capacity(runs.len());
+            let mut rest: &mut [u8] = &mut out;
+            let mut at = lba;
+            for (s, len, t, nodes) in runs {
+                let (_, tail) = std::mem::take(&mut rest).split_at_mut((s - at) as usize * BLOCK);
+                let (dst, tail) = tail.split_at_mut(len as usize * BLOCK);
+                rest = tail;
+                at = s + len;
+                parts.push((dst, t, len, nodes));
             }
-            match inflight.next().await {
-                Some((s, r)) => {
-                    let bytes = r?;
-                    let o = (s - lba) as usize * BLOCK;
-                    out[o..o + bytes.len()].copy_from_slice(&bytes);
+            let mut inflight = FuturesUnordered::new();
+            let mut todo = parts.into_iter();
+            loop {
+                while inflight.len() < READ_PARALLELISM {
+                    let Some((dst, t, len, nodes)) = todo.next() else { break };
+                    inflight.push(self.sh.read_run(t, len, nodes, dst));
                 }
-                None => break,
+                match inflight.next().await {
+                    Some(r) => r?,
+                    None => break,
+                }
             }
         }
         for c in &cuts {
@@ -1437,8 +1447,11 @@ impl Shared {
     /// `len` consecutive slots of one segment: range reads of just those
     /// blocks from each shard involved; the whole segment (reconstructed)
     /// if any shard can't answer.
-    async fn read_run(&self, t: Target, len: u64, nodes: Vec<u32>) -> Result<Vec<u8>, ClientError> {
-        let Target::At { epoch, seg, slot } = t else { return Ok(vec![0; len as usize * BLOCK]) };
+    async fn read_run(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
+        let Target::At { epoch, seg, slot } = t else {
+            out.fill(0);
+            return Ok(());
+        };
         let unreadable = || ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k };
         if nodes.len() != self.k + self.m {
             return Err(unreadable());
@@ -1460,7 +1473,6 @@ impl Shared {
             async move { self.data.get_shard_range(node, &c, row as u32, rows as u32).await }
         }))
         .await;
-        let mut out = vec![0u8; n * BLOCK];
         if got.iter().all(|g| g.as_ref().is_some_and(|d| d.len() % BLOCK == 0)) {
             let by_shard: HashMap<usize, (usize, &[u8])> =
                 per_shard.iter().zip(got.iter()).map(|(&(i, row, _), g)| (i, (row, &**g.as_ref().unwrap()))).collect();
@@ -1474,7 +1486,7 @@ impl Shared {
                 }
             }
             if ok {
-                return Ok(out);
+                return Ok(());
             }
         }
         // Degraded: rebuild the segment from any k shards.
@@ -1485,7 +1497,7 @@ impl Shared {
         for s in s0..s0 + n {
             out[(s - s0) * BLOCK..(s - s0 + 1) * BLOCK].copy_from_slice(d.slot(s));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Take one segment's worth of pending holes and blocks (holes first:
