@@ -408,6 +408,40 @@ struct PendingRec {
     done: tokio::sync::oneshot::Sender<Result<u64, StoreError>>,
 }
 
+/// Block CRCs of recently written or read chunks, so a range read needs one
+/// device read (the data) instead of two (header, then data). Keyed by the
+/// chunk, its extent and its header CRC: a rewritten chunk never matches a
+/// stale entry. Two generations approximate LRU: lookups promote, and when
+/// the young one fills, the old one is dropped.
+struct CrcCache {
+    hot: HashMap<(Key, u64, u32), Arc<[u32]>>,
+    cold: HashMap<(Key, u64, u32), Arc<[u32]>>,
+}
+
+/// Entries per generation (~100 B each with 64 KiB chunks).
+const CRC_CACHE: usize = 32 * 1024;
+
+impl CrcCache {
+    fn get(&mut self, k: &Key, loc: &Loc) -> Option<Arc<[u32]>> {
+        let id = (*k, loc.start, loc.hcrc);
+        if let Some(c) = self.hot.get(&id) {
+            return Some(c.clone());
+        }
+        let c = self.cold.remove(&id)?;
+        self.insert_id(id, c.clone());
+        Some(c)
+    }
+    fn insert(&mut self, k: &Key, loc: &Loc, crcs: Arc<[u32]>) {
+        self.insert_id((*k, loc.start, loc.hcrc), crcs);
+    }
+    fn insert_id(&mut self, id: (Key, u64, u32), crcs: Arc<[u32]>) {
+        if self.hot.len() >= CRC_CACHE {
+            self.cold = std::mem::take(&mut self.hot);
+        }
+        self.hot.insert(id, crcs);
+    }
+}
+
 /// Records one log write may carry (16 blocks).
 const MAX_BATCH: usize = 16 * RECS_PER_BLOCK as usize;
 
@@ -420,6 +454,7 @@ struct Inner {
     tail: tokio::sync::Mutex<Tail>,
     /// Records queued for the next log write (group append).
     queued: Mutex<Vec<PendingRec>>,
+    crcs: Mutex<CrcCache>,
 }
 
 #[derive(Clone)]
@@ -526,6 +561,7 @@ impl ExtentStore {
                 state: std::sync::RwLock::new(State { map, alloc }),
                 tail: tokio::sync::Mutex::new(Tail { region, gen, pos, next_seq, chain, image, index, hs_counter: counter }),
                 queued: Mutex::new(Vec::new()),
+                crcs: Mutex::new(CrcCache { hot: HashMap::new(), cold: HashMap::new() }),
             }),
         })
     }
@@ -748,7 +784,8 @@ impl ExtentStore {
         let start = self.inner.state.write().unwrap().alloc.alloc(1 + nblocks).ok_or(StoreError::NoSpace)?;
 
         let mut buf = AlignedBuf::with_data((1 + nblocks as usize) * BLOCK, BLOCK, payload);
-        let hcrc = encode_header(&k, len, &block_crcs(payload), &mut buf);
+        let crcs: Arc<[u32]> = block_crcs(payload).into();
+        let hcrc = encode_header(&k, len, &crcs, &mut buf);
         let loc = Loc { start, len, hcrc, seq: 0 };
 
         let commit = async {
@@ -770,6 +807,7 @@ impl ExtentStore {
             }
         };
         let loc = Loc { seq, ..loc };
+        self.inner.crcs.lock().unwrap().insert(&k, &loc, crcs); // segments are often read soon after
         let mut st = self.inner.state.write().unwrap();
         let freed = match st.map.get(&k) {
             Some(cur) if cur.seq > seq => Some(loc), // a racing newer put won
@@ -809,6 +847,19 @@ impl ExtentStore {
             }
             let io = &self.inner.io;
             let base = loc.start * BLOCK as u64;
+            let (lo, hi) = (first as usize * BLOCK, ((first + count) as usize * BLOCK).min(loc.len as usize));
+            // Known block CRCs: just the data blocks, verified against them.
+            // A mismatch (or a stale entry) falls through to the full path,
+            // which re-reads the header from the device.
+            let cached = self.inner.crcs.lock().unwrap().get(&k, &loc);
+            if let Some(crcs) = cached {
+                let d = io.read(base + (1 + first as u64) * BLOCK as u64, count as usize * BLOCK).await?;
+                let data = &d[..hi - lo];
+                let mine = &crcs[first as usize..(first + count) as usize];
+                if data.chunks(BLOCK).map(crc32c::crc32c).eq(mine.iter().copied()) {
+                    return Ok(Range { data: data.to_vec(), crcs: mine.to_vec() });
+                }
+            }
             // Header and data in one read when they're adjacent, else two;
             // verified in place, the data copied out once.
             let (one, two) = if first == 0 {
@@ -825,14 +876,14 @@ impl ExtentStore {
                 Some(d) => (&one[..], &d[..]),
             };
             let checked = check_header(hdr, &k, &loc).and_then(|crcs| {
-                let start = first as usize * BLOCK;
-                let end = (start + count as usize * BLOCK).min(loc.len as usize);
-                let data = &data[..end - start];
+                let data = &data[..hi - lo];
                 let mine = &crcs[first as usize..(first + count) as usize];
                 if data.chunks(BLOCK).map(crc32c::crc32c).ne(mine.iter().copied()) {
                     return Err(StoreError::Corrupt("block checksum mismatch"));
                 }
-                Ok(Range { data: data.to_vec(), crcs: mine.to_vec() })
+                let r = Range { data: data.to_vec(), crcs: mine.to_vec() };
+                self.inner.crcs.lock().unwrap().insert(&k, &loc, crcs.into());
+                Ok(r)
             });
             match checked {
                 Ok(r) => return Ok(r),
