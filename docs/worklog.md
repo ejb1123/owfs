@@ -217,3 +217,26 @@ Two storage entries on one cluster: each lists only its layout's volumes;
 disk names are chosen cluster-wide. owfs-ublk: kill_dev ran on a tokio
 worker; with today's 4-worker default an unmap right after map could hang in
 del_gendisk (1 in 8); now spawn_blocking (0 in 56).
+
+**Rolling restarts, resize, ublk teardown (from pvelab round 2):**
+- Segment writes ride out unavailable nodes for up to 60 s
+  (`OWFS_WRITE_PATIENCE`), retrying failed nodes after 2 s when short of a
+  quorum, instead of four attempts in about a second. A guest booting during a
+  rolling chunk-server restart got I/O errors and never came up. Test:
+  `writes_ride_out_chunk_servers_restarting` (2 of 6 nodes down for 3 s).
+- Offline resize on ublk storage: `qm resize` activates the disk first, so a
+  mapping existed at the old size and `qm start` reused it. volume_resize now
+  sends SIGHUP to any local owfs-ublk server (it re-checks the size at once)
+  and waits for the kernel device to grow, running or not.
+- ublk teardown: unmap deletes the device itself when its server is dead or
+  doesn't stop within 60 s, and devices are created with
+  UBLK_F_NO_AUTO_PART_SCAN. Orphaned devices (servers killed by hand) hung in
+  del_gendisk during a partition scan, then blocked udev, every sync() and
+  finally host shutdown; the server needed a forced reboot.
+- Log writer restart race: a log writer that panicked set the error before
+  its task finished unwinding, so a flush right after it saw no dead task to
+  restart and waited forever (`log_writer_panic_fails_flush_then_recovers`
+  hung in a full run). Now a dead flag forces the restart (30/30 runs).
+- Retrying failed nodes when short of a quorum is limited to once per 2 s per
+  volume, so a node that's really dead costs one epoch per 2 s, not one per
+  retry.

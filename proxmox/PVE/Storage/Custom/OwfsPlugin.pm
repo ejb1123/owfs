@@ -170,6 +170,19 @@ sub ublk_mappings {
     return $map;
 }
 
+# The owfs-ublk process serving a device (from `owfs-ublk list`).
+sub ublk_server_pid {
+    my ($dev) = @_;
+    my $pid;
+    eval {
+        run_command([ @UBLK, 'list' ], outfunc => sub {
+            my ($d, $p) = $_[0] =~ m!^(/dev/ublkb\d+)\s+\S+\s+pid\s+(\d+)!;
+            $pid = $p if $d && $d eq $dev;
+        });
+    };
+    return $pid;
+}
+
 sub ublk_map {
     my ($scfg, $export) = @_;
     my $link = "$DEV_DIR/$export";
@@ -339,16 +352,22 @@ sub volume_resize {
             . "shut the VM down to resize it\n";
     }
     owfsctl($scfg, 'volume', 'resize', $name, '--size', $size);
-    if ($running) {
-        my $link = "$DEV_DIR/" . $class->export_name($volname);
-        my $dev = untaint_dev(readlink($link)) // die "owfs: $volname is not mapped\n";
-        my ($blk) = $dev =~ m!/dev/(ublkb\d+)$! or die "owfs: unexpected device $dev\n";
-        for (1 .. 150) {
-            my $sectors = eval { PVE::Tools::file_get_contents("/sys/block/$blk/size") } // 0;
-            return undef if $sectors * 512 >= $size;
-            select(undef, undef, undef, 0.1);
+    # A ublk device mapped on this node (a running VM, or one Proxmox
+    # activated just to resize it) must show the new size before anyone opens
+    # it again: tell its server to re-check now, then wait for the kernel.
+    if (use_ublk($scfg)) {
+        for my $dev ($class->host_mappings($scfg, $name)) {
+            my ($blk) = $dev =~ m!/dev/(ublkb\d+)$! or next;
+            my $pid = ublk_server_pid($dev);
+            kill('HUP', $pid) if $pid;
+            my $grown = 0;
+            for (1 .. 150) {
+                my $sectors = eval { PVE::Tools::file_get_contents("/sys/block/$blk/size") } // 0;
+                if ($sectors * 512 >= $size) { $grown = 1; last }
+                select(undef, undef, undef, 0.1);
+            }
+            die "owfs: $dev did not grow to $size bytes (kernel without ublk UPDATE_SIZE?)\n" if !$grown;
         }
-        die "owfs: $dev did not grow to $size bytes (kernel without ublk UPDATE_SIZE?)\n";
     }
     return undef;
 }

@@ -111,6 +111,9 @@ for transport in ${TRANSPORTS:-tcp rdma}; do
     one=("${DEVS[@]}"); DEVS=("${one[0]}")
     measure "$transport rand read 4k qd1" --rw=randread --bs=4k --iodepth=1 --size="$SIZE" --time_based --runtime=10
     measure "$transport rand write 4k qd1" --rw=randwrite --bs=4k --iodepth=1 --size="$SIZE" --time_based --runtime=10
+    # Never-written blocks (volumes are 8G, jobs touch $SIZE): the session
+    # answers without network or store, so this is ublk + session overhead.
+    measure "$transport rand read 4k qd1, unwritten" --rw=randread --bs=4k --iodepth=1 --offset=7G --size=1G --time_based --runtime=10
     DEVS=("${one[@]}")
   fi
   [ -n "${ONLY_SEQ:-}" ] && { echo "   (RDMA connections accepted by the chunk servers: $(cat $W/cs*.log | grep -c 'RDMA connection accepted'))"; stop_cluster; continue; }
