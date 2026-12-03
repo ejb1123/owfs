@@ -21,6 +21,10 @@ use std::collections::{BTreeMap, HashMap};
 /// EXDEV). Placeholder: the main session assigns the real number at merge.
 pub const LEVEL_TENANCY: u32 = 7;
 
+/// Cluster feature level for per-filesystem keys (`Op::FsSetKeys`,
+/// `Filesystem.crypt`; W9). Placeholder: the main session assigns it.
+pub const LEVEL_FS_KEYS: u32 = 14;
+
 /// Bits of an inode number that are local to its filesystem.
 pub const FS_SHIFT: u32 = 40;
 /// Filesystem ids are below this (24 bits).
@@ -114,6 +118,60 @@ pub struct Filesystem {
     pub quota: Quota,
     #[serde(default)]
     pub created: i64,
+    /// Filesystem keys (W9), wrapped by the KMS: they wrap the data keys of
+    /// the filesystem's volumes and derive its files' keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypt: Option<FsCrypt>,
+}
+
+/// A filesystem's keys, one per generation. Same JSON shape as
+/// owfs-crypt's per-volume `VolCrypt` (docs/design-tenancy.md, W9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsCrypt {
+    pub fmt: u32,
+    pub keys: Vec<FsKey>,
+    /// Encrypt every volume and file created in the filesystem.
+    #[serde(default)]
+    pub encrypt_new: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsKey {
+    pub gen: u8,
+    /// KMS that wraps this generation (`file`, `vault`) and its key id.
+    pub provider: String,
+    pub kek: String,
+    /// The wrapped filesystem key, base64.
+    pub wrapped: String,
+    #[serde(default)]
+    pub retired: bool,
+}
+
+/// Format of `FsCrypt` this build understands.
+pub const FS_CRYPT_FMT: u32 = 1;
+
+/// `FsCrypt` well-formed: known format, distinct generations, every key
+/// named and wrapped, at least one generation in use.
+pub fn check_crypt(c: &FsCrypt) -> FsResult<()> {
+    let mut gens = std::collections::HashSet::new();
+    let b64 = |s: &str| !s.is_empty() && s.len() <= 4096 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=-_".contains(&b));
+    let ok = c.fmt == FS_CRYPT_FMT
+        && !c.keys.is_empty()
+        && c.keys.len() <= 255
+        && c.keys.iter().any(|k| !k.retired)
+        && c.keys.iter().all(|k| {
+            gens.insert(k.gen)
+                && !k.provider.is_empty()
+                && k.provider.len() <= 64
+                && !k.kek.is_empty()
+                && k.kek.len() <= 256
+                && b64(&k.wrapped)
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(FsError::Invalid)
+    }
 }
 
 impl std::str::FromStr for VolumeLayout {
@@ -202,6 +260,7 @@ impl Default for Tenancy {
             volume_layout: VolumeLayout::Stripes,
             quota: Quota::default(),
             created: 0,
+            crypt: None,
         };
         Self {
             tenants: BTreeMap::from([(DEFAULT_TENANT, tenant)]),
@@ -229,21 +288,11 @@ pub fn check_object_name(name: &str) -> FsResult<()> {
     }
 }
 
-/// Same bounds as widestripe's `Layout::validate()` (3..=16 data, 2..=4
-/// parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Merge note: call
-/// `Layout::validate()` once both branches are in phase2, and refuse
-/// `Some(layout)` below `fs::LEVEL_FILE_LAYOUT` in check (agreed with
-/// widestripe); until then the service refuses non-default layouts.
+/// A filesystem's default layout must be one owfs can store
+/// (`Layout::validate`). Below `LEVEL_FILE_LAYOUT`, `Fs::check` refuses any.
 fn check_layout(l: &Option<Layout>) -> FsResult<()> {
     match l {
-        Some(l)
-            if !(3..=16).contains(&l.data)
-                || !(2..=4).contains(&l.parity)
-                || !(4096..=1 << 20).contains(&l.chunk_size)
-                || l.chunk_size % 4096 != 0 =>
-        {
-            Err(FsError::Invalid)
-        }
+        Some(l) if l.validate().is_err() => Err(FsError::Invalid),
         _ => Ok(()),
     }
 }
@@ -467,10 +516,12 @@ mod tests {
     #[test]
     fn layouts_follow_widestripe_bounds() {
         let l = |data, parity, chunk_size| Some(Layout { data, parity, chunk_size });
-        for ok in [None, l(4, 2, 65536), l(16, 4, 1 << 20), l(3, 2, 4096)] {
+        // Layout::validate's bounds: 1..=16 data, 1..=4 parity (2+2 and 1+1
+        // for two-server clusters), chunks 4 KiB..=1 MiB in 4 KiB steps.
+        for ok in [None, l(4, 2, 65536), l(16, 4, 1 << 20), l(3, 2, 4096), l(2, 2, 65536), l(1, 1, 4096)] {
             assert_eq!(check_layout(&ok), Ok(()), "{ok:?}");
         }
-        for bad in [l(40, 1, 65536), l(4, 0, 65536), l(2, 2, 65536), l(4, 5, 65536), l(4, 2, 1000), l(4, 2, 2 << 20)] {
+        for bad in [l(40, 1, 65536), l(4, 0, 65536), l(0, 2, 65536), l(4, 5, 65536), l(4, 2, 1000), l(4, 2, 2 << 20)] {
             assert_eq!(check_layout(&bad), Err(FsError::Invalid), "{bad:?}");
         }
     }

@@ -1,0 +1,17 @@
+[package]
+name = "owfs-fault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Failpoints for owfs fault-injection tests (compiled out unless feature `enabled`)"
+
+[features]
+# Off in every normal build: `point`/`point_async` are then empty inline
+# functions. owfs-chaos turns this on for its tests.
+enabled = ["dep:tokio"]
+
+[dependencies]
+tokio = { version = "1", features = ["time", "sync"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync"] }

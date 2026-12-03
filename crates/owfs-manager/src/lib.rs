@@ -19,7 +19,7 @@
 //! ESTALE and the copy is discarded, so moves can never clobber new data.
 
 use owfs_client::meta::{data_client, MetaClient};
-use owfs_client::{Client, ClientError};
+use owfs_client::{Client, ClientError, FileClients};
 use owfs_core::{ChunkId, StripeId};
 use owfs_meta::fs::{FsError, NodeInfo, NodeState, StripeLoc, NO_NODE};
 use owfs_meta::{ClusterConfig, PlacementReq};
@@ -78,6 +78,9 @@ pub struct Manager {
     missing: HashSet<ShardKey>,
     /// Unreferenced chunks and when scrub first saw them.
     orphan_seen: HashMap<(u32, ShardKey), Instant>,
+    /// Per-file data clients: every file is repaired and moved with its own
+    /// layout (16+2 next to 4+2). Cleared each pass.
+    files: tokio::sync::Mutex<FileClients>,
 }
 
 impl Manager {
@@ -87,13 +90,20 @@ impl Manager {
         let http = owfs_auth::http_builder().timeout(Duration::from_secs(5)).build()?;
         Ok(Self {
             meta,
-            data,
             http,
             cfg,
             down_since: HashMap::new(),
             missing: HashSet::new(),
             orphan_seen: HashMap::new(),
+            files: tokio::sync::Mutex::new(FileClients::new(data.clone())),
+            data,
         })
+    }
+
+    /// The data client for a stripe or epoch of file `ino` (its owner) with
+    /// `width` shards: that file's own layout.
+    async fn file_client(&self, ino: u64, width: usize) -> Result<Client, ClientError> {
+        self.files.lock().await.for_stripe(&self.meta, ino, width).await
     }
 
     async fn refresh(&self) -> Result<ClusterConfig, ClientError> {
@@ -103,7 +113,7 @@ impl Manager {
     }
 
     async fn healthy(&self, n: &NodeInfo) -> bool {
-        let probe = self.http.get(format!("{}/health", n.url)).timeout(Duration::from_secs(2)).send();
+        let probe = self.http.get(format!("{}/health", owfs_auth::url(&n.url))).timeout(Duration::from_secs(2)).send();
         matches!(probe.await, Ok(r) if r.status().is_success())
     }
 
@@ -142,6 +152,7 @@ impl Manager {
     /// Rebuild every degraded shard we can.
     pub async fn repair_pass(&mut self) -> Result<RepairReport, ClientError> {
         let cfg = self.refresh().await?;
+        self.files.lock().await.clear();
         let state: HashMap<u32, NodeState> = cfg.nodes.iter().map(|n| (n.id, n.state)).collect();
         let mut report = RepairReport::default();
         let mut live: HashSet<(u64, u64, u64)> = HashSet::new();
@@ -210,7 +221,15 @@ impl Manager {
                         report.stuck += 1;
                         continue;
                     };
-                    match owfs_client::seglog::rebuild_shard(&self.data, ino, *epoch, &cur, i, target).await {
+                    let dc = match self.file_client(ino, cur.len()).await {
+                        Ok(dc) => dc,
+                        Err(e) => {
+                            tracing::warn!(ino, epoch, error = %e, "segment epoch skipped: no client for its layout");
+                            report.stuck += 1;
+                            break;
+                        }
+                    };
+                    match owfs_client::seglog::rebuild_shard(&dc, ino, *epoch, &cur, i, target).await {
                         Ok(n) => {
                             let mut next = cur.clone();
                             next[i] = target;
@@ -249,7 +268,7 @@ impl Manager {
         state: &HashMap<u32, NodeState>,
     ) -> Result<usize, ClientError> {
         let sid = StripeId { inode: ino, stripe };
-        let (shards, _) = self.data.reconstruct(ino, stripe, loc).await?;
+        let (shards, _) = self.file_client(ino, loc.nodes.len()).await?.reconstruct(ino, stripe, loc).await?;
         let mut nodes = loc.nodes.clone();
         let mut placed = Vec::new();
         for &i in bad {
@@ -302,6 +321,7 @@ impl Manager {
     /// (within one shard) or `max_moves`. Returns moves made.
     pub async fn rebalance_pass(&mut self) -> Result<usize, ClientError> {
         let cfg = self.refresh().await?;
+        self.files.lock().await.clear();
         // Draining nodes are neither sources nor destinations here: the
         // drain pass empties them.
         let up: Vec<u32> = cfg.nodes.iter().filter(|n| n.placeable()).map(|n| n.id).collect();
@@ -497,7 +517,14 @@ impl Manager {
     /// `nodes` on success.
     async fn move_epoch_shard(&self, ino: u64, epoch: u64, nodes: &mut Vec<u32>, i: usize, dst: u32, segs: u64) -> Result<bool, ClientError> {
         let src = nodes[i];
-        let rebuilt = match owfs_client::seglog::rebuild_shard(&self.data, ino, epoch, nodes, i, dst).await {
+        let dc = match self.file_client(ino, nodes.len()).await {
+            Ok(dc) => dc,
+            Err(e) => {
+                tracing::warn!(ino, epoch, error = %e, "epoch move skipped: no client for its layout");
+                return Ok(false);
+            }
+        };
+        let rebuilt = match owfs_client::seglog::rebuild_shard(&dc, ino, epoch, nodes, i, dst).await {
             Ok(n) => n,
             Err(e) => {
                 tracing::warn!(ino, epoch, shard = i, error = %e, "epoch move failed");
@@ -544,7 +571,14 @@ impl Manager {
         let (ino, stripe, loc) = entry.clone();
         let src = loc.nodes[i];
         let c = ChunkId { stripe: StripeId { inode: ino, stripe }, version: loc.version, index: i as u8 };
-        let copied = match self.data.get_shard(src, &c).await {
+        let dc = match self.file_client(ino, loc.nodes.len()).await {
+            Ok(dc) => dc,
+            Err(e) => {
+                tracing::warn!(ino, stripe, error = %e, "shard move skipped: no client for its layout");
+                return Ok(false);
+            }
+        };
+        let copied = match dc.get_shard(src, &c).await {
             Some(bytes) => self.data.put_shard(dst, &c, bytes).await,
             None => false,
         };
@@ -575,7 +609,7 @@ impl Manager {
 
         // 1. Checksums: nodes drop corrupt chunks and report them.
         for n in &up {
-            if let Ok(r) = self.http.post(format!("{}/scrub", n.url)).timeout(Duration::from_secs(600)).send().await {
+            if let Ok(r) = self.http.post(format!("{}/scrub", owfs_auth::url(&n.url))).timeout(Duration::from_secs(600)).send().await {
                 let bad: Vec<[u64; 4]> = r.json().await.unwrap_or_default();
                 report.corrupt += bad.len();
             }
@@ -594,7 +628,7 @@ impl Manager {
         let mut present: HashSet<(u32, ShardKey)> = HashSet::new();
         let mut scanned: HashSet<u32> = HashSet::new();
         for n in &up {
-            let Ok(r) = self.http.get(format!("{}/inventory", n.url)).send().await else { continue };
+            let Ok(r) = self.http.get(format!("{}/inventory", owfs_auth::url(&n.url))).send().await else { continue };
             let Ok(inv) = r.json::<Vec<[u64; 4]>>().await else { continue };
             scanned.insert(n.id);
             for [ino, stripe, version, index] in inv {

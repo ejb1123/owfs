@@ -178,7 +178,9 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::Link { ino, .. }
         | Op::SetAttrs { ino, .. }
         | Op::SetXattr { ino, .. }
-        | Op::RemoveXattr { ino, .. } => Some(*ino),
+        | Op::RemoveXattr { ino, .. }
+        | Op::SetVolumeKeys { ino, .. }
+        | Op::TierPolicySet { ino, .. } => Some(*ino),
         Op::Reap { .. } | Op::Orphan { .. } => None,
         Op::Rename { new_parent, new_name, .. } | Op::Rename2 { new_parent, new_name, .. } => {
             fs.lookup(*new_parent, new_name).ok().map(|i| i.ino)
@@ -195,7 +197,12 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::FsUpdate { .. }
         | Op::FsDelete { .. }
         | Op::CredCreate { .. }
-        | Op::CredDelete { .. } => None,
+        | Op::CredDelete { .. }
+        | Op::FsSetKeys { .. } => None,
+        | Op::TierTargetSet { .. }
+        | Op::TierCopied { .. }
+        | Op::TierRelease { .. }
+        | Op::TierRehydrate { .. } => None,
         Op::FsCreate { id, .. } => Some(tenancy::fs_root(*id)),
     };
     Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
@@ -579,6 +586,11 @@ impl MetaService {
 
     // ---------------------------------------------- segment-log volumes
 
+    /// Set an encrypted volume's (wrapped) keys; see `Op::SetVolumeKeys`.
+    pub async fn set_volume_keys(&self, ino: u64, expect: Vec<u8>, crypt: fs::VolCrypt) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::SetVolumeKeys { ino, expect: expect.clone(), crypt: crypt.clone() }).await
+    }
+
     /// Make an empty file a segment-log volume (cluster level 3).
     pub async fn seg_init(&self, ino: u64) -> Result<Mutated, MetaError> {
         self.mutate(|_| Op::SegInit { ino }).await
@@ -632,6 +644,32 @@ impl MetaService {
     pub async fn seglogs(&self) -> Result<Vec<(u64, fs::SegLog)>, MetaError> {
         self.check_read()?;
         Ok(self.fs.lock().await.seglogs())
+    }
+
+    // ------------------------------------------------------------ tiering
+
+    pub async fn tier_targets(&self) -> Result<Vec<(String, fs::TierTarget)>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.tier_targets())
+    }
+    pub async fn tier_target_set(&self, r: TierTargetReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierTargetSet { name: r.name, target: r.target }).await
+    }
+    pub async fn tier_policy_set(&self, r: TierPolicyReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierPolicySet { ino: r.ino, policy: r.policy }).await
+    }
+    pub async fn tier_copied(&self, r: TierCopiedReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierCopied { units: r.units, old: r.old }).await
+    }
+    pub async fn tier_release(&self, r: TierNodesReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierRelease { units: r.units }).await
+    }
+    pub async fn tier_rehydrate(&self, r: TierNodesReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierRehydrate { units: r.units }).await
+    }
+    pub async fn tier_view(&self) -> Result<fs::TierView, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.tier_view())
     }
 
     // ------------------------------------------------------------ leases
@@ -784,6 +822,39 @@ pub struct CommitReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeKeysReq {
+    pub ino: u64,
+    pub expect: Vec<u8>,
+    pub crypt: fs::VolCrypt,
+}
+
+/// Request header every client built with encryption support sends
+/// (`owfs_auth::http_builder`). Once the cluster is at `LEVEL_ENCRYPTION`,
+/// requests without it are refused: an older client could otherwise read
+/// an encrypted volume's ciphertext as its data.
+pub const FEATURES_HEADER: &str = "x-owfs-features";
+pub const FEATURE_CRYPT: &str = "crypt1";
+
+async fn require_features(State(s): Svc, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let has = req
+        .headers()
+        .get(FEATURES_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|f| f.trim() == FEATURE_CRYPT));
+    // Monitoring and cluster administration (scripts curl these) carry no
+    // volume data; everything else is refused to old clients.
+    let p = req.uri().path();
+    let exempt = p == "/health" || p == "/config" || p.starts_with("/raft/") || p.starts_with("/cluster/");
+    if !has && !exempt && s.fs_level().await >= fs::LEVEL_ENCRYPTION {
+        return MetaError::Upgrade(
+            "this cluster may hold encrypted volumes and this client predates encryption at rest: upgrade the owfs client".into(),
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SegInitReq {
     pub ino: u64,
 }
@@ -876,6 +947,31 @@ pub struct SegReduceReq {
 pub struct EpochFreeReq {
     pub ino: u64,
     pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierTargetReq {
+    pub name: String,
+    /// None removes the target.
+    pub target: Option<fs::TierTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierPolicyReq {
+    pub ino: u64,
+    pub policy: Option<fs::TierPolicy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierCopiedReq {
+    pub units: Vec<(fs::TierUnit, fs::TierRef)>,
+    #[serde(default)]
+    pub old: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierNodesReq {
+    pub units: Vec<(fs::TierUnit, Vec<u32>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1220,6 +1316,52 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             }),
         )
         .route(
+            "/tier/targets",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_targets().await?))
+            })
+            .post(|State(s): Svc, c: Caller, Json(r): Json<TierTargetReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_target_set(r).await?))
+            }),
+        )
+        .route(
+            "/tier/policy",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierPolicyReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.tier_policy_set(r).await?))
+            }),
+        )
+        .route(
+            "/tier/copied",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierCopiedReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_copied(r).await?))
+            }),
+        )
+        .route(
+            "/tier/release",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierNodesReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_release(r).await?))
+            }),
+        )
+        .route(
+            "/tier/rehydrate",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierNodesReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_rehydrate(r).await?))
+            }),
+        )
+        .route(
+            "/tier/view",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_view().await?))
+            }),
+        )
+        .route(
             "/placement",
             post(|State(s): Svc, c: Caller, Json(r): Json<PlacementReq>| async move {
                 s.allow(&c, Cluster).await?;
@@ -1304,9 +1446,18 @@ pub fn router(svc: Arc<MetaService>) -> Router {
                 R::Ok(Json(s.setattr(r).await?))
             }),
         )
+        .route(
+            "/volume/keys",
+            post(|State(s): Svc, c: Caller, Json(r): Json<VolumeKeysReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.set_volume_keys(r.ino, r.expect, r.crypt).await?))
+            }),
+        )
         .merge(posix_api::routes())
         .merge(lock_api::routes())
         .merge(access::routes())
+        // Last, so it covers every route above (docs/design-security.md).
+        .layer(axum::middleware::from_fn_with_state(svc.clone(), require_features))
         .with_state(svc)
 }
 
@@ -1508,5 +1659,29 @@ mod tests {
         let svc = MetaService::open(engine(&p), L).await.unwrap();
         assert_eq!(svc.readdir(ROOT).await.unwrap().len(), 200);
         assert_eq!(svc.dump().await, before);
+    }
+
+    /// At LEVEL_ENCRYPTION, clients that predate encryption (no feature
+    /// header) can't read volume metadata, but monitoring routes stay open.
+    #[tokio::test]
+    async fn old_clients_refused_at_encryption_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 4 << 20).unwrap());
+        let svc = Arc::new(MetaService::format(engine(&p), L, &seeds()).await.unwrap());
+        assert!(svc.fs_level().await >= fs::LEVEL_ENCRYPTION, "a new cluster starts at MAX_LEVEL");
+        let f = svc.create(ROOT, "v", 0o644).await.unwrap().inode.unwrap().ino;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, router(svc)).await.unwrap() });
+        let old = reqwest::Client::new();
+        let new = owfs_auth::http_builder().build().unwrap();
+        let r = old.get(format!("{base}/inode/{f}")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(r.text().await.unwrap().contains("EUPGRADE"));
+        assert_eq!(new.get(format!("{base}/inode/{f}")).send().await.unwrap().status(), StatusCode::OK);
+        for open in ["/config", "/raft/status"] {
+            assert_eq!(old.get(format!("{base}{open}")).send().await.unwrap().status(), StatusCode::OK, "{open}");
+        }
     }
 }

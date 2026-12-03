@@ -2,6 +2,23 @@
 
 ## 2026-12-03
 
+**posixfs W7 (reader caching, revoke on first write):** cache grants in
+the leader (read shared, write exclusive), revokes delivered by long poll,
+FUSE keep_cache while granted + inval_inode on revoke, cached after close
+up to 4096 files, write grants wait out a new leader's grace. First FUSE
+run caught a real bug: the grant was given back at close, so a later write
+revoked nobody and the next open reused stale kernel pages; grants now
+outlive the open. pjdfstest still 8798/8798, two-mount checks pass, 254
+workspace tests green.
+**Tenancy, round 4 (data path) + integration:** chunk servers accept
+tenant capabilities on TCP and RDMA as limited connections (own
+filesystems only, read-only honoured, closed at expiry); clients retire
+capability connections early and reconnect with refreshed ones. POSIX and
+lock routes authorize like the rest (a tenant token could reach other
+tenants' files through them), MkNode/Link/Rename2/SetAttrs/Reap follow
+filesystems and quotas, fsck understands filesystems and checks tenancy
+state.
+
 **Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
 servers can be drained (`owfsctl node drain ID --wait --remove`): new data
 avoids them at once, the manager's drain pass copies stripe shards and
@@ -363,6 +380,43 @@ reads, randomized model with cleaner/snapshots/clone). Found on the way:
 after the server reboot the 1024 fd limit makes the in-process cluster
 tests flaky (EMFILE), on phase2 too.
 
+**Security round 1 (branch security, in progress):** docs/design-security.md;
+new crates owfs-tls (TLS 1.3 mTLS, cluster CA via `owfsctl tls`, certificates
+reloaded on change, kernel TLS) and owfs-crypt (XTS-AES-256, WAL AES-GCM,
+file and Vault-transit key providers). TLS in http_builder / meta listener /
+chunk server / wire connect (`OWFS_TLS=off|on|mixed`, `OWFS_TLS_DATA`);
+encrypted stripe volumes (`owfsctl volume create --encrypt`, `volume rekey
+[--kek]`), `Op::SetVolumeKeys` at `LEVEL_ENCRYPTION`. Untested: server
+rebooted before the first run.
+**W5, placement by free space and load (widestripe):** new stripes and
+segment epochs go preferentially to emptier and less busy nodes (weighted
+rendezvous over `GET /usage` free fractions and in-flight writes, domain
+spreading unchanged; identical to before on an even cluster). Test: 12
+nodes, 4 of them 75% full, take well under half the shards each of the
+empty ones. Also: filesystem default layouts follow the per-file layout
+rules (finishing widestripe x tenancy).
+
+
+**Chaos testing (chaos).** New crates: `owfs-fault` (failpoints, compiled
+out of release builds) and `owfs-chaos` (fault proxies, an in-process
+cluster whose nodes can be killed, restarted and partitioned, client
+"processes" that can be frozen or crashed, a history checker, a nemesis,
+and dm-log-writes power-loss tools). docs/durability.md lists every "when is
+a write done" assumption with its test. First findings: a writer frozen
+past its lease TTL could still commit an old stripe write-back over the
+new writer's flushed data (open; fencing proposal in design-fencing.md), and
+`Session::close()` wrote a stale cache back after the lease was lost (fixed).
+**Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
+new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
+in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
+chunk servers' new `/heat`, age state file, copy of sealed epochs and stripe
+groups into one object each, release = empty node list, compaction of
+mostly-dead stripe-group objects, GC of unreferenced objects, rehydrate;
+`owfs-tier` daemon; backups: content-addressed 4 MiB chunks, manifests,
+incremental from metadata diffs, restore, verify, prune). Cluster level 12
+ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
+Clients read released data straight from S3 (`owfs_client::tier`, LRU
+cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.
 **Protocol gateways, round 2 (agent gateway):** NFSv3 locking (NLM v4 with
 blocked-lock GRANTED callbacks, FREE_ALL, NSM SM_NOTIFY in and out, grace
 for reclaims with `--state-dir`) and a portmapper/rpcbind responder

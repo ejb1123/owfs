@@ -39,7 +39,7 @@ async fn volumes_with_their_own_layout() {
     let vols = cluster(&dir, 18).await;
     let wide = Layout { data: 16, parity: 2, chunk_size: 16384 };
     for (name, layout) in [("stripes", VolumeLayout::Stripes), ("segments", VolumeLayout::Segments)] {
-        let v = vols.create_opts(name, 16 << 20, VolumeOptions { layout, ec: Some(wide) }).await.unwrap();
+        let v = vols.create_opts(name, 16 << 20, VolumeOptions { layout, ec: Some(wide), ..Default::default() }).await.unwrap();
         assert_eq!((v.ec.as_deref(), v.chunk_size, v.layout), (Some("16+2"), Some(16384), layout));
         assert_eq!(vols.info(name).await.unwrap().ec.as_deref(), Some("16+2"));
 
@@ -80,7 +80,7 @@ async fn volumes_with_their_own_layout() {
     let d = vols.create("plain", 1 << 20).await.unwrap();
     assert_eq!(d.ec.as_deref(), Some("4+2"));
     // A layout the cluster can't place is refused, and nothing is left behind.
-    let e = vols.create_opts("toowide", 1 << 20, VolumeOptions { layout: VolumeLayout::Stripes, ec: Some(Layout { data: 16, parity: 4, chunk_size: 0 }) }).await;
+    let e = vols.create_opts("toowide", 1 << 20, VolumeOptions { layout: VolumeLayout::Stripes, ec: Some(Layout { data: 16, parity: 4, chunk_size: 0 }), ..Default::default() }).await;
     assert!(e.is_err());
     assert!(vols.info("toowide").await.is_err());
 }

@@ -184,22 +184,29 @@ impl MetaService {
     /// Until per-file layouts reach the data path (widestripe,
     /// LEVEL_FILE_LAYOUT), a filesystem layout other than the server
     /// default would make files that clients encode with the wrong layout.
-    fn check_fs_layout(&self, l: &Option<crate::fs::Layout>) -> Result<(), MetaError> {
-        match l {
-            Some(l) if *l != self.layout => Err(FsError::NotSupported.into()),
-            _ => Ok(()),
+    /// A filesystem default layout, normalized (chunk size 0 = the server's)
+    /// and checked like a file's (`resolve_layout`: level, limits, width).
+    async fn check_fs_layout(&self, l: Option<crate::fs::Layout>) -> Result<Option<crate::fs::Layout>, MetaError> {
+        let Some(l) = l else { return Ok(None) };
+        let l = self.resolve_layout(Some(l)).await?;
+        // Below the level only the server default gets through
+        // resolve_layout; that is what "no layout" means too, and only
+        // "no layout" is allowed in a filesystem op there.
+        if self.fs.lock().await.level() < crate::fs::LEVEL_FILE_LAYOUT {
+            return Ok(None);
         }
+        Ok(Some(l))
     }
 
     pub async fn fs_create(&self, c: &Caller, r: FsCreateReq) -> Result<FsInfo, MetaError> {
         let tenant = Self::caller_tenant(c, r.tenant);
         self.allow(c, Access::TenantAdmin(tenant)).await?;
-        self.check_fs_layout(&r.layout)?;
+        let layout = self.check_fs_layout(r.layout).await?;
         let op = Op::FsCreate {
             id: ALLOCATE_ID,
             tenant,
             name: r.name,
-            layout: r.layout,
+            layout,
             volume_layout: r.volume_layout.unwrap_or_default(),
             quota: r.quota,
             now: now_ns(),
@@ -212,16 +219,25 @@ impl MetaService {
     pub async fn fs_update(&self, c: &Caller, id: u32, r: FsUpdateReq) -> Result<FsInfo, MetaError> {
         let owner = self.filesystem(c, id).await?.fs.tenant;
         self.allow(c, Access::TenantAdmin(owner)).await?;
-        self.check_fs_layout(&r.layout)?;
+        let layout = self.check_fs_layout(r.layout).await?;
         let op = Op::FsUpdate {
             id,
             name: r.name,
-            layout: r.layout,
+            layout,
             clear_layout: r.clear_layout,
             volume_layout: r.volume_layout,
             quota: r.quota,
         };
         self.propose(op).await?;
+        self.filesystem(c, id).await
+    }
+
+    /// Replace a filesystem's keys (W9): tenant admin, conditional on the
+    /// generations it has now.
+    pub async fn fs_set_keys(&self, c: &Caller, id: u32, r: FsKeysReq) -> Result<FsInfo, MetaError> {
+        let owner = self.filesystem(c, id).await?.fs.tenant;
+        self.allow(c, Access::TenantAdmin(owner)).await?;
+        self.propose(Op::FsSetKeys { id, expect_gens: r.expect_gens, crypt: r.crypt }).await?;
         self.filesystem(c, id).await
     }
 
@@ -396,6 +412,14 @@ pub struct FsUpdateReq {
     pub quota: Option<Quota>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FsKeysReq {
+    /// The key generations the filesystem has now (ESTALE otherwise).
+    #[serde(default)]
+    pub expect_gens: Vec<u8>,
+    pub crypt: Option<crate::tenancy::FsCrypt>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredCreateReq {
     #[serde(default)]
@@ -468,6 +492,12 @@ pub(crate) fn routes() -> Router<Arc<MetaService>> {
             get(|State(s): Svc, c: Caller, Path(id): Path<u32>| async move { R::Ok(Json(s.fs_usage(&c, id).await?)) }),
         )
         .route(
+            "/fs/{id}/keys",
+            post(|State(s): Svc, c: Caller, Path(id): Path<u32>, Json(r): Json<FsKeysReq>| async move {
+                R::Ok(Json(s.fs_set_keys(&c, id, r).await?))
+            }),
+        )
+        .route(
             "/fs/{id}/delete",
             post(|State(s): Svc, c: Caller, Path(id): Path<u32>| async move { R::Ok(Json(s.fs_delete(&c, id).await?)) }),
         )
@@ -526,7 +556,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (Api { base, http: reqwest::Client::new() }, dir)
+        // A current client (sends the feature header; see `require_features`).
+        (Api { base, http: owfs_auth::http_builder().build().unwrap() }, dir)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -543,9 +574,14 @@ mod tests {
         let ro_b = tok(api.ok(CLUSTER, "POST", "/creds", json!({"tenant": b, "name": "view", "role": "readonly"})).await);
 
         // Tenant admin creates its own filesystem and works in it.
-        // Layouts other than the server default wait for per-file layouts.
+        // A filesystem layout follows the file-layout rules (LEVEL_FILE_LAYOUT,
+        // limits, width <= nodes): 8+2 doesn't fit 6 nodes, 3+3 does.
         let wide = json!({"name": "wide", "layout": {"data": 8, "parity": 2, "chunk_size": 65536}});
-        assert_eq!(api.call(&admin_a, "POST", "/fs", wide).await.1["error"], "EOPNOTSUPP");
+        let (s, v) = api.call(&admin_a, "POST", "/fs", wide).await;
+        assert_eq!(s, 422);
+        assert!(v["error"].as_str().unwrap().starts_with("EINVAL: layout 8+2 needs 10 chunk servers"), "{v}");
+        let fit = json!({"name": "fit", "layout": {"data": 3, "parity": 3, "chunk_size": 0}});
+        assert_eq!(api.ok(&admin_a, "POST", "/fs", fit).await["layout"], json!({"data": 3, "parity": 3, "chunk_size": 65536}));
         let fs_a = api.ok(&admin_a, "POST", "/fs", json!({"name": "home", "quota": {"bytes": 1000}})).await;
         assert_eq!(fs_a["tenant"].as_u64(), Some(a));
         let root_a = fs_a["root"].as_u64().unwrap();
@@ -606,7 +642,7 @@ mod tests {
         api.ok(CLUSTER, "POST", &format!("/creds/{ro_id}/delete"), Value::Null).await;
         assert_eq!(api.call(&ro_b, "GET", "/fs", Value::Null).await.0, 401);
         // The cluster token still sees everything.
-        assert_eq!(api.ok(CLUSTER, "GET", "/fs", Value::Null).await.as_array().unwrap().len(), 3);
+        assert_eq!(api.ok(CLUSTER, "GET", "/fs", Value::Null).await.as_array().unwrap().len(), 4); // default, vms, home, fit
         api.ok(CLUSTER, "GET", &format!("/readdir/{root_a}"), Value::Null).await;
     }
 
@@ -682,5 +718,29 @@ mod tests {
             let body = json!({"id": 0, "drain": true, "ino": g, "epoch": 1, "old": [], "nodes": []});
             assert_eq!(api.call(&b, m, path, body).await.0, 403, "{m} {path}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn filesystem_keys_belong_to_their_tenant_admins() {
+        let (api, _dir) = start().await;
+        let t = api.ok(CLUSTER, "POST", "/tenants", json!({"name": "acme"})).await["id"].as_u64().unwrap();
+        let o = api.ok(CLUSTER, "POST", "/tenants", json!({"name": "other"})).await["id"].as_u64().unwrap();
+        let tok = |tenant, name: &str, role: &str| {
+            let api = &api;
+            let body = json!({"tenant": tenant, "name": name, "role": role});
+            async move { api.ok(CLUSTER, "POST", "/creds", body).await["token"].as_str().unwrap().to_string() }
+        };
+        let (admin, user, stranger) = (tok(t, "ops", "admin").await, tok(t, "ci", "user").await, tok(o, "ops", "admin").await);
+        let id = api.ok(&admin, "POST", "/fs", json!({"name": "enc"})).await["id"].as_u64().unwrap();
+        let keys = json!({"expect_gens": [], "crypt": {"fmt": 1, "encrypt_new": true,
+            "keys": [{"gen": 1, "provider": "file", "kek": "m1", "wrapped": "d3JhcHBlZA=="}]}});
+        let path = format!("/fs/{id}/keys");
+        assert_eq!(api.call(&user, "POST", &path, keys.clone()).await.0, 403, "users don't manage keys");
+        assert_eq!(api.call(&stranger, "POST", &path, keys.clone()).await.0, 404, "other tenants don't see the filesystem");
+        let f = api.ok(&admin, "POST", &path, keys.clone()).await;
+        assert_eq!(f["crypt"]["keys"][0]["kek"], "m1");
+        assert_eq!(api.call(&admin, "POST", &path, keys).await.1["error"], "ESTALE", "conditional on the generations");
+        assert_eq!(api.ok(&user, "GET", &format!("/fs/{id}"), Value::Null).await["crypt"]["encrypt_new"], true);
+        assert_eq!(api.call(&stranger, "GET", &format!("/fs/{id}"), Value::Null).await.0, 404);
     }
 }
