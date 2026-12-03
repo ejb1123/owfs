@@ -139,3 +139,14 @@ resize via ublk UPDATE_SIZE (owfs-ublk grows the device when the volume
 grows; Session::refresh_size). Tests against the live dev cluster: plugin.t,
 plugin-api.t, plugin-segments.t, plugin-ublk.t (107 checks). Real-Proxmox
 validation lab in progress (pvelab agent).
+
+**Bugs found by real Proxmox (pvelab):** the plugin called
+`PVE::Tools::mkdir_p`, which doesn't exist on real Proxmox (our stand-in
+defined it, so tests hid it): every ublk activation and every container
+mapping failed. Fixed with File::Path; the stand-in no longer defines it.
+Failures after connecting leaked a ublk mapping or a kernel NBD device:
+`ublk_map`/`map_volume` now undo the device on any later failure, reuse an
+existing mapping, and `free_image` disconnects NBD/ublk devices still
+serving the volume. Regression tests in plugin-ublk.t / plugin-api.t.
+Stripes + NBD storage passed the whole real-PVE VM matrix (live migration
+under fsync load, snapshots with RAM, vzdump/restore, move-disk, clones).

@@ -70,6 +70,18 @@ for my $layout ('stripes', 'segments') {
     like($@, qr/owfs-attach ublk/, 'with a useful message');
 
     $P->volume_snapshot_delete($scfg, $sid, "vm-$vmid-disk-0", 'before');
-    $P->free_image($sid, $scfg, $_) for ("vm-$vmid-disk-0", "vm-$vmid-disk-1");
+    # Host block device (containers, NBD mode): map, then deleting the volume
+    # disconnects the device instead of leaving it attached to nothing.
+    SKIP: {
+        skip 'needs root and nbd-client', 2 if $> != 0 || !-x '/usr/sbin/nbd-client';
+        local $scfg->{'owfs-nbd-socket'} = $ENV{OWFS_NBD_SOCKET} // '/run/owfs/nbd.sock';
+        my $dev = $P->map_volume($sid, $scfg, "vm-$vmid-disk-1");
+        like($dev, qr{^/dev/nbd\d+$}, "map_volume gave $dev");
+        $P->free_image($sid, $scfg, "vm-$vmid-disk-1");
+        my ($n) = $dev =~ /(nbd\d+)$/;
+        ok(!-e "/sys/block/$n/pid", 'free_image disconnected it');
+    }
+    $P->free_image($sid, $scfg, $_) for ("vm-$vmid-disk-0", grep { $P->list_images($sid, $scfg, $vmid) && 1 } ());
+    $P->free_image($sid, $scfg, "vm-$vmid-disk-1") if grep { $_->{volid} eq "$sid:vm-$vmid-disk-1" } @{ $P->list_images($sid, $scfg, $vmid) };
 }
 done_testing();
