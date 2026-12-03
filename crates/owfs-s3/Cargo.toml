@@ -1,0 +1,34 @@
+[package]
+name = "owfs-s3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal S3 client (AWS SigV4) and an in-process S3 server for tests"
+
+[features]
+default = []
+# https:// endpoints (rustls with the webpki root store).
+https = ["reqwest/rustls-tls"]
+# The in-process S3 server (tests, local development).
+server = ["dep:axum", "tokio/net"]
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false }
+sha2 = "0.10"
+thiserror.workspace = true
+tokio = { version = "1", features = ["time", "sync", "rt", "macros"] }
+tracing = "0.1"
+bytes = "1"
+rand = "0.8"
+axum = { version = "0.8", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+
+[[test]]
+name = "client"
+required-features = ["server"]
+
+[[example]]
+name = "s3server"
+required-features = ["server"]

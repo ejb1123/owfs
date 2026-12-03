@@ -1,0 +1,169 @@
+# Prometheus alerting rules for owfs. Load from prometheus.yml:
+#   rule_files: [/usr/share/owfs/prometheus/owfs-alerts.yml]
+# Every metric here is documented in docs/monitoring.md. Thresholds are
+# starting points: tune `for:` and the numbers to your cluster.
+groups:
+  - name: owfs-availability
+    rules:
+      - alert: OwfsTargetDown
+        expr: up{job=~"owfs.*"} == 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "owfs target {{ $labels.instance }} ({{ $labels.job }}) is not answering /metrics"
+          description: "Prometheus can't scrape it: the process is down, the host unreachable, or the token wrong."
+
+      - alert: OwfsMetaNoLeader
+        expr: max(owfs_raft_is_leader) == 0 or absent(owfs_raft_is_leader)
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: "No metadata leader: the cluster can't create, commit or open volumes"
+          description: "No owfs-meta server reports being Raft leader. Check that a majority of metadata servers are up and can reach each other."
+
+      - alert: OwfsMetaSplitLeaders
+        expr: sum(owfs_raft_is_leader) > 1
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} metadata servers report being leader for 2 minutes"
+          description: "Normal for a moment during an election; persistent means a partition. Only the newest term's leader can commit."
+
+      - alert: OwfsMetaHalted
+        expr: owfs_meta_halted == 1
+        labels: { severity: critical }
+        annotations:
+          summary: "Metadata server {{ $labels.instance }} stopped applying the log"
+          description: "Its binary is older than the cluster feature level. Install the newer owfs on it."
+
+      - alert: OwfsMetaApplyLag
+        expr: (owfs_raft_commit_index - owfs_raft_applied_index) > 1000
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Metadata server {{ $labels.instance }} is {{ $value }} entries behind applying"
+
+      - alert: OwfsManagerDown
+        expr: absent(owfs_manager_pass_runs_total) or (time() - max(owfs_manager_pass_last_success_timestamp_seconds{pass="health"})) > 120
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "owfs-manager isn't running health passes: failures go undetected and nothing is rebuilt"
+
+  - name: owfs-data-protection
+    rules:
+      - alert: OwfsNodeDown
+        expr: owfs_cluster_nodes{state="down"} > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} chunk server(s) down"
+          description: "Data on them is served from parity. After --down-out-secs (default 10 min) they're marked out and rebuilt elsewhere. `owfsctl node list`, `owfsctl events`."
+
+      - alert: OwfsNodeOut
+        expr: owfs_cluster_nodes{state="out"} > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} chunk server(s) out of the cluster"
+          description: "Their shards are being rebuilt on the remaining nodes. Replace the drive or `owfsctl node in <id>` when it's back."
+
+      - alert: OwfsDataDegraded
+        expr: (owfs_cluster_degraded_stripes + owfs_cluster_degraded_epochs) > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} stripes/epochs with reduced redundancy for 15 minutes"
+          description: "Another failure in the same stripes could lose data. Check that the manager is repairing (owfs_manager_shards_rebuilt_total rising)."
+
+      - alert: OwfsDataUnavailable
+        expr: owfs_cluster_unavailable_stripes > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} stripes have lost more shards than parity: reads fail until a node returns"
+
+      - alert: OwfsRepairStuck
+        expr: owfs_manager_repair_stuck == 1
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "The manager can't repair some degraded stripes (no spare healthy node, or too few survivors)"
+          description: "Add capacity or bring failed nodes back. `owfsctl health`, `owfsctl events`."
+
+      - alert: OwfsScrubFoundCorruption
+        expr: increase(owfs_manager_scrub_corrupt_total[1d]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Scrub found {{ $value }} corrupt shards in the last day (repaired from parity)"
+          description: "Repeated corruption on one node usually means a failing drive: check owfsctl events and the drive's SMART data."
+
+  - name: owfs-capacity
+    rules:
+      - alert: OwfsCapacityHigh
+        expr: owfs_cluster_used_bytes / owfs_cluster_capacity_bytes > 0.80
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "Cluster is {{ $value | humanizePercentage }} full"
+          description: "Rebuilding a failed node needs free space on the others. Add capacity before 90 %."
+
+      - alert: OwfsCapacityCritical
+        expr: owfs_cluster_used_bytes / owfs_cluster_capacity_bytes > 0.90
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Cluster is {{ $value | humanizePercentage }} full: writes and rebuilds may fail"
+
+      - alert: OwfsNodeFull
+        expr: owfs_chunk_used_bytes / owfs_chunk_capacity_bytes > 0.95
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Chunk server {{ $labels.instance }} is {{ $value | humanizePercentage }} full"
+          description: "Rebalance should even it out; if it doesn't, add nodes."
+
+      - alert: OwfsMetaJournalBusy
+        expr: histogram_quantile(0.99, sum by (le) (rate(owfs_meta_proposal_seconds_bucket[5m]))) > 0.5
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p99 metadata commit latency {{ $value | humanizeDuration }} over 10 minutes"
+          description: "Slow journal device, a slow or distant follower, or an overloaded leader."
+
+  - name: owfs-io
+    rules:
+      - alert: OwfsChunkErrors
+        expr: sum by (instance) (rate(owfs_chunk_op_errors_total[5m])) > 0.1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Chunk server {{ $labels.instance }} fails {{ $value | humanizeNumber }} shard ops/s"
+          description: "I/O errors, corruption or a full device. Clients read around it from parity; check the drive."
+
+      - alert: OwfsChunkLatencyHigh
+        expr: histogram_quantile(0.99, sum by (instance, le) (rate(owfs_chunk_op_seconds_bucket{op=~"get|get_range|put"}[5m]))) > 0.1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p99 shard latency on {{ $labels.instance }} is {{ $value | humanizeDuration }}"
+          description: "One slow drive slows every stripe that touches it."
+
+      - alert: OwfsVolumeErrors
+        expr: sum by (instance, volume) (rate(owfs_volume_request_errors_total[5m])) > 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Volume {{ $labels.volume }} on {{ $labels.instance }} returns I/O errors to its guest"
+
+      - alert: OwfsVolumeLatencyHigh
+        expr: histogram_quantile(0.99, sum by (instance, volume, le) (rate(owfs_volume_request_seconds_bucket{op=~"read|write"}[5m]))) > 0.25
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p99 I/O latency of volume {{ $labels.volume }} is {{ $value | humanizeDuration }}"
+
+      - alert: OwfsRdmaFallback
+        expr: increase(owfs_rdma_tcp_fallbacks_total[15m]) > 0
+        labels: { severity: info }
+        annotations:
+          summary: "{{ $labels.instance }} fell back from RDMA to TCP {{ $value }} times in 15 minutes"
+          description: "Data still flows, at TCP speed. Check the RDMA devices, RoCE config and locked-memory limits."
