@@ -291,6 +291,32 @@ journal on another node ([research notes](../../owfs-coord/research/weka/NOTES.m
   a segment-log volume with an epoch-fenced writer lease (the seglog already
   has epochs and sealing) could replace Raft per group without touching
   routing, buckets or transactions.
+- **What a journal-on-EC takeover would have to get right (W6).** Say a
+  group's log were a segment-log volume instead of Raft. Takeover then
+  means: a new owner seals the old owner's epoch at the last segment it
+  can prove durable, replays, and appends in a new epoch. Three things must
+  hold, and today's code already has the parts:
+  1. *The old owner can't append after the seal.* Its segments go to its
+     own epoch's chunk ids. Once sealed, replay ignores anything past the
+     seal, so late writes are orphans, never log entries. (Segment epochs
+     and `EpochStart.seal` already work this way for volumes.)
+  2. *The old owner can't commit derived state after takeover.* Every
+     change it makes elsewhere (here: answering clients, or writing the
+     routing table) must carry a generation that the takeover bumps. That's
+     exactly `LeaseFence`/`lease_gen` (level 13): the takeover proposes the
+     fence, and anything stamped with the old generation is refused.
+  3. *Exactly one takeover wins.* Two survivors racing to adopt the same
+     shard need a single arbiter. With Raft per group that's the group's
+     own majority. With journal-on-EC it has to be someone else's log,
+     e.g. the root group recording "shard s: owner x, generation g" (a
+     lease, refreshed like volume write leases).
+  So the swap is possible without new primitives. What it costs is (3): a
+  lease round trip to the root on every takeover, and the root's
+  availability on that path. Raft groups pay with 3× replication of a
+  small, cheap log instead. Decision: keep Raft per group. Revisit if
+  metadata CPU or network on the servers shows up in profiles. A
+  measurement of one group vs. three groups follows when the server allows
+  exclusive benchmarks.
 - **Sharding inside a file (8 MB ranges): later.** One huge stripe volume's
   map lives in one bucket. Segment volumes keep their block map in the log,
   so their metadata is tiny. If stripe volumes need it, the stripe map can be
