@@ -10,9 +10,11 @@
 //! mount always did); round 3 of the design moves files onto segment logs
 //! behind the same API.
 
+pub mod caching;
 pub mod locking;
 pub mod perm;
 
+pub use caching::{Grant, Invalidator};
 pub use locking::{Lock, LockKind, LockOutcome, LockType, EOF};
 
 use owfs_client::cache::StripeCache;
@@ -108,6 +110,9 @@ impl From<ClientError> for Errno {
 }
 
 pub type Result<T> = std::result::Result<T, Errno>;
+
+/// Closed files kept cached under a grant, per client.
+pub const MAX_IDLE_CACHED: usize = 4096;
 
 /// Longest name component (NAME_MAX).
 pub const NAME_MAX: usize = 255;
@@ -238,6 +243,8 @@ struct OpenFile {
     /// The inode's change counter as of the last open/commit (buffered
     /// writes don't move it until they commit).
     change: Arc<AtomicU64>,
+    /// Cache grant held for the file (W7), if any.
+    grant: Option<Grant>,
 }
 
 struct HandleState {
@@ -257,6 +264,9 @@ pub struct PosixFs {
     next_fh: AtomicU64,
     /// Session with the metadata leader (locks); None on pre-POSIX clusters.
     session: Option<Arc<locking::Session>>,
+    /// Cache grants in use (`start_caching`).
+    caching: std::sync::atomic::AtomicBool,
+    invalidator: StdMutex<Option<Invalidator>>,
 }
 
 impl PosixFs {
@@ -272,6 +282,8 @@ impl PosixFs {
         let session = if posix { Some(locking::Session::open(meta.clone()).await?) } else { None };
         Ok(Self {
             session,
+            caching: Default::default(),
+            invalidator: StdMutex::new(None),
             meta,
             data,
             opts,
@@ -629,6 +641,9 @@ impl PosixFs {
 
     async fn truncate(&self, ino: u64, size: u64) -> Result<()> {
         let (cache, temp) = self.file_cache(ino).await?;
+        // A truncate is a write: other clients' caches go first. (A grant
+        // taken for a file that isn't open stays until someone revokes it.)
+        self.ensure_write_grant(ino).await?;
         let r = cache.lock().await.truncate(size).await;
         if temp {
             self.drop_if_unused(ino).await;
@@ -690,14 +705,15 @@ impl PosixFs {
         }
         let cache = StripeCache::open(self.meta.clone(), self.data.clone(), ino, true, self.opts.max_dirty).await?;
         let cache = Arc::new(Mutex::new(cache));
-        files.insert(ino, OpenFile { opens: 0, cache: cache.clone(), change: Default::default() });
+        files.insert(ino, OpenFile { opens: 0, cache: cache.clone(), change: Default::default(), grant: None });
         Ok((cache, true))
     }
 
     async fn drop_if_unused(&self, ino: u64) {
         let mut files = self.files.lock().await;
         if let Some(f) = files.get(&ino) {
-            if f.opens == 0 && f.cache.lock().await.dirty_stripes() == 0 {
+            // Idle files holding a cache grant stay cached (see release).
+            if f.opens == 0 && f.grant.is_none() && f.cache.lock().await.dirty_stripes() == 0 {
                 files.remove(&ino);
             }
         }
@@ -709,22 +725,55 @@ impl PosixFs {
             Some(f) if f.opens == 0 => {
                 // Opened for a truncate only so far: now really open.
                 f.opens = 1;
+                let ungranted = f.grant.is_none();
                 drop(files);
                 self.register_open(ino).await?;
+                if ungranted {
+                    self.grant_or_revalidate(ino).await;
+                }
                 return self.new_handle(ino, flags).await;
             }
-            Some(f) => f.opens += 1,
+            Some(f) => {
+                f.opens += 1;
+                let ungranted = f.grant.is_none();
+                drop(files);
+                if ungranted {
+                    self.grant_or_revalidate(ino).await;
+                }
+            }
             None => {
+                drop(files);
+                // Grant first, so what we load is covered by it.
+                let grant = self.acquire_read_grant(ino).await;
                 let cache = StripeCache::open(self.meta.clone(), self.data.clone(), ino, true, self.opts.max_dirty).await?;
                 let change = Arc::new(AtomicU64::new(self.inode(ino).await?.posix.change));
-                files.insert(ino, OpenFile { opens: 1, cache: Arc::new(Mutex::new(cache)), change });
+                let mut files = self.files.lock().await;
+                match files.get_mut(&ino) {
+                    Some(f) => f.opens += 1, // a concurrent open won
+                    None => {
+                        files.insert(ino, OpenFile { opens: 1, cache: Arc::new(Mutex::new(cache)), change, grant });
+                    }
+                }
                 drop(files);
                 self.register_open(ino).await?;
                 return self.new_handle(ino, flags).await;
             }
         }
-        drop(files);
         self.new_handle(ino, flags).await
+    }
+
+    /// Another open of a file we hold no grant on: try for one, else
+    /// revalidate (close-to-open).
+    async fn grant_or_revalidate(&self, ino: u64) {
+        match self.acquire_read_grant(ino).await {
+            Some(g) => {
+                self.revalidate(ino).await;
+                if let Some(f) = self.files.lock().await.get_mut(&ino) {
+                    f.grant.get_or_insert(g);
+                }
+            }
+            None => self.revalidate(ino).await,
+        }
     }
 
     async fn new_handle(&self, ino: u64, flags: i32) -> Result<Handle> {
@@ -815,6 +864,7 @@ impl PosixFs {
         if flags & libc::O_ACCMODE == libc::O_RDONLY || flags & libc::O_PATH != 0 {
             return Err(Errno::EBADF);
         }
+        self.ensure_write_grant(ino).await?;
         let cache = self.cache_of(ino).await?;
         let mut c = cache.lock().await;
         let off = if flags & libc::O_APPEND != 0 { c.size() } else { off };
@@ -854,16 +904,27 @@ impl PosixFs {
         self.handles.lock().unwrap().remove(&h.0);
         if flags & libc::O_PATH == 0 {
             let mut last = false;
+            let mut give_back = None;
             let mut files = self.files.lock().await;
+            let idle_cached = files.values().filter(|f| f.opens == 0 && f.grant.is_some()).count();
             if let Some(f) = files.get_mut(&ino) {
                 f.opens = f.opens.saturating_sub(1);
                 last = f.opens == 0;
-                if last && f.cache.lock().await.dirty_stripes() == 0 {
-                    files.remove(&ino);
+                // Last close: with a grant, keep the file cached (like an NFS
+                // delegation) until a revoke, up to MAX_IDLE_CACHED files;
+                // otherwise give the grant back and forget the data.
+                if last && (f.grant.is_none() || idle_cached >= MAX_IDLE_CACHED) {
+                    give_back = f.grant.take();
+                    if f.cache.lock().await.dirty_stripes() == 0 {
+                        files.remove(&ino);
+                    }
                 }
             }
             drop(files);
             if last {
+                if give_back.is_some() {
+                    self.forget_cached(ino, give_back).await;
+                }
                 self.unregister_open(ino).await;
             }
         }

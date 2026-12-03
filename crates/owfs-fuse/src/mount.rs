@@ -42,6 +42,10 @@ struct Args {
     /// How long the kernel caches attributes and names, in milliseconds.
     #[arg(long, default_value_t = 1000)]
     attr_ttl_ms: u64,
+    /// Don't use cache grants (reader caching revoked on first write); plain
+    /// close-to-open consistency instead.
+    #[arg(long)]
+    no_cache_grants: bool,
 }
 
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -67,8 +71,23 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.allow_other {
         opts.push(MountOption::AllowOther);
     }
-    let fuse = OwfsFuse { rt: rt.handle().clone(), fs: Arc::new(fs), ttl: Duration::from_millis(args.attr_ttl_ms) };
-    fuser::mount2(fuse, &args.mountpoint, &opts)?;
+    let fs = Arc::new(fs);
+    if !args.no_cache_grants {
+        // Reader caching with revoke on first write (W7).
+        let _guard = rt.enter();
+        fs.start_caching();
+    }
+    let fuse = OwfsFuse { rt: rt.handle().clone(), fs: fs.clone(), ttl: Duration::from_millis(args.attr_ttl_ms) };
+    let mut session = fuser::Session::new(fuse, &args.mountpoint, &opts)?;
+    // A revoke drops the kernel's cached pages of the file. (Sent from a
+    // tokio task, never from inside a request handler.)
+    let notifier = session.notifier();
+    fs.set_invalidator(Arc::new(move |ino| {
+        if let Err(e) = notifier.inval_inode(ino, 0, 0) {
+            tracing::debug!(ino, error = %e, "inval_inode");
+        }
+    }));
+    session.run()?;
     drop(rt);
     Ok(())
 }
@@ -267,8 +286,26 @@ impl Filesystem for OwfsFuse {
 
     fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         let c = caller(req, None);
-        let open_flags = if flags & libc::O_DIRECT != 0 { FOPEN_DIRECT_IO } else { 0 };
-        spawn!(self, reply, ttl, |fs| fs.open(&c, ino, flags).await, |h| reply.opened(h.0, open_flags));
+        spawn!(
+            self,
+            reply,
+            ttl,
+            |fs| {
+                let h = fs.open(&c, ino, flags).await?;
+                // O_DIRECT bypasses the page cache; otherwise keep cached
+                // pages across opens while we hold a cache grant (a revoke
+                // invalidates them).
+                let f = if flags & libc::O_DIRECT != 0 {
+                    FOPEN_DIRECT_IO
+                } else if fs.keep_cache(ino).await {
+                    FOPEN_KEEP_CACHE
+                } else {
+                    0
+                };
+                Ok((h, f))
+            },
+            |(h, f)| reply.opened(h.0, f)
+        );
     }
 
     fn read(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, offset: i64, size: u32, _flags: i32, _lock: Option<u64>, reply: ReplyData) {

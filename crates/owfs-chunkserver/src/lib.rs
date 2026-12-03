@@ -10,6 +10,7 @@
 //!   GET    /format                            on-disk format of the device, supported versions
 //!   GET    /usage                             {used_bytes, total_bytes}
 //!   GET    /rdma                              RDMA endpoint and this process's RDMA counters
+//!   GET    /heat[?drain=1]                    tiering units read recently (see `heat`)
 //!
 //! The same port also speaks the binary data protocol (`owfs-wire`), which
 //! clients use for shard I/O; `serve` tells the two apart by the first bytes
@@ -21,6 +22,7 @@
 //! client can treat it as a lost shard and rebuild it from parity.
 
 pub use owfs_blockio::{blockdev, ioq};
+pub mod heat;
 pub mod store;
 
 use axum::{
@@ -71,6 +73,13 @@ pub fn router_with(store: ChunkStore, rdma: Option<String>) -> Router {
                     }
                     axum::Json(serde_json::Value::Object(m))
                 }
+            }),
+        )
+        .route(
+            "/heat",
+            get(|axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+                let (overflow, keys) = if q.as_deref().is_some_and(|q| q.contains("drain=1")) { heat::drain() } else { heat::peek() };
+                axum::Json(serde_json::json!({ "overflow": overflow, "keys": keys }))
             }),
         )
         .route(
@@ -248,12 +257,14 @@ impl owfs_wire::Backend for WireBackend {
         self.0.put(&id, data).await.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
     async fn get(&self, id: ChunkId) -> Result<Vec<u8>, owfs_wire::Status> {
+        heat::touch(&id);
         self.0.get(&id).await.map_err(wire_status)
     }
     async fn delete(&self, id: ChunkId) -> owfs_wire::Status {
         self.0.delete(&id).await.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
     async fn get_range(&self, id: ChunkId, first: u32, count: u32) -> Result<(Vec<u8>, Vec<u32>), owfs_wire::Status> {
+        heat::touch(&id);
         self.0.get_range(&id, first, count).await.map(|r| (r.data, r.crcs)).map_err(wire_status)
     }
 }

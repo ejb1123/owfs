@@ -179,7 +179,8 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::SetAttrs { ino, .. }
         | Op::SetXattr { ino, .. }
         | Op::RemoveXattr { ino, .. }
-        | Op::SetVolumeKeys { ino, .. } => Some(*ino),
+        | Op::SetVolumeKeys { ino, .. }
+        | Op::TierPolicySet { ino, .. } => Some(*ino),
         Op::Reap { .. } | Op::Orphan { .. } => None,
         Op::Rename { new_parent, new_name, .. } | Op::Rename2 { new_parent, new_name, .. } => {
             fs.lookup(*new_parent, new_name).ok().map(|i| i.ino)
@@ -198,6 +199,10 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::CredCreate { .. }
         | Op::CredDelete { .. }
         | Op::FsSetKeys { .. } => None,
+        | Op::TierTargetSet { .. }
+        | Op::TierCopied { .. }
+        | Op::TierRelease { .. }
+        | Op::TierRehydrate { .. } => None,
         Op::FsCreate { id, .. } => Some(tenancy::fs_root(*id)),
     };
     Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
@@ -641,6 +646,32 @@ impl MetaService {
         Ok(self.fs.lock().await.seglogs())
     }
 
+    // ------------------------------------------------------------ tiering
+
+    pub async fn tier_targets(&self) -> Result<Vec<(String, fs::TierTarget)>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.tier_targets())
+    }
+    pub async fn tier_target_set(&self, r: TierTargetReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierTargetSet { name: r.name, target: r.target }).await
+    }
+    pub async fn tier_policy_set(&self, r: TierPolicyReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierPolicySet { ino: r.ino, policy: r.policy }).await
+    }
+    pub async fn tier_copied(&self, r: TierCopiedReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierCopied { units: r.units, old: r.old }).await
+    }
+    pub async fn tier_release(&self, r: TierNodesReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierRelease { units: r.units }).await
+    }
+    pub async fn tier_rehydrate(&self, r: TierNodesReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierRehydrate { units: r.units }).await
+    }
+    pub async fn tier_view(&self) -> Result<fs::TierView, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.tier_view())
+    }
+
     // ------------------------------------------------------------ leases
 
     /// Take (or renew) the write lease. Fails with EBUSY while another live
@@ -916,6 +947,31 @@ pub struct SegReduceReq {
 pub struct EpochFreeReq {
     pub ino: u64,
     pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierTargetReq {
+    pub name: String,
+    /// None removes the target.
+    pub target: Option<fs::TierTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierPolicyReq {
+    pub ino: u64,
+    pub policy: Option<fs::TierPolicy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierCopiedReq {
+    pub units: Vec<(fs::TierUnit, fs::TierRef)>,
+    #[serde(default)]
+    pub old: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierNodesReq {
+    pub units: Vec<(fs::TierUnit, Vec<u32>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1257,6 +1313,52 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             get(|State(s): Svc, c: Caller| async move {
                 s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.all_stripes().await?))
+            }),
+        )
+        .route(
+            "/tier/targets",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_targets().await?))
+            })
+            .post(|State(s): Svc, c: Caller, Json(r): Json<TierTargetReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_target_set(r).await?))
+            }),
+        )
+        .route(
+            "/tier/policy",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierPolicyReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.tier_policy_set(r).await?))
+            }),
+        )
+        .route(
+            "/tier/copied",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierCopiedReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_copied(r).await?))
+            }),
+        )
+        .route(
+            "/tier/release",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierNodesReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_release(r).await?))
+            }),
+        )
+        .route(
+            "/tier/rehydrate",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierNodesReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_rehydrate(r).await?))
+            }),
+        )
+        .route(
+            "/tier/view",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_view().await?))
             }),
         )
         .route(

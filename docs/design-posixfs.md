@@ -182,6 +182,38 @@ leader) the leader proposes `Reap { ino }`, which frees it. Orphans are in
 Raft state, so a leader crash never loses one; a new leader reaps orphans
 that nobody reclaimed during grace. fsck treats orphans as live.
 
+### 2.4 Reader caching, revoked on the first write (W7, built)
+
+Close-to-open alone means a reader re-validates on every open and the
+kernel drops its pages each time. WEKA lets readers cache until someone
+writes. Same here, as leader soft state next to the locks:
+
+- **Cache grants** per (inode, session): `read` (shared) or `write`
+  (exclusive). A client asks on the first open of a file (`POST /grant`)
+  and for `write` before its first write or truncate. While it holds one,
+  its stripe cache and the kernel's page cache (FUSE `keep_cache`) stay
+  valid across opens, and after the last close too (like an NFS
+  delegation, up to 4096 idle files per client).
+- **Revoke**: a conflicting request queues a revoke for each holder and
+  waits. Holders pick revokes up by long poll (`POST /session/events`, which
+  also renews the session), flush buffered writes, drop cached data,
+  invalidate the kernel's pages (`inval_inode`), and `POST /grant/release`.
+  An unreachable holder delays the requester by at most the session lease
+  (10 s): its grants go with its session.
+- **Leader change**: grants are soft state, so a new leader starts with
+  none. Write grants wait out the grace period (one lease), within which
+  every client sees the new term in its long poll and drops all grants and
+  cached data. So no client can keep serving data cached under the old
+  leader once a new write is granted.
+- Without a grant (old servers, `--no-cache-grants`, a grant that timed
+  out) behaviour is close-to-open, as before.
+
+Tested: owfs-posix two-client test (cache, revoke on write, reader sees new
+data without reopening, writer flushes when a reader takes the grant back,
+unreachable reader delays a writer ~10 s); two FUSE mounts in
+scripts/e2e-posix.sh (20 alternating write/read rounds, a reader holding
+the file open).
+
 ## 3. File data on segment logs (round 3, "P3")
 
 ### 3.1 Two layouts
