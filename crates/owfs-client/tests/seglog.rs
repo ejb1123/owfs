@@ -681,7 +681,7 @@ async fn cleaner_concurrent_with_writes_matches_the_model() {
         let cleaner = async {
             let mut m = 0;
             for _ in 0..4 {
-                if let Some(mut pass) = w.clean_plan(1.01, 3).await.unwrap() {
+                if let Some(mut pass) = w.clean_plan(1.01, 1.01, 3).await.unwrap() {
                     let want = pass.remaining();
                     while !pass.done() {
                         w.clean_batch(&mut pass, 2).await.unwrap();

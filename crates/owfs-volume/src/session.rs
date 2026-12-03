@@ -644,7 +644,7 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
         }
         let (max_live, pause) = clean_policy(free);
         let mut idle = false;
-        match with_vol!(|v| v.clean_plan(max_live, CLEAN_VICTIMS).await) {
+        match with_vol!(|v| v.clean_plan(max_live, owfs_client::seglog::RELEASED_MAX_LIVE.min(max_live), CLEAN_VICTIMS).await) {
             None => return,
             Some(Ok(Some(mut pass))) => {
                 let mut ok = true;

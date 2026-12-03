@@ -809,9 +809,9 @@ pub async fn rebuild_shard(data: &Client, ino: u64, epoch: u64, nodes: &[u32], s
 
 // ---------------------------------------------------------------- cleaner
 
-/// Released (object-tier-only) epochs are cleaned only below this live
-/// fraction.
-const RELEASED_MAX_LIVE: f64 = 0.10;
+/// The background cleaner empties released (object-tier-only) epochs only
+/// below this live fraction: relocating pulls cold data back onto drives.
+pub const RELEASED_MAX_LIVE: f64 = 0.10;
 
 /// Victim segments the cleaner reads at once per batch.
 pub const CLEAN_BATCH_SEGS: usize = 16;
@@ -1992,7 +1992,7 @@ impl SegVolume {
         self.flush().await?;
         self.purge(grace).await;
         let mut moved = 0;
-        if let Some(mut pass) = self.clean_plan(below, max_victims).await? {
+        if let Some(mut pass) = self.clean_plan(below, below, max_victims).await? {
             while !pass.done() {
                 self.clean_batch(&mut pass, CLEAN_BATCH_SEGS).await?;
             }
@@ -2004,13 +2004,14 @@ impl SegVolume {
     }
 
     /// Cleaner step 1: choose victims and list their live blocks. Victims
-    /// are sealed epochs under `max_live` live (never the newest, current,
+    /// are sealed epochs under `max_live` live (`released_max_live` for
+    /// epochs released to the object tier) (never the newest, current,
     /// checkpoint or snapshot-pinned epoch, nor one already cleaned and
     /// waiting to be freed), best **cost-benefit** first, as in LFS:
     /// `(1 - u) × age / (1 + u)`, `u` the live fraction and `age` how many
     /// epochs ago it was opened: freeing `1 - u` costs reading `1` and
     /// writing `u`, and older data is less likely to die soon by itself.
-    pub async fn clean_plan(&self, max_live: f64, max_victims: usize) -> Result<Option<CleanPass>, ClientError> {
+    pub async fn clean_plan(&self, max_live: f64, released_max_live: f64, max_victims: usize) -> Result<Option<CleanPass>, ClientError> {
         if !self.st().is_writer || max_victims == 0 {
             return Ok(None);
         }
@@ -2021,8 +2022,8 @@ impl SegVolume {
         let ckpt = st.checkpoint.map(|c| c.epoch);
         let current = st.writer.as_ref().map(|w| w.epoch);
         let waiting: HashSet<u64> = st.cleaned.iter().map(|c| c.0).collect();
-        // Released epochs (data only in the object tier, no nodes): cleaning
-        // pulls cold data back onto drives, worth it only when nearly dead.
+        // Released epochs (data only in the object tier, no nodes) have
+        // their own limit: cleaning pulls cold data back onto drives.
         let released: HashSet<u64> = st.epochs.iter().filter(|e| e.1.is_empty()).map(|e| e.0).collect();
         let top = newest.unwrap_or(0);
         let mut cands: Vec<(f64, u64, u64, u64)> = usage
@@ -2031,7 +2032,7 @@ impl SegVolume {
             .filter_map(|(e, live, cap, last)| {
                 let u = if cap == 0 { 0.0 } else { live as f64 / cap as f64 };
                 let age = (top.saturating_sub(e) + 1) as f64;
-                let limit = if released.contains(&e) { max_live.min(RELEASED_MAX_LIVE) } else { max_live };
+                let limit = if released.contains(&e) { released_max_live } else { max_live };
                 (u < limit).then_some(((1.0 - u) * age / (1.0 + u), e, last, cap))
             })
             .collect();
