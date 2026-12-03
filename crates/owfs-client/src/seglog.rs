@@ -482,6 +482,25 @@ struct Writer {
     next_seg: u64,
 }
 
+/// A 4 KiB block inside a shared slab: a write copies its data once into
+/// one slab, and every block of it (pending, then in a cut segment, then
+/// handed to the encoder) refers to that copy.
+#[derive(Clone)]
+struct BlockRef {
+    slab: Arc<[u8]>,
+    off: usize,
+}
+
+impl BlockRef {
+    fn bytes(&self) -> &[u8] {
+        &self.slab[self.off..self.off + BLOCK]
+    }
+    /// Every block of `slab` (whole blocks).
+    fn split(slab: Arc<[u8]>) -> impl Iterator<Item = BlockRef> {
+        (0..slab.len() / BLOCK).map(move |i| BlockRef { slab: slab.clone(), off: i * BLOCK })
+    }
+}
+
 /// Pending blocks (and holes) cut into one segment, queued for the log
 /// writer or in flight. Still readable from here until the segment is in
 /// the map.
@@ -489,9 +508,9 @@ struct Cut {
     /// Log order: cuts are written, and applied to the map, in this order.
     seq: u64,
     entries: Vec<Entry>,
-    /// LBAs of the data blocks, ascending; block `i` is `payload[i * BLOCK..]`.
+    /// LBAs of the data blocks, ascending; block `i` is `blocks[i]`.
     lbas: Vec<u64>,
-    payload: Vec<u8>,
+    blocks: Vec<BlockRef>,
     /// Hole runs (lba, count).
     holes: Vec<(u64, u64)>,
 }
@@ -533,7 +552,7 @@ struct State {
     writer: Option<Writer>,
     is_writer: bool,
     /// Written but not yet cut into a segment: LBA -> block.
-    pend: BTreeMap<u64, Vec<u8>>,
+    pend: BTreeMap<u64, BlockRef>,
     /// Zeroed but not yet cut (always disjoint from `pend`).
     pend_holes: ExtentMap,
     avoid: HashMap<u32, Instant>,
@@ -620,6 +639,11 @@ pub struct SegVolume {
     /// Serializes read-modify-write of partially written blocks, so two
     /// concurrent writes to different bytes of one block both land.
     rmw: tokio::sync::Mutex<()>,
+    /// Linked clone: the snapshot this volume was cloned from (the inode's
+    /// `origin`). Blocks this volume's own map has never seen (neither
+    /// written nor zeroed) read from it. A snapshot never changes, so it's
+    /// opened once.
+    base: Option<Arc<SegVolume>>,
 }
 
 impl Drop for SegVolume {
@@ -633,7 +657,13 @@ impl Drop for SegVolume {
 
 impl SegVolume {
     /// Open a segment-log volume (as a reader: the map is replayed).
-    pub async fn open(meta: MetaClient, data: Client, ino: u64) -> Result<Self, ClientError> {
+    /// Open a volume (replayed map). Boxed: a linked clone opens its base
+    /// snapshot, which may itself be a clone (recursion).
+    pub fn open(meta: MetaClient, data: Client, ino: u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, ClientError>> + Send>> {
+        Box::pin(Self::open_inner(meta, data, ino))
+    }
+
+    async fn open_inner(meta: MetaClient, data: Client, ino: u64) -> Result<Self, ClientError> {
         let l = *data.layout();
         let max_slots = l.data_shards() * (l.chunk_size() / BLOCK);
         let st = State {
@@ -676,9 +706,19 @@ impl SegVolume {
             panic_next_put: Default::default(),
             writer_dead: Default::default(),
         };
-        let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()) };
+        let origin = sh.meta.inode(ino).await?.origin;
+        let base = match origin {
+            Some(o) => Some(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?)),
+            None => None,
+        };
+        let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()), base };
         v.replay_all().await?;
         Ok(v)
+    }
+
+    /// A linked clone (reads fall through to the snapshot it came from).
+    pub fn is_clone(&self) -> bool {
+        self.base.is_some()
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1029,10 +1069,15 @@ impl SegVolume {
         let end = lba + n;
         // One consistent snapshot: durable runs, then (newer) cut segments,
         // then (newest) pending blocks and holes.
-        let (runs, cuts, pend, holes) = {
+        let (runs, cuts, pend, holes, gaps) = {
             let st = self.st();
             let mut runs: Vec<(u64, u64, Target, Vec<u32>)> = Vec::new();
+            // Never written nor zeroed here: a clone reads its base there.
+            let mut gaps: Vec<(u64, u64)> = Vec::new();
             for (s, len, t) in st.map.runs(lba, n) {
+                if t.is_none() && self.base.is_some() {
+                    gaps.push((s, len));
+                }
                 if let Some(t @ Target::At { epoch, .. }) = t {
                     let nodes = st.epochs.iter().find(|e| e.0 == epoch).map(|e| e.1.clone()).unwrap_or_default();
                     // Cap the size of one request.
@@ -1053,26 +1098,48 @@ impl SegVolume {
                 })
                 .cloned()
                 .collect();
-            let pend: Vec<(u64, Vec<u8>)> = st.pend.range(lba..end).map(|(&b, d)| (b, d.clone())).collect();
+            let pend: Vec<(u64, BlockRef)> = st.pend.range(lba..end).map(|(&b, d)| (b, d.clone())).collect();
             let holes: Vec<(u64, u64)> =
                 st.pend_holes.runs(lba, n).into_iter().filter(|r| r.2.is_some()).map(|(s, l, _)| (s, l)).collect();
-            (runs, cuts, pend, holes)
+            (runs, cuts, pend, holes, gaps)
         };
         let mut out = vec![0u8; n as usize * BLOCK];
-        let mut inflight = FuturesUnordered::new();
-        let mut todo = runs.into_iter();
-        loop {
-            while inflight.len() < READ_PARALLELISM {
-                let Some((s, len, t, nodes)) = todo.next() else { break };
-                inflight.push(async move { (s, self.sh.read_run(t, len, nodes).await) });
+        if let Some(base) = &self.base {
+            // Past the base's end reads as zeros (the clone was grown).
+            let base_blocks = base.size().div_ceil(BLOCK as u64);
+            let reads = gaps.into_iter().filter(|&(s, _)| s < base_blocks).map(|(s, len)| {
+                let len = len.min(base_blocks - s);
+                async move { base.read_blocks(s, len).await.map(|d| (s, d)) }
+            });
+            for (s, d) in futures::future::try_join_all(reads).await? {
+                let o = (s - lba) as usize * BLOCK;
+                out[o..o + d.len()].copy_from_slice(&d);
             }
-            match inflight.next().await {
-                Some((s, r)) => {
-                    let bytes = r?;
-                    let o = (s - lba) as usize * BLOCK;
-                    out[o..o + bytes.len()].copy_from_slice(&bytes);
+        }
+        {
+            // Each run reads straight into its own part of `out` (runs are
+            // disjoint and in LBA order).
+            let mut parts = Vec::with_capacity(runs.len());
+            let mut rest: &mut [u8] = &mut out;
+            let mut at = lba;
+            for (s, len, t, nodes) in runs {
+                let (_, tail) = std::mem::take(&mut rest).split_at_mut((s - at) as usize * BLOCK);
+                let (dst, tail) = tail.split_at_mut(len as usize * BLOCK);
+                rest = tail;
+                at = s + len;
+                parts.push((dst, t, len, nodes));
+            }
+            let mut inflight = FuturesUnordered::new();
+            let mut todo = parts.into_iter();
+            loop {
+                while inflight.len() < READ_PARALLELISM {
+                    let Some((dst, t, len, nodes)) = todo.next() else { break };
+                    inflight.push(self.sh.read_run(t, len, nodes, dst));
                 }
-                None => break,
+                match inflight.next().await {
+                    Some(r) => r?,
+                    None => break,
+                }
             }
         }
         for c in &cuts {
@@ -1085,7 +1152,7 @@ impl SegVolume {
             let from = c.lbas.partition_point(|&b| b < lba);
             for (i, &b) in c.lbas[from..].iter().enumerate().take_while(|(_, &b)| b < end) {
                 let o = (b - lba) as usize * BLOCK;
-                out[o..o + BLOCK].copy_from_slice(&c.payload[(from + i) * BLOCK..(from + i + 1) * BLOCK]);
+                out[o..o + BLOCK].copy_from_slice(c.blocks[from + i].bytes());
             }
         }
         for (s, l) in holes {
@@ -1093,7 +1160,7 @@ impl SegVolume {
         }
         for (b, d) in pend {
             let o = (b - lba) as usize * BLOCK;
-            out[o..o + BLOCK].copy_from_slice(&d);
+            out[o..o + BLOCK].copy_from_slice(d.bytes());
         }
         Ok(out)
     }
@@ -1118,22 +1185,27 @@ impl SegVolume {
                 edges.insert(b, self.read_blocks(b, 1).await?);
             }
         }
+        // Whole blocks: one slab, one copy of the caller's data.
+        let full_first = if partial(first) { first + 1 } else { first };
+        let full_end = if partial(last) && last >= full_first { last } else { last + 1 };
+        let mut blocks: Vec<(u64, BlockRef)> = Vec::with_capacity((last - first + 1) as usize);
+        if full_first < full_end {
+            let a = (full_first * BLOCK as u64 - off) as usize;
+            let slab: Arc<[u8]> = Arc::from(&data[a..a + (full_end - full_first) as usize * BLOCK]);
+            blocks.extend((full_first..).zip(BlockRef::split(slab)));
+        }
+        for (b, mut block) in edges {
+            let bs = b * BLOCK as u64;
+            let (a, e) = ((off.max(bs) - bs) as usize, (end.min(bs + BLOCK as u64) - bs) as usize);
+            let src = (bs + a as u64 - off) as usize;
+            block[a..e].copy_from_slice(&data[src..src + (e - a)]);
+            blocks.push((b, BlockRef { slab: Arc::from(block), off: 0 }));
+        }
         {
             let mut st = self.st();
-            let mut src = 0usize;
-            for b in first..=last {
-                let bs = b * BLOCK as u64;
-                let (a, e) = ((off.max(bs) - bs) as usize, (end.min(bs + BLOCK as u64) - bs) as usize);
-                let block = match edges.remove(&b) {
-                    Some(mut block) => {
-                        block[a..e].copy_from_slice(&data[src..src + (e - a)]);
-                        block
-                    }
-                    None => data[src..src + BLOCK].to_vec(), // a whole block
-                };
-                src += e - a;
+            for (b, r) in blocks {
                 st.pend_holes.remove(b, 1);
-                st.pend.insert(b, block);
+                st.pend.insert(b, r);
             }
         }
         self.cut_now(false);
@@ -1378,12 +1450,11 @@ impl SegVolume {
                 let mut at = 0u64;
                 while at < len {
                     let n = (len - at).min(256);
-                    let bytes = self.read_blocks(lba + at, n).await?;
+                    let bytes: Arc<[u8]> = self.read_blocks(lba + at, n).await?.into();
                     {
                         let mut st = self.st();
-                        for i in 0..n {
-                            let o = (i as usize) * BLOCK;
-                            st.pend.entry(lba + at + i).or_insert_with(|| bytes[o..o + BLOCK].to_vec());
+                        for (b, r) in (lba + at..).zip(BlockRef::split(bytes)) {
+                            st.pend.entry(b).or_insert(r);
                         }
                     }
                     self.cut_now(false);
@@ -1467,8 +1538,11 @@ impl Shared {
     /// `len` consecutive slots of one segment: range reads of just those
     /// blocks from each shard involved; the whole segment (reconstructed)
     /// if any shard can't answer.
-    async fn read_run(&self, t: Target, len: u64, nodes: Vec<u32>) -> Result<Vec<u8>, ClientError> {
-        let Target::At { epoch, seg, slot } = t else { return Ok(vec![0; len as usize * BLOCK]) };
+    async fn read_run(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
+        let Target::At { epoch, seg, slot } = t else {
+            out.fill(0);
+            return Ok(());
+        };
         let unreadable = || ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k };
         if nodes.len() != self.k + self.m {
             return Err(unreadable());
@@ -1490,7 +1564,6 @@ impl Shared {
             async move { self.data.get_shard_range(node, &c, row as u32, rows as u32).await }
         }))
         .await;
-        let mut out = vec![0u8; n * BLOCK];
         if got.iter().all(|g| g.as_ref().is_some_and(|d| d.len() % BLOCK == 0)) {
             let by_shard: HashMap<usize, (usize, &[u8])> =
                 per_shard.iter().zip(got.iter()).map(|(&(i, row, _), g)| (i, (row, &**g.as_ref().unwrap()))).collect();
@@ -1504,7 +1577,7 @@ impl Shared {
                 }
             }
             if ok {
-                return Ok(out);
+                return Ok(());
             }
         }
         // Degraded: rebuild the segment from any k shards.
@@ -1515,7 +1588,7 @@ impl Shared {
         for s in s0..s0 + n {
             out[(s - s0) * BLOCK..(s - s0 + 1) * BLOCK].copy_from_slice(d.slot(s));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Take one segment's worth of pending holes and blocks (holes first:
@@ -1551,16 +1624,16 @@ impl Shared {
             }
             lbas.push(b);
         }
-        let mut payload = Vec::with_capacity(lbas.len() * BLOCK);
+        let mut blocks = Vec::with_capacity(lbas.len());
         for b in &lbas {
-            payload.extend_from_slice(&st.pend.remove(b).expect("pending block"));
+            blocks.push(st.pend.remove(b).expect("pending block"));
         }
         for &(s, c) in &holes {
             st.pend_holes.remove(s, c);
         }
         let seq = st.next_cut;
         st.next_cut += 1;
-        Cut { seq, entries, lbas, payload, holes }
+        Cut { seq, entries, lbas, blocks, holes }
     }
 
     /// Shards that must be durable before a segment counts as written: `k`
@@ -1667,7 +1740,7 @@ impl Shared {
     /// Store one segment's shards at (epoch, seg) on `nodes` (positions
     /// without a node are skipped). Returns (shards acked, nodes failed).
     #[allow(clippy::too_many_arguments)]
-    async fn put_segment(&self, nodes: &[u32], epoch: u64, seg: u64, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> (usize, Vec<u32>) {
+    async fn put_segment(&self, nodes: &[u32], epoch: u64, seg: u64, kind: u8, entries: &[Entry], payload: &[&[u8]], map_bytes: u64) -> (usize, Vec<u32>) {
         if self.panic_next_put.swap(false, std::sync::atomic::Ordering::SeqCst) {
             panic!("injected segment put failure (test hook)");
         }
@@ -1676,13 +1749,16 @@ impl Shared {
             kind,
             epoch,
             seg,
-            slots: (sum_blocks + payload.len() / BLOCK) as u32,
+            slots: (sum_blocks + payload.iter().map(|p| p.len() / BLOCK).sum::<usize>()) as u32,
             sum_blocks: sum_blocks as u32,
             map_bytes,
             entries: entries.to_vec(),
         };
         let sum = encode_summary(self.ino, &summary);
-        let Ok(shards) = encode_segment_parts(self.k, self.m, &[&sum, payload]) else {
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + payload.len());
+        parts.push(&sum);
+        parts.extend_from_slice(payload);
+        let Ok(shards) = encode_segment_parts(self.k, self.m, &parts) else {
             return (0, nodes.iter().copied().filter(|&n| n != NO_NODE).collect());
         };
         let puts = futures::future::join_all(shards.into_iter().enumerate().filter(|(i, _)| nodes[*i] != NO_NODE).map(|(i, sh)| {
@@ -1723,7 +1799,7 @@ impl Shared {
                 }
                 Err(e) => return Err(e),
             };
-            let (acked, failed) = self.put_segment(&nodes, epoch, seg, kind, entries, payload, map_bytes).await;
+            let (acked, failed) = self.put_segment(&nodes, epoch, seg, kind, entries, &[payload], map_bytes).await;
             self.avoid_nodes(&failed);
             if acked >= self.write_quorum() {
                 self.st.lock().unwrap().durable_tail = Some((epoch, seg));
@@ -1831,7 +1907,8 @@ async fn log_writer(sh: Arc<Shared>) {
                     let sh = sh.clone();
                     next_issue = Some(cut.seq + 1);
                     inflight.spawn(async move {
-                        let (acked, failed) = sh.put_segment(&nodes, epoch, seg, KIND_DATA, &cut.entries, &cut.payload, 0).await;
+                        let blocks: Vec<&[u8]> = cut.blocks.iter().map(BlockRef::bytes).collect();
+                        let (acked, failed) = sh.put_segment(&nodes, epoch, seg, KIND_DATA, &cut.entries, &blocks, 0).await;
                         (cut.seq, epoch, seg, acked, failed)
                     });
                 }

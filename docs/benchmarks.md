@@ -123,6 +123,30 @@ IOPS; RDMA 34.4k / 27.3k / 22.1k at ~0.3 cores per process (was 20.9k /
 18.7k / 12.9k before completions moved onto tokio). Spinning always no
 longer helps (33.9k / 26.8k / 20.2k) and costs ~1.5 cores.
 
+**ublk user copy + multi-queue (live cluster, 2026-12-03).** `owfs-ublk`
+now uses `UBLK_F_USER_COPY` (data moved with pread/pwrite on /dev/ublkcN
+straight into / out of the session's buffers: one userspace copy fewer per
+read and per write) and min(4, cores) queues by default. Same cluster and
+scripts, same afternoon, 8 segment volumes, clients on RDMA:
+
+| Job | phase2 `8319bdb` | rdma `13209f7` | CPU-s/GiB (ublk / chunk servers), before → after |
+|---|---|---|---|
+| Seq write 1M qd32 (bench-cpu) | 3.86 GiB/s | **4.25 GiB/s** | 5.07 (2.54 / 2.24) → **4.09** (1.86 / 1.97) |
+| Seq read 1M qd32 (bench-cpu) | 5.24 GiB/s | **6.08 GiB/s** | 5.17 (2.74 / 2.20) → **4.43** (2.13 / 2.09) |
+| Rand write 4k qd64 (bench-cpu) | 2.33 GiB/s | **2.48 GiB/s** | 9.19 (4.78 / 2.45) → **8.50** (4.59 / 2.40) |
+| Rand read 4k qd64 (aggregate) | 349k IOPS | 353k IOPS | |
+| Rand write 4k qd64 (aggregate) | 559k IOPS | 576k IOPS | |
+
+On a throwaway cluster (`bench-cpu-rdma.sh 4`, fio CRC verification in every
+mode) user copy is what moves reads (5.1 → 6.3 GiB/s); 4 queues instead of 1
+changes little with 4+ volumes (it's for one busy volume).
+
+**qd-1 latency, one 4k random read, split** (throwaway cluster, RDMA):
+ublk + session alone (reading never-written blocks) ~26 µs; RDMA GET_RANGE
+round trip ~28 µs; the chunk store behind it ~20 µs more; whole stack
+~87 µs. The remaining ublk cost is two cross-thread wakeups (queue thread →
+tokio → queue thread); the store's share is its I/O-engine thread hop.
+
 Load average 36 on 32 cores during the run: **CPU-bound** (clients, ublk
 daemons and chunk servers share the box). The next limit is CPU per byte,
 not the drives or the layout.
@@ -179,6 +203,24 @@ Reading:
   cross-thread wakeups per request (client task -> wire writer -> server
   reader -> handler -> I/O driver x2 -> reply writer -> client reader).
   That is the next structural target (see PERF notes in worklog).
+
+### Live cluster, perf round 2 vs phase2 (same day, 2026-12-03)
+
+`scripts/bench-cpu.sh 8 segments` (8 segment volumes, one ublk device each,
+fio, pidstat), deployed with `scripts/deploy-server.sh`, run alone, one
+right after the other. phase2 = 8319bdb; perf = f71e765 (phase2 + frames
+written by the requesting task, segment reads into place, one slab per
+write, v3 block-CRC cache).
+
+| Job | phase2 | perf | |
+|---|---|---|---|
+| seq write 1M qd32 | 2.36 GiB/s, 5.21 CPU-s/GiB | 2.68 GiB/s, 4.31 CPU-s/GiB | +14%, -17% CPU |
+| seq read 1M qd32 | 5.20 GiB/s, 5.10 CPU-s/GiB | 6.14 GiB/s, 4.48 CPU-s/GiB | +18%, -12% CPU |
+| rand write 4k qd64 | 2.20 GiB/s, 9.58 CPU-s/GiB | 2.48 GiB/s, 8.57 CPU-s/GiB | +13%, -11% CPU |
+
+CPU split (perf): seq write: chunk servers 2.08, ublk clients 1.93; seq
+read: ublk 2.16, chunk servers 2.12; random write: ublk 4.66, chunk
+servers 2.40, fio 1.37 CPU-s/GiB.
 
 **Caveat for everything below:** measured in a Lima VM on a MacBook, with
 image files as drives. Until 2026-12-03 those files sat in the VM's `/tmp`,

@@ -368,9 +368,24 @@ from the design above, and why:
   **data loss and an error**, not a silent end of the epoch that would make
   its blocks read as zeros. Only the open epoch's tail stays ambiguous, which
   is exactly the unacknowledged-write case.
-- **Not yet for segment volumes:** snapshots, rollback, clones (refused
-  with EOPNOTSUPP), shrinking (refused), cleaner (no space is reclaimed;
-  overwritten blocks stay in their segments). Scrub keeps a segment chunk
+- **Linked clones (cluster level 4).** `Op::Clone` of a segment volume
+  creates an inode with an empty segment log of its own and `origin` =
+  (volume, snapshot). On open, the clone opens its origin snapshot
+  (recursively: a clone of a clone works) and reads it wherever its own map
+  has no entry: an unwritten block falls through, a zeroed one (`Hole`)
+  doesn't, and past the snapshot's size reads zeros. Writes, checkpoints,
+  cleaning, repair and rebalance only ever touch the clone's own epochs.
+  The origin's epochs stay pinned by its snapshot, so the origin's cleaner
+  is unchanged; deleting that snapshot, the origin volume, or replacing it
+  by rename is refused (EBUSY) while a clone points at it, as in Proxmox
+  (a template with linked clones can't be removed). Below level 4 the same
+  op is refused (an old binary would read a clone's unwritten blocks as
+  zeros). Simplest correct design; costs: a read of unwritten blocks goes
+  through one map lookup per layer, and a clone's first replay also opens
+  its base map. Flattening (copying the base into the clone to drop the
+  dependency) is not implemented.
+- **Not yet for segment volumes:** shrinking (refused). (Snapshots,
+  rollback, cleaning and clones came later; see above.) Scrub keeps a segment chunk
   only on the node its epoch's placement names for that shard; copies left
   elsewhere (after a move) and deleted volumes' chunks are orphans.
 - **Rebalance of epochs:** the manager moves shards of sealed epochs out of

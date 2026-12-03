@@ -33,7 +33,90 @@ mod stub;
 #[cfg(not(all(target_os = "linux", feature = "rdma")))]
 pub use stub::{device_count, ClientConn, Server, Spin};
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Process-wide RDMA counters (both roles), for `/rdma` and logs.
+pub(crate) struct Counters {
+    pub conns_open: AtomicU64,
+    pub conns_total: AtomicU64,
+    pub connect_failures: AtomicU64,
+    pub requests: AtomicU64,
+    pub bytes_read: AtomicU64,
+    pub bytes_written: AtomicU64,
+    pub pool_bytes: AtomicU64,
+    pub pool_in_use: AtomicU64,
+    pub tcp_fallbacks: AtomicU64,
+}
+
+pub(crate) static COUNTERS: Counters = Counters {
+    conns_open: AtomicU64::new(0),
+    conns_total: AtomicU64::new(0),
+    connect_failures: AtomicU64::new(0),
+    requests: AtomicU64::new(0),
+    bytes_read: AtomicU64::new(0),
+    bytes_written: AtomicU64::new(0),
+    pool_bytes: AtomicU64::new(0),
+    pool_in_use: AtomicU64::new(0),
+    tcp_fallbacks: AtomicU64::new(0),
+};
+
+/// A snapshot of this process's RDMA counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// RDMA connections open now (client and server side).
+    pub conns_open: u64,
+    /// Connections ever established.
+    pub conns_total: u64,
+    /// Client connection attempts that failed (each means TCP for a while).
+    pub connect_failures: u64,
+    /// Requests sent (client) or served (server) over RDMA.
+    pub requests: u64,
+    /// Payload bytes moved by RDMA READ (server: PUT data pulled in).
+    pub bytes_read: u64,
+    /// Payload bytes moved by RDMA WRITE (server: GET replies pushed out).
+    pub bytes_written: u64,
+    /// Registered payload pool, all connections.
+    pub pool_bytes: u64,
+    /// Of which reserved by requests in flight.
+    pub pool_in_use: u64,
+    /// Client requests that went over TCP although RDMA was in use (too big
+    /// for the pool, or the RDMA connection broke).
+    pub tcp_fallbacks: u64,
+}
+
+pub fn stats() -> Stats {
+    let c = &COUNTERS;
+    let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    Stats {
+        conns_open: l(&c.conns_open),
+        conns_total: l(&c.conns_total),
+        connect_failures: l(&c.connect_failures),
+        requests: l(&c.requests),
+        bytes_read: l(&c.bytes_read),
+        bytes_written: l(&c.bytes_written),
+        pool_bytes: l(&c.pool_bytes),
+        pool_in_use: l(&c.pool_in_use),
+        tcp_fallbacks: l(&c.tcp_fallbacks),
+    }
+}
+
+impl Stats {
+    /// `name value` pairs (JSON-able without a serde dependency here).
+    pub fn fields(&self) -> [(&'static str, u64); 9] {
+        [
+            ("conns_open", self.conns_open),
+            ("conns_total", self.conns_total),
+            ("connect_failures", self.connect_failures),
+            ("requests", self.requests),
+            ("bytes_read", self.bytes_read),
+            ("bytes_written", self.bytes_written),
+            ("pool_bytes", self.pool_bytes),
+            ("pool_in_use", self.pool_in_use),
+            ("tcp_fallbacks", self.tcp_fallbacks),
+        ]
+    }
+}
 
 #[cfg(all(test, target_os = "linux", feature = "rdma"))]
 mod tests;

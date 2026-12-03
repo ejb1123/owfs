@@ -22,10 +22,14 @@ ssh -o BatchMode=yes "$HOST" UPGRADE="$UPGRADE" DEPLOYED="'$DEPLOYED'" 'bash -s'
 set -euo pipefail
 export LC_ALL=C.UTF-8
 # Exclusive: no benchmarks or tests while the cluster restarts.
+# Lock order: deploy lock, then dev lock (the lab takes them in the same
+# order). Bounded waits, so a deploy can't sit in the queue forever.
 exec 8>/tmp/owfs-deploy.lock
-flock -n -x 8 || { echo "[deploy] waiting: a Proxmox lab run is using the cluster" >&2; flock -x 8; }
+flock -n -x 8 || { echo "[deploy] waiting: a Proxmox lab run is using the cluster" >&2;
+  flock -w 1800 -x 8 || { echo "[deploy] gave up after 30 min (lab run still going); try later" >&2; exit 1; }; }
 exec 9>/tmp/owfs-dev.lock
-flock -n -x 9 || { echo "[deploy] waiting for the server lock" >&2; flock -x 9; }
+flock -n -x 9 || { echo "[deploy] waiting for the server lock" >&2;
+  flock -w 1800 -x 9 || { echo "[deploy] gave up after 30 min waiting for the server lock" >&2; exit 1; }; }
 cd ~/owfs && source ~/.cargo/env
 cargo build --release -q
 packaging/build-deb.sh >/dev/null

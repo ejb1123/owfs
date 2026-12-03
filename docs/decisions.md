@@ -133,3 +133,13 @@ syscalls. Each connection now has its own completion channel watched with
 `AsyncFd` on its runtime, and server requests are spawned from the
 completion path. qd-1 latency beats TCP without a spinning core; the
 polling thread stays for `OWFS_RDMA_SPIN` (µs or `always`).
+
+### 2026-12-03 — ublk: user copy, not kernel zero-copy
+ublk's zero-copy modes (`SUPPORT_ZERO_COPY`, `AUTO_BUF_REG`) lend the
+request's pages to io_uring as fixed buffers without mapping them: fine for
+a target that forwards I/O to a file or socket, useless for one that must
+checksum and erasure-code the data in userspace and hand registered user
+addresses to an RDMA NIC. User copy (`UBLK_F_USER_COPY`) keeps one kernel
+copy but lets the daemon choose the destination, so the session's own
+buffer receives write data and read results go straight out: one userspace
+copy fewer each way (live seq read +16%, CPU per GiB −14%).

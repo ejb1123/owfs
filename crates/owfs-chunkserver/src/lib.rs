@@ -9,6 +9,7 @@
 //!   GET    /health
 //!   GET    /format                            on-disk format of the device, supported versions
 //!   GET    /usage                             {used_bytes, total_bytes}
+//!   GET    /rdma                              RDMA endpoint and this process's RDMA counters
 //!
 //! The same port also speaks the binary data protocol (`owfs-wire`), which
 //! clients use for shard I/O; `serve` tells the two apart by the first bytes
@@ -45,7 +46,9 @@ pub fn router_with(store: ChunkStore, rdma: Option<String>) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route(
             "/format",
-            get(move |State(store): State<ChunkStore>| async move {
+            get({
+                let rdma = rdma.clone();
+                move |State(store): State<ChunkStore>| async move {
                 axum::Json(serde_json::json!({
                     "device": store.format_info(),
                     "rdma": rdma,
@@ -53,6 +56,21 @@ pub fn router_with(store: ChunkStore, rdma: Option<String>) -> Router {
                     "wire": { "min": owfs_wire::PROTO_MIN, "max": owfs_wire::PROTO_MAX },
                     "build": owfs_core::format::BUILD,
                 }))
+                }
+            }),
+        )
+        .route(
+            "/rdma",
+            get({
+                let ep = rdma.clone();
+                move || async move {
+                    let mut m = serde_json::Map::new();
+                    m.insert("endpoint".into(), serde_json::json!(ep));
+                    for (k, v) in owfs_wire::rdma::stats().fields() {
+                        m.insert(k.into(), v.into());
+                    }
+                    axum::Json(serde_json::Value::Object(m))
+                }
             }),
         )
         .route(

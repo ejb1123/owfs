@@ -5,7 +5,7 @@
 # Forwards volbench's knobs (see crates/owfs-volume/examples/volbench.rs).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-fwd="VOL_MB=${VOL_MB:-4096} DRIVE_MB=${DRIVE_MB:-6144} SECS=${SECS:-10}"
+fwd="VOL_MB=${VOL_MB:-4096} DRIVE_MB=${DRIVE_MB:-12288} SECS=${SECS:-10}"
 for v in JOBS NODES K M CS QD_RAND QD_SEQ BS_SEQ MAX_DIRTY CLIENT_THREADS SERVER_THREADS MIMALLOC RUST_LOG; do
   [ -n "${!v:-}" ] && fwd="$fwd $v=${!v}"
 done

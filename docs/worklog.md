@@ -2,6 +2,19 @@
 
 ## 2026-12-03
 
+**RDMA, round 3 (ublk + metrics):** `owfs-ublk` uses ublk user copy
+(pread/pwrite on the char device into the session's own buffers; tag-buffer
+mode stays as fallback / `OWFS_UBLK_COPY=kernel`), min(4, cores) queues by
+default, requests spawned straight onto tokio (a dropped request still wakes
+its tag). RDMA counters: `GET /rdma` on chunk servers, per-node transport
+lines in `owfsctl health`, a once-a-minute line in ublk logs. Live, 8
+volumes: seq read 5.24 → 6.08 GiB/s at 5.17 → 4.43 CPU-s/GiB, seq write
+3.86 → 4.25 GiB/s at 5.07 → 4.09. Kernel zero-copy (auto buffer
+registration) doesn't fit: data must be erasure coded in userspace and the
+NIC needs user addresses. Found on the way: my `e2e volumes` run's `sync`
+inherited the server lock and hung behind ublk devices orphaned by an
+earlier test, blocking every agent until a reboot.
+
 **RDMA, round 2:** completions handled on tokio per connection (no
 thread hand-off; qd-1 RDMA now beats TCP without spinning), server requests
 spawned from the completion path, PUT stored straight from the registered
@@ -262,3 +275,12 @@ NBD device left connected (ext4 MMP then refused it on the other node).
   `/tmp/owfs-deploy.lock` (the lab holds it shared during a run), records
   the deployed branch@commit in /var/lib/owfs-deployed. Five deploys from
   three agents' branches hit the shared cluster within 13 minutes today.
+**Perf round 2:** frames written by the requesting task (FrameSink, flat
+combining; no writer-task wakeup per message on either side), segment reads
+fill the output in place, one slab per write for pending blocks (encoder
+takes block slices), v3 block-CRC cache (range reads: one device read).
+Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
++18% at -12%, random writes +13% at -11% (benchmarks.md). Bugs caught on
+the way: a server's connections outlived it (writer task kept the socket),
+and the in-process benchmark's tmpfs drives filled on fast write runs
+(default drive size now 12 GiB).

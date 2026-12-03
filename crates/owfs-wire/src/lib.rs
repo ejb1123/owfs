@@ -36,9 +36,9 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{oneshot, Semaphore};
 
 pub const MAGIC: &[u8; 4] = b"OWD1";
 /// Protocol versions this build speaks.
@@ -156,56 +156,238 @@ impl RdmaEndpoint {
 
 // ---------------------------------------------------------------- framing
 
-/// Bodies at least this big are written from their own buffer (one writev
-/// with whatever small frames are gathered), not copied.
-const DIRECT: usize = 16 * 1024;
-/// Gathered small frames are written once this much is waiting.
-const GATHER: usize = 256 * 1024;
-
-/// Writes frames: small ones gathered into one buffer, big bodies straight
-/// from the caller's buffers. `flush` when the queue runs dry.
-struct FrameWriter<W> {
-    w: W,
-    buf: Vec<u8>,
+/// One outgoing frame: a header and up to two body parts, sent without
+/// copying them into one buffer.
+struct Frame {
+    hdr: [u8; REQ_HDR],
+    hlen: usize,
+    a: Vec<u8>,
+    b: Vec<u8>,
 }
 
-impl<W: AsyncWrite + Unpin> FrameWriter<W> {
-    fn new(w: W) -> Self {
-        Self { w, buf: Vec::with_capacity(GATHER) }
+impl Frame {
+    fn new(hdr: &[u8], a: Vec<u8>, b: Vec<u8>) -> Self {
+        let mut h = [0u8; REQ_HDR];
+        h[..hdr.len()].copy_from_slice(hdr);
+        Self { hdr: h, hlen: hdr.len(), a, b }
+    }
+    fn slices(&self) -> impl Iterator<Item = &[u8]> {
+        [&self.hdr[..self.hlen], &self.a[..], &self.b[..]].into_iter().filter(|s| !s.is_empty())
+    }
+}
+
+/// Frames that fit in one writev (IOV_MAX is 1024; three slices a frame).
+const SINK_BATCH: usize = 256;
+
+/// Sends frames on a socket **from the task that has them**, instead of
+/// handing each to a writer task (a wakeup, often a context switch, per
+/// request). Flat combining: a sender queues its frame and, if no one else
+/// is writing, writes everything queued with one non-blocking writev, then
+/// checks again for frames queued meanwhile. Senders never await while
+/// writing, so a cancelled request can't leave a half-written frame. Only
+/// when the socket's buffer is full does a background task take over (it
+/// owns ordering until it has drained everything).
+struct FrameSink {
+    w: tokio::net::tcp::OwnedWriteHalf,
+    q: Mutex<SinkQueue>,
+    /// Held (try_lock only) by the one sender writing right now.
+    writing: Mutex<()>,
+    /// Wakes the background writer. (It holds only this and a Weak, so the
+    /// socket closes when the connection's owners are gone.)
+    bg: Arc<tokio::sync::Notify>,
+    /// The background writer drained everything.
+    idle: tokio::sync::Notify,
+    dead: AtomicBool,
+    on_dead: Box<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Default)]
+struct SinkQueue {
+    frames: std::collections::VecDeque<Frame>,
+    /// Bytes of a batch the socket didn't take; written first.
+    backlog: Vec<u8>,
+    /// The background writer owns the socket until backlog and frames are
+    /// empty; senders only queue.
+    bg_busy: bool,
+}
+
+impl FrameSink {
+    fn start(w: tokio::net::tcp::OwnedWriteHalf, on_dead: Box<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        let s = Arc::new(Self {
+            w,
+            q: Mutex::default(),
+            writing: Mutex::new(()),
+            bg: Arc::new(tokio::sync::Notify::new()),
+            idle: tokio::sync::Notify::new(),
+            dead: AtomicBool::new(false),
+            on_dead,
+        });
+        tokio::spawn(Self::background(Arc::downgrade(&s), s.bg.clone()));
+        s
     }
 
-    async fn frame(&mut self, hdr: &[u8], parts: &[&[u8]]) -> io::Result<()> {
-        self.buf.extend_from_slice(hdr);
-        if parts.iter().map(|p| p.len()).sum::<usize>() < DIRECT {
-            for p in parts {
-                self.buf.extend_from_slice(p);
-            }
-            if self.buf.len() >= GATHER {
-                self.flush().await?;
-            }
-            return Ok(());
+    fn die(&self) {
+        if !self.dead.swap(true, Ordering::SeqCst) {
+            (self.on_dead)();
         }
-        let mut slices: Vec<std::io::IoSlice<'_>> = Vec::with_capacity(1 + parts.len());
-        slices.push(std::io::IoSlice::new(&self.buf));
-        slices.extend(parts.iter().filter(|p| !p.is_empty()).map(|p| std::io::IoSlice::new(p)));
-        let mut slices = &mut slices[..];
+        self.bg.notify_one();
+        self.idle.notify_waiters();
+    }
+
+    /// Stop the background writer (the connection is done).
+    fn close(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        self.bg.notify_one();
+    }
+
+    /// Queue a frame and write what's queued, if no one else is.
+    fn send(&self, f: Frame) -> io::Result<()> {
+        if self.dead.load(Ordering::Relaxed) {
+            return Err(broken("connection closed"));
+        }
+        {
+            let mut q = self.q.lock().unwrap();
+            q.frames.push_back(f);
+            if q.bg_busy {
+                drop(q);
+                self.bg.notify_one();
+                return Ok(());
+            }
+        }
+        loop {
+            let Ok(guard) = self.writing.try_lock() else {
+                return Ok(()); // the writer re-checks the queue after it lets go
+            };
+            loop {
+                let batch: Vec<Frame> = {
+                    let mut q = self.q.lock().unwrap();
+                    if q.bg_busy || q.frames.is_empty() {
+                        break;
+                    }
+                    let n = q.frames.len().min(SINK_BATCH);
+                    q.frames.drain(..n).collect()
+                };
+                let mut iov: Vec<std::io::IoSlice<'_>> = batch.iter().flat_map(|f| f.slices()).map(std::io::IoSlice::new).collect();
+                let total: usize = iov.iter().map(|s| s.len()).sum();
+                let mut done = 0;
+                let mut slices = &mut iov[..];
+                while done < total {
+                    match self.w.try_write_vectored(slices) {
+                        Ok(0) => {
+                            self.die();
+                            return Err(io::ErrorKind::WriteZero.into());
+                        }
+                        Ok(n) => {
+                            done += n;
+                            std::io::IoSlice::advance_slices(&mut slices, n);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            self.die();
+                            return Err(e);
+                        }
+                    }
+                }
+                if done < total {
+                    // Socket full: the rest goes to the background writer,
+                    // ahead of anything queued since.
+                    let mut rest = Vec::with_capacity(total - done);
+                    for sl in slices.iter() {
+                        rest.extend_from_slice(sl);
+                    }
+                    let mut q = self.q.lock().unwrap();
+                    q.backlog = rest;
+                    q.bg_busy = true;
+                    drop(q);
+                    self.bg.notify_one();
+                    break;
+                }
+            }
+            drop(guard);
+            // A frame queued after our last look, whose sender found the lock
+            // taken, is ours to send.
+            let q = self.q.lock().unwrap();
+            if q.bg_busy || q.frames.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn background(sink: std::sync::Weak<Self>, bell: Arc<tokio::sync::Notify>) {
+        loop {
+            bell.notified().await;
+            let Some(this) = sink.upgrade() else { return };
+            if !this.drain_backlog().await {
+                return;
+            }
+        }
+    }
+
+    /// Write everything the senders handed over. False: stop for good.
+    async fn drain_backlog(&self) -> bool {
+        {
+            loop {
+                if self.dead.load(Ordering::SeqCst) {
+                    self.idle.notify_waiters();
+                    return false;
+                }
+                let (backlog, frames) = {
+                    let mut q = self.q.lock().unwrap();
+                    if !q.bg_busy {
+                        break;
+                    }
+                    if q.backlog.is_empty() && q.frames.is_empty() {
+                        q.bg_busy = false;
+                        drop(q);
+                        self.idle.notify_waiters();
+                        break;
+                    }
+                    (std::mem::take(&mut q.backlog), q.frames.drain(..).collect::<Vec<_>>())
+                };
+                let mut parts: Vec<&[u8]> = vec![&backlog];
+                parts.extend(frames.iter().flat_map(|f| f.slices()));
+                for p in parts.chunks(3 * SINK_BATCH) {
+                    if let Err(e) = self.write_all(p).await {
+                        tracing::debug!(error = %e, "wire connection write failed");
+                        self.die();
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    async fn write_all(&self, parts: &[&[u8]]) -> io::Result<()> {
+        let mut iov: Vec<std::io::IoSlice<'_>> = parts.iter().filter(|p| !p.is_empty()).map(|p| std::io::IoSlice::new(p)).collect();
+        let mut slices = &mut iov[..];
         while !slices.is_empty() {
-            let n = self.w.write_vectored(slices).await?;
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
+            self.w.writable().await?;
+            match self.w.try_write_vectored(slices) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => std::io::IoSlice::advance_slices(&mut slices, n),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
             }
-            std::io::IoSlice::advance_slices(&mut slices, n);
         }
-        self.buf.clear();
         Ok(())
     }
 
-    async fn flush(&mut self) -> io::Result<()> {
-        if !self.buf.is_empty() {
-            self.w.write_all(&self.buf).await?;
-            self.buf.clear();
+    /// Wait until everything queued has been handed to the socket.
+    async fn drain(&self) {
+        loop {
+            let n = self.idle.notified();
+            tokio::pin!(n);
+            n.as_mut().enable();
+            {
+                let q = self.q.lock().unwrap();
+                if self.dead.load(Ordering::SeqCst) || (!q.bg_busy && q.frames.is_empty()) {
+                    return;
+                }
+            }
+            n.await;
         }
-        self.w.flush().await
     }
 }
 
@@ -269,7 +451,7 @@ pub async fn serve_conn_advertising<B: Backend>(
     stream.set_nodelay(true)?;
     let (r, w) = stream.into_split();
     let mut r = BufReader::with_capacity(256 * 1024, r);
-    let mut w = BufWriter::with_capacity(256 * 1024, w);
+    let mut w = BufWriter::with_capacity(4096, w);
 
     // Handshake.
     let mut magic = [0u8; 4];
@@ -296,19 +478,10 @@ pub async fn serve_conn_advertising<B: Backend>(
     }
     let version = version.unwrap_or(1);
 
-    // Writer: batches responses, flushing only when the queue is empty.
-    // A response body is (head, data), sent without concatenating.
-    let (tx, mut rx) = mpsc::channel::<([u8; RESP_HDR], Vec<u8>, Vec<u8>)>(1024);
-    let writer = async move {
-        let mut w = FrameWriter::new(w.into_inner());
-        while let Some((h, head, data)) = rx.recv().await {
-            w.frame(&h, &[&head, &data]).await?;
-            if rx.is_empty() {
-                w.flush().await?;
-            }
-        }
-        w.flush().await
-    };
+    // Replies are written by the task that produced them (see FrameSink);
+    // a response body is (head, data), sent without concatenating.
+    let sink = FrameSink::start(w.into_inner(), Box::new(|| {}));
+    let tx = sink.clone();
 
     let reader = async move {
         let limit = Arc::new(Semaphore::new(SERVER_CONCURRENCY));
@@ -357,7 +530,7 @@ pub async fn serve_conn_advertising<B: Backend>(
                 rh[0..8].copy_from_slice(&id.to_le_bytes());
                 rh[8] = status as u8;
                 rh[12..16].copy_from_slice(&((head.len() + body.len()) as u32).to_le_bytes());
-                let _ = tx.send((rh, head, body)).await;
+                let _ = tx.send(Frame::new(&rh, head, body));
                 drop(permit);
             });
             while tasks.try_join_next().is_some() {} // reap finished ones
@@ -366,8 +539,10 @@ pub async fn serve_conn_advertising<B: Backend>(
         Ok::<_, io::Error>(())
     };
 
-    let (wr, rd) = tokio::join!(writer, reader);
-    rd.and(wr)
+    let rd = reader.await;
+    sink.drain().await;
+    sink.close();
+    rd
 }
 
 // ---------------------------------------------------------------- client
@@ -379,9 +554,21 @@ struct Conn {
     version: u16,
     /// The server's RDMA endpoint (v3+), if it has one.
     rdma: Option<RdmaEndpoint>,
-    tx: mpsc::Sender<([u8; REQ_HDR], Vec<u8>)>,
+    sink: Arc<FrameSink>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
     alive: Arc<AtomicBool>,
+}
+
+impl Drop for FrameSink {
+    fn drop(&mut self) {
+        self.bg.notify_one(); // the background writer sees it's gone and exits
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.sink.close(); // the background writer lets go of the socket
+    }
 }
 
 fn broken(msg: &str) -> io::Error {
@@ -396,7 +583,7 @@ impl Conn {
         stream.set_nodelay(true)?;
         let (r, w) = stream.into_split();
         let mut r = BufReader::with_capacity(256 * 1024, r);
-        let mut w = BufWriter::with_capacity(256 * 1024, w);
+        let mut w = BufWriter::with_capacity(4096, w);
         let t = token.unwrap_or("").as_bytes();
         w.write_all(MAGIC).await?;
         w.write_u16_le(t.len() as u16).await?;
@@ -433,28 +620,18 @@ impl Conn {
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
-        let (tx, mut rx) = mpsc::channel::<([u8; REQ_HDR], Vec<u8>)>(1024);
-
+        // Requests are written by the requesting task (see FrameSink).
         let (p, a) = (pending.clone(), alive.clone());
-        tokio::spawn(async move {
-            let res: io::Result<()> = async {
-                let mut w = FrameWriter::new(w.into_inner());
-                while let Some((h, body)) = rx.recv().await {
-                    w.frame(&h, &[&body]).await?;
-                    if rx.is_empty() {
-                        w.flush().await?;
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            if res.is_err() {
+        let sink = FrameSink::start(
+            w.into_inner(),
+            Box::new(move || {
                 a.store(false, Ordering::Relaxed);
                 fail_all(&p);
-            }
-        });
+            }),
+        );
 
-        let (p, a) = (pending.clone(), alive.clone());
+        // Weak: dropping the Conn must drop the write half (FIN to the server).
+        let (p, a, s) = (pending.clone(), alive.clone(), Arc::downgrade(&sink));
         tokio::spawn(async move {
             let res: io::Result<()> = async {
                 loop {
@@ -472,9 +649,12 @@ impl Conn {
             let _ = res;
             a.store(false, Ordering::Relaxed);
             fail_all(&p);
+            if let Some(s) = s.upgrade() {
+                s.close();
+            }
         });
 
-        Ok(Self { version, rdma, tx, pending, alive })
+        Ok(Self { version, rdma, sink, pending, alive })
     }
 }
 
@@ -660,6 +840,7 @@ impl WireClient {
                 Ok(Some(c))
             }
             Err(e) => {
+                rdma::COUNTERS.connect_failures.fetch_add(1, Ordering::Relaxed);
                 // A host without RDMA devices (ENODEV) is normal: say so once
                 // per process. Other failures are worth a warning each time.
                 if e.to_string().contains("(os error 19)") || e.kind() == std::io::ErrorKind::Unsupported {
@@ -684,6 +865,7 @@ impl WireClient {
         let max = rc.max_payload();
         let mut cap = cap.unwrap_or(max);
         if put.len() > max || cap > max {
+            rdma::COUNTERS.tcp_fallbacks.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
         for _ in 0..2 {
@@ -698,6 +880,7 @@ impl WireClient {
                 }
                 Ok(r) => return Ok(Some(r)),
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && self.policy != RdmaPolicy::Require => {
+                    rdma::COUNTERS.tcp_fallbacks.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(server = %self.addr, error = %e, "RDMA request failed; retrying over TCP");
                     return Ok(None);
                 }
@@ -735,7 +918,7 @@ impl WireClient {
         let (tx, rx) = oneshot::channel();
         conn.pending.lock().unwrap().insert(id, tx);
         let h = encode_req(op, chunk, id, payload.len() as u32);
-        if conn.tx.send((h, payload)).await.is_err() {
+        if conn.sink.send(Frame::new(&h, payload, Vec::new())).is_err() {
             conn.pending.lock().unwrap().remove(&id);
             return Err(broken("connection closed"));
         }
@@ -934,6 +1117,27 @@ mod tests {
         assert_eq!(c.get(&cid(9999)).await.unwrap(), Err(Status::NotFound));
         assert_eq!(c.delete(&cid(1)).await.unwrap(), Status::Ok);
         assert_eq!(c.get(&cid(1)).await.unwrap(), Err(Status::NotFound));
+    }
+
+    /// Big frames from many tasks at once fill the socket buffer, so the
+    /// background writer takes over mid-batch; every byte must arrive in
+    /// order, both ways.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn full_socket_buffers_keep_frames_whole_and_ordered() {
+        let (addr, _h) = server(None).await;
+        let c = Arc::new(WireClient::new(addr, None));
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..48u64 {
+            let c = c.clone();
+            set.spawn(async move {
+                let data: Vec<u8> = (0..(1 << 20) - 1).map(|j: usize| (j as u64 * 31 + i) as u8).collect();
+                assert_eq!(c.put(&cid(i), data.clone()).await.unwrap(), Status::Ok);
+                assert_eq!(c.get(&cid(i)).await.unwrap().unwrap(), data, "chunk {i}");
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
     }
 
     #[tokio::test]

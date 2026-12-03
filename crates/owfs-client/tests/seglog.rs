@@ -543,3 +543,86 @@ async fn writes_ride_out_chunk_servers_restarting() {
     assert_eq!(r.read(0, 400_000).await.unwrap(), a);
     assert_eq!(r.read(1_000_000, 300_000).await.unwrap(), b);
 }
+
+/// Linked clones of a segment volume: the clone reads its origin snapshot
+/// wherever it hasn't written or zeroed itself, its writes never touch the
+/// origin, it replays, it can itself be snapshotted and cloned, and the
+/// origin snapshot (and volume) can't be deleted while a clone uses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linked_clones_layer_over_the_origin_snapshot() {
+    let c = Cluster::start(8).await;
+    let size: u64 = 1 << 20;
+    let ino = c.volume("base", size).await;
+    let a = pattern(size as usize, 1);
+    let mut w = c.open(ino, true).await;
+    w.write(0, &a).await.unwrap();
+    w.snapshot("s1").await.unwrap();
+    // The origin moves on after the snapshot; clones must not see that.
+    w.write(0, &pattern(300_000, 2)).await.unwrap();
+    w.flush().await.unwrap();
+    let base_now = { let mut d = a.clone(); d[..300_000].copy_from_slice(&pattern(300_000, 2)); d };
+
+    let clone = |src: u64, snap: &str, name: &str| {
+        let req = owfs_meta::CloneReq { src, snapshot: snap.into(), parent: ROOT, name: name.into(), mode: 0o600 };
+        let meta = c.meta();
+        async move { meta.clone_file(req).await.map(|m| m.inode.unwrap().ino) }
+    };
+    let cl = clone(ino, "s1", "clone").await.unwrap();
+    let inode = c.meta().inode(cl).await.unwrap();
+    assert_eq!(inode.size, size, "a clone starts at the snapshot's size");
+    assert!(inode.seg.is_some() && inode.origin.is_some());
+
+    // Reads fall through to the snapshot, not the origin's current data.
+    let v = c.open(cl, true).await;
+    assert!(v.is_clone());
+    assert_eq!(v.read(0, size).await.unwrap(), a);
+
+    // Its own writes (unaligned: partial blocks read the base) and zeroes.
+    let mut image = a.clone();
+    let b = pattern(200_000, 3);
+    v.write(500_001, &b).await.unwrap();
+    image[500_001..700_001].copy_from_slice(&b);
+    v.zero(100 * 4096, 10 * 4096).await.unwrap();
+    image[100 * 4096..110 * 4096].fill(0);
+    assert_eq!(v.read(0, size).await.unwrap(), image, "live");
+    v.flush().await.unwrap();
+    drop(v);
+    assert_eq!(c.open(cl, false).await.read(0, size).await.unwrap(), image, "after replay");
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), base_now, "the origin is untouched");
+
+    // Grown past the snapshot's size: the new part reads as zeros.
+    c.meta().setattr(owfs_meta::SetAttrReq { ino: cl, size: Some(2 * size), ..Default::default() }).await.unwrap();
+    let mut v = c.open(cl, true).await;
+    v.adopt_size(2 * size);
+    image.resize(2 * size as usize, 0);
+    assert_eq!(v.read(0, 2 * size).await.unwrap(), image, "grown clone");
+
+    // A clone of the clone sees both layers.
+    v.snapshot("c1").await.unwrap();
+    drop(v);
+    let cc = clone(cl, "c1", "clone2").await.unwrap();
+    let v2 = c.open(cc, true).await;
+    assert_eq!(v2.read(0, 2 * size).await.unwrap(), image, "clone of a clone");
+    v2.write(0, &[9u8; 4096]).await.unwrap();
+    v2.flush().await.unwrap();
+    drop(v2);
+
+    // The origin's cleaner leaves the snapshot's epochs alone.
+    let mut w = c.open(ino, true).await;
+    w.write(0, &pattern(size as usize, 5)).await.unwrap();
+    w.flush().await.unwrap();
+    w.clean(16, 1.01, std::time::Duration::ZERO).await.unwrap();
+    drop(w);
+    assert_eq!(c.open(cl, false).await.read(0, 2 * size).await.unwrap(), image, "clone intact after the origin's cleaning");
+
+    // Bases can't go while clones use them.
+    let meta = c.meta();
+    assert!(matches!(meta.seg_snapshot_delete(ino, "s1").await, Err(ClientError::Fs(FsError::Busy))));
+    assert!(matches!(meta.unlink(ROOT, "base").await, Err(ClientError::Fs(FsError::Busy))));
+    assert!(matches!(meta.unlink(ROOT, "clone").await, Err(ClientError::Fs(FsError::Busy))), "clone2 uses clone@c1");
+    meta.unlink(ROOT, "clone2").await.unwrap();
+    meta.seg_snapshot_delete(cl, "c1").await.unwrap();
+    meta.unlink(ROOT, "clone").await.unwrap();
+    meta.seg_snapshot_delete(ino, "s1").await.unwrap();
+    meta.unlink(ROOT, "base").await.unwrap();
+}

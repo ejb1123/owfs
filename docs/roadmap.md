@@ -40,7 +40,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 4 | next | Validation | Run on the NVMe server: real numbers, real Proxmox | everything so far ran in a VM on RAM-backed files |
 | 5 | done | Data | RDMA (RoCE v2) transport for the wire protocol ([design](design-rdma.md)) | ConnectX-5. Transport alone: ~12 GiB/s (line rate) vs 4.6–7.4 on TCP, 1.5–4.5× less CPU per GiB for large I/O (client and server); full stack (ublk, segments): +20–46% throughput, −7 to −35% CPU per GiB. Next: registered memory through the cache/store, SRQ, a second host |
 | 6 | done | Clients | `ublk` block device (`owfs-ublk`) | 2× sequential read, 5× sequential write vs kernel NBD |
-| 7 | wip | Data | 4 KiB redirect-on-write placement + allocator + GC ([design](design-4k-placement.md)) | **P1 done** (chunk store v3, range reads); **P2 steps 4–5 done** (segment log, epochs, block map, checkpoints + replay; `--layout segments`, opt-in); manager repair of sealed epochs, epoch sealing, degraded epochs and a v1 cleaner done; snapshots + rollback on maps done; epoch rebalance done; next: linked clones of segment volumes, cost-benefit cleaning; P3 files |
+| 7 | wip | Data | 4 KiB redirect-on-write placement + allocator + GC ([design](design-4k-placement.md)) | **P1 done** (chunk store v3, range reads); **P2 steps 4–5 done** (segment log, epochs, block map, checkpoints + replay; `--layout segments`, opt-in); manager repair of sealed epochs, epoch sealing, degraded epochs and a v1 cleaner done; snapshots + rollback on maps done; epoch rebalance done; linked clones of segment volumes done (cluster level 4); next: cost-benefit cleaning, flattening clones; P3 files |
 | 7a | done | Data | Partial-chunk reads (GET_RANGE, wire v2) | small reads fetch only their 4 KiB blocks, verified end to end |
 | 8 | later | Data | SPDK userspace NVMe backend, core pinning | remove the kernel from the drive path |
 | 9 | later | Security | TLS between nodes | token auth doesn't encrypt |
@@ -53,10 +53,10 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 16 | later | Clients | NFS v3/v4, SMB, S3 front ends; full POSIX (locks, xattrs, ACLs) | |
 | 17 | later | Features | Multiple filesystems, quotas, tenants, encryption at rest | |
 | 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | |
-| 19 | later | Ops | Rolling upgrades (uses #2), online drive add/remove | |
+| 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); online drive add/remove not yet |
 | 20 | later | Testing | Offline `fsck`, fault injection, Jepsen-style tests | |
 | 21 | later | Clients | Kubernetes CSI driver | |
-| 22 | later | Clients | Online resize of attached disks (NBD and ublk keep the old size until reattached; ublk has UPDATE_SIZE) | Proxmox resize of a running VM |
+| 22 | done | Clients | Online resize of attached disks | ublk grows live (UPDATE_SIZE, SIGHUP to re-check at once); QEMU's NBD client can't, so online resize needs `owfs-attach ublk`. Validated on real Proxmox |
 
 ## Known limits today
 
