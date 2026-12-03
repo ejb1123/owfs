@@ -23,7 +23,7 @@ mkdir -p "$RUN"
 SUMMARY=$RUN/summary.md
 LOCKF=/tmp/owfs-dev.lock
 
-gssh() { local ip=$1; shift; ssh -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no \
+gssh() { local ip=$1; shift; ssh -i "$SSH_KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
   -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 "debian@$ip" "$@"; }
 guest_ip() { echo "$NET_PREFIX.$((100 + $1 % 100 + ($1 / 100 % 10 - 1) * 20))"; }  # 9101->.101, 9201->.121
 

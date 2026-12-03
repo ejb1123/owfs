@@ -159,8 +159,9 @@ $hosts
 HOSTS
 awk '!seen[\$0]++' /etc/hosts > /etc/hosts.new && mv /etc/hosts.new /etc/hosts
 if [ ! -f /var/lib/pvelab-pkgs ]; then
+  # not qemu-utils: it conflicts with pve-qemu-kvm (which ships qemu-img)
   apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    nbd-client fuse3 gdisk libjson-perl qemu-utils jq >/dev/null && touch /var/lib/pvelab-pkgs
+    nbd-client fuse3 gdisk libjson-perl jq >/dev/null && touch /var/lib/pvelab-pkgs
 fi
 SH
 }
@@ -175,6 +176,8 @@ cluster() {
   for n in "${NODES[@]:1}"; do
     nssh "$n" test -f /etc/pve/corosync.conf && continue
     log "join $n"
+    # /root/.ssh/authorized_keys is on pmxcfs: writable once the new cluster is quorate
+    for i in $(seq 30); do nssh "$first" 'pvecm status 2>/dev/null | grep -q "Quorate:.*Yes"' && break; sleep 2; done
     # pvecm add --use_ssh: the joining node's root key must be accepted by the first node
     nssh "$n" cat /root/.ssh/id_rsa.pub | nssh "$first" 'k=$(cat); grep -qF "$k" /root/.ssh/authorized_keys || echo "$k" >> /root/.ssh/authorized_keys'
     nssh "$n" "ssh-keyscan -t ed25519,rsa ${NODE_IP[$first]} $first >> /root/.ssh/known_hosts 2>/dev/null; \

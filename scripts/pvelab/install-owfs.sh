@@ -17,6 +17,8 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
   cargo build --release -q
   packaging/build-deb.sh >/dev/null
 fi
+# the synced tree has no .git: the caller passes the commit (OWFS_COMMIT)
+echo "${OWFS_COMMIT:-unknown}" | $SUDO tee "$LAB_DIR/owfs-commit" >/dev/null
 DEBS=(target/debian/owfs_*_amd64.deb target/debian/libpve-storage-owfs-perl_*_all.deb)
 ls "${DEBS[@]}" >/dev/null
 
