@@ -49,6 +49,9 @@ pub struct VolumeInfo {
     /// How the data is laid out.
     #[serde(default)]
     pub layout: VolumeLayout,
+    /// Encrypted at rest: its key generations (empty = not encrypted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_gens: Vec<u8>,
     /// Erasure coding, e.g. "16+2" (absent from older servers' answers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ec: Option<String>,
@@ -68,6 +71,9 @@ pub struct VolumeOptions {
     /// cluster's). None: the cluster default. Needs cluster feature level
     /// `LEVEL_FILE_LAYOUT` unless it equals the default.
     pub ec: Option<owfs_meta::fs::Layout>,
+    /// Encrypt at rest (a new per-volume key wrapped by this host's key
+    /// provider, `OWFS_KMS`; see docs/design-security.md).
+    pub encrypt: bool,
 }
 
 /// Data layout of a volume.
@@ -262,7 +268,7 @@ impl Volumes {
 
     /// Create a sparse volume with the given data layout.
     pub async fn create_with(&self, full: &str, size: u64, layout: VolumeLayout) -> Result<VolumeInfo, VolumeError> {
-        self.create_opts(full, size, VolumeOptions { layout, ec: None }).await
+        self.create_opts(full, size, VolumeOptions { layout, ..Default::default() }).await
     }
 
     /// The data layout a new volume `full` gets by default: its
@@ -281,6 +287,9 @@ impl Volumes {
     pub async fn create_opts(&self, full: &str, size: u64, opts: VolumeOptions) -> Result<VolumeInfo, VolumeError> {
         let layout = opts.layout;
         let (dir, name) = self.place(full).await?;
+        if opts.encrypt {
+            owfs_client::crypt::kms()?; // fail before creating anything
+        }
         if size == 0 {
             return Err(VolumeError::Invalid("size must be > 0".into()));
         }
@@ -301,13 +310,59 @@ impl Volumes {
                 });
             }
         }
+        let mut key_gens = Vec::new();
+        if opts.encrypt {
+            // Before the size is set or anything written: an encrypted volume
+            // never holds plaintext. On failure nothing is left behind.
+            let keys = async {
+                let crypt = owfs_client::crypt::new_crypt_with(owfs_client::crypt::kms()?, ino).await?;
+                self.meta.set_volume_keys(ino, vec![], crypt).await
+            };
+            match keys.await {
+                Ok(m) => key_gens = m.inode.and_then(|i| i.crypt).map(|c| c.gens()).unwrap_or_default(),
+                Err(e) => {
+                    let _ = self.meta.unlink(dir, name).await;
+                    return Err(match e {
+                        ClientError::Fs(FsError::NotSupported) if layout == VolumeLayout::Segments => {
+                            VolumeError::Invalid("encrypted segment volumes aren't supported yet: use --layout stripes".into())
+                        }
+                        ClientError::Fs(FsError::NotSupported) => VolumeError::Invalid(
+                            "encryption needs a newer cluster feature level: upgrade every metadata server, then `owfsctl cluster upgrade`".into(),
+                        ),
+                        e => map_err(full, e),
+                    });
+                }
+            }
+        }
         if let Err(e) = self.meta.setattr(SetAttrReq { ino, size: Some(size), ..Default::default() }).await {
             // Over quota (or anything else): don't leave an empty volume.
             let _ = self.meta.unlink(dir, name).await;
             return Err(map_err(full, e));
         }
         let (ec, chunk_size) = ec_of(&created);
-        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout, ec, chunk_size, reduce: None })
+        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout, ec, chunk_size, reduce: None, key_gens })
+    }
+
+    /// Key rotation for an encrypted volume. `kek_only`: re-wrap its keys
+    /// with the key provider's current master key (nothing else changes).
+    /// Otherwise: add a key generation; writers pick it up when they next
+    /// load the volume and encrypt new data with it, while older data stays
+    /// readable with the older generations.
+    pub async fn rekey(&self, full: &str, kek_only: bool) -> Result<VolumeInfo, VolumeError> {
+        let i = self.get(full).await?;
+        let Some(c) = &i.crypt else { return Err(VolumeError::Invalid(format!("volume {full:?} is not encrypted"))) };
+        let kms = owfs_client::crypt::kms()?;
+        let new = if kek_only {
+            owfs_client::crypt::rewrap_with(kms, i.ino, c).await?
+        } else {
+            owfs_client::crypt::add_generation_with(kms, i.ino, c).await?
+        };
+        // Conditional on the generations we read: a concurrent rekey makes
+        // this fail with ESTALE instead of being overwritten.
+        let m = self.meta.set_volume_keys(i.ino, c.gens(), new).await?;
+        let (dir, vol) = self.place(full).await?;
+        let names = self.names(dir).await?;
+        Ok(info_of(vol, &m.inode.unwrap_or(i), &names))
     }
 
     /// Set a segment volume's data reduction (compression, zero blocks,
@@ -483,7 +538,7 @@ impl Volumes {
         let members: Vec<_> = cfg.nodes.iter().filter(|n| n.state != NodeState::Out).collect();
         let (mut raw_total, mut raw_used, mut up) = (0u64, 0u64, 0usize);
         for n in &members {
-            let r = http.get(format!("{}/usage", n.url.trim_end_matches('/'))).send().await;
+            let r = http.get(format!("{}/usage", owfs_auth::url(n.url.trim_end_matches('/')))).send().await;
             if let Ok(u) = match r {
                 Ok(r) => r.json::<Usage>().await,
                 Err(e) => Err(e),
@@ -507,6 +562,7 @@ fn info_of(name: &str, i: &Inode, names: &std::collections::HashMap<u64, String>
         ino: i.ino,
         origin: i.origin.as_ref().map(|o| VolumeOrigin { volume: names.get(&o.ino).cloned(), snapshot: o.snapshot.clone() }),
         layout: if i.seg.is_some() { VolumeLayout::Segments } else { VolumeLayout::Stripes },
+        key_gens: i.crypt.as_ref().map(|c| c.gens()).unwrap_or_default(),
         ec: ec_of(i).0,
         chunk_size: ec_of(i).1,
         reduce: i.seg.as_ref().map(|s| s.reduce).filter(|r| !r.is_off()),

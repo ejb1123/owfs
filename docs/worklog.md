@@ -371,3 +371,19 @@ Design: design-reduce.md. Tests: tests/reduce.rs (6 settings, degraded
 reads, randomized model with cleaner/snapshots/clone). Found on the way:
 after the server reboot the 1024 fd limit makes the in-process cluster
 tests flaky (EMFILE), on phase2 too.
+
+**Security round 1 (branch security, in progress):** docs/design-security.md;
+new crates owfs-tls (TLS 1.3 mTLS, cluster CA via `owfsctl tls`, certificates
+reloaded on change, kernel TLS) and owfs-crypt (XTS-AES-256, WAL AES-GCM,
+file and Vault-transit key providers). TLS in http_builder / meta listener /
+chunk server / wire connect (`OWFS_TLS=off|on|mixed`, `OWFS_TLS_DATA`);
+encrypted stripe volumes (`owfsctl volume create --encrypt`, `volume rekey
+[--kek]`), `Op::SetVolumeKeys` at `LEVEL_ENCRYPTION`. Untested: server
+rebooted before the first run.
+**W5, placement by free space and load (widestripe):** new stripes and
+segment epochs go preferentially to emptier and less busy nodes (weighted
+rendezvous over `GET /usage` free fractions and in-flight writes, domain
+spreading unchanged; identical to before on an even cluster). Test: 12
+nodes, 4 of them 75% full, take well under half the shards each of the
+empty ones. Also: filesystem default layouts follow the per-file layout
+rules (finishing widestripe x tenancy).

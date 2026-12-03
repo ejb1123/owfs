@@ -38,6 +38,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    owfs_auth::tls::init().await?; // OWFS_TLS: fail now on a bad configuration
     // The metadata service may be on another host and not up yet (boot
     // ordering across a cluster): wait for it rather than exiting.
     let vols = loop {

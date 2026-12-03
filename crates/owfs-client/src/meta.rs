@@ -54,7 +54,7 @@ impl MetaClient {
             .timeout(Duration::from_secs(20))
             .build()?;
         let bases: Vec<String> =
-            base.split(',').map(|b| b.trim().trim_end_matches('/').to_string()).filter(|b| !b.is_empty()).collect();
+            base.split(',').map(|b| owfs_auth::url(b.trim().trim_end_matches('/'))).filter(|b| !b.is_empty()).collect();
         if bases.is_empty() {
             return Err(ClientError::Meta("no metadata server URL given".into()));
         }
@@ -74,7 +74,7 @@ impl MetaClient {
             let result = build(&self.bases[i]).send().await;
             let retry = match result {
                 Ok(r) if r.status() == reqwest::StatusCode::MISDIRECTED_REQUEST => {
-                    let hint = r.json::<ErrorBody>().await.ok().and_then(|b| b.leader);
+                    let hint = r.json::<ErrorBody>().await.ok().and_then(|b| b.leader).map(|l| owfs_auth::url(&l));
                     match hint.and_then(|l| self.bases.iter().position(|b| *b == l)) {
                         Some(j) => self.current.store(j, Ordering::Relaxed),
                         None => self.rotate(i), // election in progress: try another
@@ -249,27 +249,59 @@ impl MetaClient {
     /// Start a new write-ahead-log epoch for a file (returns the inode, whose
     /// `wal` names the epoch).
     pub async fn wal_start(&self, ino: u64, nodes: Vec<u32>) -> Result<Mutated, ClientError> {
-        self.post("/wal/start", &WalStartReq { ino, nodes }).await
+        self.wal_start_fenced(ino, nodes, None).await
+    }
+    /// `wal_start` as the lease holder with generation `fence` (from
+    /// `LeaseResp.gen`): ESTALE if another holder took the lease since.
+    pub async fn wal_start_fenced(&self, ino: u64, nodes: Vec<u32>, fence: Option<u64>) -> Result<Mutated, ClientError> {
+        self.post("/wal/start", &WalStartReq { ino, nodes, fence }).await
     }
     /// Every file with a write-ahead log (scrub).
     pub async fn wals(&self) -> Result<Vec<(u64, Wal)>, ClientError> {
         self.get("/wals").await
     }
     /// Make an empty file a segment-log volume.
+    /// Set a volume's wrapped encryption keys (conditional on `expect`, the
+    /// generations it has now).
+    pub async fn set_volume_keys(&self, ino: u64, expect: Vec<u8>, crypt: owfs_meta::fs::VolCrypt) -> Result<Mutated, ClientError> {
+        self.post("/volume/keys", &owfs_meta::VolumeKeysReq { ino, expect, crypt }).await
+    }
     pub async fn seg_init(&self, ino: u64) -> Result<Mutated, ClientError> {
         self.post("/seg/init", &owfs_meta::SegInitReq { ino }).await
     }
     /// Open the next segment epoch of a volume; returns the updated inode.
     pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>, seal: Option<(u64, u64)>) -> Result<Mutated, ClientError> {
-        self.post("/seg/epoch", &owfs_meta::EpochStartReq { ino, nodes, seal }).await
+        self.epoch_start_fenced(ino, nodes, seal, None).await
+    }
+    pub async fn epoch_start_fenced(
+        &self,
+        ino: u64,
+        nodes: Vec<u32>,
+        seal: Option<(u64, u64)>,
+        fence: Option<u64>,
+    ) -> Result<Mutated, ClientError> {
+        self.post("/seg/epoch", &owfs_meta::EpochStartReq { ino, nodes, seal, fence }).await
     }
     pub async fn map_checkpoint(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint) -> Result<Mutated, ClientError> {
-        self.post("/seg/checkpoint", &owfs_meta::CheckpointReq { ino, ckpt }).await
+        self.map_checkpoint_fenced(ino, ckpt, None).await
+    }
+    pub async fn map_checkpoint_fenced(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint, fence: Option<u64>) -> Result<Mutated, ClientError> {
+        self.post("/seg/checkpoint", &owfs_meta::CheckpointReq { ino, ckpt, fence }).await
     }
     /// Every segment-log volume (scrub).
     /// Pin a just-written map checkpoint as segment-volume snapshot `name`.
     pub async fn seg_snapshot(&self, ino: u64, name: &str, ckpt: owfs_meta::fs::MapCheckpoint, size: u64) -> Result<(), ClientError> {
-        let _: Mutated = self.post("/seg/snapshot", &owfs_meta::SegSnapshotReq { ino, name: name.into(), ckpt, size }).await?;
+        self.seg_snapshot_fenced(ino, name, ckpt, size, None).await
+    }
+    pub async fn seg_snapshot_fenced(
+        &self,
+        ino: u64,
+        name: &str,
+        ckpt: owfs_meta::fs::MapCheckpoint,
+        size: u64,
+        fence: Option<u64>,
+    ) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/seg/snapshot", &owfs_meta::SegSnapshotReq { ino, name: name.into(), ckpt, size, fence }).await?;
         Ok(())
     }
     pub async fn seg_snapshot_delete(&self, ino: u64, name: &str) -> Result<(), ClientError> {
