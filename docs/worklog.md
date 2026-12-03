@@ -83,3 +83,8 @@ checkpoints, replay; new epoch on failure). Volumes: `owfsctl volume create
 --layout segments`; `Session` serves stripes or segments. Randomized
 crash/replay model test passes 8 seeds; mutation (replay skipping epochs) is
 caught. Not yet: cleaner, snapshots/clones, manager repair of segments.
+
+**Segment volume repair:** `Op::UpdateEpochPlacement` (level 3, conditional),
+`seglog::rebuild_shard`, manager `repair_segment_volumes`. Test: a drive of
+a sealed epoch goes out, the manager moves it, then two more of the epoch's
+original drives die and the volume still reads back exactly.

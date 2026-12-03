@@ -334,10 +334,15 @@ from the design above, and why:
   epoch and rewrites the segment in a new one (≤ 4 attempts).
 - **Not yet for segment volumes:** snapshots, rollback, clones (refused
   with EOPNOTSUPP), shrinking (refused), cleaner (no space is reclaimed;
-  overwritten blocks stay in their segments), manager repair/rebalance
-  (segment chunks on a dead node are *not rebuilt*; reads reconstruct from
-  parity, and after more than `m` failures data is lost). Scrub keeps every
-  chunk of a live epoch and collects deleted volumes' chunks as orphans.
+  overwritten blocks stay in their segments), rebalance of epochs. Scrub
+  keeps every chunk of a live epoch (even on a node the epoch moved off) and
+  collects deleted volumes' chunks as orphans.
+- **Repair (added after P2 steps 4–5):** the manager rebuilds the shard of
+  every *sealed* epoch that sits on an out node (`seglog::rebuild_shard`:
+  walk the epoch's segments while they decode, re-encode each from its slots,
+  store the lost shard elsewhere, then the conditional
+  `UpdateEpochPlacement`). The newest epoch is skipped: its writer may still
+  append, and a writer abandons an epoch on its first failed shard write.
 - **Tests:** map vs a naive model (3000 random ops), summary/segment layout,
   writes/holes/replay/checkpoints, node failures mid-write (new epoch,
   degraded reads), a randomized crash/replay test checking every block
