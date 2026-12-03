@@ -67,6 +67,9 @@ impl Cluster {
     }
 
     async fn kill(&mut self, i: usize) {
+        if self.servers[i].is_finished() {
+            return; // already dead (a JoinHandle can't be awaited twice)
+        }
         self.servers[i].abort();
         let _ = (&mut self.servers[i]).await;
     }
@@ -183,7 +186,7 @@ async fn randomized_crash_replay_matches_the_model() {
         x ^= x << 17;
         x % n
     };
-    let (mut crashes, mut killed, mut checkpoints) = (0, 0, 0);
+    let (mut crashes, mut killed, mut checkpoints, mut cleaned) = (0, 0, 0, 0);
     for step in 0..400u64 {
         match rnd(100) {
             0..=59 => {
@@ -210,17 +213,26 @@ async fn randomized_crash_replay_matches_the_model() {
                 durable.clone_from(&cur);
                 since.clear();
             }
-            80..=83 => {
+            80..=81 => {
                 v.destage(true).await.unwrap();
                 durable.clone_from(&cur);
                 since.clear();
                 checkpoints += 1;
             }
+            82..=83 => {
+                // Cleaner pass (flushes first), freeing chunks immediately.
+                let (freed, _) = v.clean(8, 0.9, std::time::Duration::ZERO).await.unwrap();
+                cleaned += freed;
+                durable.clone_from(&cur);
+                since.clear();
+            }
             84..=85 if killed < 2 => {
                 // A chunk server dies (at most m = 2 over the run).
                 let i = (step as usize * 3 + killed) % 8;
-                c.kill(i).await;
-                killed += 1;
+                if !c.servers[i].is_finished() {
+                    c.kill(i).await;
+                    killed += 1;
+                }
             }
             _ => {
                 // Crash: drop the writer without flushing; a new one replays.
@@ -246,8 +258,8 @@ async fn randomized_crash_replay_matches_the_model() {
     v.flush().await.unwrap();
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), cur, "final replay");
     let seg = c.meta().inode(ino).await.unwrap().seg.unwrap();
-    eprintln!("model test: {crashes} crashes, {checkpoints} checkpoints, {killed} nodes killed, {} epochs", seg.epochs.len());
-    assert!(crashes > 3 && checkpoints > 3);
+    eprintln!("model test: {crashes} crashes, {checkpoints} checkpoints, {cleaned} epochs cleaned, {killed} nodes killed, {} epochs", seg.epochs.len());
+    assert!(crashes > 3 && checkpoints + cleaned > 3); // a cleaner pass that frees also checkpoints
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -348,4 +360,53 @@ async fn lost_segments_in_sealed_epochs_are_errors_not_zeros() {
         Err(e) => panic!("unexpected error {e}"),
         Ok(_) => panic!("must not open as if the lost blocks were zeros"),
     }
+}
+
+/// Cleaner: epochs whose blocks were mostly overwritten are emptied (live
+/// blocks relocated), checkpointed past, and freed; data is unchanged for
+/// the writer, a fresh replay, and a reader that had mapped the old epochs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleaner_frees_dead_epochs_without_changing_data() {
+    let c = Cluster::start(8).await;
+    let size: u64 = 2 << 20;
+    let ino = c.volume("v", size).await;
+    let mut image = vec![0u8; size as usize];
+
+    // Writer 1 fills the volume; writers 2 and 3 overwrite most of it.
+    for (round, frac) in [(1u64, 1.0f64), (2, 0.9), (3, 0.3)] {
+        let mut v = c.open(ino, true).await;
+        let n = (size as f64 * frac) as usize / 4096 * 4096;
+        let d = pattern(n, round);
+        v.write(0, &d).await.unwrap();
+        v.flush().await.unwrap();
+        image[..n].copy_from_slice(&d);
+    }
+    let mut stale_reader = c.open(ino, false).await;
+    assert_eq!(stale_reader.read(0, size).await.unwrap(), image);
+
+    let mut w = c.open(ino, true).await;
+    let before = c.meta().inode(ino).await.unwrap().seg.unwrap();
+    let usage = w.epoch_usage();
+    assert!(usage.iter().any(|&(_, live, cap, _)| cap > 0 && live * 2 < cap), "some epoch mostly dead: {usage:?}");
+    let (freed, moved) = w.clean(8, 0.5, std::time::Duration::ZERO).await.unwrap();
+    assert!(freed >= 1, "freed {freed}, moved {moved}");
+    let after = c.meta().inode(ino).await.unwrap().seg.unwrap();
+    assert!(after.epochs.len() < before.epochs.len() + 2, "{} -> {}", before.epochs.len(), after.epochs.len());
+    for (e, _) in &before.epochs {
+        if after.nodes(*e).is_none() {
+            assert!(after.sealed(*e).is_none(), "freed epoch {e} fully forgotten");
+        }
+    }
+    assert_eq!(w.read(0, size).await.unwrap(), image, "writer sees the same data");
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image, "fresh replay after cleaning");
+    // A reader that had the freed epochs mapped notices and re-replays.
+    stale_reader.reload(false).await.unwrap();
+    assert_eq!(stale_reader.read(0, size).await.unwrap(), image, "stale reader after refresh");
+    // Nothing left to clean right away (already compact).
+    assert_eq!(w.clean(8, 0.5, std::time::Duration::ZERO).await.unwrap().0, 0);
+    // Writes keep working after cleaning.
+    w.write(4096, &pattern(8192, 9)).await.unwrap();
+    w.flush().await.unwrap();
+    image[4096..4096 + 8192].copy_from_slice(&pattern(8192, 9));
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image);
 }

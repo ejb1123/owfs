@@ -122,6 +122,13 @@ impl Data {
             Data::Segments(v) => v.destage(false).await,
         }
     }
+    /// Background space reclaim (segment volumes: one cleaner step).
+    async fn maintain(&mut self) -> Result<(), ClientError> {
+        match self {
+            Data::Stripes(_) => Ok(()),
+            Data::Segments(v) => v.clean(CLEAN_EPOCHS_PER_TICK, CLEAN_BELOW, CLEAN_GRACE).await.map(|_| ()),
+        }
+    }
     fn dirty(&self) -> bool {
         match self {
             Data::Stripes(c) => c.dirty_stripes() > 0,
@@ -244,6 +251,13 @@ impl Session {
     }
 }
 
+/// Segment cleaner, per tick: at most this many epochs, only epochs less
+/// than this fraction live, and freed epochs' chunks deleted after this
+/// grace (readers elsewhere refresh within about a second).
+const CLEAN_EPOCHS_PER_TICK: usize = 1;
+const CLEAN_BELOW: f64 = 0.5;
+const CLEAN_GRACE: Duration = Duration::from_secs(30);
+
 /// How often `Session::tick` should run.
 pub const RENEW_EVERY: Duration = Duration::from_millis(owfs_meta::LEASE_TTL.as_millis() as u64 / 3);
 /// How long a would-be writer waits for the current holder to hand over.
@@ -311,6 +325,9 @@ impl WriteLease {
                     if let Err(e) = cache.idle_writeback().await {
                         tracing::warn!(error = %e, "background write-back failed; will retry");
                     }
+                }
+                if let Err(e) = cache.maintain().await {
+                    tracing::warn!(error = %e, "segment cleaner failed; will retry");
                 }
             }
             Err(ClientError::Fs(FsError::Busy)) => {

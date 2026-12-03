@@ -106,3 +106,11 @@ original drives die and the volume still reads back exactly.
   replay reports an undecodable segment inside a sealed epoch as data loss.
 - Confirmed on the server: chunk servers with ~370k chunks start in 0.9 s
   (were 80+ s).
+
+**Segment cleaner (v1):** `EpochFree` op, `SegVolume::clean` (relocate live
+blocks in LBA order, checkpoint, free, delete chunks after a grace),
+`epoch_usage`, readers re-replay when an epoch they mapped is freed, run
+from the session tick. The randomized crash/replay model test now
+interleaves cleaner passes (20–60 epochs cleaned per run). Bug caught by it
+in the test's own assumptions: `clean` returned without flushing when there
+was nothing to clean; now it always flushes first.

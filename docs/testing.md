@@ -1,5 +1,21 @@
 # Testing
 
+## Where to run: the dev server
+
+Builds and tests run on the Linux NVMe server, not the laptop
+(`scripts/remote.sh`): it copies the current worktree to `~/dev/<dir>` on
+`$OWFS_DEV_HOST` and runs cargo there (32 cores, Linux 7.0, io_uring and
+ublk). Full workspace `cargo test`: ~40 s including the build.
+
+```sh
+scripts/remote.sh test                      # whole workspace
+scripts/remote.sh test -p owfs-client --test seglog
+scripts/remote.sh run 'OWFS_SEED=7 cargo test -p owfs-client --test seglog randomized'
+```
+
+These tests use in-process clusters on temp files and never touch the
+server's running owfs services or its drives.
+
 ## Unit and integration tests
 
 ```sh

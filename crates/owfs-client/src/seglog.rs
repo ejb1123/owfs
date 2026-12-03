@@ -481,6 +481,10 @@ pub struct SegVolume {
     /// The epoch this writer last wrote in and its last segment, recorded as
     /// sealed when the next epoch starts.
     to_seal: Option<(u64, u64)>,
+    /// Epochs the cleaner freed in metadata, waiting out a grace period
+    /// before their chunks are deleted (readers elsewhere may still have
+    /// them mapped until they refresh): (freed at, epoch, last seg, nodes).
+    doomed: Vec<(Instant, u64, u64, Vec<u32>)>,
     segs_since_ckpt: u64,
     checkpoint: Option<MapCheckpoint>,
     /// Pending blocks that trigger writing a segment.
@@ -509,6 +513,7 @@ impl SegVolume {
             avoid: HashMap::new(),
             sealed: vec![],
             to_seal: None,
+            doomed: Vec::new(),
             segs_since_ckpt: 0,
             checkpoint: None,
             seal_at: 0,
@@ -637,6 +642,10 @@ impl SegVolume {
             self.segs_since_ckpt = 0;
         } else {
             let (size, seg) = self.seglog().await?;
+            // The cleaner freed an epoch our map may point into: start over.
+            if self.epochs.iter().any(|(e, _)| seg.nodes(*e).is_none()) {
+                return self.replay_all().await;
+            }
             self.size = size;
             self.epochs = seg.epochs;
             self.sealed = seg.sealed;
@@ -1075,6 +1084,127 @@ impl SegVolume {
             return Ok(());
         }
         Err(ClientError::Meta(format!("volume {}: could not write a map checkpoint", self.ino)))
+    }
+
+    /// Space accounting per sealed epoch: (epoch, live blocks, capacity in
+    /// blocks, last segment). Capacity counts every segment as full, so
+    /// epochs of small flushed segments look emptier, which is what the
+    /// cleaner wants (they waste the most).
+    pub fn epoch_usage(&self) -> Vec<(u64, u64, u64, u64)> {
+        let mut live: HashMap<u64, u64> = HashMap::new();
+        for (_, len, t) in self.map.iter() {
+            if let Target::At { epoch, .. } = t {
+                *live.entry(epoch).or_default() += len;
+            }
+        }
+        let per_seg = self.max_slots as u64;
+        self.sealed.iter().map(|&(e, last)| (e, live.get(&e).copied().unwrap_or(0), last * per_seg, last)).collect()
+    }
+
+    /// Cleaner: relocate the live blocks of up to `max_victims` sealed
+    /// epochs whose live fraction is below `below`, emptiest first, then
+    /// checkpoint the map and free them. Their chunks are deleted on a later
+    /// call once `grace` has passed. Flushes first. Writer only. Returns
+    /// (epochs freed, blocks moved).
+    pub async fn clean(&mut self, max_victims: usize, below: f64, grace: Duration) -> Result<(usize, u64), ClientError> {
+        if !self.is_writer {
+            return Ok((0, 0));
+        }
+        // Always a flush point, whether or not there is anything to clean.
+        self.flush().await?;
+        self.purge(grace).await;
+        let newest = self.epochs.last().map(|e| e.0);
+        let ckpt = self.checkpoint.map(|c| c.epoch);
+        let current = self.writer.as_ref().map(|w| w.epoch);
+        let mut victims: Vec<(f64, u64, u64)> = self
+            .epoch_usage()
+            .into_iter()
+            .filter(|&(e, _, _, _)| Some(e) != newest && Some(e) != ckpt && Some(e) != current)
+            .filter_map(|(e, live, cap, last)| {
+                let frac = if cap == 0 { 0.0 } else { live as f64 / cap as f64 };
+                (frac < below).then_some((frac, e, last))
+            })
+            .collect();
+        if victims.is_empty() {
+            return Ok((0, 0));
+        }
+        victims.sort_by(|a, b| a.0.total_cmp(&b.0));
+        victims.truncate(max_victims);
+
+        // Relocate, in LBA order (fragmentation heals as data is cleaned).
+        let mut moved = 0u64;
+        for &(_, e, _) in &victims {
+            let runs: Vec<(u64, u64)> = self
+                .map
+                .iter()
+                .filter(|(_, _, t)| matches!(t, Target::At { epoch, .. } if *epoch == e))
+                .map(|(lba, len, _)| (lba, len))
+                .collect();
+            for (lba, len) in runs {
+                let mut at = 0u64;
+                while at < len {
+                    let n = (len - at).min(256);
+                    let bytes = self.read_blocks(lba + at, n).await?;
+                    for i in 0..n {
+                        let b = lba + at + i;
+                        let o = (i as usize) * BLOCK;
+                        self.pend.entry(b).or_insert_with(|| bytes[o..o + BLOCK].to_vec());
+                        if self.pend.len() >= self.seal_at {
+                            self.seal_pending(false).await?;
+                        }
+                    }
+                    moved += n;
+                    at += n;
+                }
+            }
+        }
+        self.flush().await?;
+        // The map no longer points into the victims; make that durable
+        // before forgetting them, so replay never needs them again.
+        let left: Vec<u64> = victims.iter().map(|v| v.1).filter(|e| self.epoch_usage().iter().any(|u| u.0 == *e && u.1 > 0)).collect();
+        if !left.is_empty() {
+            return Err(ClientError::Meta(format!("volume {}: cleaner left live blocks in epochs {left:?}", self.ino)));
+        }
+        self.checkpoint().await?;
+        let mut freed = 0;
+        for &(_, e, last) in &victims {
+            let nodes = self.nodes(e).map(|n| n.to_vec()).unwrap_or_default();
+            match self.meta.epoch_free(self.ino, e).await {
+                Ok(()) => {
+                    self.epochs.retain(|(x, _)| *x != e);
+                    self.sealed.retain(|(x, _)| *x != e);
+                    self.doomed.push((Instant::now(), e, last, nodes));
+                    freed += 1;
+                }
+                Err(ClientError::Fs(FsError::Busy)) => {} // became the checkpoint/newest: next time
+                Err(err) => return Err(err),
+            }
+        }
+        tracing::info!(ino = self.ino, freed, moved, "segment cleaner pass");
+        self.purge(grace).await;
+        Ok((freed, moved))
+    }
+
+    /// Delete the chunks of freed epochs whose grace period is over (best
+    /// effort; scrub collects anything left as orphans).
+    async fn purge(&mut self, grace: Duration) {
+        let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.doomed).into_iter().partition(|d| d.0.elapsed() >= grace);
+        self.doomed = keep;
+        for (_, e, last, nodes) in due {
+            let (data, ino) = (&self.data, self.ino);
+            let mut dels = FuturesUnordered::new();
+            for seg in 1..=last {
+                for (i, &n) in nodes.iter().enumerate() {
+                    if n != NO_NODE {
+                        dels.push(async move { data.delete_shard(n, &seg_chunk(ino, e, seg, i)).await });
+                    }
+                    while dels.len() >= 64 {
+                        dels.next().await;
+                    }
+                }
+            }
+            while dels.next().await.is_some() {}
+        }
     }
 
     /// Distinct nodes holding this volume's segments (diagnostics, tests).

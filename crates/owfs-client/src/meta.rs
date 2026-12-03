@@ -201,6 +201,11 @@ impl MetaClient {
         self.post("/seg/checkpoint", &owfs_meta::CheckpointReq { ino, ckpt }).await
     }
     /// Every segment-log volume (scrub).
+    /// Forget a segment epoch the cleaner emptied.
+    pub async fn epoch_free(&self, ino: u64, epoch: u64) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/seg/epoch/free", &owfs_meta::EpochFreeReq { ino, epoch }).await?;
+        Ok(())
+    }
     /// Move a segment epoch's shards (ESTALE if its nodes changed meanwhile).
     pub async fn update_epoch_placement(&self, ino: u64, epoch: u64, old: Vec<u32>, nodes: Vec<u32>) -> Result<(), ClientError> {
         let _: Mutated = self.post("/seg/epoch/placement", &owfs_meta::EpochPlacementReq { ino, epoch, old, nodes }).await?;

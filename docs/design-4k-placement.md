@@ -340,6 +340,16 @@ from the design above, and why:
   fewer than `k + 1` usable nodes writes fail without opening epochs.
   (Found on real hardware: retrying failed nodes at once burned 850 epochs,
   i.e. Raft ops, in seconds while chunk servers were starting.)
+- **Cleaner (v1).** `SegVolume::clean`, run by the writer's session once per
+  tick (3 s): picks the emptiest sealed epoch under 50% live (live blocks
+  from the map, capacity = segments × slots, so epochs of small flushed
+  segments count as emptier), never the newest, current or checkpoint epoch;
+  re-writes its live blocks in LBA order through the normal write path;
+  checkpoints the map (so replay never needs the victim again); then
+  `EpochFree` in metadata and, 30 s later (readers elsewhere refresh within
+  ~1 s; a reader whose map points into a freed epoch re-replays), deletes the
+  victim's chunks. Scrub collects leftovers. Simple victim policy, no
+  cost-benefit by age yet, and one epoch per tick under the session lock.
 - **Sealed epochs.** When a writer leaves an epoch, the next `EpochStart`
   records `(epoch, last segment)` as sealed (a new writer seals its
   predecessor's newest epoch at what replay could read). Replay then knows
