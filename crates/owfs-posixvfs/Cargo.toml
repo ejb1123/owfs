@@ -1,0 +1,14 @@
+[package]
+name = "owfs-posixvfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "owfs-vfs::Vfs over owfs-posix::PosixFs: the gateways' backend on a real cluster"
+
+[dependencies]
+owfs-vfs = { path = "../owfs-vfs" }
+owfs-posix = { path = "../owfs-posix" }
+owfs-meta = { path = "../owfs-meta" }
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+libc = "0.2"
+tracing = "0.1"
