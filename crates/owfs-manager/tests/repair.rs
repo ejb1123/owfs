@@ -410,3 +410,85 @@ async fn rebuilds_segment_volume_epochs() {
     let r = open(false).await;
     assert_eq!(r.read(0, a.len() as u64).await.unwrap(), a);
 }
+
+/// Segment volumes are rebalanced too: epochs written when only six nodes
+/// existed spread onto new nodes and across failure domains, after which a
+/// whole "server" can fail. Scrub collects segment chunks left on a node the
+/// placement doesn't name, and keeps the live ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebalances_segment_epochs_and_scrubs_stale_copies() {
+    use owfs_client::seglog::SegVolume;
+    let mut c = Cluster::start(6).await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "segvol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.seg_init(ino).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(4 << 20), ..Default::default() }).await.unwrap();
+    let meta_url = c.meta_url.clone();
+    let open = |writer: bool| {
+        let url = meta_url.clone();
+        async move {
+            let meta = MetaClient::new(&url).unwrap();
+            let dc = data_client(&meta.config().await.unwrap()).unwrap();
+            let mut v = SegVolume::open(meta, dc, ino).await.unwrap();
+            if writer {
+                v.reload(true).await.unwrap();
+            }
+            v
+        }
+    };
+    let mut image = vec![0u8; 4 << 20];
+    for r in 0..3u64 {
+        let mut w = open(true).await;
+        let off = (r as usize) << 20;
+        let d = sample(1 << 20).iter().map(|b| b.wrapping_add(r as u8)).collect::<Vec<u8>>();
+        w.write(off as u64, &d).await.unwrap();
+        w.flush().await.unwrap();
+        image[off..off + d.len()].copy_from_slice(&d);
+    }
+    // Three more nodes; nine nodes as three servers.
+    for _ in 0..3 {
+        c.add().await;
+    }
+    let server = |n: u32| format!("server-{}", n / 3);
+    for id in 0..9u32 {
+        meta.set_node_domain(id, &server(id)).await.unwrap();
+    }
+    // One more writer: its epoch is spread by domain from the start, and it
+    // seals the previous newest so that one can be rebalanced too.
+    let mut w = open(true).await;
+    let d = sample(1 << 20);
+    w.write(3 << 20, &d).await.unwrap();
+    w.flush().await.unwrap();
+    image[3 << 20..].copy_from_slice(&d);
+    drop(w);
+
+    let mut m = c.manager().await;
+    assert!(m.rebalance_pass().await.unwrap() > 0, "epochs moved");
+    let seg = meta.inode(ino).await.unwrap().seg.unwrap();
+    for (e, nodes) in &seg.epochs {
+        let worst = owfs_core::placement::max_per_domain(nodes.iter().copied(), server);
+        assert!(worst <= 2, "epoch {e} still has {worst} shards on one server: {nodes:?}");
+    }
+    let used: std::collections::HashSet<u32> = seg.epochs.iter().flat_map(|(_, n)| n.iter().copied()).collect();
+    assert!(used.iter().any(|&n| n >= 6), "new nodes got shards: {used:?}");
+    assert_eq!(open(false).await.read(0, 4 << 20).await.unwrap(), image);
+
+    // A stale copy of a live shard on a node the placement doesn't name is
+    // an orphan; the placed shards are not.
+    let (e, nodes) = seg.epochs[0].clone();
+    let stranger = (0..9u32).find(|n| !nodes.contains(n)).unwrap();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let id = ChunkId { stripe: StripeId { inode: ino, stripe: owfs_meta::fs::SEG_STRIPE | e }, version: 1, index: 0 };
+    let bytes = dc.get_raw(nodes[0], &id).await.unwrap();
+    assert!(dc.put_shard(stranger, &id, bytes).await);
+    let r = m.scrub_pass().await.unwrap();
+    assert!(r.orphans_deleted >= 1, "{r:?}");
+    assert!(dc.get_raw(stranger, &id).await.is_none(), "stale copy collected");
+    assert!(dc.get_raw(nodes[0], &id).await.is_some(), "placed shard kept");
+
+    // A whole server dies: everything still reads.
+    for i in 3..6 {
+        c.kill(i).await;
+    }
+    assert_eq!(open(false).await.read(0, 4 << 20).await.unwrap(), image);
+}

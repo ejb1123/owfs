@@ -388,10 +388,138 @@ impl Manager {
                 stripes.remove(pos); // skip it this pass
             }
         }
+        moves += self.rebalance_segment_epochs(&up, &mut load, self.cfg.max_moves.saturating_sub(moves)).await?;
         if moves > 0 {
             tracing::info!(moves, "rebalanced");
         }
         Ok(moves)
+    }
+
+    /// Segment-log volumes: move shards of sealed epochs, first out of
+    /// over-full failure domains, then from the fullest to the emptiest Up
+    /// node. `load` (shards per node from stripes) is extended with epoch
+    /// shards weighted by their segment count. Returns epoch shards moved.
+    async fn rebalance_segment_epochs(&self, up: &[u32], load: &mut HashMap<u32, usize>, budget: usize) -> Result<usize, ClientError> {
+        let mut epochs: Vec<(u64, u64, Vec<u32>, usize)> = Vec::new(); // (ino, epoch, nodes, segments)
+        for (ino, seg) in self.meta.seglogs().await? {
+            let newest = seg.epochs.last().map(|e| e.0);
+            for (e, nodes) in &seg.epochs {
+                if Some(*e) == newest {
+                    continue; // its writer may still append
+                }
+                let Some(last) = seg.sealed(*e) else { continue };
+                for &n in nodes {
+                    if let Some(c) = load.get_mut(&n) {
+                        *c += last as usize;
+                    }
+                }
+                epochs.push((ino, *e, nodes.clone(), last as usize));
+            }
+        }
+        let up_domains: HashSet<String> = up.iter().map(|&n| self.data.domain_key(n)).collect();
+        let mut moves = 0;
+
+        // 1. Failure domains.
+        if up_domains.len() > 1 {
+            for (ino, e, nodes, segs) in epochs.iter_mut() {
+                if moves >= budget {
+                    break;
+                }
+                let width = nodes.len();
+                let cap = width.div_ceil(up_domains.len());
+                loop {
+                    let counts = self.domain_counts(nodes.iter().copied());
+                    let Some((crowded, &most)) = counts.iter().max_by_key(|(d, c)| (**c, std::cmp::Reverse((*d).clone()))) else { break };
+                    if most <= cap || moves >= budget {
+                        break;
+                    }
+                    let dst = up
+                        .iter()
+                        .copied()
+                        .filter(|n| !nodes.contains(n))
+                        .min_by_key(|&n| (counts.get(&self.data.domain_key(n)).copied().unwrap_or(0), load[&n], n));
+                    let Some(dst) = dst else { break };
+                    if counts.get(&self.data.domain_key(dst)).copied().unwrap_or(0) + 1 >= most {
+                        break;
+                    }
+                    let crowded = crowded.clone();
+                    let i = nodes.iter().position(|&n| n != NO_NODE && self.data.domain_key(n) == crowded).unwrap();
+                    let src = nodes[i];
+                    if !self.move_epoch_shard(*ino, *e, nodes, i, dst, *segs as u64).await? {
+                        break;
+                    }
+                    if let Some(c) = load.get_mut(&src) {
+                        *c -= *segs;
+                    }
+                    *load.get_mut(&dst).unwrap() += *segs;
+                    moves += 1;
+                }
+            }
+        }
+
+        // 2. Load: fullest node to emptiest, never worsening the spread.
+        while moves < budget {
+            let Some((&src, &hi)) = load.iter().max_by_key(|(id, c)| (**c, std::cmp::Reverse(**id))) else { break };
+            let Some((&dst, &lo)) = load.iter().min_by_key(|(id, c)| (**c, **id)) else { break };
+            let (ds, dd) = (self.data.domain_key(src), self.data.domain_key(dst));
+            // An epoch on src, not on dst, whose move narrows the gap.
+            let Some(pos) = epochs.iter().position(|(_, _, nodes, segs)| {
+                if !nodes.contains(&src) || nodes.contains(&dst) || hi < lo + 2 * segs {
+                    return false;
+                }
+                let counts = self.domain_counts(nodes.iter().copied());
+                ds == dd || counts.get(&dd).copied().unwrap_or(0) < counts.get(&ds).copied().unwrap_or(0)
+            }) else {
+                break;
+            };
+            let (ino, e, mut nodes, segs) = epochs[pos].clone();
+            let i = nodes.iter().position(|&n| n == src).unwrap();
+            if self.move_epoch_shard(ino, e, &mut nodes, i, dst, segs as u64).await? {
+                *load.get_mut(&src).unwrap() -= segs;
+                *load.get_mut(&dst).unwrap() += segs;
+                epochs[pos].2 = nodes;
+                moves += 1;
+            } else {
+                epochs.remove(pos);
+            }
+        }
+        Ok(moves)
+    }
+
+    /// Move shard `i` of a sealed epoch to `dst`: rebuild it there, switch
+    /// the placement (conditional), then delete the old copies. Updates
+    /// `nodes` on success.
+    async fn move_epoch_shard(&self, ino: u64, epoch: u64, nodes: &mut Vec<u32>, i: usize, dst: u32, segs: u64) -> Result<bool, ClientError> {
+        let src = nodes[i];
+        let rebuilt = match owfs_client::seglog::rebuild_shard(&self.data, ino, epoch, nodes, i, dst).await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(ino, epoch, shard = i, error = %e, "epoch move failed");
+                return Ok(false);
+            }
+        };
+        let mut next = nodes.clone();
+        next[i] = dst;
+        let chunk = |seg: u64| ChunkId { stripe: StripeId { inode: ino, stripe: owfs_meta::fs::SEG_STRIPE | epoch }, version: seg, index: i as u8 };
+        match self.meta.update_epoch_placement(ino, epoch, nodes.clone(), next.clone()).await {
+            Ok(()) => {
+                if src != NO_NODE {
+                    for seg in 1..=segs.max(rebuilt) {
+                        self.data.delete_shard(src, &chunk(seg)).await;
+                    }
+                }
+                tracing::info!(ino, epoch, shard = i, from = src, to = dst, segments = rebuilt, "moved segment epoch shard");
+                *nodes = next;
+                Ok(true)
+            }
+            Err(ClientError::Fs(FsError::Stale)) => {
+                for seg in 1..=rebuilt {
+                    self.data.delete_shard(dst, &chunk(seg)).await;
+                }
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// How many of these nodes are in each failure domain (`NO_NODE` skipped).
@@ -484,22 +612,26 @@ impl Manager {
                     stripe == owfs_meta::fs::WAL_STRIPE | w.epoch && version > w.applied && w.nodes.contains(&node)
                 })
         };
-        // Segment-log volumes keep their data in segments of their epochs
-        // (there is no cleaner yet): every chunk of a live epoch is live.
-        let segs: HashMap<u64, HashSet<u64>> = self
+        // Segment-log volumes: a chunk of a live epoch is live on the node
+        // the epoch's placement names for its shard. Copies left on a node
+        // the shard moved off (repair, rebalance) become orphans.
+        let segs: HashMap<u64, HashMap<u64, Vec<u32>>> = self
             .meta
             .seglogs()
             .await?
             .into_iter()
-            .map(|(ino, s)| (ino, s.epochs.iter().map(|(e, _)| *e).collect()))
+            .map(|(ino, s)| (ino, s.epochs.into_iter().collect()))
             .collect();
-        let live_seg = |(ino, stripe, _, _): ShardKey| {
+        let live_seg = |node: u32, (ino, stripe, _, index): ShardKey| {
             stripe & owfs_meta::fs::WAL_STRIPE == 0
                 && stripe & owfs_meta::fs::SEG_STRIPE != 0
-                && segs.get(&ino).is_some_and(|e| e.contains(&(stripe & !owfs_meta::fs::SEG_STRIPE)))
+                && segs
+                    .get(&ino)
+                    .and_then(|e| e.get(&(stripe & !owfs_meta::fs::SEG_STRIPE)))
+                    .is_some_and(|nodes| nodes.get(index as usize) == Some(&node))
         };
         for k in present.iter() {
-            if live_wal(k.0, k.1) || live_seg(k.1) {
+            if live_wal(k.0, k.1) || live_seg(k.0, k.1) {
                 referenced.insert(*k);
             }
         }
