@@ -280,3 +280,28 @@ async fn cancelled_requests_give_their_buffers_back() {
     let (s, body) = c.call(crate::Op::Get, &cid(1), &[], &[], 64 << 10, t).await.unwrap();
     assert_eq!((s, body), (Status::Ok, data), "connection still works");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn polling_thread_modes() {
+    let (ip, _g) = rdma_test!();
+    // Server on the default (tokio) completion path, clients on a device
+    // polling thread: spinning for a while, then (same thread) always.
+    let srv = start(ip, None, Mem::default(), 0, 0, 1 << 20).await;
+    for spin in [super::Spin::Adaptive(Duration::from_micros(50)), super::Spin::Always] {
+        let cfg = RdmaConfig { spin, ..small() };
+        let c = Arc::new(WireClient::new(srv.tcp.clone(), None).with_rdma(RdmaPolicy::Require, Some(cfg)));
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..100u64 {
+            let c = c.clone();
+            set.spawn(async move {
+                let data = vec![i as u8; 1000 + i as usize * 300];
+                assert_eq!(c.put(&cid(i), data.clone()).await.unwrap(), Status::Ok);
+                assert_eq!(c.get(&cid(i)).await.unwrap().unwrap(), data);
+                assert_eq!(c.get_range(&cid(i), 0, 1).await.unwrap().unwrap(), &data[..data.len().min(RANGE_BLOCK)]);
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+    }
+}

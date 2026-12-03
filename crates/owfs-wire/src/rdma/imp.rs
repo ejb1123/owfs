@@ -16,7 +16,7 @@
 use super::alloc::Extents;
 use super::proto::{self, Accept, ConnectReq, Desc};
 use super::RdmaConfig;
-use crate::{encode_req, negotiate, range_body, u64_at, Backend, Op, Status, PROTO_MAX, PROTO_MIN, REQ_HDR};
+use crate::{encode_req, negotiate, u64_at, Backend, Op, Status, PROTO_MAX, PROTO_MIN, REQ_HDR};
 use owfs_core::{ChunkId, StripeId};
 use rdma_mummy_sys as sys;
 use std::collections::HashMap;
@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{mpsc, oneshot, Semaphore};
+use tokio::sync::{oneshot, Semaphore};
 
 /// Receive buffer size: control messages are at most `proto::MAX_REQ`.
 const RECV_BUF: usize = 128;
@@ -251,14 +251,25 @@ struct Limits {
     init_rd_atom: u8,
 }
 
-/// One per RDMA device: shared PD, completion channel and polling thread.
+/// One per RDMA device: shared PD; in the spinning modes, also a completion
+/// channel and polling thread shared by all its connections (started on
+/// first use).
 struct Device {
+    ctx: *mut sys::ibv_context,
+    name: String,
     pd: *mut sys::ibv_pd,
-    comp: *mut sys::ibv_comp_channel,
     limits: Limits,
+    thread: OnceLock<PollThread>,
+}
+
+/// The polling thread of a device (spinning modes).
+struct PollThread {
+    comp: *mut sys::ibv_comp_channel,
     tx: Mutex<std::sync::mpsc::Sender<PollMsg>>,
     wake: RawFd,
 }
+unsafe impl Send for PollThread {}
+unsafe impl Sync for PollThread {}
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
@@ -272,7 +283,7 @@ static DEVICES: OnceLock<Mutex<HashMap<usize, Arc<Device>>>> = OnceLock::new();
 impl Device {
     /// The device behind an rdma_cm id's verbs context (opened once per
     /// process by librdmacm). Devices live for the life of the process.
-    fn get(ctx: *mut sys::ibv_context, cfg: &RdmaConfig) -> io::Result<Arc<Device>> {
+    fn get(ctx: *mut sys::ibv_context) -> io::Result<Arc<Device>> {
         if ctx.is_null() {
             return Err(io::Error::other("rdma_cm id has no device"));
         }
@@ -292,51 +303,78 @@ impl Device {
         if pd.is_null() {
             return Err(os_err("ibv_alloc_pd"));
         }
-        let comp = unsafe { sys::ibv_create_comp_channel(ctx) };
-        if comp.is_null() {
-            return Err(os_err("ibv_create_comp_channel"));
-        }
-        let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        unsafe {
-            let fd = (*comp).fd;
-            let fl = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-        }
-        if wake < 0 {
-            return Err(os_err("eventfd"));
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
         let name = unsafe { std::ffi::CStr::from_ptr(sys::ibv_get_device_name((*ctx).device)).to_string_lossy().into_owned() };
-        let dev = Arc::new(Device { pd, comp, limits, tx: Mutex::new(tx), wake });
-        let (comp_fd, spin) = (unsafe { (*comp).fd }, cfg.spin);
-        let comp_ptr = comp as usize;
-        std::thread::Builder::new()
-            .name(format!("owfs-rdma-{name}"))
-            .spawn(move || poll_loop(comp_ptr as *mut sys::ibv_comp_channel, comp_fd, wake, rx, spin))?;
-        tracing::info!(device = %name, ?spin, "RDMA device ready");
+        tracing::info!(device = %name, "RDMA device ready");
+        let dev = Arc::new(Device { ctx, name, pd, limits, thread: OnceLock::new() });
         devs.insert(ctx as usize, dev.clone());
         Ok(dev)
     }
 
+    /// The device's polling thread, started on first use.
+    fn thread(&self, spin: Spin) -> io::Result<&PollThread> {
+        if let Some(t) = self.thread.get() {
+            return Ok(t);
+        }
+        let comp = unsafe { sys::ibv_create_comp_channel(self.ctx) };
+        if comp.is_null() {
+            return Err(os_err("ibv_create_comp_channel"));
+        }
+        let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if wake < 0 {
+            return Err(os_err("eventfd"));
+        }
+        set_nonblocking(unsafe { (*comp).fd });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (comp_fd, comp_ptr) = (unsafe { (*comp).fd }, comp as usize);
+        let t = PollThread { comp, tx: Mutex::new(tx), wake };
+        if self.thread.set(t).is_err() {
+            // Lost a race: another connection started it (this channel leaks; once).
+            return Ok(self.thread.get().unwrap());
+        }
+        std::thread::Builder::new()
+            .name(format!("owfs-rdma-{}", self.name))
+            .spawn(move || poll_loop(comp_ptr as *mut sys::ibv_comp_channel, comp_fd, wake, rx, spin))?;
+        Ok(self.thread.get().unwrap())
+    }
+
     fn send(&self, m: PollMsg) {
-        let _ = self.tx.lock().unwrap().send(m);
-        let one: u64 = 1;
-        unsafe { libc::write(self.wake, &one as *const u64 as *const _, 8) };
+        if let Some(t) = self.thread.get() {
+            let _ = t.tx.lock().unwrap().send(m);
+            let one: u64 = 1;
+            unsafe { libc::write(t.wake, &one as *const u64 as *const _, 8) };
+        }
     }
 }
 
-/// How the polling thread waits when idle.
+fn set_nonblocking(fd: RawFd) {
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+    }
+}
+
+/// Where completions are handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Spin {
-    /// Spin this long after the last completion, then sleep on the
-    /// completion channel.
+    /// `Adaptive(0)` (the default): on the tokio runtime, one task per
+    /// connection woken through the connection's completion channel, so a
+    /// completion wakes the waiting task directly. `Adaptive(d)`: a polling
+    /// thread per device that spins `d` after the last completion, then
+    /// sleeps on the completion channel.
     Adaptive(Duration),
-    /// Never sleep (a dedicated core per device, lowest latency).
+    /// A polling thread per device that never sleeps (a dedicated core).
     Always,
+}
+
+impl Spin {
+    fn on_tokio(self) -> bool {
+        self == Spin::Adaptive(Duration::ZERO)
+    }
 }
 
 /// The completion-polling thread of one device.
 fn poll_loop(comp: *mut sys::ibv_comp_channel, comp_fd: RawFd, wake: RawFd, rx: std::sync::mpsc::Receiver<PollMsg>, spin: Spin) {
+    tracing::info!(?spin, "RDMA polling thread started");
     let mut conns: Vec<Arc<Conn>> = Vec::new();
     let mut last = Instant::now();
     let mut wcs: [sys::ibv_wc; 32] = unsafe { std::mem::zeroed() };
@@ -474,13 +512,16 @@ impl Slot {
         Desc { addr: self.addr(), rkey: self.pool.region.rkey(), len: len as u32 }
     }
     fn write(&mut self, data: &[u8]) {
-        assert!(data.len() <= self.len);
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.pool.region.ptr.add(self.off), data.len()) };
+        self.write_at(0, data);
     }
-    /// The first `n` bytes; only valid once the NIC has finished with them.
-    fn read(&self, n: usize) -> Vec<u8> {
-        let n = n.min(self.len);
-        unsafe { std::slice::from_raw_parts(self.pool.region.ptr.add(self.off), n).to_vec() }
+    fn write_at(&mut self, at: usize, data: &[u8]) {
+        assert!(at + data.len() <= self.len);
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.pool.region.ptr.add(self.off + at), data.len()) };
+    }
+    /// The first `n` bytes, borrowed; only valid once the NIC has finished
+    /// with them (after the READ completed / the response arrived).
+    fn bytes(&self, n: usize) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.pool.region.ptr.add(self.off), n.min(self.len)) }
     }
 }
 
@@ -528,13 +569,24 @@ struct Pending {
     slot: Option<Slot>,
 }
 
+/// Runs one server request (set by `Server::serve`, which knows the backend).
+type OnRequest = Box<dyn Fn(&Arc<Conn>, Vec<u8>) + Send + Sync>;
+
 enum Role {
     Client { pending: Mutex<HashMap<u64, Pending>> },
-    Server { tx: mpsc::UnboundedSender<Vec<u8>> },
+    /// Requests are spawned straight from the completion path into `tasks`
+    /// (aborted on close). In flight per connection is bounded by the
+    /// receive ring the client sees.
+    Server { on_request: OnceLock<OnRequest>, tasks: Mutex<tokio::task::JoinSet<()>> },
 }
 
 struct Conn {
     dev: Arc<Device>,
+    spin: Spin,
+    /// This connection's own completion channel (tokio mode), else null.
+    comp: *mut sys::ibv_comp_channel,
+    /// Stops the tokio completion task.
+    stop: tokio::sync::Notify,
     cq: *mut sys::ibv_cq,
     qp: *mut sys::ibv_qp,
     recv: Region,
@@ -559,6 +611,9 @@ impl Drop for Conn {
         unsafe {
             sys::rdma_destroy_qp(self.id.id); // before its CQ
             sys::ibv_destroy_cq(self.cq);
+            if !self.comp.is_null() {
+                sys::ibv_destroy_comp_channel(self.comp); // after its CQ
+            }
         }
     }
 }
@@ -570,9 +625,29 @@ impl Conn {
         let sq = SQ_DEPTH.min(dev.limits.max_qp_wr);
         let cqe = (sq + depth).min(dev.limits.max_cqe);
         let ctx = unsafe { (*id.id).verbs };
-        let cq = unsafe { sys::ibv_create_cq(ctx, cqe as i32, null_mut(), dev.comp, 0) };
+        let (own, channel) = if cfg.spin.on_tokio() {
+            let c = unsafe { sys::ibv_create_comp_channel(ctx) };
+            if c.is_null() {
+                return Err((os_err("ibv_create_comp_channel"), Some(id)));
+            }
+            set_nonblocking(unsafe { (*c).fd });
+            (c, c)
+        } else {
+            match dev.thread(cfg.spin) {
+                Ok(t) => (null_mut(), t.comp),
+                Err(e) => return Err((e, Some(id))),
+            }
+        };
+        let destroy_own = |own: *mut sys::ibv_comp_channel| {
+            if !own.is_null() {
+                unsafe { sys::ibv_destroy_comp_channel(own) };
+            }
+        };
+        let cq = unsafe { sys::ibv_create_cq(ctx, cqe as i32, null_mut(), channel, 0) };
         if cq.is_null() {
-            return Err((os_err("ibv_create_cq"), Some(id)));
+            let e = os_err("ibv_create_cq");
+            destroy_own(own);
+            return Err((e, Some(id)));
         }
         let mut attr: sys::ibv_qp_init_attr = unsafe { std::mem::zeroed() };
         attr.send_cq = cq;
@@ -586,6 +661,7 @@ impl Conn {
         if unsafe { sys::rdma_create_qp(id.id, dev.pd, &mut attr) } != 0 {
             let e = os_err("rdma_create_qp");
             unsafe { sys::ibv_destroy_cq(cq) };
+            destroy_own(own);
             return Err((e, Some(id)));
         }
         let qp = unsafe { (*id.id).qp };
@@ -594,6 +670,7 @@ impl Conn {
                 sys::rdma_destroy_qp(id.id);
                 sys::ibv_destroy_cq(cq);
             }
+            destroy_own(own);
             Err((e, Some(id)))
         };
         let recv = match Region::new(&dev, depth as usize * RECV_BUF, sys::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE) {
@@ -606,6 +683,9 @@ impl Conn {
         };
         let conn = Arc::new(Conn {
             dev,
+            spin: cfg.spin,
+            comp: own,
+            stop: tokio::sync::Notify::new(),
             cq,
             qp,
             recv,
@@ -639,6 +719,16 @@ impl Conn {
 
     fn alive(&self) -> bool {
         !self.dead.load(Ordering::Acquire)
+    }
+
+    /// Start handling completions: a task on the current tokio runtime, or
+    /// the device's polling thread.
+    fn start(self: &Arc<Self>) {
+        if self.spin.on_tokio() {
+            tokio::spawn(cq_task(self.clone()));
+        } else {
+            self.dev.send(PollMsg::Add(self.clone()));
+        }
     }
 
     /// Post a chain of send-side WRs; the last is signaled and reported to
@@ -737,7 +827,7 @@ impl Conn {
     }
 
     /// Drain completions (polling thread only). Returns how many.
-    fn poll(&self, wcs: &mut [sys::ibv_wc; 32]) -> usize {
+    fn poll(self: &Arc<Self>, wcs: &mut [sys::ibv_wc; 32]) -> usize {
         let n = unsafe { sys::ibv_poll_cq(self.cq, wcs.len() as i32, wcs.as_mut_ptr()) };
         if n < 0 {
             self.fail("ibv_poll_cq failed");
@@ -760,8 +850,10 @@ impl Conn {
                             }
                         }
                     }
-                    Role::Server { tx } => {
-                        let _ = tx.send(msg.to_vec());
+                    Role::Server { on_request, .. } => {
+                        if let Some(f) = on_request.get() {
+                            f(self, msg.to_vec());
+                        }
                     }
                 }
                 if self.alive() {
@@ -816,9 +908,71 @@ impl Conn {
         }
         self.dead.store(true, Ordering::Release);
         unsafe { sys::rdma_disconnect(self.id.id) };
-        self.dev.send(PollMsg::Remove(self.cq as usize));
+        if self.spin.on_tokio() {
+            self.stop.notify_one();
+        } else {
+            self.dev.send(PollMsg::Remove(self.cq as usize));
+        }
         self.fail_all();
+        if let Role::Server { tasks, .. } = &self.role {
+            tasks.lock().unwrap().abort_all(); // after the QP left RTS: their slots can go
+        }
     }
+}
+
+/// Completion handling on tokio (default mode): drain the CQ, arm it, poll
+/// once more (a completion may have landed before arming), then sleep until
+/// the connection's completion channel is readable.
+async fn cq_task(conn: Arc<Conn>) {
+    let afd = {
+        #[allow(deprecated)] // the fd belongs to the completion channel
+        let r = AsyncFd::new(Fd(unsafe { (*conn.comp).fd }));
+        match r {
+            Ok(a) => a,
+            Err(e) => {
+                conn.fail(&format!("completion channel: {e}"));
+                return;
+            }
+        }
+    };
+    let mut wcs: Box<[sys::ibv_wc; 32]> = Box::new(unsafe { std::mem::zeroed() });
+    'outer: loop {
+        loop {
+            let n = conn.poll(&mut wcs);
+            if n == 0 {
+                break;
+            }
+            if n == wcs.len() {
+                tokio::task::consume_budget().await; // busy: let other tasks run
+            }
+        }
+        if conn.closed.load(Ordering::Acquire) {
+            break;
+        }
+        unsafe { sys::ibv_req_notify_cq(conn.cq, 0) };
+        if conn.poll(&mut wcs) > 0 {
+            continue;
+        }
+        tokio::select! {
+            g = afd.readable() => {
+                let Ok(mut g) = g else { break 'outer };
+                let mut events = 0;
+                loop {
+                    let (mut cq, mut ctx) = (null_mut(), null_mut());
+                    if unsafe { sys::ibv_get_cq_event(conn.comp, &mut cq, &mut ctx) } != 0 {
+                        break;
+                    }
+                    events += 1;
+                }
+                if events > 0 {
+                    unsafe { sys::ibv_ack_cq_events(conn.cq, events) };
+                }
+                g.clear_ready();
+            }
+            _ = conn.stop.notified() => break,
+        }
+    }
+    drop(afd); // deregister before the channel (owned by `conn`) can close
 }
 
 fn wc_error(wc: &sys::ibv_wc) -> String {
@@ -875,12 +1029,12 @@ impl ClientConn {
         ch.expect(RDMA_CM_EVENT_ADDR_RESOLVED, "address resolution").await?;
         check(unsafe { sys::rdma_resolve_route(id.id, 2000) }, "rdma_resolve_route")?;
         ch.expect(RDMA_CM_EVENT_ROUTE_RESOLVED, "route resolution").await?;
-        let dev = Device::get(unsafe { (*id.id).verbs }, cfg)?;
+        let dev = Device::get(unsafe { (*id.id).verbs })?;
         let access = sys::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE
             | sys::ibv_access_flags::IBV_ACCESS_REMOTE_READ
             | sys::ibv_access_flags::IBV_ACCESS_REMOTE_WRITE;
         let conn = Conn::create(id, dev.clone(), cfg, access, Role::Client { pending: Mutex::default() }).map_err(|(e, _)| e)?;
-        dev.send(PollMsg::Add(conn.clone()));
+        conn.start();
         let fail = |e: io::Error| {
             conn.close();
             e
@@ -958,6 +1112,24 @@ impl ClientConn {
     /// One request. `put` is PUT's data; `cap` the reply capacity for GET
     /// and GET_RANGE. Returns the status and the reply body.
     pub async fn call(&self, op: Op, chunk: &ChunkId, put: &[u8], inline: &[u8], cap: usize, timeout: Duration) -> io::Result<(Status, Vec<u8>)> {
+        self.call_with(op, chunk, put, inline, cap, timeout, |b| b.to_vec()).await
+    }
+
+    /// `call`, handing the reply body to `take` while it is still in the
+    /// registered buffer (so callers can verify or place it without an
+    /// intermediate copy). `take` sees an empty slice for bodiless replies,
+    /// and the 8-byte needed size for `TooLarge`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_with<R>(
+        &self,
+        op: Op,
+        chunk: &ChunkId,
+        put: &[u8],
+        inline: &[u8],
+        cap: usize,
+        timeout: Duration,
+        take: impl FnOnce(&[u8]) -> R,
+    ) -> io::Result<(Status, R)> {
         let _permit = self.inflight.acquire().await.map_err(|_| dead())?;
         let Role::Client { pending } = &self.conn.role else { unreachable!() };
         let need = if op == Op::Put { put.len() } else { cap };
@@ -1000,18 +1172,18 @@ impl ClientConn {
             Ok(Err(_)) => return Err(dead()),
             Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "request timed out")),
         };
-        let body = match (&slot, status) {
+        let r = match (&slot, status) {
             (Some(s), Status::Ok) if op != Op::Put => {
                 if len as usize > need {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "server wrote past the buffer"));
                 }
-                s.read(len as usize)
+                take(s.bytes(len as usize))
             }
             // TooLarge on a read: `len` is the size needed (caller retries).
-            (_, Status::TooLarge) => (len as u64).to_le_bytes().to_vec(),
-            _ => vec![],
+            (_, Status::TooLarge) => take(&(len as u64).to_le_bytes()),
+            _ => take(&[]),
         };
-        Ok((status, body))
+        Ok((status, r))
     }
 }
 
@@ -1058,23 +1230,19 @@ impl Server {
     /// Accept and serve connections until dropped (dropping disconnects all).
     pub async fn serve<B: Backend>(self, backend: B, token: Option<Arc<String>>, max_payload: usize) -> io::Result<()> {
         use sys::rdma_cm_event_type::*;
-        struct Conns(HashMap<usize, (Arc<Conn>, tokio::task::AbortHandle)>);
+        struct Conns(HashMap<usize, Arc<Conn>>);
         impl Drop for Conns {
             fn drop(&mut self) {
-                for (_, (c, h)) in self.0.drain() {
-                    c.close(); // QP to error first: then handlers' slots can go
-                    h.abort();
+                for (_, c) in self.0.drain() {
+                    c.close(); // QP to error, then its request handlers are aborted
                 }
             }
         }
         let digest = proto::token_digest(token.as_deref().map(|s| s.as_str()));
         let mut conns = Conns(HashMap::new());
-        let mut tasks = tokio::task::JoinSet::new();
+        let rt = tokio::runtime::Handle::current();
         loop {
-            let ev = tokio::select! {
-                ev = self.ch.next() => ev?,
-                Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
-            };
+            let ev = self.ch.next().await?;
             match ev.kind {
                 RDMA_CM_EVENT_CONNECT_REQUEST => {
                     let id = CmId { id: ev.id, _ch: self.ch.clone() };
@@ -1099,7 +1267,7 @@ impl Server {
                         }
                         (true, Some(v)) => v,
                     };
-                    let dev = match Device::get(unsafe { (*id.id).verbs }, &self.cfg) {
+                    let dev = match Device::get(unsafe { (*id.id).verbs }) {
                         Ok(d) => d,
                         Err(e) => {
                             tracing::warn!(error = %e, "RDMA device setup failed");
@@ -1107,8 +1275,8 @@ impl Server {
                             continue;
                         }
                     };
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    let conn = match Conn::create(id, dev.clone(), &self.cfg, sys::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE, Role::Server { tx }) {
+                    let role = Role::Server { on_request: OnceLock::new(), tasks: Mutex::new(tokio::task::JoinSet::new()) };
+                    let conn = match Conn::create(id, dev.clone(), &self.cfg, sys::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE, role) {
                         Ok(c) => c,
                         Err((e, id)) => {
                             tracing::warn!(error = %e, "RDMA connection setup failed");
@@ -1118,7 +1286,25 @@ impl Server {
                             continue;
                         }
                     };
-                    dev.send(PollMsg::Add(conn.clone()));
+                    if let Role::Server { on_request, .. } = &conn.role {
+                        let (backend, rt) = (backend.clone(), rt.clone());
+                        let f: OnRequest = Box::new(move |conn: &Arc<Conn>, msg: Vec<u8>| {
+                            let Role::Server { tasks, .. } = &conn.role else { return };
+                            let (c, b) = (conn.clone(), backend.clone());
+                            let mut tasks = tasks.lock().unwrap();
+                            while tasks.try_join_next().is_some() {} // reap finished ones
+                            tasks.spawn_on(
+                                async move {
+                                    if let Err(e) = handle(&c, &b, &msg, version, max_payload).await {
+                                        tracing::debug!(error = %e, "RDMA request failed");
+                                    }
+                                },
+                                &rt,
+                            );
+                        });
+                        let _ = on_request.set(f);
+                    }
+                    conn.start();
                     let acc = Accept { version, recv_depth: conn.depth as u16, max_payload: max_payload as u32 }.encode();
                     let mut param = conn_param(
                         &acc,
@@ -1131,14 +1317,12 @@ impl Server {
                         continue;
                     }
                     tracing::debug!(version, "RDMA connection accepted");
-                    let h = tasks.spawn(serve_requests(conn.clone(), rx, backend.clone(), version, max_payload));
-                    conns.0.insert(conn.id.id as usize, (conn, h));
+                    conns.0.insert(conn.id.id as usize, conn);
                 }
                 RDMA_CM_EVENT_DISCONNECTED | RDMA_CM_EVENT_DEVICE_REMOVAL | RDMA_CM_EVENT_CONNECT_ERROR
                 | RDMA_CM_EVENT_UNREACHABLE | RDMA_CM_EVENT_REJECTED => {
-                    if let Some((c, h)) = conns.0.remove(&(ev.id as usize)) {
+                    if let Some(c) = conns.0.remove(&(ev.id as usize)) {
                         c.close();
-                        h.abort();
                     }
                 }
                 _ => {} // ESTABLISHED, TIMEWAIT_EXIT
@@ -1147,29 +1331,31 @@ impl Server {
     }
 }
 
-/// Requests processed concurrently per connection.
-const SERVER_CONCURRENCY: usize = 256;
-
-async fn serve_requests<B: Backend>(conn: Arc<Conn>, mut rx: mpsc::UnboundedReceiver<Vec<u8>>, backend: B, version: u16, max_payload: usize) {
-    let limit = Arc::new(Semaphore::new(SERVER_CONCURRENCY));
-    let mut tasks = tokio::task::JoinSet::new();
-    while let Some(msg) = rx.recv().await {
-        let permit = limit.clone().acquire_owned().await.expect("semaphore open");
-        let (conn, backend) = (conn.clone(), backend.clone());
-        tasks.spawn(async move {
-            if let Err(e) = handle(&conn, &backend, &msg, version, max_payload).await {
-                tracing::debug!(error = %e, "RDMA request failed");
-            }
-            drop(permit);
-        });
-        while tasks.try_join_next().is_some() {}
-    }
-}
-
 async fn handle<B: Backend>(conn: &Conn, backend: &B, msg: &[u8], version: u16, max_payload: usize) -> io::Result<()> {
     let (h, desc, inline) = proto::decode_request(msg).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad request message"))?;
     let id = u64_at(&h, 8);
     let chunk = ChunkId { stripe: StripeId { inode: u64_at(&h, 16), stripe: u64_at(&h, 24) }, version: u64_at(&h, 32), index: h[1] };
+    // GET_RANGE replies are assembled in the slot (`n | crcs | data`)
+    // instead of in an intermediate body.
+    if h[0] == 4 && version >= 2 && inline.len() == 8 {
+        let (data, crcs) = match backend.get_range(chunk, crate::u32_at(inline, 0), crate::u32_at(inline, 4)).await {
+            Ok(r) => r,
+            Err(s) => return conn.send_msg(&proto::encode_response(id, s, 0)).await,
+        };
+        let len = 4 + 4 * crcs.len() + data.len();
+        let slot = if len <= desc.len as usize { conn.pool.alloc(len).await } else { None };
+        let Some(mut slot) = slot else {
+            return conn.send_msg(&proto::encode_response(id, Status::TooLarge, len as u32)).await;
+        };
+        let mut hdr = Vec::with_capacity(4 + 4 * crcs.len());
+        hdr.extend_from_slice(&(crcs.len() as u32).to_le_bytes());
+        for c in &crcs {
+            hdr.extend_from_slice(&c.to_le_bytes());
+        }
+        slot.write_at(0, &hdr);
+        slot.write_at(hdr.len(), &data);
+        return conn.write_send(&slot, len, desc, &proto::encode_response(id, Status::Ok, len as u32)).await;
+    }
     let (status, body) = match h[0] {
         1 => {
             let len = desc.len as usize;
@@ -1179,9 +1365,8 @@ async fn handle<B: Backend>(conn: &Conn, backend: &B, msg: &[u8], version: u16, 
                     None => (Status::TooLarge, None),
                     Some(slot) => {
                         conn.read(&slot, desc).await?;
-                        let data = slot.read(len);
-                        drop(slot);
-                        (backend.put(chunk, data).await, None)
+                        // Straight from the registered slot (no copy here).
+                        (backend.put_ref(chunk, slot.bytes(len)).await, None)
                     }
                 },
             }
@@ -1191,12 +1376,6 @@ async fn handle<B: Backend>(conn: &Conn, backend: &B, msg: &[u8], version: u16, 
             Err(s) => (s, None),
         },
         3 => (backend.delete(chunk).await, None),
-        4 if version >= 2 && inline.len() == 8 => {
-            match backend.get_range(chunk, crate::u32_at(inline, 0), crate::u32_at(inline, 4)).await {
-                Ok((data, crcs)) => (Status::Ok, Some(range_body(&data, &crcs))),
-                Err(s) => (s, None),
-            }
-        }
         _ => (Status::BadRequest, None),
     };
     match body {

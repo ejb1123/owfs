@@ -5,6 +5,7 @@
 # RDMA-capable address; each run maps the volumes with OWFS_RDMA=off (TCP)
 # or on. Prints throughput and CPU-seconds per GiB by process type, sampled
 # with pidstat for this cluster's processes only (method of bench-cpu.sh).
+# PERF=1 adds the top symbols (perf record) of each run.
 # Leaves the installed cluster (/etc/owfs, systemd services, drives) alone.
 #   scripts/remote.sh bench 'cargo build --release -q && sudo scripts/bench-cpu-rdma.sh [N] [ip]'
 set -euo pipefail
@@ -53,8 +54,18 @@ measure() {  # $1 label, rest: fio args
   pids=$(pgrep -d, -f "owfs-ublk --meta $META" || true),$(IFS=,; echo "${CS_PIDS[*]}")
   stdbuf -oL pidstat -u -h -p "$pids" 1 > $W/pidstat &
   local ps=$!
+  local pf=
+  if [ -n "${PERF:-}" ]; then  # where the CPU goes: top symbols per process type
+    perf record -q -F ${PERF_FREQ:-499} ${PERF_CG:--g} -p "$pids" -o $W/perf.data >/dev/null 2>&1 &
+    pf=$!
+  fi
   fio --direct=1 --ioengine=io_uring --group_reporting "$@" "${spec[@]}" --output-format=json --output=$W/fio.json >/dev/null 2>&1
   kill -INT "$ps"; wait "$ps" 2>/dev/null || true
+  if [ -n "$pf" ]; then
+    kill -INT "$pf"; wait "$pf" 2>/dev/null || true
+    [ -n "${PERF_KEEP:-}" ] && mkdir -p "$PERF_KEEP" && cp $W/perf.data "$PERF_KEEP/$(echo "$label" | tr ' ' _).data"
+    perf report -q -i $W/perf.data --no-children -g none --sort ${PERF_SORT:-dso,sym} --percent-limit 0.8 2>/dev/null | grep -v "^$" | head -${PERF_LINES:-25} | sed "s/^/    /" || true
+  fi
   python3 - "$label" $W <<'EOF'
 import collections, json, sys
 label, w = sys.argv[1], sys.argv[2]
@@ -86,6 +97,7 @@ for transport in ${TRANSPORTS:-tcp rdma}; do
   echo "== $transport: $N segment volumes, chunk servers on $IP"
   measure "$transport seq write 1M qd32" --rw=write --bs=1M --iodepth=32 --size="$SIZE"
   measure "$transport seq read 1M qd32" --rw=read --bs=1M --iodepth=32 --size="$SIZE"
+  [ -n "${ONLY_SEQ:-}" ] && { echo "   (RDMA connections accepted by the chunk servers: $(cat $W/cs*.log | grep -c 'RDMA connection accepted'))"; stop_cluster; continue; }
   measure "$transport rand read 4k qd64" --rw=randread --bs=4k --iodepth=64 --size="$SIZE" --time_based --runtime=15
   measure "$transport rand write 4k qd64" --rw=randwrite --bs=4k --iodepth=64 --size="$SIZE" --time_based --runtime=15
   echo "   (RDMA connections accepted by the chunk servers: $(cat $W/cs*.log | grep -c 'RDMA connection accepted'))"

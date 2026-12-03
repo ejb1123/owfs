@@ -44,6 +44,10 @@ impl ClientConn {
     pub fn pool_available(&self) -> usize {
         match *self {}
     }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_with<R>(&self, _op: Op, _c: &ChunkId, _put: &[u8], _inline: &[u8], _cap: usize, _t: Duration, _take: impl FnOnce(&[u8]) -> R) -> io::Result<(Status, R)> {
+        match *self {}
+    }
     pub async fn call(&self, _op: Op, _c: &ChunkId, _put: &[u8], _inline: &[u8], _cap: usize, _t: Duration) -> io::Result<(Status, Vec<u8>)> {
         match *self {}
     }

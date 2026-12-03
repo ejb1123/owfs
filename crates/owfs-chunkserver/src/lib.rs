@@ -210,6 +210,9 @@ impl owfs_wire::Backend for WireBackend {
     async fn put(&self, id: ChunkId, data: Vec<u8>) -> owfs_wire::Status {
         self.0.put(&id, &data).await.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
+    async fn put_ref(&self, id: ChunkId, data: &[u8]) -> owfs_wire::Status {
+        self.0.put(&id, data).await.err().map_or(owfs_wire::Status::Ok, wire_status)
+    }
     async fn get(&self, id: ChunkId) -> Result<Vec<u8>, owfs_wire::Status> {
         self.0.get(&id).await.map_err(wire_status)
     }

@@ -172,6 +172,12 @@ pub trait Backend: Clone + Send + Sync + 'static {
     fn put(&self, id: ChunkId, data: Vec<u8>) -> impl Future<Output = Status> + Send;
     fn get(&self, id: ChunkId) -> impl Future<Output = Result<Vec<u8>, Status>> + Send;
     fn delete(&self, id: ChunkId) -> impl Future<Output = Status> + Send;
+    /// PUT from borrowed bytes (the RDMA transport passes its registered
+    /// buffer). Default: copy into a Vec and `put`; override when the store
+    /// takes a slice anyway.
+    fn put_ref<'a>(&'a self, id: ChunkId, data: &'a [u8]) -> impl Future<Output = Status> + Send + 'a {
+        async move { self.put(id, data.to_vec()).await }
+    }
     /// `count` 4 KiB blocks from block `first`, with each block's stored
     /// CRC32C. Default: whole GET, sliced (CRCs computed here).
     fn get_range(&self, id: ChunkId, first: u32, count: u32) -> impl Future<Output = Result<(Vec<u8>, Vec<u32>), Status>> + Send {
@@ -628,6 +634,22 @@ impl WireClient {
         Ok(None)
     }
 
+    /// GET_RANGE over RDMA, verified in the registered buffer and copied
+    /// out once. None: use TCP.
+    async fn try_rdma_range(&self, chunk: &ChunkId, args: &[u8], count: u32) -> io::Result<Option<Result<Vec<u8>, Status>>> {
+        let Some(rc) = self.rdma_conn().await? else { return Ok(None) };
+        let cap = rdma::proto::range_capacity(count);
+        if rc.version() < 2 || cap > rc.max_payload() {
+            return Ok(None);
+        }
+        match rc.call_with(Op::GetRange, chunk, &[], args, cap, self.timeout, |b| verify_range(b).map(<[u8]>::to_vec)).await {
+            Ok((Status::Ok, r)) => Ok(Some(r.ok_or(Status::Corrupt))),
+            Ok((s, _)) => Ok(Some(Err(s))),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && self.policy != RdmaPolicy::Require => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn call(&self, op: Op, chunk: &ChunkId, payload: Vec<u8>) -> Reply {
         let conn = self.conn().await?;
         self.call_on(&conn, op, chunk, payload).await
@@ -687,11 +709,8 @@ impl WireClient {
     pub async fn get_range(&self, chunk: &ChunkId, first: u32, count: u32) -> io::Result<Result<Vec<u8>, Status>> {
         let mut p = first.to_le_bytes().to_vec();
         p.extend_from_slice(&count.to_le_bytes());
-        if let Some((s, body)) = self.try_rdma(Op::GetRange, chunk, &[], &p, Some(rdma::proto::range_capacity(count))).await? {
-            if s != Status::Ok {
-                return Ok(Err(s));
-            }
-            return Ok(parse_range(&body).ok_or(Status::Corrupt));
+        if let Some(r) = self.try_rdma_range(chunk, &p, count).await? {
+            return Ok(r);
         }
         let conn = self.conn().await?;
         if conn.version < 2 {
@@ -716,6 +735,11 @@ impl WireClient {
 
 /// Split a GET_RANGE reply and verify each block against its CRC.
 fn parse_range(body: &[u8]) -> Option<Vec<u8>> {
+    verify_range(body).map(<[u8]>::to_vec)
+}
+
+/// The data of a GET_RANGE reply if every block matches its CRC.
+fn verify_range(body: &[u8]) -> Option<&[u8]> {
     let n = u32::from_le_bytes(body.get(0..4)?.try_into().ok()?) as usize;
     let crcs_end = 4 + 4 * n;
     let data = body.get(crcs_end..)?;
@@ -727,7 +751,7 @@ fn parse_range(body: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
     }
-    Some(data.to_vec())
+    Some(data)
 }
 
 
