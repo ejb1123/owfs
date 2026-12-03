@@ -137,7 +137,7 @@ suite_vm() {  # storage base-id
   local stripes=0; [ "$S" = owfs ] && stripes=1
   local seg=0; [ "$S" = owfs-seg ] && seg=1
   # first-run image import holds the shared server lock (I/O on the shared cluster)
-  exec 8<"$LOCKF"; flock -s 8
+  exec 8<"$LOCKF"; flock -s -w 600 8 || log "dev lock busy for 10 min (deadlocked waiter?); continuing without it"
   step "$S-create" "$S: create VM $B, import Debian cloud image to $S" create_vm "$B" "$S" || { flock -u 8; return; }
   flock -u 8
   step "$S-boot" "$S: boot, guest write/fsync/read" "vm_start $B && guest_io $ip" || return
@@ -158,7 +158,7 @@ suite_vm() {  # storage base-id
      echo \"guest size \$a -> \$b\"; [ \"\$b\" -gt \"\$a\" ] && echo RESULT guest sees \$a -> \$b"
   step "$S-move-disk" "$S: move-disk (running) $S -> local-lvm -> $S" \
     "on $B 'qm disk move $B scsi0 local-lvm --delete 1' && on $B 'qm disk move $B scsi0 $S --delete 1' && guest_io $ip && echo RESULT \$(disk_of $B)"
-  exec 8<"$LOCKF"; flock -s 8
+  exec 8<"$LOCKF"; flock -s -w 600 8 || log "dev lock busy for 10 min (deadlocked waiter?); continuing without it"
   step "$S-vzdump" "$S: vzdump (snapshot mode) to local, restore onto $S as $R, boot" \
     "on $B 'vzdump $B --storage local --mode snapshot --compress zstd --remove 0' && \
      f=\$(on $B 'ls -t /var/lib/vz/dump/vzdump-qemu-$B-*.vma.zst | head -1') && on $B \"qmrestore \$f $R --storage $S --unique 1\" && \
@@ -221,6 +221,37 @@ suite_storage() {
   step "storage-status" "pvesm status on every node" "for n in ${NODES[*]}; do nssh \$n 'pvesm status' || exit 1; done; echo RESULT ok"
 }
 
+# Guests write through a rolling redeploy of the server cluster (run WITHOUT the
+# deploy lock; the deploy is started by hand). Stop with: touch /tmp/pvelab-redeploy-done
+suite_redeploy() {
+  local ids=(9150 9250) stor=(owfs owfs-seg) i
+  for i in 0 1; do
+    step "redeploy-${stor[$i]}-create" "${stor[$i]}: VM ${ids[$i]} for the redeploy test" \
+      "create_vm ${ids[$i]} ${stor[$i]} && vm_start ${ids[$i]} && writer_start $(guest_ip ${ids[$i]})"
+  done
+  rm -f /tmp/pvelab-redeploy-done
+  log "READY: both guests write + fsync every 50 ms; start the redeploy, then touch /tmp/pvelab-redeploy-done"
+  local t0=$SECONDS; declare -A last=() maxstall=() since=()
+  for i in 0 1; do last[$i]=0; maxstall[$i]=0; since[$i]=$SECONDS; done
+  until [ -e /tmp/pvelab-redeploy-done ] || [ $((SECONDS - t0)) -gt 3600 ]; do
+    for i in 0 1; do
+      local n; n=$(gssh "$(guest_ip ${ids[$i]})" 'tail -1 /var/tmp/seq' 2>/dev/null || echo "${last[$i]}")
+      if [ "$n" != "${last[$i]}" ]; then
+        local st=$((SECONDS - since[$i])); [ $st -gt "${maxstall[$i]}" ] && maxstall[$i]=$st
+        [ $st -gt 2 ] && log "${stor[$i]}: writer stalled ${st}s (now at $n)"
+        last[$i]=$n; since[$i]=$SECONDS
+      fi
+    done
+    sleep 1
+  done
+  for i in 0 1; do
+    local ip; ip=$(guest_ip ${ids[$i]})
+    step "redeploy-${stor[$i]}-writer" "${stor[$i]}: guest writer through the redeploy (longest stall ${maxstall[$i]}s)" \
+      "writer_check $ip && ! gssh $ip 'sudo dmesg' | grep -iE 'I/O error|blk_update_request|EXT4-fs error|Buffer I/O' && echo RESULT longest stall ${maxstall[$i]}s, no gaps, no guest I/O errors"
+  done
+  step "redeploy-destroy" "destroy the redeploy VMs" "destroy_vms ${ids[*]} && no_leaks owfs"
+}
+
 cleanup() {
   for n in "${NODES[@]}"; do
     for id in $(nssh "$n" "ls /etc/pve/nodes/$n/qemu-server/ /etc/pve/nodes/$n/lxc/ 2>/dev/null" | grep -oE '^9[1-3][0-9]{2}'); do
@@ -231,6 +262,7 @@ cleanup() {
 
 [ "${1:-}" = cleanup ] && { cleanup; exit 0; }
 suites=("$@"); [ ${#suites[@]} -gt 0 ] || suites=(owfs owfs-seg lxc storage)
+if [ "${suites[*]}" = redeploy ]; then prepare; suite_redeploy; echo; cat "$SUMMARY"; echo; echo "logs: $RUN"; exit 0; fi
 [ -e "$DEPLOY_LOCK" ] || install -m 0666 /dev/null "$DEPLOY_LOCK"
 exec 7<"$DEPLOY_LOCK"
 flock -n -s 7 || { log "waiting for $DEPLOY_LOCK (a deploy is running)"; flock -s 7; }
