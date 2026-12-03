@@ -17,6 +17,7 @@
 //! - `JOBS`: comma list of jobs to run (default all):
 //!   `seqwrite,seqread,randread,randwrite,fsync,randread64k`.
 //! - `QD_RAND` (128), `QD_SEQ` (32), `BS_SEQ` (524288, ublk's max_io).
+//! - `MAX_DIRTY`: stripe write-back buffer in stripes (64, ublk's default).
 //!
 //! Numbers are only meaningful as before/after on the same machine.
 
@@ -172,7 +173,7 @@ async fn bench(cfg: &Cfg, meta: &str, layout: VolumeLayout) {
     let vols = Volumes::connect(meta).await.unwrap();
     let name = format!("bench-{}", if layout == VolumeLayout::Segments { "seg" } else { "stripe" });
     vols.create_with(&name, cfg.vol, layout).await.unwrap();
-    let s = Arc::new(Session::open(&vols, &name, 64).await.unwrap());
+    let s = Arc::new(Session::open(&vols, &name, env("MAX_DIRTY", 64)).await.unwrap());
     let tick = {
         let s = s.clone();
         tokio::spawn(async move {
