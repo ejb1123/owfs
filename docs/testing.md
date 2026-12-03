@@ -95,3 +95,11 @@ Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
   Use `$!` PIDs or `pkill -x`.
 - io_uring teardown can hold a device lock briefly after `kill -9`; the chunk
   server waits up to 5 s for the lock.
+
+## Rules for ublk devices on shared hosts
+
+Never `kill -9` an `owfs-ublk map` server. Stop it with `owfs-ublk unmap
+<dev>`, which escalates and deletes the device if the server is dead or stuck.
+A ublk device without a server can wedge the kernel (udev, `sync`, shutdown).
+On 2026-12-03 that took a forced reboot of the dev server. Check with
+`owfs-ublk list` and `ls /dev/ublkb*` after tests.

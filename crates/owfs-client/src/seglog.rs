@@ -65,6 +65,23 @@ pub const SEGS_PER_EPOCH: u64 = 256;
 const CKPT_AFTER_SEGS: u64 = 64;
 /// Attempts (each in a fresh epoch) to write one segment.
 const WRITE_ATTEMPTS: usize = 4;
+/// How long writes ride out nodes being unavailable (a chunk server
+/// restarting during a rolling upgrade, a brief network blip) before the
+/// error reaches the guest, like a SAN path timeout. `OWFS_WRITE_PATIENCE`
+/// (seconds) overrides.
+fn write_patience() -> Duration {
+    static P: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("OWFS_WRITE_PATIENCE").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(Duration::from_secs(60))
+    })
+}
+/// Backoff between retries: 100 ms, 200 ms, ... up to 2 s.
+fn backoff(attempt: usize) -> Duration {
+    Duration::from_millis(50u64 << attempt.min(6)).min(Duration::from_secs(2))
+}
+/// While too few nodes are usable, a node that failed is retried after this
+/// (instead of `AVOID`), so a restarted chunk server is picked up quickly.
+const RETRY_AFTER: Duration = Duration::from_secs(2);
 /// Nodes that failed a segment write are skipped for new epochs this long.
 const AVOID: Duration = Duration::from_secs(15);
 /// Block runs read concurrently.
@@ -534,6 +551,8 @@ impl From<ClientError> for LogError {
 
 /// Everything a volume's readers, writers and log writer share.
 struct State {
+    /// When recently failed nodes were last given another chance.
+    relaxed_at: Option<Instant>,
     size: u64,
     epochs: Vec<(u64, Vec<u32>)>,
     map: ExtentMap,
@@ -594,6 +613,12 @@ struct Shared {
     pin_cache: Mutex<HashMap<(String, u64, u64), HashSet<u64>>>,
     /// Test hook: the next segment put panics.
     panic_next_put: std::sync::atomic::AtomicBool,
+    /// The log writer panicked and does nothing more: start a new one even
+    /// if its task hasn't finished unwinding yet (a flush right after the
+    /// panic otherwise waited forever for a writer that was never restarted).
+    writer_dead: std::sync::atomic::AtomicBool,
+    /// How long writes ride out unavailable nodes (milliseconds).
+    patience_ms: std::sync::atomic::AtomicU64,
 }
 
 /// A segment-log volume: open as a reader (replayed map, refreshed from the
@@ -661,8 +686,10 @@ impl SegVolume {
             applied: 0,
             error: None,
             durable_tail: None,
+            relaxed_at: None,
         };
         let sh = Shared {
+            patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
             meta,
             ino,
             k: l.data_shards(),
@@ -675,6 +702,7 @@ impl SegVolume {
             progress: Notify::new(),
             pin_cache: Mutex::default(),
             panic_next_put: Default::default(),
+            writer_dead: Default::default(),
         };
         let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()) };
         v.replay_all().await?;
@@ -691,6 +719,12 @@ impl SegVolume {
         if st.snapshot.is_none() && size > st.size {
             st.size = size;
         }
+    }
+
+    /// How long writes wait out unavailable nodes before failing (default
+    /// 60 s or `OWFS_WRITE_PATIENCE` seconds).
+    pub fn set_write_patience(&self, d: Duration) {
+        self.sh.patience_ms.store(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn ino(&self) -> u64 {
@@ -1236,7 +1270,8 @@ impl SegVolume {
     fn ensure_driver(&self) {
         use futures::FutureExt;
         let mut d = self.driver.lock().unwrap();
-        if d.as_ref().is_none_or(|h| h.is_finished()) {
+        let dead = self.sh.writer_dead.swap(false, std::sync::atomic::Ordering::SeqCst);
+        if dead || d.as_ref().is_none_or(|h| h.is_finished()) {
             let sh = self.sh.clone();
             *d = Some(tokio::spawn(async move {
                 if std::panic::AssertUnwindSafe(log_writer(sh.clone())).catch_unwind().await.is_err() {
@@ -1462,6 +1497,10 @@ impl SegVolume {
 }
 
 impl Shared {
+    fn patience(&self) -> Duration {
+        Duration::from_millis(self.patience_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
     /// Read and decode a whole segment (needs any `k` of its shards).
     async fn fetch_segment_on(&self, epoch: u64, seg: u64, nodes: &[u32]) -> Option<Decoded> {
         fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, None).await
@@ -1630,7 +1669,16 @@ impl Shared {
             let guess = st.epochs.last().map_or(1, |e| e.0 + 1);
             // Recently failed nodes stay out: re-trying them at once is what
             // made a cluster-wide outage burn hundreds of epochs a second.
-            let nodes = self.usable_nodes(&st.avoid, guess);
+            let mut nodes = self.usable_nodes(&st.avoid, guess);
+            if nodes.len() < quorum && st.relaxed_at.is_none_or(|t| t.elapsed() >= RETRY_AFTER) {
+                // Short of nodes: give recently failed ones another chance
+                // (they may have just restarted), at most once per
+                // RETRY_AFTER per volume. A node that's still dead then costs
+                // one epoch every RETRY_AFTER, not one per retry.
+                st.relaxed_at = Some(Instant::now());
+                st.avoid.retain(|_, t| t.elapsed() < RETRY_AFTER);
+                nodes = self.usable_nodes(&st.avoid, guess);
+            }
             if let Some(w) = &st.writer {
                 st.to_seal = Some((w.epoch, w.next_seg - 1));
             }
@@ -1707,12 +1755,21 @@ impl Shared {
     /// failure also closes the epoch so the next segment goes to healthy
     /// nodes. Below the quorum it retries in a new epoch, with a backoff.
     async fn write_segment(&self, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> Result<(u64, u64), ClientError> {
-        let mut last_err = None;
-        for attempt in 0..WRITE_ATTEMPTS {
+        let deadline = Instant::now() + self.patience();
+        let mut attempt = 0;
+        loop {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+                tokio::time::sleep(backoff(attempt)).await;
             }
-            let (epoch, seg, nodes) = self.next_position().await?;
+            attempt += 1;
+            let (epoch, seg, nodes) = match self.next_position().await {
+                Ok(p) => p,
+                Err(e @ ClientError::WriteQuorum { .. }) if Instant::now() < deadline => {
+                    tracing::warn!(ino = self.ino, error = %e, "too few nodes for a segment; waiting");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let (acked, failed) = self.put_segment(&nodes, epoch, seg, kind, entries, &[payload], map_bytes).await;
             self.avoid_nodes(&failed);
             if acked >= self.write_quorum() {
@@ -1725,9 +1782,10 @@ impl Shared {
             }
             tracing::warn!(ino = self.ino, epoch, seg, ?failed, acked, "segment write failed; retrying in a new epoch");
             self.close_epoch(Some(seg - 1));
-            last_err = Some(ClientError::WriteQuorum { stripe: SEG_STRIPE | epoch, acked, needed: self.write_quorum() });
+            if Instant::now() >= deadline {
+                return Err(ClientError::WriteQuorum { stripe: SEG_STRIPE | epoch, acked, needed: self.write_quorum() });
+            }
         }
-        Err(last_err.expect("at least one attempt"))
     }
 
     /// Move durable cuts into the map, in log order, as far as they go.
@@ -1772,6 +1830,7 @@ impl Shared {
         }
         st.close_requested = false;
         st.error = Some(LogError::Other(format!("volume {}: segment log writer failed", self.ino)));
+        self.writer_dead.store(true, std::sync::atomic::Ordering::SeqCst);
         drop(st);
         tracing::error!(ino = self.ino, "segment log writer panicked; epoch sealed, writes retried on the next flush");
         self.progress.notify_waiters();
@@ -1792,7 +1851,9 @@ async fn log_writer(sh: Arc<Shared>) {
     // Durable but waiting for an earlier cut: seq -> (epoch, segment).
     let mut done: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     let mut next_issue: Option<u64> = None;
-    let mut attempts: HashMap<u64, usize> = HashMap::new();
+    let mut attempts: HashMap<u64, (usize, Instant)> = HashMap::new();
+    // Since when no epoch could be opened (too few usable nodes).
+    let mut stalled: Option<(usize, Instant)> = None;
     let quorum = sh.write_quorum();
     loop {
         // Issue cuts in order while there's room in the window.
@@ -1813,6 +1874,7 @@ async fn log_writer(sh: Arc<Shared>) {
             }
             match sh.next_position().await {
                 Ok((epoch, seg, nodes)) => {
+                    stalled = None;
                     let sh = sh.clone();
                     next_issue = Some(cut.seq + 1);
                     inflight.spawn(async move {
@@ -1822,8 +1884,21 @@ async fn log_writer(sh: Arc<Shared>) {
                     });
                 }
                 Err(e) => {
+                    next_issue = Some(cut.seq); // retry from here
+                    let (n, since) = stalled.get_or_insert((0, Instant::now()));
+                    *n += 1;
+                    if matches!(e, ClientError::WriteQuorum { .. }) && since.elapsed() < sh.patience() {
+                        // Ride out nodes restarting: wait and try again.
+                        tracing::warn!(ino = sh.ino, error = %e, "segment log: too few nodes for an epoch; waiting");
+                        let wait = backoff(*n);
+                        if inflight.is_empty() {
+                            tokio::time::sleep(wait).await;
+                            continue;
+                        }
+                        break;
+                    }
                     tracing::warn!(ino = sh.ino, error = %e, "segment log: cannot open an epoch");
-                    next_issue = Some(cut.seq); // retry from here once the error is cleared
+                    stalled = None;
                     sh.fail(e.into());
                     break;
                 }
@@ -1884,13 +1959,13 @@ async fn log_writer(sh: Arc<Shared>) {
         tracing::warn!(ino = sh.ino, epoch, seg = fail_seg, failed = ?nodes_failed, "segment write failed; rewriting from it in a new epoch");
         sh.close_epoch(Some(fail_seg - 1));
         next_issue = Some(first_fail);
-        let a = attempts.entry(first_fail).or_insert(0);
+        let (a, since) = attempts.entry(first_fail).or_insert((0, Instant::now()));
         *a += 1;
-        if *a >= WRITE_ATTEMPTS {
+        if since.elapsed() >= sh.patience() {
             attempts.remove(&first_fail);
             sh.fail(LogError::Quorum { stripe: SEG_STRIPE | epoch, acked, needed: quorum });
         } else {
-            tokio::time::sleep(Duration::from_millis(50 << *a)).await;
+            tokio::time::sleep(backoff(*a)).await;
         }
     }
 }
