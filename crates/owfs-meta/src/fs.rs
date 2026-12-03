@@ -2517,6 +2517,76 @@ mod tests {
         exec(fs, Op::SetAttr { ino, size: Some(size), mode: None, mtime_ns: None, now: 2 })
     }
 
+    fn mknode(fs: &mut Fs, parent: u64, name: &str, kind: Kind, target: Option<&str>) -> u64 {
+        let op = Op::MkNode {
+            parent,
+            name: name.into(),
+            ino: ALLOCATE,
+            kind,
+            mode: 0o644,
+            umask: 0,
+            uid: 0,
+            gid: 0,
+            rdev: if kind == Kind::CharDev { 0x0103 } else { 0 },
+            target: target.map(String::from),
+            now: 1,
+            layout: None,
+        };
+        match exec(fs, op).unwrap() {
+            Op::MkNode { ino, .. } => ino,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn fsck_knows_special_files_orphans_and_filesystems() {
+        let mut fs = tenancy_fs();
+        let link = mknode(&mut fs, ROOT, "link", Kind::Symlink, Some("/somewhere/else"));
+        mknode(&mut fs, ROOT, "fifo", Kind::Fifo, None);
+        mknode(&mut fs, ROOT, "null", Kind::CharDev, None);
+        let f = mk(&mut fs, ROOT, "open-file", false).unwrap();
+        size(&mut fs, f, 12345).unwrap();
+        run(&mut fs, Op::Orphan { parent: ROOT, name: "open-file".into(), now: 5 }).unwrap();
+        let t = new_tenant(&mut fs, "acme", Quota::default());
+        let a = new_filesystem(&mut fs, t, "vms", Quota::default()).unwrap();
+        let d = mk(&mut fs, fs_root(a), "dir", true).unwrap();
+        let g = mk(&mut fs, d, "disk", false).unwrap();
+        size(&mut fs, g, 1 << 20).unwrap();
+
+        // Quota usage is checked below with injected drift; here it's left
+        // out so this test is about tree, kinds and ids only (MkNode/Link
+        // accounting is tenancy/posixfs follow-up #2).
+        let found: Vec<Problem> = fs.fsck().into_iter().filter(|p| p.kind != "usage").collect();
+        let kinds: Vec<&str> = found.iter().map(|p| p.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["orphan-inode"], "only the orphan is noted: {found:?}");
+        assert_eq!(fs.path_of(g), "vms:/dir/disk");
+        assert_eq!(fs.path_of(fs_root(a)), "vms:/");
+        let no_usage = |fs: &Fs| fs.fsck().into_iter().filter(|p| p.kind != "usage").collect::<Vec<_>>();
+        assert_eq!(no_usage(&Fs::restore(fs.snapshot())), found, "same after a snapshot round trip");
+        // Restoring recounts usage, so a restored state agrees with itself.
+        assert!(Fs::restore(fs.snapshot()).fsck().iter().all(|p| p.kind != "usage"));
+
+        // Reaped: nothing left to note.
+        run(&mut fs, Op::Reap { ino: f }).unwrap();
+        assert_eq!(no_usage(&fs), vec![]);
+        let mut fs = Fs::restore(fs.snapshot());
+
+        // Damage: a symlink without a target, a FIFO with data, a counter
+        // behind its inodes, drifted usage, a filesystem without a root.
+        fs.inodes.get_mut(&link).unwrap().posix.target = None;
+        let fifo = fs.lookup(ROOT, "fifo").unwrap().ino;
+        fs.maps.insert(fifo, BTreeMap::from([(0, (g, 1))]));
+        fs.fs_next.insert(a, 2);
+        fs.tenancy.usage.entry(a).or_default().bytes += 7;
+        let ghost = new_filesystem(&mut fs, t, "ghost", Quota::default()).unwrap();
+        fs.inodes.remove(&fs_root(ghost));
+        fs.dirs.remove(&fs_root(ghost));
+        let kinds: Vec<String> = fs.fsck().into_iter().map(|p| format!("{}: {}", p.kind, p.detail)).collect();
+        for want in ["kind: symlink /link has no target", "kind: Fifo /fifo has file data", "ids: inode", "usage: filesystem", "tenancy: filesystem"] {
+            assert!(kinds.iter().any(|k| k.starts_with(want)), "{want:?} not in {kinds:#?}");
+        }
+    }
+
     #[test]
     fn tenancy_ops_need_the_level() {
         let mut fs = new_fs();
