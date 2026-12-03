@@ -15,6 +15,13 @@
 //! The lease's `holding` flag only changes with the cache locked
 //! exclusively, so a request that sees it set while holding the shared lock
 //! knows the lease can't be handed over under it.
+//!
+//! **Fencing.** A writer that stops hearing from metadata may already have
+//! lost its lease to a new writer, which seals our epoch (segments) or
+//! starts its own log (stripes) and never looks at what we write after.
+//! So a flush or FUA write is acknowledged only if it completes while the
+//! lease is certainly still ours: before the time the last successful
+//! acquire/renew *request was sent* plus the TTL, minus a margin.
 
 use crate::volume::{VolumeError, Volumes};
 use owfs_client::cache::StripeCache;
@@ -64,6 +71,21 @@ pub struct Session {
     lease: Mutex<WriteLease>,
     /// Mirrors `WriteLease::holding` (see module docs).
     holding: Arc<AtomicBool>,
+    /// `WriteLease::valid_until` (see module docs).
+    valid_until: Arc<AtomicU64>,
+}
+
+/// Milliseconds on a process-wide monotonic clock.
+fn now_ms() -> u64 {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Safety margin under the lease TTL for acknowledging durable writes.
+const LEASE_MARGIN: Duration = Duration::from_secs(1);
+
+fn lease_lost() -> ClientError {
+    ClientError::Meta("write lease lost (or not renewed in time): not acknowledging".into())
 }
 
 /// A volume's data path: stripes (write-back cache + write-ahead log) or a
@@ -176,7 +198,7 @@ impl Session {
                 e => OpenError::Invalid(e.to_string()),
             })?;
             let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
-            let holding = lease.holding.clone();
+            let (holding, valid_until) = (lease.holding.clone(), lease.valid_until.clone());
             let read_only = v.read_only();
             return Ok(Self {
                 name: export.to_string(),
@@ -185,6 +207,7 @@ impl Session {
                 cache: RwLock::new(Data::Segments(v)),
                 lease: Mutex::new(lease),
                 holding,
+                valid_until,
             });
         }
         let cache = match snap {
@@ -199,7 +222,7 @@ impl Session {
             e => OpenError::Invalid(e.to_string()),
         })?;
         let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
-        let holding = lease.holding.clone();
+        let (holding, valid_until) = (lease.holding.clone(), lease.valid_until.clone());
         Ok(Self {
             name: export.to_string(),
             ino: vol.ino,
@@ -207,6 +230,7 @@ impl Session {
             cache: RwLock::new(Data::Stripes(cache)),
             lease: Mutex::new(lease),
             holding,
+            valid_until,
         })
     }
 
@@ -248,6 +272,7 @@ impl Session {
                 v.write(off, data).await?;
                 if fua {
                     v.flush().await?;
+                    self.fenced()?;
                 }
                 return Ok(());
             }
@@ -258,6 +283,7 @@ impl Session {
         c.write(off, data).await?;
         if fua {
             c.flush().await?;
+            self.fenced()?;
         }
         Ok(())
     }
@@ -270,6 +296,7 @@ impl Session {
                 v.zero(off, len).await?;
                 if fua {
                     v.flush().await?;
+                    self.fenced()?;
                 }
                 return Ok(());
             }
@@ -280,19 +307,46 @@ impl Session {
         c.zero(off, len).await?;
         if fua {
             c.flush().await?;
+            self.fenced()?;
         }
         Ok(())
     }
 
     /// Make every completed write durable.
+    /// A session that isn't the writer has nothing of its own to flush;
+    /// one that lost the lease with writes buffered must not claim them.
     pub async fn flush(&self) -> Result<(), ClientError> {
         {
             let c = self.cache.read().await;
             if let Some(v) = c.shared() {
-                return v.flush().await;
+                if !self.holding.load(Ordering::Acquire) {
+                    return if v.dirty() { Err(lease_lost()) } else { Ok(()) };
+                }
+                v.flush().await?;
+                return self.fenced();
             }
         }
-        self.cache.write().await.flush().await
+        let mut c = self.cache.write().await;
+        if !self.holding.load(Ordering::Acquire) {
+            return if c.dirty() { Err(lease_lost()) } else { Ok(()) };
+        }
+        c.flush().await?;
+        self.fenced()
+    }
+
+    /// Ok if the write lease is certainly still ours (see module docs).
+    fn fenced(&self) -> Result<(), ClientError> {
+        if self.holding.load(Ordering::Acquire) && now_ms() < self.valid_until.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(lease_lost())
+        }
+    }
+
+    #[doc(hidden)]
+    /// Test hook: act as if the lease ran out without being renewed.
+    pub fn expire_lease_for_test(&self) {
+        self.valid_until.store(0, Ordering::Release);
     }
 
     /// Periodic (every `RENEW_EVERY`): renew the lease, hand over if asked,
@@ -338,6 +392,9 @@ struct WriteLease {
     holder: String,
     /// Changed only with the cache locked exclusively.
     holding: Arc<AtomicBool>,
+    /// `now_ms()` before which the lease is certainly ours: when the last
+    /// successful acquire/renew request was sent, plus TTL, minus margin.
+    valid_until: Arc<AtomicU64>,
     last_reload: Instant,
 }
 
@@ -348,14 +405,23 @@ impl WriteLease {
             .map(|h| h.trim().to_string())
             .unwrap_or_else(|_| "host".into());
         let holder = format!("{host}:{}:{}:{export}", std::process::id(), CONN.fetch_add(1, Ordering::Relaxed));
-        Self { meta, ino, holder, holding: Arc::default(), last_reload: Instant::now() }
+        Self { meta, ino, holder, holding: Arc::default(), valid_until: Arc::default(), last_reload: Instant::now() }
     }
 
     fn holding(&self) -> bool {
         self.holding.load(Ordering::Acquire)
     }
 
+    /// The lease was granted or renewed by a request sent at `sent_ms`.
+    fn renewed(&self, sent_ms: u64) {
+        let ttl = owfs_meta::LEASE_TTL.saturating_sub(LEASE_MARGIN).as_millis() as u64;
+        self.valid_until.store(sent_ms + ttl, Ordering::Release);
+    }
+
     fn set_holding(&self, h: bool) {
+        if !h {
+            self.valid_until.store(0, Ordering::Release);
+        }
         self.holding.store(h, Ordering::Release);
     }
 
@@ -365,19 +431,21 @@ impl WriteLease {
             return Ok(());
         }
         let deadline = Instant::now() + ACQUIRE_WAIT;
-        loop {
+        let sent = loop {
+            let sent = now_ms();
             match self.meta.lease_acquire(self.ino, &self.holder, false).await {
-                Ok(_) => break,
+                Ok(_) => break sent,
                 Err(ClientError::Fs(FsError::Busy)) if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 Err(e) => return Err(e),
             }
-        }
+        };
+        self.renewed(sent);
         // The previous writer may have changed stripes since we loaded, or
         // crashed with acknowledged writes only in its log: take them over.
         cache.reload(true).await?;
-        self.set_holding(true);
+        self.holding.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -386,7 +454,12 @@ impl WriteLease {
         if !self.holding() {
             return;
         }
-        match self.meta.lease_acquire(self.ino, &self.holder, true).await {
+        let sent = now_ms();
+        let renewal = self.meta.lease_acquire(self.ino, &self.holder, true).await;
+        if renewal.is_ok() {
+            self.renewed(sent);
+        }
+        match renewal {
             Ok(r) if r.release_requested => {
                 // Hand over with everything in stripes (not just the log).
                 if cache.destage().await.is_ok() {
