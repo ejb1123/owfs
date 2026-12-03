@@ -770,7 +770,6 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
         Cmd::Volume(VolCmd::Export { name }) => export(&vols, &name).await?,
-        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Events { .. } => unreachable!(),
         Cmd::Volume(VolCmd::Import { name, size, layout, ec }) => {
             let layout = match layout {
                 Some(l) => l,
@@ -778,7 +777,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             };
             import(&vols, &name, size, ec.options(layout)).await?
         }
-        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami => {
+        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami | Cmd::Events { .. } => {
             unreachable!()
         }
         Cmd::Status => {
