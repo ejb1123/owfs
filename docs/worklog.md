@@ -432,3 +432,14 @@ cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.
   flight first (a flush covers every write already replied to).
 - `scripts/bench-stripes.sh`: 8 stripe volumes on a throwaway tmpfs cluster
   per build, ublk and/or NBD, CPU-s/GiB by process type, builds back to back.
+**Stripes: write-ahead-log group commit.** FUA writes and flushes on stripe
+volumes no longer append one log record each under the exclusive cache
+lock: `StripeCache::flush_begin` takes everything pending into one append,
+the session runs it without the lock (`WalJob::run`) and records it
+(`flush_end`); flushes arriving meanwhile share the next append. Writes
+carry tickets (durable once a covering batch commits or append completes).
+Stripe writes by the lease holder take only the cache lock. Groundwork for
+W11 (write-through volumes: every write FUA). Test:
+`group_commit::concurrent_fua_writes_share_log_appends_and_survive_a_crash`
+(128 concurrent durable writes, fewer records than writes, all read back
+from the log after a crash). Decision in decisions.md.

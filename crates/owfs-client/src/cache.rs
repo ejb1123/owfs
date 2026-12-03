@@ -232,8 +232,91 @@ struct Batch {
     /// Log records covered by this batch (taken when it was cut).
     wal_mark: Option<(u64, u64)>,
     retiring: bool,
+    /// Every write up to this ticket is in this batch or older ones.
+    cut: u64,
     /// Versions written, and the first failure.
     task: tokio::task::JoinHandle<(Vec<StripeWrite>, Option<ClientError>)>,
+}
+
+/// What a flush needs next (`StripeCache::flush_begin`).
+pub enum FlushStep {
+    /// Everything up to the ticket is durable.
+    Done,
+    /// Another caller's log append is in flight: wait for it to end (the
+    /// receiver changes), then call `flush_begin` again.
+    Wait(tokio::sync::watch::Receiver<u64>),
+    /// Run this append (no lock needed), then hand it to `flush_end`.
+    Append(WalJob),
+}
+
+/// One write-ahead-log append, prepared under the cache lock and run
+/// without it, so writes keep landing in the cache meanwhile and later
+/// flushes queue up behind it to share the next append (group commit).
+pub struct WalJob {
+    data: Client,
+    ino: u64,
+    epoch: u64,
+    first: u64,
+    nodes: Vec<u32>,
+    records: Vec<Vec<u8>>,
+    /// Writes up to this ticket are durable once it succeeds.
+    cut: u64,
+    /// (record, node, ok) per put, filled by `run`.
+    acks: Vec<(usize, u32, bool)>,
+    guard: JobGuard,
+}
+
+/// Shared between a cache and its append in flight.
+#[derive(Clone, Default)]
+struct AppendState {
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// (epoch, last seq) of an append dropped before `flush_end` (its caller
+    /// was cancelled): handled like a failed append by the next flush.
+    abandoned: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// Bumped whenever an append ends, so waiting flushes retry.
+    ended: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl AppendState {
+    fn end(&self) {
+        self.running.store(false, std::sync::atomic::Ordering::Release);
+        self.ended.send_modify(|n| *n += 1);
+    }
+}
+
+struct JobGuard {
+    state: AppendState,
+    epoch: u64,
+    last: u64,
+    done: bool,
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            *self.state.abandoned.lock().unwrap() = Some((self.epoch, self.last));
+            self.state.end();
+        }
+    }
+}
+
+impl WalJob {
+    /// Put every record on its nodes, all in parallel.
+    pub async fn run(mut self) -> WalJob {
+        let (ino, epoch, first) = (self.ino, self.epoch, self.first);
+        let data = &self.data;
+        let puts: FuturesUnordered<_> = self
+            .records
+            .iter()
+            .enumerate()
+            .flat_map(|(k, rec)| self.nodes.iter().enumerate().map(move |(replica, &node)| (k, replica, node, rec)))
+            .map(|(k, replica, node, rec)| async move {
+                (k, node, data.put_shard(node, &wal_chunk(ino, epoch, first + k as u64, replica), rec.clone()).await)
+            })
+            .collect();
+        self.acks = puts.collect().await;
+        self
+    }
 }
 
 pub struct StripeCache {
@@ -263,6 +346,12 @@ pub struct StripeCache {
     /// Write-lease generation sent with commits and WAL starts, so a writer
     /// whose lease went to someone else is refused (design-fencing.md).
     fence: Option<u64>,
+    /// Writes (and zeroings) accepted so far, and how many of the first of
+    /// them are durable (in committed stripes or in log records).
+    ticket: u64,
+    durable: u64,
+    /// A log append running without the lock (`WalJob`).
+    append: AppendState,
 }
 
 /// Make `data` encrypt/decrypt file `inode` with its current keys (or not,
@@ -317,6 +406,9 @@ impl StripeCache {
             wal: None,
             overlay: HashMap::new(),
             fence: None,
+            ticket: 0,
+            durable: 0,
+            append: AppendState { ended: std::sync::Arc::new(tokio::sync::watch::channel(0).0), ..Default::default() },
         };
         // A writer may have crashed with acknowledged writes only in its log.
         cache.replay_wal(false).await?;
@@ -354,6 +446,9 @@ impl StripeCache {
             wal: None,
             overlay: HashMap::new(),
             fence: None,
+            ticket: 0,
+            durable: 0,
+            append: AppendState { ended: std::sync::Arc::new(tokio::sync::watch::channel(0).0), ..Default::default() },
         })
     }
 
@@ -720,6 +815,7 @@ impl StripeCache {
             self.size = end;
             self.size_dirty = true;
         }
+        self.ticket += 1;
         let flush_max = self.data.layout().chunk_size().saturating_sub(64) * WAL_RECORDS_PER_FLUSH;
         if let Some(w) = self.wal.as_mut() {
             if !w.overflow {
@@ -754,9 +850,11 @@ impl StripeCache {
                 self.write(stripe * sb + a as u64, &zeros).await?;
             }
         }
+        self.ticket += 1;
         if let Some(w) = self.wal.as_mut() {
             w.overflow = true; // holes aren't logged: next flush writes back
             w.pending.clear();
+            w.pending_bytes = 0;
         }
         if self.dirty.len() > self.max_dirty {
             self.writeback().await?;
@@ -792,29 +890,78 @@ impl StripeCache {
     /// appends one small record; otherwise (or if logging isn't possible) it
     /// writes the dirty stripes back.
     pub async fn flush(&mut self) -> Result<(), ClientError> {
-        // Batches being written back hold data the log may not have.
-        self.wait_batches().await?;
-        if let Some(w) = &self.wal {
-            if !w.overflow && !self.size_dirty {
-                if w.pending.is_empty() {
-                    return Ok(()); // everything dirty is already in the log
-                }
-                if w.seq - w.applied < WAL_MAX_RECORDS {
-                    match self.wal_append().await {
-                        Ok(()) => return Ok(()),
-                        Err(e) => tracing::warn!(error = %e, "write-ahead log append failed; writing back instead"),
+        let upto = self.ticket;
+        loop {
+            match self.flush_begin(upto).await? {
+                FlushStep::Done => return Ok(()),
+                FlushStep::Append(job) => {
+                    let job = job.run().await;
+                    if let Err(e) = self.flush_end(job) {
+                        tracing::warn!(error = %e, "write-ahead log append failed; writing back instead");
                     }
                 }
+                // Only a caller that released the lock mid-append (the
+                // volume session) can leave one running.
+                FlushStep::Wait(_) => return Err(ClientError::Meta("flush raced a log append in flight".into())),
             }
         }
-        self.destage().await
     }
 
-    /// Append the pending ranges as the next log record(s), all in parallel,
-    /// each with 2 of 3 copies durable. Replay stops at the first missing
-    /// record, so a crash mid-append leaves a clean prefix (and this flush
-    /// wasn't acknowledged).
-    async fn wal_append(&mut self) -> Result<(), ClientError> {
+    /// Log records appended in the current epoch (tests, metrics).
+    pub fn wal_records(&self) -> u64 {
+        self.wal.as_ref().map_or(0, |w| w.seq)
+    }
+
+    /// Writes accepted so far: `flush_begin(last_ticket())` covers them all.
+    pub fn last_ticket(&self) -> u64 {
+        self.ticket
+    }
+
+    /// Next step towards making every write up to `upto` (a `last_ticket`)
+    /// durable. Volume sessions run an `Append` without the cache lock and
+    /// finish it with `flush_end`, so concurrent FUA writes and flushes
+    /// share one log append per round trip (group commit) instead of each
+    /// appending its own record under the exclusive lock.
+    ///
+    /// Write-back batches are committed first: an append covers the log
+    /// pending since the last batch was cut, so it makes writes durable only
+    /// once everything cut before is committed. Batches cut while an append
+    /// runs are fine: their log mark excludes the records in flight (they
+    /// get folded in by a later write-back), and they hold every byte those
+    /// records do.
+    pub async fn flush_begin(&mut self, upto: u64) -> Result<FlushStep, ClientError> {
+        if self.durable >= upto {
+            return Ok(FlushStep::Done);
+        }
+        if self.append.running.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(FlushStep::Wait(self.append.ended.subscribe()));
+        }
+        if let Some((epoch, last)) = self.append.abandoned.lock().unwrap().take() {
+            // Some of its records may exist: never reuse those seqs.
+            if let Some(w) = self.wal.as_mut() {
+                if w.epoch == epoch {
+                    w.retire = Some((epoch, last));
+                    w.epoch = 0;
+                }
+                w.overflow = true;
+            }
+        }
+        self.wait_batches().await?;
+        let logable = !self.size_dirty
+            && self.wal.as_ref().is_some_and(|w| !w.overflow && w.seq - w.applied < WAL_MAX_RECORDS);
+        let pending = self.wal.as_ref().is_some_and(|w| !w.pending.is_empty());
+        if !logable {
+            // Write back instead; its commit covers every write so far.
+            self.destage().await?;
+            self.durable = self.durable.max(self.ticket);
+            return Ok(FlushStep::Done);
+        }
+        if !pending {
+            // Every write is in committed stripes or in log records already
+            // (a failed append would have set `overflow`).
+            self.durable = self.durable.max(self.ticket);
+            return Ok(FlushStep::Done);
+        }
         let ino = self.ino;
         if self.wal.as_ref().is_some_and(|w| w.epoch == 0) {
             let w = self.wal.as_mut().unwrap();
@@ -828,7 +975,9 @@ impl StripeCache {
                 .take(WAL_COPIES)
                 .collect();
             if nodes.len() < WAL_QUORUM {
-                return Err(ClientError::Meta("not enough nodes for a write-ahead log".into()));
+                // Can't log: write back instead.
+                self.wal.as_mut().unwrap().overflow = true;
+                return Box::pin(self.flush_begin(upto)).await;
             }
             let inode = self.meta.wal_start_fenced(ino, nodes, self.fence).await?.inode.expect("inode exists");
             let started = inode.wal.expect("wal just started");
@@ -837,20 +986,22 @@ impl StripeCache {
             w.retire = None; // metadata now points at the new epoch
         }
         let record_max = self.data.layout().chunk_size().saturating_sub(64);
-        let w = self.wal.as_ref().unwrap();
+        let w = self.wal.as_mut().unwrap();
         let (epoch, first, nodes) = (w.epoch, w.seq + 1, w.nodes.clone());
+        let pending = std::mem::take(&mut w.pending);
+        w.pending_bytes = 0;
         // Split into records that each fit one chunk.
         let mut records: Vec<Vec<u8>> = Vec::new();
         let mut batch: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut size = 4;
-        for (off, d) in &w.pending {
+        for (off, d) in pending {
             if size + 12 + d.len() > record_max && !batch.is_empty() {
                 records.push(encode_record(&batch));
                 batch.clear();
                 size = 4;
             }
-            batch.push((*off, d.clone()));
             size += 12 + d.len();
+            batch.push((off, d));
         }
         records.push(encode_record(&batch));
         if let Some(c) = self.data.cipher(ino) {
@@ -858,39 +1009,43 @@ impl StripeCache {
                 *r = seal_record(&c, ino, epoch, first + k as u64, r);
             }
         }
-        let puts: FuturesUnordered<_> = records
-            .iter()
-            .enumerate()
-            .flat_map(|(k, rec)| nodes.iter().enumerate().map(move |(replica, &node)| (k, replica, node, rec)))
-            .map(|(k, replica, node, rec)| {
-                let data = &self.data;
-                async move { (k, node, data.put_shard(node, &wal_chunk(ino, epoch, first + k as u64, replica), rec.clone()).await) }
-            })
-            .collect();
-        let acks: Vec<(usize, u32, bool)> = puts.collect().await;
-        let need = WAL_QUORUM.min(nodes.len());
-        {
-            let w = self.wal.as_mut().unwrap();
-            for (_, node, ok) in &acks {
-                if !ok {
-                    w.avoid.insert(*node, Instant::now());
-                }
+        self.append.running.store(true, std::sync::atomic::Ordering::Release);
+        let last = first + records.len() as u64 - 1;
+        let guard = JobGuard { state: self.append.clone(), epoch, last, done: false };
+        Ok(FlushStep::Append(WalJob { data: self.data.clone(), ino, epoch, first, nodes, records, cut: self.ticket, acks: Vec::new(), guard }))
+    }
+
+    /// Record the outcome of an append from `flush_begin`. Each record needs
+    /// 2 of its 3 copies; replay stops at the first missing record, so a
+    /// crash mid-append leaves a clean prefix. On failure the epoch is
+    /// retired and the next flush writes back instead (the appended data
+    /// left the pending list, so it must not be logged as if it hadn't).
+    pub fn flush_end(&mut self, mut job: WalJob) -> Result<(), ClientError> {
+        job.guard.done = true;
+        job.guard.state.end();
+        let Some(w) = self.wal.as_mut() else { return Ok(()) };
+        for (_, node, ok) in &job.acks {
+            if !ok {
+                w.avoid.insert(*node, Instant::now());
             }
         }
-        for k in 0..records.len() {
-            let acked = acks.iter().filter(|(i, _, ok)| *i == k && *ok).count();
+        let last = job.first + job.records.len() as u64 - 1;
+        let need = WAL_QUORUM.min(job.nodes.len());
+        for k in 0..job.records.len() {
+            let acked = job.acks.iter().filter(|(i, _, ok)| *i == k && *ok).count();
             if acked < need {
-                let w = self.wal.as_mut().unwrap();
-                w.retire = Some((epoch, first + records.len() as u64 - 1));
-                w.epoch = 0;
-                return Err(ClientError::WriteQuorum { stripe: WAL_STRIPE | epoch, acked, needed: need });
+                if w.epoch == job.epoch {
+                    w.retire = Some((job.epoch, last));
+                    w.epoch = 0;
+                }
+                w.overflow = true;
+                return Err(ClientError::WriteQuorum { stripe: WAL_STRIPE | job.epoch, acked, needed: need });
             }
         }
-        let seq = first + records.len() as u64 - 1;
-        let w = self.wal.as_mut().unwrap();
-        w.seq = seq;
-        w.pending.clear();
-        w.pending_bytes = 0;
+        if w.epoch == job.epoch {
+            w.seq = w.seq.max(last);
+        }
+        self.durable = self.durable.max(job.cut);
         Ok(())
     }
 
@@ -931,10 +1086,11 @@ impl StripeCache {
     /// Move everything dirty (and the size) into a new batch and start
     /// writing its stripes.
     ///
-    /// The batch covers log records up to the current one: their data was
-    /// written to these (or earlier) stripes before the record. No record
-    /// is appended while a batch is in flight (`flush` waits for batches
-    /// first), so a batch's mark never covers data it doesn't hold.
+    /// The batch covers log records up to the last one appended: their data
+    /// was written to these (or earlier) stripes before the record. An
+    /// append starts only with no batch in flight (`flush_begin` commits
+    /// them first) and one running isn't counted until it ends, so a batch's
+    /// mark never covers data it doesn't hold.
     async fn cut_batch(&mut self) {
         if self.last_refresh.elapsed() > NODE_REFRESH {
             // Pick up node state changes (Down/Out/new nodes) before placing.
@@ -982,7 +1138,8 @@ impl StripeCache {
             }
             (written, failure)
         });
-        self.batches.push_back(Batch { slots, size, size_dirty, wal_mark, retiring, task });
+        let cut = self.ticket;
+        self.batches.push_back(Batch { slots, size, size_dirty, wal_mark, retiring, cut, task });
     }
 
     /// Wait for the oldest batch's stripes and commit them (the commit
@@ -991,7 +1148,7 @@ impl StripeCache {
     /// the dirty set (newest copy wins) for a retry, and the previous
     /// versions stay intact.
     async fn commit_oldest(&mut self) -> Result<(), ClientError> {
-        let Some(Batch { slots, size, size_dirty, wal_mark, retiring, task }) = self.batches.pop_front() else { return Ok(()) };
+        let Some(Batch { slots, size, size_dirty, wal_mark, retiring, cut, task }) = self.batches.pop_front() else { return Ok(()) };
         let ino = self.ino;
         let (written, failure) = task.await.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
         let e = match failure {
@@ -1004,6 +1161,7 @@ impl StripeCache {
                 match self.meta.commit(req).await {
                     Ok(m) => {
                         self.committed(slots, size, wal_mark, retiring, written, m);
+                        self.durable = self.durable.max(cut);
                         return Ok(());
                     }
                     Err(e) => {
