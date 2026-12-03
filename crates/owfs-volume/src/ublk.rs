@@ -10,7 +10,7 @@ use std::io::{BufRead, Write};
 use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 #[derive(Parser)]
 #[command(about = "Map owfs volumes to local block devices (/dev/ublkbN) via ublk", version)]
@@ -28,9 +28,9 @@ enum Cmd {
     /// path, and keep serving it in the background.
     Map {
         export: String,
-        /// Hardware queues (one serving thread each).
-        #[arg(long, default_value_t = 1)]
-        queues: u16,
+        /// Hardware queues, one serving thread each (default: min(4, cores)).
+        #[arg(long)]
+        queues: Option<u16>,
         /// Requests in flight per queue.
         #[arg(long, default_value_t = 64)]
         depth: u16,
@@ -55,6 +55,7 @@ pub fn main() {
     let cli = Cli::parse();
     let code = match cli.cmd {
         Cmd::Map { export, queues, depth, max_io, max_dirty, foreground } => {
+            let queues = queues.unwrap_or_else(default_queues);
             let opts = MapOpts { meta: cli.meta, export, queues, depth, max_io, max_dirty };
             if foreground {
                 init_logging();
@@ -67,6 +68,12 @@ pub fn main() {
         Cmd::List => list(),
     };
     std::process::exit(code);
+}
+
+/// One queue (thread + io_uring) per core up to 4: the kernel spreads
+/// submitters over them; more than that only adds idle threads per volume.
+fn default_queues() -> u16 {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as u16
 }
 
 fn init_logging() {
@@ -145,10 +152,104 @@ struct Req {
     off: u64,
     len: u32,
     fua: bool,
-    data: Vec<u8>,
+    data: Data,
     reply: oneshot::Sender<(i32, Vec<u8>)>,
     /// Written once `reply` is filled: wakes the tag's task.
     efd: RawFd,
+}
+
+/// Where a request's data lives.
+enum Data {
+    /// Copy mode: the kernel copied a write's data into the tag buffer; it
+    /// is handed over by pointer (the tag task doesn't touch the buffer until
+    /// the reply) and a read's result is copied back by the tag task.
+    Buf(*const u8),
+    /// User-copy mode (`UBLK_F_USER_COPY`): the handler moves data between
+    /// the request and its own buffers with pread/pwrite on /dev/ublkcN at
+    /// `pos`: a write's data lands in the Vec given to the session, a read's
+    /// Vec goes straight to the request, no tag buffer in between.
+    User { cdev: RawFd, pos: u64 },
+}
+unsafe impl Send for Data {}
+
+/// pread/pwrite all of `len` bytes at `pos` (the ublk char device may
+/// return short counts).
+fn rw_all(fd: RawFd, ptr: *mut u8, len: usize, pos: u64, write: bool) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < len {
+        let r = unsafe {
+            if write {
+                libc::pwrite(fd, ptr.add(done).cast(), len - done, (pos + done as u64) as libc::off_t)
+            } else {
+                libc::pread(fd, ptr.add(done).cast(), len - done, (pos + done as u64) as libc::off_t)
+            }
+        };
+        match r {
+            r if r > 0 => done += r as usize,
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            _ => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Wakes a tag's task when dropped: after the reply is sent, or if the
+/// request's future is dropped unfinished (runtime shutting down), in which
+/// case the tag sees no reply and completes the request with EIO instead
+/// of waiting forever.
+struct Wake(RawFd);
+impl Drop for Wake {
+    fn drop(&mut self) {
+        let one = 1u64.to_ne_bytes();
+        unsafe { libc::write(self.0, one.as_ptr().cast(), 8) };
+    }
+}
+
+/// Run one request on the tokio side and wake the tag's task.
+async fn run_req(session: Arc<Session>, req: Req) {
+    let _wake = Wake(req.efd); // dropped last: after `reply` is sent
+    let out = match req.data {
+        Data::Buf(p) => {
+            let data = if req.op == libublk::sys::UBLK_IO_OP_WRITE {
+                // SAFETY: the tag buffer holds `len` bytes of this write and
+                // is left alone by its task until we reply.
+                unsafe { std::slice::from_raw_parts(p, req.len as usize) }
+            } else {
+                &[]
+            };
+            handle(&session, req.op, req.off, req.len, req.fua, data).await
+        }
+        Data::User { cdev, pos } => {
+            if req.op == libublk::sys::UBLK_IO_OP_WRITE {
+                let mut v: Vec<u8> = Vec::with_capacity(req.len as usize);
+                match rw_all(cdev, v.as_mut_ptr(), req.len as usize, pos, false) {
+                    Ok(()) => {
+                        unsafe { v.set_len(req.len as usize) }; // fully read above
+                        handle(&session, req.op, req.off, req.len, req.fua, &v).await
+                    }
+                    Err(e) => (-e.raw_os_error().unwrap_or(libc::EIO), Vec::new()),
+                }
+            } else {
+                let (res, mut out) = handle(&session, req.op, req.off, req.len, req.fua, &[]).await;
+                if res > 0 && !out.is_empty() {
+                    if let Err(e) = rw_all(cdev, out.as_mut_ptr(), out.len(), pos, true) {
+                        tracing::warn!("ublk user copy: {e}");
+                        (-libc::EIO, Vec::new())
+                    } else {
+                        (res, Vec::new())
+                    }
+                } else {
+                    (res, out)
+                }
+            }
+        }
+    };
+    let _ = req.reply.send(out);
 }
 
 fn serve(o: MapOpts) -> i32 {
@@ -172,28 +273,16 @@ fn serve(o: MapOpts) -> i32 {
     let size = rt.block_on(session.size());
     let read_only = session.read_only();
 
-    // Requests from every queue thread to tokio.
-    let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
-    let worker = {
-        let session = session.clone();
-        rt.spawn(async move {
-            while let Some(req) = rx.recv().await {
-                let session = session.clone();
-                tokio::spawn(async move {
-                    let out = handle(&session, req.op, req.off, req.len, req.fua, &req.data).await;
-                    let _ = req.reply.send(out);
-                    let one = 1u64.to_ne_bytes();
-                    unsafe { libc::write(req.efd, one.as_ptr().cast(), 8) };
-                });
-            }
-        })
-    };
+    // Queue threads spawn each request straight onto the runtime.
+    let spawner = Spawner { rt: rt.handle().clone(), session: session.clone() };
     // Device id, once the device exists (for online resize).
     let dev_id = Arc::new(std::sync::atomic::AtomicI32::new(-1));
     let ticker = {
         let (session, dev_id) = (session.clone(), dev_id.clone());
         rt.spawn(async move {
             let mut t = tokio::time::interval(RENEW_EVERY);
+            let mut last_log = std::time::Instant::now();
+            let mut last = owfs_wire::rdma::stats();
             // SIGHUP: re-check the volume size now (the Proxmox plugin sends
             // it after a resize, so a mapped device grows before a VM opens it).
             let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).expect("signal");
@@ -201,6 +290,22 @@ fn serve(o: MapOpts) -> i32 {
                 tokio::select! {
                     _ = t.tick() => session.tick().await,
                     _ = hup.recv() => {}
+                }
+                // Data transport, once a minute when anything moved.
+                if last_log.elapsed() >= std::time::Duration::from_secs(60) {
+                    let now = owfs_wire::rdma::stats();
+                    if now != last {
+                        tracing::info!(
+                            rdma_conns = now.conns_open,
+                            rdma_requests = now.requests - last.requests,
+                            tcp_fallbacks = now.tcp_fallbacks - last.tcp_fallbacks,
+                            connect_failures = now.connect_failures - last.connect_failures,
+                            pool_mib = now.pool_bytes >> 20,
+                            pool_in_use_mib = now.pool_in_use >> 20,
+                            "data transport (last minute)"
+                        );
+                    }
+                    (last, last_log) = (now, std::time::Instant::now());
                 }
                 // Online resize: the volume grew (owfsctl volume resize while
                 // attached); grow the kernel device to match.
@@ -231,12 +336,24 @@ fn serve(o: MapOpts) -> i32 {
             .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
             .build()
     };
-    // Also skip the kernel's partition scan (Linux 6.17+): volumes are whole
-    // disks for VMs, and a scan racing an early stop left devices stuck in
-    // del_gendisk, blocking udev and every sync() on the host.
+    // User copy (Linux 6.4+) unless OWFS_UBLK_COPY=kernel; fall back to the
+    // tag-buffer copy mode when the kernel refuses it. Also skip the kernel's
+    // partition scan (Linux 6.17+): volumes are whole disks for VMs, and a
+    // scan racing an early stop left devices stuck in del_gendisk, blocking
+    // udev and every sync() on the host.
     const NO_AUTO_PART_SCAN: u64 = 1 << 18; // UBLK_F_NO_AUTO_PART_SCAN
+    let user_copy = std::env::var("OWFS_UBLK_COPY").map_or(true, |v| v != "kernel");
+    let uc = if user_copy { libublk::sys::UBLK_F_USER_COPY as u64 } else { 0 };
     let resize = libublk::sys::UBLK_F_UPDATE_SIZE as u64;
-    let ctrl = match build(resize | NO_AUTO_PART_SCAN).or_else(|_| build(resize)).or_else(|_| build(0)) {
+    // Newest flags first; drop them one by one until the kernel accepts.
+    let mut built = build(uc | resize | NO_AUTO_PART_SCAN);
+    for f in [uc | resize, uc, resize | NO_AUTO_PART_SCAN, resize, 0] {
+        if built.is_ok() {
+            break;
+        }
+        built = build(f);
+    }
+    let ctrl = match built {
         Ok(c) => c,
         Err(e) => {
             tracing::error!("creating ublk device failed: {e} (is ublk_drv loaded, and are we root?)");
@@ -274,7 +391,9 @@ fn serve(o: MapOpts) -> i32 {
             println!("{path}");
         }
     };
-    let q_fn = move |qid: u16, dev: &UblkDev| queue(qid, dev, tx.clone());
+    let user_copy = ctrl.dev_info().flags & libublk::sys::UBLK_F_USER_COPY as u64 != 0;
+    tracing::info!(queues = o.queues, depth = o.depth, user_copy, "ublk device created");
+    let q_fn = move |qid: u16, dev: &UblkDev| queue(qid, dev, spawner.clone(), user_copy);
 
     // Unmap (or SIGTERM -> unmap) stops the device; run_target then returns.
     let id = ctrl.dev_info().dev_id as i32;
@@ -299,7 +418,6 @@ fn serve(o: MapOpts) -> i32 {
     let result = ctrl.run_target(tgt_init, q_fn, on_ready);
     drop(ctrl); // deletes the device
 
-    worker.abort();
     ticker.abort();
     rt.block_on(session.close());
     tracing::info!(export = %o.export, "unmapped; buffered writes written back, lease released");
@@ -338,8 +456,21 @@ async fn handle(s: &Session, op: u32, off: u64, len: u32, fua: bool, data: &[u8]
     }
 }
 
+/// Hands requests from queue threads to the tokio runtime.
+#[derive(Clone)]
+struct Spawner {
+    rt: tokio::runtime::Handle,
+    session: Arc<Session>,
+}
+
+impl Spawner {
+    fn send(&self, req: Req) {
+        self.rt.spawn(run_req(self.session.clone(), req));
+    }
+}
+
 /// One ublk queue: a local executor with one task per tag.
-fn queue(qid: u16, dev: &UblkDev, tx: mpsc::UnboundedSender<Req>) {
+fn queue(qid: u16, dev: &UblkDev, tx: Spawner, user_copy: bool) {
     let q = Rc::new(match UblkQueue::new(qid, dev) {
         Ok(q) => q,
         Err(e) => {
@@ -352,7 +483,7 @@ fn queue(qid: u16, dev: &UblkDev, tx: mpsc::UnboundedSender<Req>) {
     for tag in q.tags() {
         let (q, tx) = (q.clone(), tx.clone());
         tasks.push(exe.spawn(async move {
-            match tag_task(&q, tag, tx).await {
+            match tag_task(&q, qid, tag, tx, user_copy).await {
                 Err(UblkError::QueueIsDown) | Ok(()) => {}
                 Err(e) => tracing::error!(tag, "ublk io task failed: {e}"),
             }
@@ -368,7 +499,7 @@ fn queue(qid: u16, dev: &UblkDev, tx: mpsc::UnboundedSender<Req>) {
     }));
 }
 
-async fn tag_task(q: &UblkQueue<'_>, tag: u16, tx: mpsc::UnboundedSender<Req>) -> Result<(), UblkError> {
+async fn tag_task(q: &UblkQueue<'_>, qid: u16, tag: u16, tx: Spawner, user_copy: bool) -> Result<(), UblkError> {
     let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
     if efd < 0 {
         return Err(UblkError::OtherError(-libc::EMFILE));
@@ -381,35 +512,45 @@ async fn tag_task(q: &UblkQueue<'_>, tag: u16, tx: mpsc::UnboundedSender<Req>) -
     }
     let _guard = Fd(efd);
 
-    let mut buf = IoBuf::<u8>::new(q.dev.dev_info.max_io_buf_bytes as usize);
-    q.submit_io_prep_cmd(tag, BufDesc::Slice(buf.as_slice()), 0, Some(&buf)).await?;
+    // Copy mode: a buffer per tag the kernel copies into and out of.
+    // User copy: none (the handler copies with pread/pwrite).
+    let mut buf = (!user_copy).then(|| IoBuf::<u8>::new(q.dev.dev_info.max_io_buf_bytes as usize));
+    let cdev = q.dev.tgt.fds[0];
+    let pos = libublk::io::UblkIOCtx::ublk_user_copy_pos(qid, tag, 0);
+    match &buf {
+        Some(b) => q.submit_io_prep_cmd(tag, BufDesc::Slice(b.as_slice()), 0, Some(b)).await?,
+        None => q.submit_io_prep_cmd(tag, BufDesc::Slice(&[]), 0, None).await?,
+    };
     loop {
         let iod = q.get_iod(tag);
         let op = iod.op_flags & 0xff;
         let fua = iod.op_flags & libublk::sys::UBLK_IO_F_FUA != 0;
         let off = iod.start_sector << 9;
         let len = iod.nr_sectors << 9;
-        let data = if op == libublk::sys::UBLK_IO_OP_WRITE { buf.as_slice()[..len as usize].to_vec() } else { Vec::new() };
+        let data = match &buf {
+            Some(b) => Data::Buf(b.as_slice().as_ptr()),
+            None => Data::User { cdev, pos },
+        };
 
         let (reply, mut rx) = oneshot::channel();
-        let res = if tx.send(Req { op, off, len, fua, data, reply, efd }).is_ok() {
-            // Wait, through this queue's io_uring, for the eventfd.
-            let mut val = [0u8; 8];
-            let sqe = opcode::Read::new(types::Fd(efd), val.as_mut_ptr(), 8).build();
-            libublk::uring_async::ublk_submit_sqe_async(sqe, libublk::UblkUringData::Target as u64).await?;
-            match rx.try_recv() {
-                Ok((res, out)) => {
-                    if res > 0 && !out.is_empty() {
-                        buf.as_mut_slice()[..out.len()].copy_from_slice(&out);
-                    }
-                    res
+        tx.send(Req { op, off, len, fua, data, reply, efd });
+        // Wait, through this queue's io_uring, for the eventfd.
+        let mut val = [0u8; 8];
+        let sqe = opcode::Read::new(types::Fd(efd), val.as_mut_ptr(), 8).build();
+        libublk::uring_async::ublk_submit_sqe_async(sqe, libublk::UblkUringData::Target as u64).await?;
+        let res = match rx.try_recv() {
+            Ok((res, out)) => {
+                if let (Some(b), true) = (&mut buf, res > 0 && !out.is_empty()) {
+                    b.as_mut_slice()[..out.len()].copy_from_slice(&out);
                 }
-                Err(_) => -libc::EIO,
+                res
             }
-        } else {
-            -libc::EIO // tokio side is gone (shutting down)
+            Err(_) => -libc::EIO, // tokio side gone (shutting down)
         };
-        q.submit_io_commit_cmd(tag, BufDesc::Slice(buf.as_slice()), res).await?;
+        match &buf {
+            Some(b) => q.submit_io_commit_cmd(tag, BufDesc::Slice(b.as_slice()), res).await?,
+            None => q.submit_io_commit_cmd(tag, BufDesc::Slice(&[]), res).await?,
+        };
     }
 }
 

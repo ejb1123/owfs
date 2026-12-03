@@ -65,7 +65,11 @@ They keep registered pools small and run one at a time, because registered
 memory counts against `ulimit -l` (8 MiB for a normal login on the server).
 Benchmarks run as root: `scripts/bench-rdma.sh` (transport alone) and
 `scripts/bench-cpu-rdma.sh` (full stack on a throwaway cluster), both via
-`remote.sh bench`. Last run (2026-12-03): all RDMA tests pass on rxe and on
+`remote.sh bench`. `bench-cpu-rdma.sh` options: `VERIFY=1` (fio CRC check
+through every ublk device first), `QD1=1` (qd-1 latency, including reads of
+never-written blocks = ublk + session overhead), `UBLK_ARGS`,
+`OWFS_UBLK_COPY=kernel|user`, `PERF=1` (top symbols; with a frame-pointer
+build in `BIN=` for call stacks). Last run (2026-12-03): all RDMA tests pass on rxe and on
 mlx5; whole workspace passes.
 
 ## End-to-end (real processes)

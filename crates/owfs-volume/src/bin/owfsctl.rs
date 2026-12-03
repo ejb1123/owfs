@@ -236,13 +236,45 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > parity
             })
             .count();
+        // Data transport per chunk server (its /rdma counters; older
+        // servers without the endpoint show as unknown).
+        let http = owfs_auth::http_builder().timeout(std::time::Duration::from_secs(2)).build().ok();
+        let mut transports = Vec::new();
+        for n in cfg.nodes.iter().filter(|n| n.state == NodeState::Up) {
+            let Some(http) = &http else { break };
+            let r = http.get(format!("{}/rdma", n.url.trim_end_matches('/'))).send().await;
+            let v = match r {
+                Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+                _ => None,
+            };
+            transports.push((n.id, n.url.clone(), v));
+        }
         if cli.json {
+            let t: Vec<serde_json::Value> =
+                transports.iter().map(|(id, url, v)| serde_json::json!({"id": id, "url": url, "rdma": v})).collect();
             println!(
                 "{}",
                 serde_json::json!({"stripes": stripes.len(), "degraded": degraded, "nodes_up": up, "nodes": cfg.nodes.len(),
-                    "domains": domains.len(), "domain_exposed": exposed})
+                    "domains": domains.len(), "domain_exposed": exposed, "transport": t})
             );
         } else {
+            for (id, url, v) in &transports {
+                let g = |k: &str| v.as_ref().and_then(|v| v.get(k)).and_then(|x| x.as_u64()).unwrap_or(0);
+                let ep = v.as_ref().and_then(|v| v.get("endpoint")).and_then(|e| e.as_str()).map(str::to_string);
+                match (v, ep) {
+                    (None, _) => println!("node {id:>3} {url}: transport unknown (no /rdma: older server)"),
+                    (Some(_), None) => println!("node {id:>3} {url}: TCP only (no RDMA listener)"),
+                    (Some(_), Some(ep)) => println!(
+                        "node {id:>3} {url}: RDMA {ep}, {} conns open, {} requests, {} read / {} written, pool {} of {} in use",
+                        g("conns_open"),
+                        g("requests"),
+                        human(g("bytes_read")),
+                        human(g("bytes_written")),
+                        human(g("pool_in_use")),
+                        human(g("pool_bytes")),
+                    ),
+                }
+            }
             println!("{} stripes, {degraded} degraded; {up}/{} nodes up", stripes.len(), cfg.nodes.len());
             match exposed {
                 0 => println!("{} failure domains; every stripe survives losing any one domain", domains.len()),

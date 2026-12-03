@@ -660,6 +660,7 @@ impl WireClient {
                 Ok(Some(c))
             }
             Err(e) => {
+                rdma::COUNTERS.connect_failures.fetch_add(1, Ordering::Relaxed);
                 // A host without RDMA devices (ENODEV) is normal: say so once
                 // per process. Other failures are worth a warning each time.
                 if e.to_string().contains("(os error 19)") || e.kind() == std::io::ErrorKind::Unsupported {
@@ -684,6 +685,7 @@ impl WireClient {
         let max = rc.max_payload();
         let mut cap = cap.unwrap_or(max);
         if put.len() > max || cap > max {
+            rdma::COUNTERS.tcp_fallbacks.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
         for _ in 0..2 {
@@ -698,6 +700,7 @@ impl WireClient {
                 }
                 Ok(r) => return Ok(Some(r)),
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && self.policy != RdmaPolicy::Require => {
+                    rdma::COUNTERS.tcp_fallbacks.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(server = %self.addr, error = %e, "RDMA request failed; retrying over TCP");
                     return Ok(None);
                 }

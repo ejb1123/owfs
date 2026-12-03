@@ -15,7 +15,7 @@
 
 use super::alloc::Extents;
 use super::proto::{self, Accept, ConnectReq, Desc};
-use super::RdmaConfig;
+use super::{RdmaConfig, COUNTERS};
 use crate::{encode_req, negotiate, u64_at, Backend, Op, Status, PROTO_MAX, PROTO_MIN, REQ_HDR};
 use owfs_core::{ChunkId, StripeId};
 use rdma_mummy_sys as sys;
@@ -498,9 +498,21 @@ struct Slot {
 }
 
 impl Pool {
+    fn new(region: Region) -> Self {
+        COUNTERS.pool_bytes.fetch_add(region.len as u64, Ordering::Relaxed);
+        Pool { ext: Extents::new(region.len), region }
+    }
+
     async fn alloc(self: &Arc<Self>, len: usize) -> Option<Slot> {
         let off = self.ext.alloc(len).await?;
+        COUNTERS.pool_in_use.fetch_add(Extents::rounded(len) as u64, Ordering::Relaxed);
         Some(Slot { pool: self.clone(), off, len })
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        COUNTERS.pool_bytes.fetch_sub(self.region.len as u64, Ordering::Relaxed);
     }
 }
 
@@ -527,6 +539,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        COUNTERS.pool_in_use.fetch_sub(Extents::rounded(self.len) as u64, Ordering::Relaxed);
         self.pool.ext.free(self.off, self.len);
     }
 }
@@ -600,6 +613,8 @@ struct Conn {
     role: Role,
     dead: AtomicBool,
     closed: AtomicBool,
+    /// Counted in `conns_open` (once established).
+    counted: AtomicBool,
     /// Last: destroys the QP and the id after everything above is gone.
     id: CmId,
 }
@@ -678,7 +693,7 @@ impl Conn {
             Err(e) => return undo(e, id),
         };
         let pool = match Region::new(&dev, cfg.pool_bytes, pool_access) {
-            Ok(region) => Arc::new(Pool { ext: Extents::new(region.len), region }),
+            Ok(region) => Arc::new(Pool::new(region)),
             Err(e) => return undo(e, id),
         };
         let conn = Arc::new(Conn {
@@ -698,6 +713,7 @@ impl Conn {
             role,
             dead: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            counted: AtomicBool::new(false),
             id,
         });
         for i in 0..conn.depth {
@@ -719,6 +735,15 @@ impl Conn {
 
     fn alive(&self) -> bool {
         !self.dead.load(Ordering::Acquire)
+    }
+
+    fn established(&self) {
+        COUNTERS.conns_total.fetch_add(1, Ordering::Relaxed);
+        COUNTERS.conns_open.fetch_add(1, Ordering::Relaxed);
+        self.counted.store(true, Ordering::Release);
+        if self.closed.load(Ordering::Acquire) && self.counted.swap(false, Ordering::AcqRel) {
+            COUNTERS.conns_open.fetch_sub(1, Ordering::Relaxed); // closed meanwhile
+        }
     }
 
     /// Start handling completions: a task on the current tokio runtime, or
@@ -816,6 +841,7 @@ impl Conn {
 
     /// RDMA-READ `remote` into `slot` and wait for it.
     async fn read(&self, slot: &Slot, remote: Desc) -> io::Result<()> {
+        COUNTERS.bytes_read.fetch_add(remote.len as u64, Ordering::Relaxed);
         self.post_wait(&[Wr::rdma(sys::ibv_wr_opcode::IBV_WR_RDMA_READ, slot, remote.len as usize, remote)]).await
     }
 
@@ -823,6 +849,7 @@ impl Conn {
     /// until both are done (so the slot can be reused). The peer sees the
     /// message only after the data is in place (RC ordering).
     async fn write_send(&self, slot: &Slot, len: usize, remote: Desc, msg: &[u8]) -> io::Result<()> {
+        COUNTERS.bytes_written.fetch_add(len as u64, Ordering::Relaxed);
         self.post_wait(&[Wr::rdma(sys::ibv_wr_opcode::IBV_WR_RDMA_WRITE, slot, len, remote), Wr::send(msg)]).await
     }
 
@@ -905,6 +932,9 @@ impl Conn {
     fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if self.counted.load(Ordering::Acquire) {
+            COUNTERS.conns_open.fetch_sub(1, Ordering::Relaxed);
         }
         self.dead.store(true, Ordering::Release);
         unsafe { sys::rdma_disconnect(self.id.id) };
@@ -1068,6 +1098,7 @@ impl ClientConn {
             }
             _ => return Err(fail(cm_error(&ev, "connection"))),
         };
+        conn.established();
         let inflight = (accept.recv_depth as usize).min(conn.depth).max(1);
         // Watch for the server going away.
         let (weak, ch2): (Weak<Conn>, _) = (Arc::downgrade(&conn), ch.clone());
@@ -1132,6 +1163,7 @@ impl ClientConn {
     ) -> io::Result<(Status, R)> {
         let _permit = self.inflight.acquire().await.map_err(|_| dead())?;
         let Role::Client { pending } = &self.conn.role else { unreachable!() };
+        COUNTERS.requests.fetch_add(1, Ordering::Relaxed);
         let need = if op == Op::Put { put.len() } else { cap };
         let slot = if matches!(op, Op::Put | Op::Get | Op::GetRange) {
             let mut s = self
@@ -1316,6 +1348,7 @@ impl Server {
                         conn.close();
                         continue;
                     }
+                    conn.established();
                     tracing::debug!(version, "RDMA connection accepted");
                     conns.0.insert(conn.id.id as usize, conn);
                 }
@@ -1332,6 +1365,7 @@ impl Server {
 }
 
 async fn handle<B: Backend>(conn: &Conn, backend: &B, msg: &[u8], version: u16, max_payload: usize) -> io::Result<()> {
+    COUNTERS.requests.fetch_add(1, Ordering::Relaxed);
     let (h, desc, inline) = proto::decode_request(msg).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad request message"))?;
     let id = u64_at(&h, 8);
     let chunk = ChunkId { stripe: StripeId { inode: u64_at(&h, 16), stripe: u64_at(&h, 24) }, version: u64_at(&h, 32), index: h[1] };
