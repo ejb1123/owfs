@@ -54,6 +54,35 @@ pub fn rank_nodes(key: u64, nodes: &[NodeId]) -> Vec<NodeId> {
     scored.into_iter().map(|(_, n)| n).collect()
 }
 
+/// All nodes in *weighted* rendezvous order for this key: node `n` with
+/// weight `w > 0` scores `w / -ln(u)`, `u` its per-key hash in (0, 1)
+/// (weighted rendezvous hashing). Over many keys a node is ranked first in
+/// proportion to its weight, and like `rank_nodes` a node's score never
+/// depends on the others, so changing one weight moves only that node's
+/// share. Equal weights give exactly `rank_nodes`' order. Nodes with
+/// weight 0 (or not finite) go last, in `rank_nodes` order: used only when
+/// nothing else is left.
+pub fn rank_weighted(key: u64, nodes: &[NodeId], weight: impl Fn(NodeId) -> f64) -> Vec<NodeId> {
+    let mut scored: Vec<(f64, u64, NodeId)> = nodes
+        .iter()
+        .map(|&n| {
+            let h = mix64(key ^ mix64(n.0 as u64));
+            let w = weight(n);
+            let score = if w > 0.0 && w.is_finite() {
+                // u in (0, 1): top 53 bits, centered so it's never 0 or 1.
+                let u = ((h >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+                // -ln(u) is decreasing in h, so equal weights keep h's order.
+                w / -u.ln()
+            } else {
+                -1.0
+            };
+            (score, h, n)
+        })
+        .collect();
+    scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    scored.into_iter().map(|(_, _, n)| n).collect()
+}
+
 /// Reorder a ranked candidate list so the front spans as many failure
 /// domains as possible: each domain's best-ranked node first (in rank
 /// order), then each domain's second-best, and so on. Deterministic and
@@ -160,6 +189,49 @@ mod tests {
             place_stripe(1, &cluster(4), 6),
             Err(PlacementError::NotEnoughNodes { width: 6, available: 4 })
         );
+    }
+
+    #[test]
+    fn weighted_ranking_matches_unweighted_with_equal_weights() {
+        let nodes = cluster(24);
+        for key in 0..500u64 {
+            assert_eq!(rank_weighted(key, &nodes, |_| 1.0), rank_nodes(key, &nodes), "key {key}");
+            assert_eq!(rank_weighted(key, &nodes, |_| 0.3), rank_nodes(key, &nodes), "key {key}");
+        }
+    }
+
+    #[test]
+    fn weighted_ranking_shares_follow_weights() {
+        // Nodes 0..4 weigh 1/4 of the rest: they should lead ~1/4 as often.
+        let nodes = cluster(12);
+        let w = |n: NodeId| if n.0 < 4 { 0.25 } else { 1.0 };
+        let mut first: HashMap<NodeId, usize> = HashMap::new();
+        let keys = 40_000u64;
+        for key in 0..keys {
+            *first.entry(rank_weighted(key, &nodes, w)[0]).or_default() += 1;
+        }
+        let total_w = 4.0 * 0.25 + 8.0;
+        for n in &nodes {
+            let expect = keys as f64 * w(*n) / total_w;
+            let got = first.get(n).copied().unwrap_or(0) as f64;
+            assert!((got - expect).abs() / expect < 0.1, "{n:?}: {got} vs ~{expect}");
+        }
+        // Zero weight: always last, still present.
+        for key in 0..200u64 {
+            let r = rank_weighted(key, &nodes, |n| if n.0 == 3 { 0.0 } else { 1.0 });
+            assert_eq!((r.len(), r[11]), (12, NodeId(3)));
+        }
+    }
+
+    #[test]
+    fn changing_one_weight_moves_only_that_node() {
+        let nodes = cluster(16);
+        for key in 0..2000u64 {
+            let a = rank_weighted(key, &nodes, |_| 1.0);
+            let b = rank_weighted(key, &nodes, |n| if n.0 == 5 { 0.2 } else { 1.0 });
+            let strip = |v: &[NodeId]| v.iter().copied().filter(|n| n.0 != 5).collect::<Vec<_>>();
+            assert_eq!(strip(&a), strip(&b), "others keep their relative order (key {key})");
+        }
     }
 
     #[test]

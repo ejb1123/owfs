@@ -43,6 +43,12 @@ enum Cmd {
     /// Data protection: how many stripes are degraded (a shard on a node
     /// that isn't Up, or not placed). The manager repairs them.
     Health,
+    /// TLS certificates: cluster CA, node certificates, trust bundle.
+    #[command(subcommand)]
+    Tls(TlsCmd),
+    /// Key providers for encryption at rest.
+    #[command(subcommand)]
+    Kms(KmsCmd),
     /// Filesystems: separate namespaces with their own layout and quota.
     #[command(subcommand, name = "fs")]
     Filesystem(FsCmd),
@@ -55,6 +61,124 @@ enum Cmd {
     /// Show who the configured token authenticates as.
     Whoami,
 }
+
+#[derive(Subcommand)]
+enum KmsCmd {
+    /// Create a new master key (KEK) in a file key directory and make it
+    /// current (OWFS_KMS=file:<dir>). Then `owfsctl volume rekey --kek`
+    /// re-wraps volume keys with it.
+    NewKey {
+        #[arg(long, default_value = "/etc/owfs/kek")]
+        dir: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TlsCmd {
+    /// Create a cluster CA (ca.crt, ca.key) in --dir. Keep ca.key off the nodes.
+    InitCa {
+        #[arg(long)]
+        dir: std::path::PathBuf,
+        #[arg(long, default_value = "owfs cluster CA")]
+        name: String,
+        #[arg(long, default_value_t = 3650)]
+        days: u32,
+    },
+    /// Issue a node certificate (server + client) signed by the CA in --ca:
+    /// writes node.crt, node.key and ca.crt into --out (default /etc/owfs/tls).
+    Issue {
+        #[arg(long)]
+        ca: std::path::PathBuf,
+        #[arg(long, default_value = owfs_auth::tls::DEFAULT_DIR)]
+        out: std::path::PathBuf,
+        /// Certificate name (also a DNS SAN): usually the host name.
+        #[arg(long)]
+        name: String,
+        /// More names peers dial this node by: host names or IP addresses.
+        #[arg(long = "san")]
+        sans: Vec<String>,
+        #[arg(long, default_value_t = 397)]
+        days: u32,
+    },
+    /// Show the certificates in a TLS directory (or one PEM file).
+    Show {
+        #[arg(long, default_value = owfs_auth::tls::DEFAULT_DIR)]
+        dir: std::path::PathBuf,
+    },
+    /// Add a CA certificate to the trust bundle (CA rotation, step 1).
+    TrustAdd {
+        pem: std::path::PathBuf,
+        #[arg(long, default_value = owfs_auth::tls::DEFAULT_DIR)]
+        dir: std::path::PathBuf,
+    },
+    /// Remove a CA from the trust bundle by fingerprint prefix (CA rotation, last step).
+    TrustRemove {
+        fingerprint: String,
+        #[arg(long, default_value = owfs_auth::tls::DEFAULT_DIR)]
+        dir: std::path::PathBuf,
+    },
+}
+
+fn tls_cmd(cmd: &TlsCmd, json: bool) -> Result<(), String> {
+    use owfs_auth::tls::certs::{self, CertInfo};
+    let when = |t: i64| {
+        let days = (t - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64) / 86400;
+        if days >= 0 { format!("in {days} days") } else { format!("EXPIRED {} days ago", -days) }
+    };
+    let print = |label: &str, i: &CertInfo| {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"file": label, "subject": i.subject, "issuer": i.issuer, "sans": i.sans,
+                    "not_before": i.not_before, "not_after": i.not_after, "ca": i.is_ca, "sha256": i.fingerprint})
+            );
+        } else {
+            println!("{label}: {}{}", i.subject, if i.is_ca { " (CA)" } else { "" });
+            println!("  issuer   {}", i.issuer);
+            if !i.sans.is_empty() {
+                println!("  names    {}", i.sans.join(", "));
+            }
+            println!("  expires  {}", when(i.not_after));
+            println!("  sha256   {}", i.fingerprint);
+        }
+    };
+    let e = |e: owfs_auth::tls::Error| e.to_string();
+    match cmd {
+        TlsCmd::InitCa { dir, name, days } => print(&dir.join("ca.crt").display().to_string(), &certs::init_ca(dir, name, *days).map_err(e)?),
+        TlsCmd::Issue { ca, out, name, sans, days } => {
+            print(&out.join("node.crt").display().to_string(), &certs::issue(ca, out, name, sans, *days).map_err(e)?)
+        }
+        TlsCmd::Show { dir } => {
+            let files = if dir.is_file() { vec![dir.clone()] } else { vec![dir.join("node.crt"), dir.join("ca.crt")] };
+            for f in files.iter().filter(|f| f.exists()) {
+                for c in certs::read_pem(f).map_err(e)? {
+                    print(&f.display().to_string(), &certs::info(&c).map_err(e)?);
+                }
+            }
+            if !dir.is_file() {
+                // Same checks a daemon does at startup (chain, key match).
+                let s = owfs_auth::tls::Settings::in_dir(owfs_auth::tls::Mode::On, dir);
+                match owfs_auth::tls::Context::new(s) {
+                    Ok(_) if !json => println!("ok: certificate, key and trust bundle load"),
+                    Ok(_) => {}
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+        }
+        TlsCmd::TrustAdd { pem, dir } => {
+            for f in certs::trust_add(&dir.join("ca.crt"), pem).map_err(e)? {
+                println!("{f}");
+            }
+        }
+        TlsCmd::TrustRemove { fingerprint, dir } => {
+            for f in certs::trust_remove(&dir.join("ca.crt"), fingerprint).map_err(e)? {
+                println!("{f}");
+            }
+        }
+    }
+    Ok(())
+}
+
 
 #[derive(Subcommand)]
 enum FsCmd {
@@ -236,6 +360,29 @@ enum VolCmd {
         /// faster random writes). Default: the filesystem's volume layout.
         #[arg(long)]
         layout: Option<owfs_volume::volume::VolumeLayout>,
+        #[command(flatten)]
+        ec: EcArgs,
+        #[command(flatten)]
+        reduce: ReduceArgs,
+        /// Encrypt at rest with a new per-volume key wrapped by OWFS_KMS's
+        /// master key (data is encrypted in the client before erasure coding).
+        #[arg(long)]
+        encrypt: bool,
+    },
+    /// Set a segment volume's data reduction for new writes (no flags =
+    /// off). Existing data keeps its form until rewritten or cleaned.
+    Reduce {
+        name: String,
+        #[command(flatten)]
+        reduce: ReduceArgs,
+    },
+    /// Rotate an encrypted volume's keys: a new key generation for new data,
+    /// or with --kek re-wrap its keys with the current master key (all
+    /// encrypted volumes when no name is given).
+    Rekey {
+        name: Option<String>,
+        #[arg(long)]
+        kek: bool,
     },
     /// Delete a volume and free its data.
     Delete { name: String },
@@ -264,9 +411,79 @@ enum VolCmd {
         name: String,
         #[arg(long, value_parser = parse_size)]
         size: Option<u64>,
-        #[arg(long, default_value = "stripes")]
-        layout: owfs_volume::volume::VolumeLayout,
+        /// Data layout when creating it. Default: the filesystem's.
+        #[arg(long)]
+        layout: Option<owfs_volume::volume::VolumeLayout>,
+        #[command(flatten)]
+        ec: EcArgs,
     },
+}
+
+/// Erasure coding of a new volume.
+#[derive(clap::Args, Clone, Copy)]
+struct EcArgs {
+    /// Erasure coding DATA+PARITY of its own, e.g. 16+2 or 16+4 (3..=16
+    /// data, 2..=4 parity shards; needs at least DATA+PARITY chunk
+    /// servers). Default: the cluster's layout.
+    #[arg(long)]
+    ec: Option<owfs_meta::fs::Layout>,
+    /// Shard size for --ec (multiple of 4K, up to 1M). Default: the
+    /// cluster's chunk size. 16+2 with 16K keeps 256 KiB stripes.
+    #[arg(long, value_parser = parse_size, requires = "ec")]
+    chunk_size: Option<u64>,
+}
+
+impl EcArgs {
+    fn options(&self, layout: owfs_volume::volume::VolumeLayout, encrypt: bool) -> owfs_volume::volume::VolumeOptions {
+        let ec = self.ec.map(|mut l| {
+            if let Some(cs) = self.chunk_size {
+                l.chunk_size = cs.min(u32::MAX as u64) as u32;
+            }
+            l
+        });
+        owfs_volume::volume::VolumeOptions { layout, ec, encrypt }
+    }
+}
+
+/// Data reduction of segment volumes (docs/design-reduce.md).
+#[derive(clap::Args, Debug, Default)]
+struct ReduceArgs {
+    /// Compression: none, lz4, zstd or zstd:LEVEL (1-19, default 3).
+    #[arg(long, value_parser = parse_compress)]
+    compress: Option<owfs_meta::fs::Compress>,
+    /// 4 KiB blocks per compression unit, 1-16 (default 8). Bigger
+    /// compresses better; smaller reads less on random 4 KiB reads.
+    #[arg(long)]
+    unit: Option<u8>,
+    /// Store all-zero blocks as holes.
+    #[arg(long)]
+    zeros: bool,
+    /// Store identical 4 KiB blocks once (within the volume).
+    #[arg(long)]
+    dedup: bool,
+}
+
+impl ReduceArgs {
+    fn given(&self) -> bool {
+        self.compress.is_some() || self.unit.is_some() || self.zeros || self.dedup
+    }
+    fn to_reduce(&self) -> owfs_meta::fs::Reduce {
+        let d = owfs_meta::fs::Reduce::default();
+        owfs_meta::fs::Reduce { compress: self.compress.unwrap_or(d.compress), unit: self.unit.unwrap_or(d.unit), zeros: self.zeros, dedup: self.dedup }
+    }
+}
+
+fn parse_compress(s: &str) -> Result<owfs_meta::fs::Compress, String> {
+    use owfs_meta::fs::Compress;
+    match s {
+        "none" | "off" => Ok(Compress::None),
+        "lz4" => Ok(Compress::Lz4),
+        "zstd" => Ok(Compress::Zstd { level: 3 }),
+        _ => match s.strip_prefix("zstd:").map(str::parse::<i32>) {
+            Some(Ok(level)) if (1..=19).contains(&level) => Ok(Compress::Zstd { level }),
+            _ => Err(format!("{s:?}: expected none, lz4, zstd or zstd:1..19")),
+        },
+    }
 }
 
 #[derive(Subcommand)]
@@ -316,6 +533,27 @@ fn human(b: u64) -> String {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
+    if let Cmd::Kms(KmsCmd::NewKey { dir }) = &cli.cmd {
+        match owfs_client::crypt::new_file_kek(dir) {
+            Ok(id) => println!("{id}"),
+            Err(e) => {
+                eprintln!("owfsctl: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Cmd::Tls(t) = &cli.cmd {
+        if let Err(e) = tls_cmd(t, cli.json) {
+            eprintln!("owfsctl: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Err(e) = owfs_auth::tls::init().await {
+        eprintln!("owfsctl: {e}");
+        std::process::exit(1);
+    }
     if let Err(e) = run(cli).await {
         eprintln!("owfsctl: {e}");
         std::process::exit(match e {
@@ -473,22 +711,35 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         let dom: std::collections::HashMap<u32, String> = cfg.nodes.iter().map(|n| (n.id, n.domain_key())).collect();
         let domains: std::collections::HashSet<&String> =
             cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| &dom[&n.id]).collect();
-        let parity = cfg.layout.parity as usize;
-        let exposed = stripes
-            .iter()
-            .filter(|(_, _, l)| {
-                let live: Vec<u32> = l.nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
-                let lost = l.nodes.len() - live.len();
-                lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > parity
-            })
-            .count();
+        // Each file's own layout (wide 16+2 next to 4+2), looked up once per file.
+        let mut layouts: std::collections::HashMap<u64, owfs_meta::fs::Layout> = std::collections::HashMap::new();
+        for (ino, _, _) in &stripes {
+            if !layouts.contains_key(ino) {
+                let l = meta.inode(*ino).await.ok().and_then(|i| i.layout).unwrap_or(cfg.layout);
+                layouts.insert(*ino, l);
+            }
+        }
+        let placed: Vec<(owfs_meta::fs::Layout, &Vec<u32>)> = stripes.iter().map(|(ino, _, l)| (layouts[ino], &l.nodes)).collect();
+        let mut exposed = 0usize;
+        // Layouts with exposed stripes that have too few domains to ever spread.
+        let mut too_wide: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (layout, nodes) in &placed {
+            let live: Vec<u32> = nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
+            let lost = nodes.len() - live.len();
+            if lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > layout.parity as usize {
+                exposed += 1;
+                if domains.len() < layout.domains_for_domain_loss() {
+                    too_wide.insert(format!("{layout} needs {}", layout.domains_for_domain_loss()));
+                }
+            }
+        }
         // Data transport per chunk server (its /rdma counters; older
         // servers without the endpoint show as unknown).
         let http = owfs_auth::http_builder().timeout(std::time::Duration::from_secs(2)).build().ok();
         let mut transports = Vec::new();
         for n in cfg.nodes.iter().filter(|n| n.state == NodeState::Up) {
             let Some(http) = &http else { break };
-            let r = http.get(format!("{}/rdma", n.url.trim_end_matches('/'))).send().await;
+            let r = http.get(format!("{}/rdma", owfs_auth::url(n.url.trim_end_matches('/')))).send().await;
             let v = match r {
                 Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
                 _ => None,
@@ -527,10 +778,10 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 n => println!(
                     "{} failure domains; {n} stripes would become unreadable if one domain failed{}",
                     domains.len(),
-                    if domains.len() as u64 * cfg.layout.parity as u64 >= (cfg.layout.data + cfg.layout.parity) as u64 {
-                        " (the manager is spreading them)"
+                    if too_wide.is_empty() {
+                        " (the manager is spreading them)".to_string()
                     } else {
-                        " (too few domains for this layout)"
+                        format!(" (too few domains: {})", too_wide.into_iter().collect::<Vec<_>>().join(", "))
                     }
                 ),
             }
@@ -543,12 +794,48 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
     let vols = Volumes::connect_fs(&cli.meta, cli.fs.as_deref()).await?;
     let json = |v: &dyn erased::Json| println!("{}", v.to_json());
     match cli.cmd {
-        Cmd::Volume(VolCmd::Create { name, size, layout }) => {
-            let v = match layout {
-                Some(l) => vols.create_with(&name, size, l).await?,
-                None => vols.create(&name, size).await?,
+        Cmd::Volume(VolCmd::Create { name, size, layout, ec, reduce, encrypt }) => {
+            let layout = match layout {
+                Some(l) => l,
+                None => vols.default_volume_layout(&name).await?,
             };
-            if cli.json { json(&v) } else { println!("created {} ({})", v.name, human(v.size)) }
+            if reduce.given() && layout != owfs_volume::volume::VolumeLayout::Segments {
+                return Err(VolumeError::Invalid("--compress/--unit/--zeros/--dedup need --layout segments".into()).into());
+            }
+            let mut v = vols.create_opts(&name, size, ec.options(layout, encrypt)).await?;
+            if reduce.given() {
+                if let Err(e) = vols.set_reduce(&name, reduce.to_reduce()).await {
+                    let _ = vols.delete(&name).await;
+                    return Err(e.into());
+                }
+                v.reduce = Some(reduce.to_reduce());
+            }
+            if cli.json {
+                json(&v)
+            } else {
+                println!("created {} ({}, {}{})", v.name, human(v.size), ec_text(&v), if encrypt { ", encrypted" } else { "" })
+            }
+        }
+        Cmd::Volume(VolCmd::Reduce { name, reduce }) => {
+            vols.set_reduce(&name, reduce.to_reduce()).await?;
+            if !cli.json {
+                println!("{name}: data reduction {:?} (for new writes)", reduce.to_reduce());
+            }
+        }
+        Cmd::Volume(VolCmd::Rekey { name, kek }) => {
+            let names = match name {
+                Some(n) => vec![n],
+                None if kek => vols.list().await?.into_iter().filter(|v| !v.key_gens.is_empty()).map(|v| v.name).collect(),
+                None => return Err(VolumeError::Invalid("give a volume name (only --kek rekeys every volume)".into()).into()),
+            };
+            for n in names {
+                let v = vols.rekey(&n, kek).await?;
+                if cli.json {
+                    json(&v)
+                } else {
+                    println!("{}: {} (key generations {:?})", v.name, if kek { "re-wrapped" } else { "new key generation" }, v.key_gens);
+                }
+            }
         }
         Cmd::Volume(VolCmd::Delete { name }) => {
             vols.delete(&name).await?;
@@ -562,13 +849,23 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 json(&list)
             } else {
                 for v in list {
-                    println!("{:<40} {:>12}", v.name, human(v.size));
+                    println!("{:<40} {:>12}  {}", v.name, human(v.size), ec_text(&v));
                 }
             }
         }
         Cmd::Volume(VolCmd::Info { name }) => {
             let v = vols.info(&name).await?;
-            if cli.json { json(&v) } else { println!("{}  {} ({} bytes)", v.name, human(v.size), v.size) }
+            if cli.json {
+                json(&v)
+            } else {
+                println!("{}  {} ({} bytes)  {}", v.name, human(v.size), v.size, ec_text(&v));
+                if !v.key_gens.is_empty() {
+                    println!("  encrypted: key generations {:?}", v.key_gens);
+                }
+                if let Some(r) = v.reduce {
+                    println!("  reduction: compress {:?}, unit {} blocks, zeros {}, dedup {}", r.compress, r.unit, r.zeros, r.dedup);
+                }
+            }
         }
         Cmd::Volume(VolCmd::Resize { name, size }) => {
             let v = vols.resize(&name, size).await?;
@@ -595,8 +892,15 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
         Cmd::Volume(VolCmd::Export { name }) => export(&vols, &name).await?,
-        Cmd::Volume(VolCmd::Import { name, size, layout }) => import(&vols, &name, size, layout).await?,
-        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami => {
+        Cmd::Volume(VolCmd::Import { name, size, layout, ec }) => {
+            let layout = match layout {
+                Some(l) => l,
+                None => vols.default_volume_layout(&name).await?,
+            };
+            import(&vols, &name, size, ec.options(layout, false)).await?
+        }
+        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami
+        | Cmd::Tls(_) | Cmd::Kms(_) => {
             unreachable!()
         }
         Cmd::Status => {
@@ -915,11 +1219,23 @@ async fn export(vols: &Volumes, name: &str) -> Result<(), VolumeError> {
     Ok(())
 }
 
-async fn import(vols: &Volumes, name: &str, size: Option<u64>, layout: owfs_volume::volume::VolumeLayout) -> Result<(), VolumeError> {
+/// "stripes, 16+2, 64 KiB chunks"
+fn ec_text(v: &owfs_volume::volume::VolumeInfo) -> String {
+    let kind = match v.layout {
+        owfs_volume::volume::VolumeLayout::Stripes => "stripes",
+        owfs_volume::volume::VolumeLayout::Segments => "segments",
+    };
+    match (&v.ec, v.chunk_size) {
+        (Some(ec), Some(cs)) => format!("{kind}, {ec}, {} chunks", human(cs as u64)),
+        _ => kind.to_string(),
+    }
+}
+
+async fn import(vols: &Volumes, name: &str, size: Option<u64>, opts: owfs_volume::volume::VolumeOptions) -> Result<(), VolumeError> {
     use tokio::io::AsyncReadExt;
     if vols.info(name).await.is_err() {
         let size = size.ok_or_else(|| VolumeError::Invalid(format!("{name} doesn't exist: give --size to create it")))?;
-        vols.create_with(name, size, layout).await?;
+        vols.create_opts(name, size, opts).await?;
     }
     let s = open_session(vols, name).await?;
     let size = s.size().await;

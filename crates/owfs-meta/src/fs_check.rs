@@ -3,7 +3,7 @@
 //! the raw tables (refcounts, maps) rather than only what the API exposes.
 
 use super::*;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// One inconsistency found in metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,8 +32,14 @@ impl Fs {
     /// A path for `ino` from the root ("?" for unreachable parts; a file with
     /// several links shows one of them).
     pub fn path_of(&self, ino: u64) -> String {
-        if ino == ROOT {
-            return "/".into();
+        let fs = tenancy::fs_of(ino);
+        let prefix = if fs == tenancy::DEFAULT_FS {
+            String::new()
+        } else {
+            format!("{}:", self.tenancy.filesystems.get(&fs).map_or_else(|| format!("fs{fs}"), |f| f.name.clone()))
+        };
+        if tenancy::is_fs_root(ino) {
+            return format!("{prefix}/");
         }
         let name_in = |dir: u64, child: u64| self.dirs.get(&dir).and_then(|d| d.iter().find(|(_, &c)| c == child).map(|(n, _)| n.clone()));
         let parent = |child: u64| -> Option<u64> {
@@ -45,9 +51,9 @@ impl Fs {
         let mut parts = Vec::new();
         let mut cur = ino;
         for _ in 0..4096 {
-            if cur == ROOT {
+            if tenancy::is_fs_root(cur) {
                 parts.reverse();
-                return format!("/{}", parts.join("/"));
+                return format!("{prefix}/{}", parts.join("/"));
             }
             let Some(par) = parent(cur) else { break };
             parts.push(name_in(par, cur).unwrap_or_else(|| format!("#{cur}")));
@@ -86,6 +92,7 @@ impl Fs {
         self.check_stripes(&mut out);
         self.check_volumes(&mut out);
         self.check_registry(&mut out);
+        self.check_tenancy(&mut out);
         out
     }
 
@@ -94,7 +101,7 @@ impl Fs {
             Some(r) if r.kind == Kind::Dir => {}
             _ => out.push(p("tree", "root directory missing".into())),
         }
-        // Entries point at existing inodes; count links.
+        // Entries point at existing inodes in the same filesystem; count links.
         let mut links: HashMap<u64, u32> = HashMap::new();
         let mut subdirs: HashMap<u64, u32> = HashMap::new();
         for (&dir, entries) in &self.dirs {
@@ -107,6 +114,12 @@ impl Fs {
                     out.push(p("dangling-entry", format!("{}/{name} -> #{child}, which doesn't exist", self.path_of(dir))));
                     continue;
                 };
+                if tenancy::fs_of(child) != tenancy::fs_of(dir) {
+                    out.push(p(
+                        "tenancy",
+                        format!("{}/{name} -> #{child}: entry crosses filesystems ({} into {})", self.path_of(dir), tenancy::fs_of(child), tenancy::fs_of(dir)),
+                    ));
+                }
                 *links.entry(child).or_default() += 1;
                 if c.kind == Kind::Dir {
                     *subdirs.entry(dir).or_default() += 1;
@@ -116,7 +129,10 @@ impl Fs {
                 }
             }
         }
-        for i in self.inodes.values() {
+        let mut inodes: Vec<&Inode> = self.inodes.values().collect();
+        inodes.sort_by_key(|i| i.ino);
+        for i in inodes {
+            let n = links.get(&i.ino).copied().unwrap_or(0);
             match i.kind {
                 Kind::Dir => {
                     if !self.dirs.contains_key(&i.ino) {
@@ -126,42 +142,147 @@ impl Fs {
                     if i.nlink != want {
                         out.push(p("nlink", format!("directory {} has nlink {}, expected {want}", self.path_of(i.ino), i.nlink)));
                     }
-                    if i.ino != ROOT && links.get(&i.ino).copied().unwrap_or(0) != 1 {
-                        out.push(p("tree", format!("directory #{} is linked {} times", i.ino, links.get(&i.ino).copied().unwrap_or(0))));
+                    if tenancy::is_fs_root(i.ino) {
+                        if i.parent != i.ino || n != 0 {
+                            out.push(p("tree", format!("filesystem root #{} has parent #{} and {n} links", i.ino, i.parent)));
+                        }
+                    } else if n != 1 {
+                        out.push(p("tree", format!("directory #{} is linked {n} times", i.ino)));
                     }
                 }
                 kind => {
                     // Files and special files (symlinks, devices, FIFOs,
                     // sockets). nlink 0 with no name is an orphan: unlinked
-                    // while open, kept until `Reap` (posixfs), not an error.
-                    let n = links.get(&i.ino).copied().unwrap_or(0);
-                    if n == 0 && i.nlink != 0 {
+                    // while open, kept until `Reap` (posixfs). Not an error,
+                    // but offline nobody has it open: its space is held for
+                    // nothing until a client reaps it.
+                    if n == 0 && i.nlink == 0 {
+                        out.push(p("orphan-inode", format!("#{} ({kind:?}, {} bytes) is unlinked, waiting for Reap", i.ino, i.size)));
+                    } else if n == 0 {
                         out.push(p("unreachable", format!("inode #{} ({kind:?}) is in no directory but has nlink {}", i.ino, i.nlink)));
-                    } else if n != 0 && i.nlink != n {
+                    } else if i.nlink != n {
                         out.push(p("nlink", format!("{} has nlink {}, but {n} directory entries", self.path_of(i.ino), i.nlink)));
-                    }
-                    if kind == Kind::File && i.layout.is_none() {
-                        out.push(p("layout", format!("file {} has no layout", self.path_of(i.ino))));
                     }
                 }
             }
-            if i.ino >= self.next_ino {
-                out.push(p("ids", format!("inode #{} is not below the next inode number {}", i.ino, self.next_ino)));
-            }
+            self.check_kind(i, out);
         }
-        // Reachability (directories by parent chain).
+        // Reachability (directories by parent chain, up to their filesystem's root).
         for i in self.inodes.values().filter(|i| i.kind == Kind::Dir) {
+            let root = tenancy::fs_root(tenancy::fs_of(i.ino));
             let mut cur = i.ino;
             let mut steps = 0;
-            while cur != ROOT && steps < 4096 {
+            while cur != root && steps < 4096 {
                 match self.inodes.get(&cur) {
                     Some(d) => cur = d.parent,
                     None => break,
                 }
                 steps += 1;
             }
-            if cur != ROOT {
-                out.push(p("unreachable", format!("directory #{} is not reachable from the root", i.ino)));
+            if cur != root {
+                out.push(p("unreachable", format!("directory #{} is not reachable from its filesystem's root", i.ino)));
+            }
+        }
+    }
+
+    /// What each kind of inode may carry: data (layout, stripes, segment
+    /// log, write-ahead log) only for regular files, a link target only for
+    /// symlinks.
+    fn check_kind(&self, i: &Inode, out: &mut Vec<Problem>) {
+        let path = || self.path_of(i.ino);
+        let has_data = self.maps.get(&i.ino).is_some_and(|m| !m.is_empty()) || i.seg.is_some() || i.wal.is_some();
+        match i.kind {
+            Kind::File => {
+                if i.layout.is_none() {
+                    out.push(p("layout", format!("file {} has no layout", path())));
+                }
+                if i.posix.target.is_some() {
+                    out.push(p("kind", format!("file {} has a symlink target", path())));
+                }
+            }
+            Kind::Symlink => match &i.posix.target {
+                Some(t) if !t.is_empty() => {
+                    if i.size != 0 && i.size != t.len() as u64 {
+                        out.push(p("kind", format!("symlink {} has size {} for a {}-byte target", path(), i.size, t.len())));
+                    }
+                }
+                _ => out.push(p("kind", format!("symlink {} has no target", path()))),
+            },
+            Kind::Dir | Kind::Fifo | Kind::Socket | Kind::CharDev | Kind::BlockDev => {
+                if i.posix.target.is_some() {
+                    out.push(p("kind", format!("{:?} {} has a symlink target", i.kind, path())));
+                }
+            }
+        }
+        if i.kind != Kind::File && has_data {
+            out.push(p("kind", format!("{:?} {} has file data (stripes, segments or a log)", i.kind, path())));
+        }
+        if i.kind != Kind::File && self.snaps.get(&i.ino).is_some_and(|s| !s.is_empty()) {
+            out.push(p("kind", format!("{:?} {} has snapshots", i.kind, path())));
+        }
+    }
+
+    /// Tenants, filesystems, credentials, per-filesystem inode counters
+    /// and quota usage.
+    fn check_tenancy(&self, out: &mut Vec<Problem>) {
+        let t = &self.tenancy;
+        for f in t.filesystems.values() {
+            if !t.tenants.contains_key(&f.tenant) {
+                out.push(p("tenancy", format!("filesystem {} ({}) belongs to tenant {}, which doesn't exist", f.id, f.name, f.tenant)));
+            }
+            match self.inodes.get(&tenancy::fs_root(f.id)) {
+                Some(r) if r.kind == Kind::Dir => {}
+                _ => out.push(p("tenancy", format!("filesystem {} ({}) has no root directory", f.id, f.name))),
+            }
+        }
+        for c in t.credentials.values() {
+            if !t.tenants.contains_key(&c.tenant) {
+                out.push(p("tenancy", format!("credential {} ({}) belongs to tenant {}, which doesn't exist", c.id, c.name, c.tenant)));
+            }
+        }
+        let ids = |what: &str, next: u32, max: Option<u32>, out: &mut Vec<Problem>| {
+            if let Some(m) = max.filter(|&m| m >= next && m != 0) {
+                out.push(p("ids", format!("{what} id {m} is not below the next {what} id {next}")));
+            }
+        };
+        ids("tenant", t.next_tenant, t.tenants.keys().next_back().copied(), out);
+        ids("filesystem", t.next_fs, t.filesystems.keys().next_back().copied(), out);
+        ids("credential", t.next_cred, t.credentials.keys().next_back().copied(), out);
+
+        // Inode numbers: within a known filesystem, below its counter.
+        let mut highest: BTreeMap<u32, u64> = BTreeMap::new();
+        for &ino in self.inodes.keys() {
+            let fs = tenancy::fs_of(ino);
+            if !t.filesystems.contains_key(&fs) {
+                out.push(p("tenancy", format!("inode #{ino} is in filesystem {fs}, which doesn't exist")));
+            }
+            let h = highest.entry(fs).or_default();
+            *h = (*h).max(ino);
+        }
+        for (fs, ino) in highest {
+            let next = if fs == tenancy::DEFAULT_FS {
+                self.next_ino
+            } else {
+                (fs as u64) << tenancy::FS_SHIFT | self.fs_next.get(&fs).copied().unwrap_or(2)
+            };
+            if ino >= next {
+                out.push(p("ids", format!("inode #{ino} is not below filesystem {fs}'s next inode number {next}")));
+            }
+        }
+
+        // Usage is kept incrementally op by op; recount it from the inodes.
+        let mut fresh = Tenancy::default();
+        for i in self.inodes.values() {
+            fresh.account(i.ino, None, Some(acct(i)));
+        }
+        let fs_ids: BTreeSet<u32> = t.usage.keys().chain(fresh.usage.keys()).copied().collect();
+        for fs in fs_ids {
+            let (have, want) = (t.fs_usage(fs), fresh.fs_usage(fs));
+            if have != want {
+                out.push(p(
+                    "usage",
+                    format!("filesystem {fs}: usage counted {} inodes / {} bytes, recount gives {} / {}", have.inodes, have.bytes, want.inodes, want.bytes),
+                ));
             }
         }
     }

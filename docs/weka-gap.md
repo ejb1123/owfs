@@ -40,7 +40,7 @@ then a cluster) it's much shorter.
 
 - **Failure domains** (drive, server, rack), so a stripe never puts two shards
   in the same domain. *(Done.)*
-- **Wider stripes**, configurable per filesystem: 16+2 and 16+4.
+- **Wider stripes**, configurable per filesystem: 16+2 and 16+4. *(Per volume: done, `--ec 16+2`; per filesystem comes with multiple filesystems. See [design-wide-stripes.md](design-wide-stripes.md).)*
 - **Rebuild priority.** Repair stripes that have lost two shards before those
   that have lost one.
 - **End-to-end checksums from the client.** Today: CRC per chunk, computed on
@@ -56,9 +56,15 @@ then a cluster) it's much shorter.
   rest (keys from a key server). *In progress* ([design](design-tenancy.md)):
   filesystems with their own namespace, layout and quota; tenants with
   scoped tokens; every metadata route isolated. Left: chunk server
+  capabilities (data path). Per-volume encryption (XTS-AES-256 in the
+  client, keys wrapped by a file or Vault KEK) is in progress
+  ([design](design-security.md)); filesystem keys follow (W9, with tenancy).
+- **TLS** between all nodes: in progress (rustls mTLS with a cluster CA;
+  kernel TLS on the data path; `owfsctl tls`).
+- **Kubernetes CSI driver.**
   capabilities (data path), encryption at rest (security).
 - **TLS** between all nodes.
-- **Kubernetes CSI driver.**
+- **Kubernetes CSI driver.** *(In progress: `csi.owfs.io`, see design-csi.md.)*
 
 ### 5. Operations
 
