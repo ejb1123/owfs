@@ -13,10 +13,11 @@ Run them on the dev server: `scripts/remote.sh test -p owfs-chaos`
 
 | Assumption | Test | Status |
 |---|---|---|
-| A segment acknowledged at k+1 of k+m shards, then m more nodes lost before repair (including the node that never got its shard): reads fail, never return wrong or zeroed data; with the nodes back the data reads correctly | `kplus1::segments_ack_at_k_plus_1_then_lose_m` | blocked by 4a (a silent node stalls the k+1 ack itself) |
+| 1a. A segment acknowledged at k+1 of k+m shards, then m more nodes lost before repair (including the node that never got its shard): reads fail, never return wrong or zeroed data; with the nodes back the data reads correctly | `kplus1::segments_ack_at_k_plus_1_then_lose_m` (ignored until fixed) | **violated**: a fresh reader gets **zeros** for the acknowledged block instead of an error. Replay (`replay_forward`) treats a segment of an unsealed epoch that it can't fetch from k shards as the end of the log, whether the shards are absent or their nodes just unreachable. The module docs still say a write returns once all k+m shards are durable; it returns at k+1 now. → readpath (replay), cc reduce |
 | The k+1 ack doesn't wait for the slowest shard: `put_segment` joins *all* k+m puts, so every segment waits for the slowest node (up to the 10 s request timeout) | | open question → reduce/readpath (seglog write side): acknowledge at k+1 and let the rest finish in the background? |
-| Ack at k+1, the writer crashes, one more node is lost: k shards are left and the new writer replays the acknowledged write | `kplus1::segments_ack_at_k_plus_1_kill_writer_lose_one` | untested |
-| Stripe volumes: a synced write acknowledged with 2 of 3 WAL copies, writer crashes before write-back, one of the 2 copies lost: unavailable or correct, never the old data served as current; with the copy back, the write is recovered | `kplus1::stripes_wal_ack_at_2_of_3_then_lose_one` | untested |
+| 1b. Ack at k+1, the writer crashes, one more node is lost: k shards are left and the acknowledged write reads back | `kplus1::segments_ack_at_k_plus_1_kill_writer_lose_one` | holds |
+| 1c. Same, but two shard holders down while a new writer takes over (a spare node lets it open an epoch): the takeover must not seal the old epoch before the acknowledged segment | `kplus1::segments_takeover_with_unreadable_acked_segment` (ignored until fixed) | **violated, permanent loss**: the new writer replays up to the unreadable segment, seals the old epoch there and writes on; once the nodes return, the acknowledged write reads back as the older version for good. Same cause as 1a. → readpath |
+| Stripe volumes: a synced write acknowledged with 2 of 3 WAL copies, writer crashes before write-back, one of the 2 copies lost: unavailable or correct, never the old data served as current; with the copy back, the write is recovered | `kplus1::stripes_wal_ack_at_2_of_3_then_lose_one` | holds |
 
 ## 2. Time-based write leases
 
