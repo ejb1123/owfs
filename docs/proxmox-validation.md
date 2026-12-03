@@ -120,3 +120,24 @@ inside. Storage add/status/list/remove.
 
 A full matrix run on `46e9425` was cut short: the dev server was rebooted
 (orphaned ublk devices from other tests hung the kernel).
+
+### Round 3: 2026-12-03 18:27, same PVE, phase2 `8319bdb` (packages from `6226d10`)
+
+Full matrix, 52 checks: **43 PASS, 3 refused as designed, 6 FAIL**. All six
+failures fall inside a rolling redeploy of the server cluster that overlapped
+the run (chunk servers restarted from 18:29:36; the server's `owfs-manager`
+logged "metadata service unreachable" 18:29:16-42 and 18:44:56-45:34).
+
+| area | result |
+|---|---|
+| `owfs-seg` (segments, ublk) VMs | **19/19 PASS** (linked clone refused as designed): offline resize now visible (4G), online resize, live migration under fsync load (no gaps), offline migration, move-disk, vzdump/restore, full clone, template, leak check |
+| LXC on `owfs-seg` | **all PASS**: create, I/O on `/dev/ublkb0`, snapshot + rollback (data correct), restart-migration both ways, destroy |
+| LXC on `owfs` (NBD) | create, I/O, snapshot + rollback **PASS** (NUL bytes fixed); restart-migration **FAIL** (redeploy window): pve1's `/dev/nbd0` stayed connected after the CT stopped, so pve2's mount failed on ext4 MMP ("Device is already active on another node ... pve1") |
+| `owfs` (stripes, NBD) VMs | all PASS except: live migration **FAIL** (redeploy window): target `owfs-nbd` "write lease lost (or not renewed in time)" right after taking over, guest dead; source "failed to write back on close ... only 4 of 5 required shards were written". Offline migration **FAIL**: cloud-init regeneration got `No space left on device` from NBD (a lease/write error surfaced as ENOSPC) |
+| storage add/status/list/remove | PASS |
+| offline resize repro (`resize-repro.sh`) | PASS (device 2 GiB after `qm resize` + start) |
+
+Takeaway: the segments/ublk path rides out chunk-server restarts; the
+stripes/NBD path did not (lease lost after handover, write-back on close
+failed, NBD device left connected). Reported to the main session with the
+log lines. Re-run of `owfs` + LXC planned once the cluster is quiet.
