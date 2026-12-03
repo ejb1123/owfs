@@ -211,7 +211,7 @@ cmd_sanity() {
       GOFLAGS=-buildvcs=false go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.3.1
     fi'
   vssh k1 "set -e
-    W=/var/lib/csi-sanity; sudo rm -rf \$W; sudo mkdir -p \$W
+    W=/var/lib/csi-sanity; sudo rm -rf \$W; sudo mkdir -p \$W; sudo chown csi \$W
     sudo env OWFS_TOKEN_FILE=/etc/owfs/token /usr/local/bin/owfs-csi --mode all --node-id sanity-node \
       --endpoint unix://\$W/csi.sock --meta http://${IP[k1]}:7000 --state-dir \$W/state --bin-dir /usr/local/bin --attach $ATTACH >\$W/driver.log 2>&1 &
     P=\$!

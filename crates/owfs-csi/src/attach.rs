@@ -168,6 +168,12 @@ impl Attacher {
                     "After=network-online.target".into(),
                     "-p".into(),
                     "TimeoutStopSec=90".into(),
+                    // `systemctl stop/restart` (an admin, or needrestart after
+                    // an apt upgrade) would pull the device from under a
+                    // mounted filesystem. We stop servers with `owfs-ublk
+                    // unmap` / `nbd-client -d`; shutdown still stops them.
+                    "-p".into(),
+                    "RefuseManualStop=yes".into(),
                     "-p".into(),
                     format!("Type={}", if forking { "forking" } else { "exec" }),
                 ];

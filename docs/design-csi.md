@@ -124,7 +124,10 @@ touch mapped volumes; on start the plugin re-reads its state files and
 checks the devices. `--launcher direct` (tests, csi-sanity) runs servers as
 children. The cluster token reaches servers as a file
 (`OWFS_TOKEN_FILE`, mode 0600), never on a command line or in unit
-properties.
+properties. The units refuse `systemctl stop/restart` (`RefuseManualStop`):
+needrestart on Ubuntu restarts services after `apt upgrade`, which would
+pull a device from under a mounted filesystem. Servers are stopped by
+`owfs-ublk unmap` / `nbd-client -d`; host shutdown still stops them.
 
 ## Topology
 
