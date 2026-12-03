@@ -477,6 +477,10 @@ pub async fn rebuild_shard(data: &Client, ino: u64, epoch: u64, nodes: &[u32], s
 
 // ---------------------------------------------------------------- cleaner
 
+/// Released (object-tier-only) epochs are cleaned only below this live
+/// fraction.
+const RELEASED_MAX_LIVE: f64 = 0.10;
+
 /// Victim segments the cleaner reads at once per batch.
 pub const CLEAN_BATCH_SEGS: usize = 16;
 
@@ -1548,6 +1552,9 @@ impl SegVolume {
         let ckpt = st.checkpoint.map(|c| c.epoch);
         let current = st.writer.as_ref().map(|w| w.epoch);
         let waiting: HashSet<u64> = st.cleaned.iter().map(|c| c.0).collect();
+        // Released epochs (data only in the object tier, no nodes): cleaning
+        // pulls cold data back onto drives, worth it only when nearly dead.
+        let released: HashSet<u64> = st.epochs.iter().filter(|e| e.1.is_empty()).map(|e| e.0).collect();
         let top = newest.unwrap_or(0);
         let mut cands: Vec<(f64, u64, u64, u64)> = usage
             .into_iter()
@@ -1555,7 +1562,8 @@ impl SegVolume {
             .filter_map(|(e, live, cap, last)| {
                 let u = if cap == 0 { 0.0 } else { live as f64 / cap as f64 };
                 let age = (top.saturating_sub(e) + 1) as f64;
-                (u < max_live).then_some(((1.0 - u) * age / (1.0 + u), e, last, cap))
+                let limit = if released.contains(&e) { max_live.min(RELEASED_MAX_LIVE) } else { max_live };
+                (u < limit).then_some(((1.0 - u) * age / (1.0 + u), e, last, cap))
             })
             .collect();
         if cands.is_empty() {
@@ -1640,6 +1648,17 @@ impl SegVolume {
     /// `k` shards if one is missing.
     async fn read_slots(&self, epoch: u64, seg: u64, nodes: &[u32], live: &[(u32, u64)]) -> Option<Vec<(u64, Target, BlockRef)>> {
         let k = self.sh.k;
+        if nodes.is_empty() {
+            // Released to the object tier: through the read path. (If a block
+            // moved meanwhile this reads the newer copy, and the relocation
+            // check then skips it.)
+            let mut out = Vec::with_capacity(live.len());
+            for &(s, lba) in live {
+                let d: Arc<[u8]> = self.read_blocks(lba, 1).await.ok()?.into();
+                out.push((lba, Target::At { epoch, seg, slot: s }, BlockRef { slab: d, off: 0 }));
+            }
+            return Some(out);
+        }
         if nodes.len() != k + self.sh.m {
             return None;
         }
