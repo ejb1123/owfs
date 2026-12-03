@@ -1293,19 +1293,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hyper-timeout"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
-dependencies = [
- "hyper",
- "hyper-util",
- "pin-project-lite",
- "tokio",
- "tower-service",
-]
-
-[[package]]
 name = "hyper-util"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1992,6 +1979,7 @@ name = "owfs-capi"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "owfs-posixvfs",
  "owfs-vfs",
  "tokio",
 ]
@@ -2235,6 +2223,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "hex",
+ "owfs-posixvfs",
  "owfs-vfs",
  "rand 0.8.8",
  "tokio",
@@ -2252,6 +2241,26 @@ dependencies = [
  "owfs-chunkserver",
  "owfs-client",
  "owfs-meta",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "owfs-posixvfs"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "libc",
+ "owfs-blockio",
+ "owfs-chunkserver",
+ "owfs-client",
+ "owfs-meta",
+ "owfs-nfs",
+ "owfs-posix",
+ "owfs-s3gw",
+ "owfs-vfs",
+ "reqwest",
  "tempfile",
  "tokio",
  "tracing",
@@ -2283,6 +2292,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md-5",
+ "owfs-posixvfs",
  "owfs-vfs",
  "rand 0.8.8",
  "reqwest",
