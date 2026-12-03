@@ -467,3 +467,33 @@ async fn snapshots_pin_data_survive_cleaning_and_roll_back() {
     assert!(freed > 0, "epochs held only by the deleted snapshot are reclaimed ({before} epochs)");
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), pattern(size as usize, 4));
 }
+
+/// A panic in the log writer (here: injected into a segment put) fails the
+/// flush cleanly instead of hanging it; a flush starts a new log writer,
+/// and everything written reads back, live and after replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn log_writer_panic_fails_flush_then_recovers() {
+    let c = Cluster::start(6).await;
+    let size = 2 << 20;
+    let ino = c.volume("v", size).await;
+    let mut image = vec![0u8; size as usize];
+    let v = c.open(ino, true).await;
+    let a = pattern(300_000, 1);
+    v.write(0, &a).await.unwrap();
+    v.flush().await.unwrap();
+    image[..a.len()].copy_from_slice(&a);
+
+    v.panic_next_put_for_test();
+    let b = pattern(400_000, 2);
+    v.write(200_000, &b).await.unwrap();
+    image[200_000..600_000].copy_from_slice(&b);
+    // The flush must not hang. It fails if the panic hit while it waited;
+    // if it hit before (during the write), the flush already retried.
+    let r = tokio::time::timeout(std::time::Duration::from_secs(20), v.flush()).await;
+    assert!(r.is_ok(), "flush must not hang after a log-writer panic");
+    if r.unwrap().is_err() {
+        v.flush().await.expect("the next flush recovers");
+    }
+    assert_eq!(v.read(0, size).await.unwrap(), image);
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image, "replay");
+}

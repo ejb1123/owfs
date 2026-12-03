@@ -542,6 +542,9 @@ struct State {
     applied: u64,
     /// The log writer gave up (all attempts failed); flush retries.
     error: Option<LogError>,
+    /// Newest segment position known durable and part of the log (applied
+    /// cuts and directly written map segments).
+    durable_tail: Option<(u64, u64)>,
 }
 
 struct Shared {
@@ -561,6 +564,8 @@ struct Shared {
     progress: Notify,
     /// Epochs each snapshot's map points into (snapshots never change).
     pin_cache: Mutex<HashMap<(String, u64, u64), HashSet<u64>>>,
+    /// Test hook: the next segment put panics.
+    panic_next_put: std::sync::atomic::AtomicBool,
 }
 
 /// A segment-log volume: open as a reader (replayed map, refreshed from the
@@ -627,6 +632,7 @@ impl SegVolume {
             next_cut: 0,
             applied: 0,
             error: None,
+            durable_tail: None,
         };
         let sh = Shared {
             meta,
@@ -640,6 +646,7 @@ impl SegVolume {
             kick: Notify::new(),
             progress: Notify::new(),
             pin_cache: Mutex::default(),
+            panic_next_put: Default::default(),
         };
         let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()) };
         v.replay_all().await?;
@@ -1138,9 +1145,12 @@ impl SegVolume {
             cut_any = true;
         }
         let upto = st.next_cut;
+        let queued = !st.cuts.is_empty();
         drop(st);
-        if cut_any {
-            self.ensure_driver();
+        if queued {
+            self.ensure_driver(); // also restarts one that died
+        }
+        if cut_any || queued {
             self.sh.kick.notify_one();
         }
         upto
@@ -1168,10 +1178,22 @@ impl SegVolume {
     }
 
     fn ensure_driver(&self) {
+        use futures::FutureExt;
         let mut d = self.driver.lock().unwrap();
         if d.as_ref().is_none_or(|h| h.is_finished()) {
-            *d = Some(tokio::spawn(log_writer(self.sh.clone())));
+            let sh = self.sh.clone();
+            *d = Some(tokio::spawn(async move {
+                if std::panic::AssertUnwindSafe(log_writer(sh.clone())).catch_unwind().await.is_err() {
+                    sh.writer_died();
+                }
+            }));
         }
+    }
+
+    #[doc(hidden)]
+    /// Test hook: make the next segment put panic (log-writer failure).
+    pub fn panic_next_put_for_test(&self) {
+        self.sh.panic_next_put.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Make every write so far durable.
@@ -1585,6 +1607,9 @@ impl Shared {
     /// without a node are skipped). Returns (shards acked, nodes failed).
     #[allow(clippy::too_many_arguments)]
     async fn put_segment(&self, nodes: &[u32], epoch: u64, seg: u64, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> (usize, Vec<u32>) {
+        if self.panic_next_put.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("injected segment put failure (test hook)");
+        }
         let sum_blocks = summary_blocks(entries.len());
         let summary = Summary {
             kind,
@@ -1632,6 +1657,7 @@ impl Shared {
             let (acked, failed) = self.put_segment(&nodes, epoch, seg, kind, entries, payload, map_bytes).await;
             self.avoid_nodes(&failed);
             if acked >= self.write_quorum() {
+                self.st.lock().unwrap().durable_tail = Some((epoch, seg));
                 if !failed.is_empty() {
                     tracing::warn!(ino = self.ino, epoch, seg, ?failed, acked, "segment written degraded; closing the epoch");
                     self.close_epoch(None);
@@ -1663,6 +1689,7 @@ impl Shared {
                 entries: c.entries.clone(),
             };
             apply_summary(&mut st.map, &summary);
+            st.durable_tail = Some((epoch, seg));
             st.applied += 1;
             st.segs_since_ckpt += 1;
             moved = true;
@@ -1671,6 +1698,24 @@ impl Shared {
         if moved {
             self.progress.notify_waiters();
         }
+    }
+
+    /// The log writer panicked: segments it had in flight may or may not
+    /// have landed, and the positions it reserved will never be filled. Seal
+    /// the epoch at the last durable segment (replay never looks past it),
+    /// and fail until the next flush starts a new log writer, which writes
+    /// everything not yet applied again in a new epoch.
+    fn writer_died(&self) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(w) = st.writer.take() {
+            let last = st.durable_tail.filter(|t| t.0 == w.epoch).map_or(0, |t| t.1);
+            st.to_seal = Some((w.epoch, last));
+        }
+        st.close_requested = false;
+        st.error = Some(LogError::Other(format!("volume {}: segment log writer failed", self.ino)));
+        drop(st);
+        tracing::error!(ino = self.ino, "segment log writer panicked; epoch sealed, writes retried on the next flush");
+        self.progress.notify_waiters();
     }
 
     fn fail(&self, e: LogError) {
@@ -1738,9 +1783,10 @@ async fn log_writer(sh: Arc<Shared>) {
             }
             continue;
         }
-        let Some(Ok((seq, epoch, seg, acked, failed))) = inflight.join_next().await else {
-            sh.fail(LogError::Other("segment write task failed".into()));
-            return;
+        let (seq, epoch, seg, acked, failed) = match inflight.join_next().await {
+            Some(Ok(r)) => r,
+            Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            _ => panic!("segment write task cancelled"),
         };
         sh.avoid_nodes(&failed);
         if acked >= quorum {
@@ -1759,7 +1805,11 @@ async fn log_writer(sh: Arc<Shared>) {
         // segment and everything after it again in a new epoch.
         let (mut first_fail, mut fail_seg, mut nodes_failed) = (seq, seg, failed);
         while let Some(j) = inflight.join_next().await {
-            let Ok((s, e, g, a, f)) = j else { continue };
+            let (s, e, g, a, f) = match j {
+                Ok(r) => r,
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Err(_) => panic!("segment write task cancelled"),
+            };
             debug_assert_eq!(e, epoch, "segments in flight share one epoch");
             sh.avoid_nodes(&f);
             if a >= quorum {
