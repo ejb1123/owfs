@@ -5,6 +5,8 @@
 # RDMA-capable address; each run maps the volumes with OWFS_RDMA=off (TCP)
 # or on. Prints throughput and CPU-seconds per GiB by process type, sampled
 # with pidstat for this cluster's processes only (method of bench-cpu.sh).
+# QD1=1 adds queue-depth-1 4k random read/write latency on one volume.
+# VERIFY=1 first writes and CRC-verifies 512 MiB through each device.
 # PERF=1 adds the top symbols (perf record) of each run.
 # Leaves the installed cluster (/etc/owfs, systemd services, drives) alone.
 #   scripts/remote.sh bench 'cargo build --release -q && sudo scripts/bench-cpu-rdma.sh [N] [ip]'
@@ -86,17 +88,31 @@ for line in open(f"{w}/pidstat"):
     cpu[key] += pct / 100.0
 total = sum(cpu.values())
 parts = "  ".join(f"{k} {v / gib:.2f}" for k, v in cpu.most_common())
-print(f"{label}: {gib:.1f} GiB at {s['bw'] / 2**20:.2f} GiB/s | CPU-s/GiB {total / gib:.2f}: {parts}")
+lat = s.get("clat_ns", {}).get("mean", 0) / 1000
+print(f"{label}: {gib:.1f} GiB at {s['bw'] / 2**20:.2f} GiB/s, {s['iops']:.0f} IOPS, mean {lat:.0f} us | CPU-s/GiB {total / gib:.2f}: {parts}")
 EOF
 }
 
 for transport in ${TRANSPORTS:-tcp rdma}; do
   rdma=on; [ $transport = tcp ] && rdma=off
   start_cluster  # fresh for each transport: same free space, no leftovers
-  for i in $(seq "$N"); do DEVS+=("$(OWFS_RDMA=$rdma RUST_LOG=info,owfs_wire=debug $BIN/owfs-ublk --meta $META map "rb$i" 2>>$W/ublk.log)"); done
+  for i in $(seq "$N"); do DEVS+=("$(OWFS_RDMA=$rdma RUST_LOG=info,owfs_wire=debug $BIN/owfs-ublk --meta $META map "rb$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
   echo "== $transport: $N segment volumes, chunk servers on $IP"
+  if [ -n "${VERIFY:-}" ]; then  # data integrity through ublk (mixed sizes, CRC-checked reads)
+    for d in "${DEVS[@]}"; do
+      fio --name=verify --filename="$d" --direct=1 --ioengine=io_uring --rw=randwrite --bsrange=4k-256k \
+          --iodepth=32 --size=512M --verify=crc32c --verify_fatal=1 --do_verify=1 --output-format=terse >/dev/null \
+        && echo "   verify $d: ok" || { echo "   verify $d: FAILED"; exit 1; }
+    done
+  fi
   measure "$transport seq write 1M qd32" --rw=write --bs=1M --iodepth=32 --size="$SIZE"
   measure "$transport seq read 1M qd32" --rw=read --bs=1M --iodepth=32 --size="$SIZE"
+  if [ -n "${QD1:-}" ]; then  # latency: one request at a time on one volume
+    one=("${DEVS[@]}"); DEVS=("${one[0]}")
+    measure "$transport rand read 4k qd1" --rw=randread --bs=4k --iodepth=1 --size="$SIZE" --time_based --runtime=10
+    measure "$transport rand write 4k qd1" --rw=randwrite --bs=4k --iodepth=1 --size="$SIZE" --time_based --runtime=10
+    DEVS=("${one[@]}")
+  fi
   [ -n "${ONLY_SEQ:-}" ] && { echo "   (RDMA connections accepted by the chunk servers: $(cat $W/cs*.log | grep -c 'RDMA connection accepted'))"; stop_cluster; continue; }
   measure "$transport rand read 4k qd64" --rw=randread --bs=4k --iodepth=64 --size="$SIZE" --time_based --runtime=15
   measure "$transport rand write 4k qd64" --rw=randwrite --bs=4k --iodepth=64 --size="$SIZE" --time_based --runtime=15

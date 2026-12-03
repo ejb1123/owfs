@@ -660,6 +660,7 @@ impl WireClient {
                 Ok(Some(c))
             }
             Err(e) => {
+                rdma::COUNTERS.connect_failures.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(server = %self.addr, %target, error = %e, "RDMA connection failed; using TCP");
                 *self.rdma.lock().unwrap() = RdmaState::Idle(Some(std::time::Instant::now() + RDMA_RETRY));
                 self.no_rdma(e)
@@ -677,6 +678,7 @@ impl WireClient {
         let max = rc.max_payload();
         let mut cap = cap.unwrap_or(max);
         if put.len() > max || cap > max {
+            rdma::COUNTERS.tcp_fallbacks.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
         for _ in 0..2 {
@@ -691,6 +693,7 @@ impl WireClient {
                 }
                 Ok(r) => return Ok(Some(r)),
                 Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && self.policy != RdmaPolicy::Require => {
+                    rdma::COUNTERS.tcp_fallbacks.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(server = %self.addr, error = %e, "RDMA request failed; retrying over TCP");
                     return Ok(None);
                 }
