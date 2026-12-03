@@ -32,6 +32,9 @@ declare -A MAC=([k1]=52:54:00:78:00:11 [k2]=52:54:00:78:00:12)
 declare -A MEM=([k1]=8192 [k2]=4096)
 declare -A CPU=([k1]=4 [k2]=2)
 SNAP_VER=v8.2.1
+# Device attach method on the nodes: nbd while owfs-ublk is banned on the
+# dev server (board, 2026-12-03); ublk is the driver's default.
+ATTACH=${ATTACH:-nbd}
 REL=$ROOT/target/release
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -191,6 +194,7 @@ cmd_deploy() {
   kc apply -f /home/csi/deploy/namespace.yaml >/dev/null
   kc -n owfs-csi create secret generic owfs-cluster --from-literal=meta=http://${IP[k1]}:7000 --from-literal=token="$tok" \
     --dry-run=client -o yaml | kc apply -f - >/dev/null
+  vssh k1 "sed -i 's|- --launcher=systemd|- --launcher=systemd\\n            - --attach=$ATTACH|' ~/deploy/node.yaml"
   kc apply -k /home/csi/deploy >/dev/null
   # Pick up a rebuilt image with the same tag.
   kc -n owfs-csi rollout restart deploy/owfs-csi-controller ds/owfs-csi-node >/dev/null
@@ -209,9 +213,9 @@ cmd_sanity() {
   vssh k1 "set -e
     W=/var/lib/csi-sanity; sudo rm -rf \$W; sudo mkdir -p \$W
     sudo env OWFS_TOKEN_FILE=/etc/owfs/token /usr/local/bin/owfs-csi --mode all --node-id sanity-node \
-      --endpoint unix://\$W/csi.sock --meta http://${IP[k1]}:7000 --state-dir \$W/state --bin-dir /usr/local/bin >\$W/driver.log 2>&1 &
+      --endpoint unix://\$W/csi.sock --meta http://${IP[k1]}:7000 --state-dir \$W/state --bin-dir /usr/local/bin --attach $ATTACH >\$W/driver.log 2>&1 &
     P=\$!
-    trap 'sudo kill \$P; wait \$P 2>/dev/null; for d in \$(sudo owfs-ublk list | awk \"{print \\\$1}\"); do sudo owfs-ublk unmap \$d; done' EXIT
+    trap 'sudo kill \$P; wait \$P 2>/dev/null; for d in \$(sudo owfs-ublk list | awk \"{print \\\$1}\"); do sudo owfs-ublk unmap \$d; done; for d in /sys/block/nbd*/pid; do [ -e \$d ] && sudo nbd-client -d /dev/\$(basename \$(dirname \$d)); done; sudo pkill -x owfs-nbd || true' EXIT
     for _ in \$(seq 50); do [ -S \$W/csi.sock ] && break; sleep 0.2; done
     sudo ~/go/bin/csi-sanity --csi.endpoint \$W/csi.sock --csi.stagingdir \$W/staging --csi.mountdir \$W/target \
       --csi.testvolumesize 67108864 --csi.testvolumeexpandsize 134217728 --ginkgo.v=false ${SANITY_ARGS:-} 2>&1 | tail -40
@@ -224,8 +228,8 @@ cmd_e2e() {
   say "Kubernetes end-to-end"
   vscp k1 '/tmp/' $ROOT/scripts/csi-e2e.sh
   vssh k1 'bash /tmp/csi-e2e.sh'
-  local left; left=$(vssh k2 'ls /dev/ublkb* 2>/dev/null | wc -l')
-  [ "$left" = 0 ] && echo "  ok  no ublk devices left on csi-k2" || { echo "  FAIL $left ublk devices left on csi-k2"; exit 1; }
+  local left; left=$(vssh k2 'ls /dev/ublkb* /sys/block/nbd*/pid 2>/dev/null | wc -l')
+  [ "$left" = 0 ] && echo "  ok  no ublk/nbd devices left on csi-k2" || { echo "  FAIL $left ublk/nbd devices left on csi-k2"; exit 1; }
 }
 
 cmd_down() {

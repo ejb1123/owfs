@@ -147,6 +147,6 @@ $K -n $NS delete pvc --all --wait=true --timeout=180s >/dev/null
 wait_until "all PVs gone" 120 sh -c "[ -z \"\$($K get pv -o name | grep -v '^$' || true)\" ]"
 wait_until "no VolumeAttachments" 60 sh -c "[ -z \"\$($K get volumeattachments -o name)\" ]"
 wait_until "no owfs volumes left" 60 sh -c "[ -z \"\$($OWFS volume list)\" ]"
-eq "no ublk devices left on csi-k1" "$(ls /dev/ublkb* 2>/dev/null | wc -l)" 0
+eq "no ublk/nbd devices left on csi-k1" "$(ls /dev/ublkb* /sys/block/nbd*/pid 2>/dev/null | wc -l)" 0
 $K delete ns $NS --wait=true >/dev/null
 printf '\n\033[32mall Kubernetes e2e tests passed\033[0m (%ss)\n' $(( $(date +%s) - T0 ))
