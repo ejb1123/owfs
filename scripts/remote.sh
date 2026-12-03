@@ -5,6 +5,13 @@
 #   scripts/remote.sh test -p owfs-client  # any cargo test args
 #   scripts/remote.sh cargo build --release
 #   scripts/remote.sh run 'any shell command'   # in the synced tree
+#   scripts/remote.sh e2e volumes|heal|ha|fuse   # an end-to-end suite (release build, sudo)
+#   scripts/remote.sh bench 'cmd'              # a benchmark: runs ALONE on the server
+#
+# One lock on the server keeps agents from skewing each other's numbers:
+# test/cargo/run take it shared (they may overlap each other), bench/e2e
+# take it exclusive (they wait for running builds/tests, and nothing else
+# starts until they finish). deploy-server.sh takes it exclusive too.
 #
 # The current working tree (whichever git worktree you run it from) is
 # copied to ~/dev/<dir name>/ on the server, with its own target dir, so
@@ -24,12 +31,21 @@ ssh -o BatchMode=yes "$HOST" "mkdir -p dev"
 rsync -az --delete --exclude target --exclude .git --exclude .claude "$ROOT/" "$HOST:$DEST/"
 
 cmd=${1:-test}; shift || true
+LOCK=-s
 case "$cmd" in
   test)  remote="cargo test ${JOBS:+-j $JOBS} $*" ;;
   cargo) remote="cargo $*" ;;
   run)   remote="$*" ;;
-  *) echo "usage: $0 {test [args]|cargo <args>|run <cmd>}" >&2; exit 2 ;;
+  bench) LOCK=-x; remote="$*" ;;
+  e2e)   LOCK=-x  # fixed 127.0.0.1 ports: one suite at a time
+         # Real processes on 127.0.0.1 (the live cluster listens elsewhere);
+         # the metadata "device" is an image file.
+         remote="cargo build --release -q && truncate -s 256M /tmp/owfs-e2e-meta-\$\$.img && \
+           LC_ALL=C.UTF-8 scripts/e2e-${1:?suite}.sh /tmp/owfs-e2e-meta-\$\$.img; \
+           rc=\$?; rm -f /tmp/owfs-e2e-meta-\$\$.img; exit \$rc" ;;
+  *) echo "usage: $0 {test [args]|cargo <args>|run <cmd>|e2e <suite>|bench <cmd>}" >&2; exit 2 ;;
 esac
 # -tt only when we have a terminal (colors, Ctrl-C reaches the remote side).
 TT=; [ -t 1 ] && TT=-tt
-exec ssh $TT -o BatchMode=yes "$HOST" "cd $DEST && source ~/.cargo/env && unset OWFS_TEST_DEVICE && $remote"
+LOCKED="exec 9>/tmp/owfs-dev.lock; flock -n $LOCK 9 || { echo '[remote.sh] waiting for the server lock (another agent is benchmarking or testing)' >&2; flock $LOCK 9; }"
+exec ssh $TT -o BatchMode=yes "$HOST" "$LOCKED; cd $DEST && source ~/.cargo/env && unset OWFS_TEST_DEVICE && $remote"
