@@ -124,6 +124,37 @@ pub struct NodeInfo {
     pub id: u32,
     pub url: String,
     pub state: NodeState,
+    /// Failure domain (e.g. the server's or rack's name). Placement puts a
+    /// stripe's shards in as many different domains as it can. Empty: the
+    /// node is a domain of its own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub domain: String,
+}
+
+impl NodeInfo {
+    /// Key nodes share iff they're in the same failure domain.
+    pub fn domain_key(&self) -> String {
+        domain_key(self.id, &self.domain)
+    }
+}
+
+/// Failure domain key for a node: its domain, or itself if it has none.
+pub fn domain_key(id: u32, domain: &str) -> String {
+    if domain.is_empty() {
+        format!("#node{id}")
+    } else {
+        domain.to_string()
+    }
+}
+
+/// Domain names: 1-64 of `[A-Za-z0-9._:/-]`, or empty to clear.
+fn check_domain(d: &str) -> FsResult<()> {
+    let ok = d.len() <= 64 && !d.starts_with('#') && d.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(FsError::Invalid)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +207,8 @@ pub enum Op {
     /// Raise the cluster feature level (never lowers it). Proposed only once
     /// every metadata server supports `level`; see `MAX_LEVEL`.
     SetLevel { level: u32 },
+    /// Put a node in a failure domain ("" = its own). Level 2.
+    SetNodeDomain { id: u32, domain: String },
 }
 
 /// Highest cluster feature level this build understands.
@@ -190,13 +223,16 @@ pub enum Op {
 /// | level | adds |
 /// |-------|------|
 /// | 1     | everything up to and including `SetLevel` (the baseline) |
-pub const MAX_LEVEL: u32 = 1;
+/// | 2     | `SetNodeDomain` (failure domains) |
+pub const MAX_LEVEL: u32 = 2;
 
 impl Op {
     /// Cluster feature level needed before this op may be committed.
     pub fn min_level(&self) -> u32 {
-        // Every op today is level 1. New ops: add an arm with the new level.
-        1
+        match self {
+            Op::SetNodeDomain { .. } => 2,
+            _ => 1,
+        }
     }
 }
 
@@ -725,6 +761,12 @@ impl Fs {
                     return Err(FsError::NotFound);
                 }
             }
+            Op::SetNodeDomain { id, domain } => {
+                check_domain(domain)?;
+                if !self.nodes.contains_key(id) {
+                    return Err(FsError::NotFound);
+                }
+            }
         }
         Ok(())
     }
@@ -917,10 +959,13 @@ impl Fs {
                 self.next_ino = self.next_ino.max(ino + 1);
             }
             Op::AddNode { id, url } => {
-                self.nodes.insert(id, NodeInfo { id, url, state: NodeState::Up });
+                self.nodes.insert(id, NodeInfo { id, url, state: NodeState::Up, domain: String::new() });
             }
             Op::SetNodeState { id, state } => {
                 self.nodes.get_mut(&id).unwrap().state = state;
+            }
+            Op::SetNodeDomain { id, domain } => {
+                self.nodes.get_mut(&id).unwrap().domain = domain;
             }
         }
         freed
@@ -1170,8 +1215,8 @@ mod tests {
         v.as_object_mut().unwrap().remove("level");
         let old: FsSnapshot = serde_json::from_value(v).unwrap();
         assert_eq!(Fs::restore(old).level(), 1);
-        // Every op today needs only level 1.
         assert_eq!(Op::Noop.min_level(), 1);
+        assert_eq!(Op::SetNodeDomain { id: 0, domain: "a".into() }.min_level(), 2);
     }
 
     #[test]

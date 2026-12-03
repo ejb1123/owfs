@@ -974,6 +974,7 @@ dependencies = [
  "owfs-blockio",
  "owfs-chunkserver",
  "owfs-client",
+ "owfs-core",
  "owfs-meta",
  "reqwest",
  "serde",

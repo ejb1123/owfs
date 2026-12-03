@@ -54,7 +54,16 @@ enum NodeCmd {
     /// List chunk servers and their states.
     List,
     /// Register a new chunk server (the manager rebalances onto it).
-    Add { url: String },
+    Add {
+        url: String,
+        /// Failure domain (e.g. the server's hostname or a rack).
+        #[arg(long)]
+        domain: Option<String>,
+    },
+    /// Put a node in a failure domain ("" = its own). Stripes are spread
+    /// so no domain holds more of a stripe than needed; the manager moves
+    /// existing data to match.
+    Domain { id: u32, domain: String },
     /// Take a node out: the manager rebuilds its shards elsewhere.
     Out { id: u32 },
     /// Bring a node back in.
@@ -146,12 +155,18 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                     println!("{}", serde_json::to_string(&nodes).unwrap());
                 } else {
                     for n in nodes {
-                        println!("{:>4}  {:<5}  {}", n.id, format!("{:?}", n.state).to_lowercase(), n.url);
+                        let d = if n.domain.is_empty() { "-" } else { n.domain.as_str() };
+                        println!("{:>4}  {:<5}  {:<16} {}", n.id, format!("{:?}", n.state).to_lowercase(), d, n.url);
                     }
                 }
             }
-            NodeCmd::Add { url } => {
-                let n = meta.add_node(url).await?;
+            NodeCmd::Domain { id, domain } => meta.set_node_domain(*id, domain).await?,
+            NodeCmd::Add { url, domain } => {
+                let mut n = meta.add_node(url).await?;
+                if let Some(d) = domain {
+                    meta.set_node_domain(n.id, d).await?;
+                    n.domain = d.clone();
+                }
                 if cli.json { println!("{}", serde_json::to_string(&n).unwrap()) } else { println!("added node {} ({})", n.id, n.url) }
             }
             NodeCmd::Out { id } => meta.set_node_state(*id, NodeState::Out).await?,
@@ -190,10 +205,41 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             .filter(|(_, _, l)| l.nodes.iter().any(|n| *n == NO_NODE || state.get(n) != Some(&NodeState::Up)))
             .count();
         let up = cfg.nodes.iter().filter(|n| n.state == NodeState::Up).count();
+        // Failure domains: a stripe survives losing any one domain only if
+        // the shards it has already lost (on nodes that aren't Up) plus the
+        // most it has in any one domain don't exceed its parity.
+        let dom: std::collections::HashMap<u32, String> = cfg.nodes.iter().map(|n| (n.id, n.domain_key())).collect();
+        let domains: std::collections::HashSet<&String> =
+            cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| &dom[&n.id]).collect();
+        let parity = cfg.layout.parity as usize;
+        let exposed = stripes
+            .iter()
+            .filter(|(_, _, l)| {
+                let live: Vec<u32> = l.nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
+                let lost = l.nodes.len() - live.len();
+                lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > parity
+            })
+            .count();
         if cli.json {
-            println!("{}", serde_json::json!({"stripes": stripes.len(), "degraded": degraded, "nodes_up": up, "nodes": cfg.nodes.len()}));
+            println!(
+                "{}",
+                serde_json::json!({"stripes": stripes.len(), "degraded": degraded, "nodes_up": up, "nodes": cfg.nodes.len(),
+                    "domains": domains.len(), "domain_exposed": exposed})
+            );
         } else {
             println!("{} stripes, {degraded} degraded; {up}/{} nodes up", stripes.len(), cfg.nodes.len());
+            match exposed {
+                0 => println!("{} failure domains; every stripe survives losing any one domain", domains.len()),
+                n => println!(
+                    "{} failure domains; {n} stripes would become unreadable if one domain failed{}",
+                    domains.len(),
+                    if domains.len() as u64 * cfg.layout.parity as u64 >= (cfg.layout.data + cfg.layout.parity) as u64 {
+                        " (the manager is spreading them)"
+                    } else {
+                        " (too few domains for this layout)"
+                    }
+                ),
+            }
         }
         return Ok(());
     }

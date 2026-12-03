@@ -31,6 +31,12 @@
   reference goes.
 - Placement is chosen at write time with rendezvous hashing over up nodes,
   then **stored** in metadata, so moving data never needs rehashing.
+- **Failure domains.** Each node may carry a domain label (server, rack).
+  Candidates are reordered so each domain's best node comes first, then each
+  domain's second-best, and so on: a stripe lands in as many domains as
+  possible. A stripe survives losing a whole domain when no domain holds more
+  than `parity` of its shards, so 4+2 needs at least 3 domains for that.
+  Unlabelled nodes are their own domain (drive-level on a single server).
 
 ## Write path
 
@@ -69,6 +75,12 @@ flight). If any are missing or fail their CRC, read parity and reconstruct.
 - Clients take a list of metadata URLs and follow `421 ENOTLEADER` redirects.
 
 ## Healing
+
+Repair puts a rebuilt shard in the domain holding the fewest of that stripe's
+shards. Rebalance first moves shards out of over-full domains (at most
+`ceil(width / domains)` per domain), then evens out load without making any
+stripe's spread worse. This is what turns a second and third server into real
+protection for data written before they existed.
 
 The manager loops: health pass (heartbeats → up/down, down too long → out),
 repair pass (rebuild shards on out/missing nodes via reconstruct, then a

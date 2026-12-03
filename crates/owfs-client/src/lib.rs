@@ -20,7 +20,7 @@ pub mod meta;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_core::layout::StripeLayout;
-use owfs_core::placement::{rank_nodes, PlacementError};
+use owfs_core::placement::{rank_nodes, spread_domains, PlacementError};
 use owfs_core::{ChunkId, NodeId, StripeId};
 use owfs_ec::{decode_stripe, encode_stripe, reconstruct_all, EcError};
 use owfs_meta::fs::{FreedStripe, NodeInfo, NodeState, StripeLoc, StripeWrite, NO_NODE};
@@ -108,6 +108,14 @@ pub struct Node {
 struct NodeTable {
     urls: HashMap<u32, String>,
     state: HashMap<u32, NodeState>,
+    /// Failure domain per node (absent/empty = its own).
+    domain: HashMap<u32, String>,
+}
+
+impl NodeTable {
+    fn domain_key(&self, id: u32) -> String {
+        owfs_meta::fs::domain_key(id, self.domain.get(&id).map_or("", |d| d.as_str()))
+    }
 }
 
 #[derive(Clone)]
@@ -142,6 +150,12 @@ impl Client {
         let mut t = self.nodes.write().unwrap();
         t.urls = infos.iter().map(|n| (n.id, n.url.trim_end_matches('/').to_string())).collect();
         t.state = infos.iter().map(|n| (n.id, n.state)).collect();
+        t.domain = infos.iter().map(|n| (n.id, n.domain.clone())).collect();
+    }
+
+    /// Failure domain key of a node (see `NodeInfo::domain_key`).
+    pub fn domain_key(&self, id: u32) -> String {
+        self.nodes.read().unwrap().domain_key(id)
     }
 
     pub fn with_quorum(mut self, q: WriteQuorum) -> Result<Self, ClientError> {
@@ -161,15 +175,19 @@ impl Client {
     }
 
     /// Placement candidates for a stripe: rendezvous order over nodes that
-    /// aren't Out, with Up nodes before Down ones. The first `width` are the
-    /// preferred placement; the rest are fallbacks.
+    /// aren't Out, with Up nodes before Down ones, each group spread over
+    /// failure domains (every domain's best node first, then the
+    /// second-best...). The first `width` are the preferred placement; the
+    /// rest are fallbacks.
     pub fn candidates(&self, sid: StripeId) -> Vec<u32> {
         let t = self.nodes.read().unwrap();
         let ids: Vec<NodeId> =
             t.state.iter().filter(|(_, s)| **s != NodeState::Out).map(|(&id, _)| NodeId(id)).collect();
-        let mut ranked: Vec<u32> = rank_nodes(sid.key(), &ids).into_iter().map(|n| n.0).collect();
-        ranked.sort_by_key(|id| t.state[id] != NodeState::Up); // stable: keeps rendezvous order
-        ranked
+        let ranked: Vec<u32> = rank_nodes(sid.key(), &ids).into_iter().map(|n| n.0).collect();
+        let (up, down): (Vec<u32>, Vec<u32>) = ranked.into_iter().partition(|id| t.state[id] == NodeState::Up);
+        let mut out = spread_domains(&up, |n| t.domain_key(n));
+        out.extend(spread_domains(&down, |n| t.domain_key(n)));
+        out
     }
 
     // ---------------------------------------------------------- shard ops

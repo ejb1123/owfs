@@ -111,6 +111,14 @@ metadata server runs the new release, `owfsctl cluster upgrade` enables
 features that need it (not reversible). `owfs-chunkserver --device X --inspect`
 shows a drive's format.
 
+## Failure domains
+
+Label nodes with the server (or rack) they're in:
+`owfsctl node domain <id> server-b`, or `owfsctl node add <url> --domain server-b`.
+New stripes spread over domains; the manager re-spreads old ones.
+`owfsctl health` reports whether every stripe survives losing a whole domain
+(4+2 needs at least 3 domains).
+
 ## Security
 
 Every API requires the cluster token (`Authorization: Bearer`, from

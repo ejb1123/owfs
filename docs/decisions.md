@@ -53,3 +53,12 @@ Each device superblock carries a major version plus `compat`, `ro_compat` and
 → open read-only; unknown compat → ignore. Metadata carries a cluster feature
 level in the replicated state; new op kinds are only proposed once every
 metadata server supports the level. See [on-disk-formats.md](on-disk-formats.md).
+
+### 2026-12-03 — Failure domains as labels on top of rendezvous placement
+Rather than a CRUSH-style hierarchy, each node gets one free-form domain
+label and candidates are reordered by "tier within domain". Deterministic,
+changes nothing when every node is its own domain, and needs no new map.
+Hierarchies (rack/host) can be expressed as labels like `rack1/host3` later.
+Setting a domain is a new op, so it is gated on cluster feature level 2:
+the first real use of the upgrade mechanism. Freshly formatted clusters start
+at the highest level their binaries support.

@@ -54,6 +54,38 @@ pub fn rank_nodes(key: u64, nodes: &[NodeId]) -> Vec<NodeId> {
     scored.into_iter().map(|(_, n)| n).collect()
 }
 
+/// Reorder a ranked candidate list so the front spans as many failure
+/// domains as possible: each domain's best-ranked node first (in rank
+/// order), then each domain's second-best, and so on. Deterministic and
+/// stable, so with every node in its own domain it changes nothing.
+///
+/// Taking the first `width` then gives every domain at most
+/// `ceil(width / domains)` shards of a stripe.
+pub fn spread_domains<D: Eq + std::hash::Hash>(ranked: &[u32], domain: impl Fn(u32) -> D) -> Vec<u32> {
+    let mut seen: std::collections::HashMap<D, usize> = std::collections::HashMap::new();
+    let mut tiered: Vec<(usize, usize, u32)> = ranked
+        .iter()
+        .enumerate()
+        .map(|(pos, &n)| {
+            let c = seen.entry(domain(n)).or_insert(0);
+            *c += 1;
+            (*c - 1, pos, n)
+        })
+        .collect();
+    tiered.sort_unstable();
+    tiered.into_iter().map(|(_, _, n)| n).collect()
+}
+
+/// Largest number of a stripe's shards that sit in one failure domain
+/// (`NO_NODE`-style placeholders are skipped by the caller's filter).
+pub fn max_per_domain<D: Eq + std::hash::Hash>(nodes: impl IntoIterator<Item = u32>, domain: impl Fn(u32) -> D) -> usize {
+    let mut count: std::collections::HashMap<D, usize> = std::collections::HashMap::new();
+    for n in nodes {
+        *count.entry(domain(n)).or_insert(0) += 1;
+    }
+    count.into_values().max().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +160,39 @@ mod tests {
             place_stripe(1, &cluster(4), 6),
             Err(PlacementError::NotEnoughNodes { width: 6, available: 4 })
         );
+    }
+
+    #[test]
+    fn domains_spread_shards() {
+        // 9 nodes in 3 domains of 3 (domain = id / 3); 4+2 stripes.
+        let nodes = cluster(9);
+        let dom = |n: u32| n / 3;
+        for key in 0..2000u64 {
+            let ranked: Vec<u32> = rank_nodes(key, &nodes).into_iter().map(|n| n.0).collect();
+            let spread = spread_domains(&ranked, dom);
+            assert_eq!(spread.len(), 9);
+            assert_eq!(max_per_domain(spread[..6].iter().copied(), dom), 2, "key {key}: {spread:?}");
+            // Within a tier, rendezvous order is kept (stability).
+            let tier0: Vec<u32> = ranked.iter().copied().filter(|n| spread[..3].contains(n)).collect();
+            assert_eq!(&spread[..3], &tier0[..]);
+        }
+        // Every node its own domain: no change at all.
+        let ranked: Vec<u32> = rank_nodes(7, &nodes).into_iter().map(|n| n.0).collect();
+        assert_eq!(spread_domains(&ranked, |n| n), ranked);
+        // One domain: no change either.
+        assert_eq!(spread_domains(&ranked, |_| 0), ranked);
+    }
+
+    #[test]
+    fn uneven_domains_still_spread() {
+        // Domains of sizes 5, 1, 1: the two small ones always get a shard.
+        let nodes = cluster(7);
+        let dom = |n: u32| if n < 5 { 0 } else { n };
+        for key in 0..500u64 {
+            let ranked: Vec<u32> = rank_nodes(key, &nodes).into_iter().map(|n| n.0).collect();
+            let s = spread_domains(&ranked, dom);
+            assert!(s[..6].contains(&5) && s[..6].contains(&6));
+            assert_eq!(max_per_domain(s[..6].iter().copied(), dom), 4);
+        }
     }
 }

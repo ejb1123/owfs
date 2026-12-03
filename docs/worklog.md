@@ -41,3 +41,15 @@ decisions, benchmarks, testing, hardware, research (commit `cbb14a4`).
 - Bug caught by the new test: a restarted old server passed the startup
   level check (its commit hint lagged) and would have applied the raise at
   runtime. It now halts at that entry: no applying, serving or leading.
+
+**Failure domains (done):** `NodeInfo.domain`, `Op::SetNodeDomain` (level 2),
+domain-spread candidates in the client, domain-aware repair targets, a
+rebalance pass that re-spreads old stripes, `owfsctl node domain`,
+`node add --domain`, `health` reports stripes exposed to a domain failure.
+New clusters auto-raise to the highest feature level at `--format`.
+Tests: placement spread, manager test (9 drives as 3 servers, whole server
+killed), heal e2e kills a 2-drive "server".
+- Bug caught by the heal e2e: `owfsctl health` counted shards on dead nodes
+  as if they sat in separate safe domains, so it said "survives losing a
+  domain" for stripes that were already degraded. Exposure now counts shards
+  on non-Up nodes as lost.

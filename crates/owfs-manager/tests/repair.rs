@@ -299,3 +299,53 @@ async fn failed_log_append_retires_the_epoch_safely() {
     assert_eq!(r.read(100, 6).await.unwrap(), b"second");
     assert_eq!(r.read(200, 5).await.unwrap(), b"third");
 }
+
+/// Failure domains: 9 drives in 3 "servers". Data written before domains
+/// were set gets moved so no server holds more than 2 shards of a 4+2
+/// stripe; new writes are spread from the start; losing a whole server
+/// loses nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failure_domains_spread_stripes_so_a_whole_server_can_fail() {
+    let mut c = Cluster::start(9).await;
+    let server = |n: u32| format!("server-{}", n / 3);
+    let worst = |p: &[Vec<u32>]| {
+        p.iter().map(|nodes| owfs_core::placement::max_per_domain(nodes.iter().copied(), server)).max().unwrap()
+    };
+
+    // Before domains: every drive is its own domain, so stripes land
+    // anywhere; some have 3 shards on one server.
+    let old = sample(1_500_000);
+    let old_ino = c.write_file("old", &old, WriteQuorum::All).await;
+    assert!(worst(&placements(&c).await) > 2, "expected some badly spread stripes");
+
+    for id in 0..9u32 {
+        c.meta().set_node_domain(id, &server(id)).await.unwrap();
+    }
+    let info = c.meta().config().await.unwrap();
+    assert!(info.nodes.iter().all(|n| n.domain == server(n.id)));
+
+    // New writes are spread right away.
+    let before: std::collections::HashSet<Vec<u32>> = placements(&c).await.into_iter().collect();
+    let new = sample(900_000);
+    let new_ino = c.write_file("new", &new, WriteQuorum::All).await;
+    let fresh: Vec<Vec<u32>> = placements(&c).await.into_iter().filter(|p| !before.contains(p)).collect();
+    assert!(!fresh.is_empty());
+    assert_eq!(worst(&fresh), 2, "new stripes: at most 2 shards per server");
+
+    // The manager fixes the old ones.
+    let mut m = c.manager().await;
+    assert!(m.rebalance_pass().await.unwrap() > 0);
+    assert_eq!(worst(&placements(&c).await), 2, "every stripe: at most 2 shards per server");
+    m.rebalance_pass().await.unwrap();
+    assert_eq!(worst(&placements(&c).await), 2, "load balancing keeps the spread");
+
+    // A whole server (3 drives) dies: everything is still readable.
+    for i in 3..6 {
+        c.kill(i).await;
+    }
+    assert_eq!(c.read_file(old_ino, old.len() as u64).await, old);
+    assert_eq!(c.read_file(new_ino, new.len() as u64).await, new);
+
+    // Bad domain names are refused.
+    assert!(c.meta().set_node_domain(0, "#nope").await.is_err());
+}

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+owfs-core.workspace = true
 owfs-auth = { path = "../owfs-auth" }
 owfs-client = { path = "../owfs-client" }
 owfs-meta = { path = "../owfs-meta" }

@@ -146,7 +146,10 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::Rollback { ino, .. }
         | Op::Clone { ino, .. } => Some(*ino),
         Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
-        Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. } | Op::Noop | Op::SetLevel { .. } => None,
+        Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
+        | Op::SetNodeDomain { .. }
+        | Op::Noop
+        | Op::SetLevel { .. } => None,
     };
     Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
 }
@@ -160,6 +163,8 @@ impl MetaService {
         for url in chunkservers {
             svc.add_node(url).await?;
         }
+        // A new cluster starts with every feature this build has.
+        svc.raise_level(None).await?;
         Ok(svc)
     }
 
@@ -417,6 +422,11 @@ impl MetaService {
         self.mutate(|_| Op::SetNodeState { id, state }).await.map(|_| ())
     }
 
+    /// Put a node in a failure domain (needs cluster feature level 2).
+    pub async fn set_node_domain(&self, id: u32, domain: &str) -> Result<(), MetaError> {
+        self.mutate(|_| Op::SetNodeDomain { id, domain: domain.to_string() }).await.map(|_| ())
+    }
+
     /// Commit point of a write (see `Op::CommitStripes`).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, MetaError> {
         self.mutate(|now| Op::CommitStripes { ino: req.ino, stripes: req.stripes, size: req.size, now, wal: req.wal }).await
@@ -580,6 +590,12 @@ pub struct AddNodeReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeDomainReq {
+    pub id: u32,
+    pub domain: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStateReq {
     pub id: u32,
     pub state: NodeState,
@@ -671,6 +687,13 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             "/nodes/state",
             post(|State(s): Svc, Json(r): Json<NodeStateReq>| async move {
                 s.set_node_state(r.id, r.state).await?;
+                R::Ok(Json(()))
+            }),
+        )
+        .route(
+            "/nodes/domain",
+            post(|State(s): Svc, Json(r): Json<NodeDomainReq>| async move {
+                s.set_node_domain(r.id, &r.domain).await?;
                 R::Ok(Json(()))
             }),
         )

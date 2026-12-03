@@ -188,16 +188,20 @@ impl Manager {
         let mut nodes = loc.nodes.clone();
         let mut placed = Vec::new();
         for &i in bad {
-            // Prefer a healthy node holding no shard of this stripe; if there
-            // is none, a healthy node can take back its own lost shard.
+            // Prefer a healthy node holding no shard of this stripe, in the
+            // failure domain with the fewest of the stripe's other shards;
+            // if there is none, a healthy node can take back its own lost shard.
             let in_use: HashSet<u32> = nodes.iter().copied().collect();
             let own = loc.nodes[i];
+            let others = self.domain_counts(nodes.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &n)| n));
             let target = self
                 .data
                 .candidates(sid)
                 .into_iter()
-                .filter(|n| state.get(n) == Some(&NodeState::Up))
-                .find(|n| !in_use.contains(n))
+                .filter(|n| state.get(n) == Some(&NodeState::Up) && !in_use.contains(n))
+                .enumerate()
+                .min_by_key(|&(pos, n)| (others.get(&self.data.domain_key(n)).copied().unwrap_or(0), pos))
+                .map(|(_, n)| n)
                 .or_else(|| (own != NO_NODE && state.get(&own) == Some(&NodeState::Up)).then_some(own));
             let Some(target) = target else { continue };
             let c = ChunkId { stripe: sid, version: loc.version, index: i as u8 };
@@ -248,43 +252,73 @@ impl Manager {
         }
 
         let mut moves = 0;
+
+        // 1. Failure domains: no domain should hold more of a stripe's shards
+        //    than an even spread over the domains with Up nodes allows (this
+        //    is what makes adding a second server add protection).
+        let up_domains: HashSet<String> = up.iter().map(|&n| self.data.domain_key(n)).collect();
+        if up_domains.len() > 1 {
+            for pos in 0..stripes.len() {
+                if moves >= self.cfg.max_moves {
+                    break;
+                }
+                let width = stripes[pos].2.nodes.len();
+                let cap = width.div_ceil(up_domains.len());
+                loop {
+                    let loc = stripes[pos].2.clone();
+                    let counts = self.domain_counts(loc.nodes.iter().copied());
+                    let Some((crowded, &most)) = counts.iter().max_by_key(|(d, c)| (**c, std::cmp::Reverse((*d).clone()))) else {
+                        break;
+                    };
+                    if most <= cap {
+                        break;
+                    }
+                    // Least-represented domain with an Up node not in this stripe.
+                    let dst = up
+                        .iter()
+                        .copied()
+                        .filter(|n| !loc.nodes.contains(n))
+                        .min_by_key(|&n| (counts.get(&self.data.domain_key(n)).copied().unwrap_or(0), load[&n], n));
+                    let Some(dst) = dst else { break };
+                    if counts.get(&self.data.domain_key(dst)).copied().unwrap_or(0) + 1 >= most {
+                        break; // no move would improve the spread
+                    }
+                    let i = loc.nodes.iter().position(|&n| n != NO_NODE && &self.data.domain_key(n) == crowded).unwrap();
+                    let src = loc.nodes[i];
+                    if !self.move_shard(&mut stripes[pos], i, dst).await? {
+                        break;
+                    }
+                    if let Some(c) = load.get_mut(&src) {
+                        *c -= 1;
+                    }
+                    *load.get_mut(&dst).unwrap() += 1;
+                    moves += 1;
+                }
+            }
+        }
+
+        // 2. Load: from the fullest node to the emptiest, never making a
+        //    stripe's domain spread worse.
         while moves < self.cfg.max_moves {
             let (&src, &hi) = load.iter().max_by_key(|(id, c)| (**c, std::cmp::Reverse(**id))).unwrap();
             let (&dst, &lo) = load.iter().min_by_key(|(id, c)| (**c, **id)).unwrap();
             if hi <= lo + 1 {
                 break;
             }
-            // A stripe with a shard on `src` and none on `dst`.
-            let Some(pos) = stripes.iter().position(|(_, _, l)| l.nodes.contains(&src) && !l.nodes.contains(&dst)) else {
+            // A stripe with a shard on `src`, none on `dst`, where `dst`'s
+            // domain holds fewer of its shards than `src`'s (or is the same).
+            let (ds, dd) = (self.data.domain_key(src), self.data.domain_key(dst));
+            let Some(pos) = stripes.iter().position(|(_, _, l)| {
+                if !l.nodes.contains(&src) || l.nodes.contains(&dst) {
+                    return false;
+                }
+                let counts = self.domain_counts(l.nodes.iter().copied());
+                ds == dd || counts.get(&dd).copied().unwrap_or(0) < counts.get(&ds).copied().unwrap_or(0)
+            }) else {
                 break;
             };
-            let (ino, stripe, loc) = stripes[pos].clone();
-            let i = loc.nodes.iter().position(|&n| n == src).unwrap();
-            let c = ChunkId { stripe: StripeId { inode: ino, stripe }, version: loc.version, index: i as u8 };
-
-            let copied = match self.data.get_shard(src, &c).await {
-                Some(bytes) => self.data.put_shard(dst, &c, bytes).await,
-                None => false,
-            };
-            let moved = match copied {
-                true => {
-                    let mut nodes = loc.nodes.clone();
-                    nodes[i] = dst;
-                    match self.meta.update_placement(PlacementReq { ino, stripe, version: loc.version, nodes: nodes.clone() }).await {
-                        Ok(_) => {
-                            self.data.delete_shard(src, &c).await;
-                            stripes[pos].2.nodes = nodes;
-                            true
-                        }
-                        Err(ClientError::Fs(FsError::Stale)) => {
-                            self.data.delete_shard(dst, &c).await;
-                            false
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                false => false,
-            };
+            let i = stripes[pos].2.nodes.iter().position(|&n| n == src).unwrap();
+            let moved = self.move_shard(&mut stripes[pos], i, dst).await?;
             if moved {
                 *load.get_mut(&src).unwrap() -= 1;
                 *load.get_mut(&dst).unwrap() += 1;
@@ -297,6 +331,45 @@ impl Manager {
             tracing::info!(moves, "rebalanced");
         }
         Ok(moves)
+    }
+
+    /// How many of these nodes are in each failure domain (`NO_NODE` skipped).
+    fn domain_counts(&self, nodes: impl Iterator<Item = u32>) -> HashMap<String, usize> {
+        let mut m = HashMap::new();
+        for n in nodes.filter(|&n| n != NO_NODE) {
+            *m.entry(self.data.domain_key(n)).or_insert(0) += 1;
+        }
+        m
+    }
+
+    /// Copy shard `i` of a stripe to `dst`, then point metadata at it
+    /// (conditional: refused if the stripe was rewritten meanwhile), then
+    /// delete the old copy. Updates `entry` on success.
+    async fn move_shard(&self, entry: &mut (u64, u64, StripeLoc), i: usize, dst: u32) -> Result<bool, ClientError> {
+        let (ino, stripe, loc) = entry.clone();
+        let src = loc.nodes[i];
+        let c = ChunkId { stripe: StripeId { inode: ino, stripe }, version: loc.version, index: i as u8 };
+        let copied = match self.data.get_shard(src, &c).await {
+            Some(bytes) => self.data.put_shard(dst, &c, bytes).await,
+            None => false,
+        };
+        if !copied {
+            return Ok(false);
+        }
+        let mut nodes = loc.nodes.clone();
+        nodes[i] = dst;
+        match self.meta.update_placement(PlacementReq { ino, stripe, version: loc.version, nodes: nodes.clone() }).await {
+            Ok(_) => {
+                self.data.delete_shard(src, &c).await;
+                entry.2.nodes = nodes;
+                Ok(true)
+            }
+            Err(ClientError::Fs(FsError::Stale)) => {
+                self.data.delete_shard(dst, &c).await;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Verify checksums everywhere, detect missing shards, collect orphans.

@@ -117,6 +117,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    if format {
+        // A new cluster starts with every feature this build has. Raising
+        // needs a leader and every peer up, so keep trying for a while.
+        let svc = svc.clone();
+        tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            while svc.fs_level().await < owfs_meta::fs::MAX_LEVEL && std::time::Instant::now() < deadline {
+                let _ = svc.raise_level(None).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        });
+    }
+
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(listen = %args.listen, replicated, "metadata service up");
     axum::serve(listener, owfs_auth::protect(router(svc), owfs_auth::token()))

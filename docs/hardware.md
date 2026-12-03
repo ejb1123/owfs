@@ -13,8 +13,12 @@ Layout via `owfs-setup-single-node`:
 - One chunk server per NVMe drive (6), erasure coding 4+2: any 2 drives can fail.
 - 3 Raft metadata servers on small partitions of the first three drives.
 - Manager, NBD daemon, cluster token.
-- Failure domain on one server is the **drive**. With one server, losing the
-  server loses access (not data).
+- Failure domain on one server is the **drive** (no labels needed). With one
+  server, losing the server loses access (not data).
+- When servers are added: label every node with its server
+  (`owfsctl node domain <id> <server>`). With 3+ servers, 4+2 stripes are
+  spread 2 per server and the manager moves existing data to match;
+  `owfsctl health` says when every stripe survives a whole-server failure.
 
 ```sh
 owfs-setup-single-node --drives "/dev/nvme0n1 ... /dev/nvme5n1" --address <storage-ip>          # dry run

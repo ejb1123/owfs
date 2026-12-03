@@ -299,35 +299,40 @@ async fn lagging_follower_catches_up_from_a_snapshot() {
 /// Rolling upgrade: the cluster feature level only goes up once every
 /// metadata server supports it, and a server too old for the level the
 /// cluster reached refuses to start instead of misreading the log.
+/// Servers built with `MAX_LEVEL` play "old"; `NEW` plays the next release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn feature_level_waits_for_every_server() {
+    const OLD: u32 = MAX_LEVEL;
+    const NEW: u32 = MAX_LEVEL + 1;
     let mut c = Cluster::start(3).await;
     let l = c.wait_leader().await;
     let info = c.svc(l).level_info().await.unwrap();
-    assert_eq!(info.level, 1);
-    assert!(info.servers.iter().all(|s| s.max_level == Some(MAX_LEVEL)), "{info:?}");
+    assert_eq!(info.level, 1, "a cluster started without --format logic stays at level 1");
+    assert!(info.servers.iter().all(|s| s.max_level == Some(OLD)), "{info:?}");
+    // Every server supports OLD: raising to it works.
+    assert_eq!(c.svc(l).raise_level(None).await.unwrap().level, OLD);
 
-    // "Upgrade" two servers to a build that supports level 2.
+    // "Upgrade" two servers to the next release.
     let new = (0..3).filter(|&i| i != l).collect::<Vec<_>>();
     for &i in &new {
         c.kill(i).await;
-        c.nodes[i].max_level = 2;
+        c.nodes[i].max_level = NEW;
         c.restart(i).await;
     }
     let l = c.wait_leader().await;
-    let old = (0..3).find(|&i| c.nodes[i].max_level == 1).unwrap();
-    // One server is still old: raising to 2 is refused, by default nothing changes.
-    match c.svc(l).raise_level(Some(2)).await {
-        Err(MetaError::Upgrade(m)) => assert!(m.contains("supports only 1"), "{m}"),
+    let old = (0..3).find(|&i| c.nodes[i].max_level == OLD).unwrap();
+    // One server is still old: raising is refused; by default nothing changes.
+    match c.svc(l).raise_level(Some(NEW)).await {
+        Err(MetaError::Upgrade(m)) => assert!(m.contains(&format!("supports only {OLD}")), "{m}"),
         other => panic!("expected refusal, got {other:?}"),
     }
-    assert_eq!(c.svc(l).raise_level(None).await.unwrap().level, 1);
+    assert_eq!(c.svc(l).raise_level(None).await.unwrap().level, OLD);
 
     // The old server is down: refused too (can't prove it's upgraded).
     c.kill(old).await;
-    c.nodes[old].max_level = 2;
+    c.nodes[old].max_level = NEW;
     let l = c.wait_leader().await;
-    match c.svc(l).raise_level(Some(2)).await {
+    match c.svc(l).raise_level(Some(NEW)).await {
         Err(MetaError::Upgrade(m)) => assert!(m.contains("unreachable"), "{m}"),
         other => panic!("expected refusal, got {other:?}"),
     }
@@ -335,23 +340,22 @@ async fn feature_level_waits_for_every_server() {
     // All upgraded: the level goes up and replicates.
     c.restart(old).await;
     let l = c.wait_leader().await;
-    assert_eq!(c.svc(l).raise_level(None).await.unwrap().level, 2);
+    assert_eq!(c.svc(l).raise_level(None).await.unwrap().level, NEW);
     c.wait_converged(l).await;
     for i in 0..3 {
-        assert_eq!(c.svc(i).fs_level().await, 2, "server {i}");
+        assert_eq!(c.svc(i).fs_level().await, NEW, "server {i}");
     }
     // Writes still work at the new level.
     c.svc(l).mkdir(ROOT, "after-upgrade", 0o755).await.unwrap();
 
-    // Downgrading one server's binary: it refuses to start.
+    // Downgrading one server's binary: it refuses to start, or halts as soon
+    // as it reaches the raise in the log; it never applies past it.
     let f = (l + 1) % 3;
     c.kill(f).await;
-    c.nodes[f].max_level = 1;
+    c.nodes[f].max_level = OLD;
     let peers = c.peers.clone();
-    // Either at startup (the raise is known committed) or as soon as it
-    // reaches the raise in the log, it stops: it never applies past it.
     match c.nodes[f].try_boot(f as u32, &peers, None, false).await {
-        Err(MetaError::Upgrade(m)) => assert!(m.contains("supports up to 1"), "{m}"),
+        Err(MetaError::Upgrade(m)) => assert!(m.contains(&format!("supports up to {OLD}")), "{m}"),
         Err(e) => panic!("unexpected error {e}"),
         Ok(()) => {
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -359,8 +363,8 @@ async fn feature_level_waits_for_every_server() {
                 assert!(Instant::now() < deadline, "an old binary must not run on upgraded metadata");
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert!(c.svc(f).halted().unwrap().contains("supports up to 1"));
-            assert_eq!(c.svc(f).fs_level().await, 1, "must not apply the raise");
+            assert!(c.svc(f).halted().unwrap().contains(&format!("supports up to {OLD}")));
+            assert_eq!(c.svc(f).fs_level().await, OLD, "must not apply the raise");
             assert!(matches!(c.svc(f).config().await, Err(MetaError::Upgrade(_))));
             // The other two keep the cluster running.
             let l = c.wait_leader().await;
@@ -368,4 +372,17 @@ async fn feature_level_waits_for_every_server() {
             c.svc(l).mkdir(ROOT, "still-writable", 0o755).await.unwrap();
         }
     }
+}
+
+/// Features gated on a level are refused until the cluster reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ops_above_the_cluster_level_are_refused() {
+    let c = Cluster::start(3).await;
+    let l = c.wait_leader().await;
+    c.svc(l).add_node("http://cs0").await.unwrap();
+    // Level 1: failure domains (level 2) aren't available yet.
+    assert!(matches!(c.svc(l).set_node_domain(0, "rack-a").await, Err(MetaError::Fs(FsError::NotSupported))));
+    c.svc(l).raise_level(None).await.unwrap();
+    c.svc(l).set_node_domain(0, "rack-a").await.unwrap();
+    assert_eq!(c.svc(l).config().await.unwrap().nodes[0].domain, "rack-a");
 }

@@ -84,4 +84,17 @@ OUT=$(qio -r -c 'read -P 0xaa 0 96M' -c 'read -P 0x55 512M 16M')
 if echo "$OUT" | grep -q "Pattern verification failed\|error"; then echo "$OUT"; fail "data after rebalance"; fi
 pass "data verifies after rebalance"
 
+say "failure domains: 6 live drives as 3 servers of 2; then a whole server dies"
+wait_for "repairs after the earlier failures are done" "[ \$(ctl --json health | jget \"['degraded']\") = 0 ]" 120
+ctl node domain 0 srv-a; ctl node domain 1 srv-a
+ctl node domain 2 srv-b; ctl node domain 4 srv-b
+ctl node domain 7 srv-c; ctl node domain $NEW srv-c
+ctl node list | grep -q "srv-c" && pass "domains set: $(ctl node list | awk '$2=="up"{print $3}' | sort | uniq -c | tr -s ' ' | tr '\n' ',')"
+wait_for "every stripe survives losing any one server" "[ \$(ctl --json health | jget \"['domain_exposed']\") = 0 ]" 120
+pass "$(ctl health | tail -1)"
+kill -9 ${PID[cs2]} ${PID[cs4]}; wait ${PID[cs2]} ${PID[cs4]} 2>/dev/null || true; unset 'PID[cs2]' 'PID[cs4]'
+OUT=$(qio -r -c 'read -P 0xaa 0 96M' -c 'read -P 0x55 512M 16M') || { echo "$OUT"; fail "qemu-io after losing a server"; }
+if echo "$OUT" | grep -q "Pattern verification failed\|error"; then echo "$OUT"; fail "data after losing a server"; fi
+pass "all data verifies with server srv-b (2 drives) gone"
+
 say "all self-healing checks passed"

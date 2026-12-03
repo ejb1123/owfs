@@ -203,6 +203,10 @@ impl MetaClient {
     pub async fn set_node_state(&self, id: u32, state: NodeState) -> Result<(), ClientError> {
         self.post("/nodes/state", &NodeStateReq { id, state }).await
     }
+    /// Put a node in a failure domain ("" = its own).
+    pub async fn set_node_domain(&self, id: u32, domain: &str) -> Result<(), ClientError> {
+        self.post("/nodes/domain", &owfs_meta::NodeDomainReq { id, domain: domain.into() }).await
+    }
     /// Commit newly written stripe versions (the commit point of a write).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, ClientError> {
         self.post("/commit", &req).await

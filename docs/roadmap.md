@@ -27,6 +27,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | Ops | `.deb` packages, systemd units, single-node setup script | |
 | Security | Cluster token auth on every API | no encryption yet |
 | Ops | Versioned formats: feature masks, cluster feature level, protocol negotiation | `owfsctl cluster level/upgrade` |
+| Data | Failure domains: per-node domain label, domain-spread placement, repair and rebalance | `owfsctl node domain` (cluster level 2) |
 
 ## Open
 
@@ -34,7 +35,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 |---|---|---|---|---|
 | 1 | done | Ops | Git repository | first commit `d61f3cc` |
 | 2 | done | Ops | On-disk format versioning, feature flags, cluster feature level, wire version negotiation | see [on-disk-formats.md](on-disk-formats.md) |
-| 3 | next | Data | Failure domains (drive / server / rack) | never two shards of a stripe in one domain |
+| 3 | done | Data | Failure domains (drive / server / rack) | placement spreads, manager re-spreads, `owfsctl health` reports exposure |
 | 4 | next | Validation | Run on the NVMe server: real numbers, real Proxmox | everything so far ran in a VM on RAM-backed files |
 | 5 | next | Data | RDMA (RoCE v2) transport for the wire protocol | ConnectX-5, biggest network win |
 | 6 | next | Clients | `ublk` block device instead of NBD | io_uring between kernel and owfs; far less per-I/O overhead |

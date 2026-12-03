@@ -106,6 +106,7 @@ leader, and reports why.
 | level | adds |
 |---|---|
 | 1 | baseline: every op up to and including `SetLevel` |
+| 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 

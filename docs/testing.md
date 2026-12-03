@@ -7,7 +7,7 @@ cargo test                 # macOS or Linux (thread-pool I/O backend)
 scripts/vm.sh test         # inside the Lima VM: both backends, incl. io_uring and a raw /dev/vdb
 ```
 
-Last full run (2026-12-03, after format versioning): macOS 81 passed, Linux 82 passed, all four end-to-end suites pass.
+Last full run (2026-12-03, after failure domains): macOS 85 passed, Linux 86 passed, all four end-to-end suites pass.
 
 Notable integration tests:
 
