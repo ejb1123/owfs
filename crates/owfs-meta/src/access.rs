@@ -526,7 +526,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (Api { base, http: reqwest::Client::new() }, dir)
+        // A current client (sends the feature header; see `require_features`).
+        (Api { base, http: owfs_auth::http_builder().build().unwrap() }, dir)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
