@@ -180,7 +180,8 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::SetXattr { ino, .. }
         | Op::RemoveXattr { ino, .. }
         | Op::SetVolumeKeys { ino, .. }
-        | Op::TierPolicySet { ino, .. } => Some(*ino),
+        | Op::TierPolicySet { ino, .. }
+        | Op::SetRemoteBase { ino, .. } => Some(*ino),
         Op::Reap { .. } | Op::Orphan { .. } => None,
         Op::Rename { new_parent, new_name, .. } | Op::Rename2 { new_parent, new_name, .. } => {
             fs.lookup(*new_parent, new_name).ok().map(|i| i.ino)
@@ -666,6 +667,9 @@ impl MetaService {
     pub async fn tier_rehydrate(&self, r: TierNodesReq) -> Result<Mutated, MetaError> {
         self.mutate(|_| Op::TierRehydrate { units: r.units }).await
     }
+    pub async fn set_remote_base(&self, r: RemoteBaseReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::SetRemoteBase { ino: r.ino, base: r.base }).await
+    }
     pub async fn tier_view(&self) -> Result<fs::TierView, MetaError> {
         self.check_read()?;
         Ok(self.fs.lock().await.tier_view())
@@ -966,6 +970,12 @@ pub struct TierCopiedReq {
     pub units: Vec<(fs::TierUnit, fs::TierRef)>,
     #[serde(default)]
     pub old: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteBaseReq {
+    pub ino: u64,
+    pub base: Option<fs::RemoteBase>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1351,6 +1361,13 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             post(|State(s): Svc, c: Caller, Json(r): Json<TierNodesReq>| async move {
                 s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.tier_rehydrate(r).await?))
+            }),
+        )
+        .route(
+            "/tier/remote-base",
+            post(|State(s): Svc, c: Caller, Json(r): Json<RemoteBaseReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.set_remote_base(r).await?))
             }),
         )
         .route(

@@ -1048,10 +1048,31 @@ pub struct SegVolume {
     /// concurrent writes to different bytes of one block both land.
     rmw: tokio::sync::Mutex<()>,
     /// Linked clone: the snapshot this volume was cloned from (the inode's
-    /// `origin`). Blocks this volume's own map has never seen (neither
-    /// written nor zeroed) read from it. A snapshot never changes, so it's
-    /// opened once.
-    base: Option<Arc<SegVolume>>,
+    /// `origin`), or a mounted backup (`SegLog.remote`). Blocks this
+    /// volume's own map has never seen (neither written nor zeroed) read
+    /// from it. A base never changes, so it's opened once.
+    base: Option<Base>,
+}
+
+/// What a volume's unwritten blocks read from.
+enum Base {
+    Snapshot(Arc<SegVolume>),
+    Remote(Arc<crate::tier::RemoteImage>),
+}
+
+impl Base {
+    fn size(&self) -> u64 {
+        match self {
+            Base::Snapshot(v) => v.size(),
+            Base::Remote(r) => r.size(),
+        }
+    }
+    fn read_blocks(&self, lba: u64, n: u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, ClientError>> + Send + '_>> {
+        match self {
+            Base::Snapshot(v) => Box::pin(v.read_blocks(lba, n)),
+            Base::Remote(r) => Box::pin(r.read(lba * BLOCK as u64, n * BLOCK as u64)),
+        }
+    }
 }
 
 impl Drop for SegVolume {
@@ -1123,9 +1144,11 @@ impl SegVolume {
         };
         sh.data.ensure_tier(&sh.meta);
         let origin = inode.origin;
-        let base = match origin {
-            Some(o) => Some(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?)),
-            None => None,
+        let remote = inode.seg.as_ref().and_then(|s| s.remote.clone());
+        let base = match (origin, remote) {
+            (Some(o), _) => Some(Base::Snapshot(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?))),
+            (None, Some(r)) => Some(Base::Remote(Arc::new(crate::tier::RemoteImage::open(&r).await?))),
+            (None, None) => None,
         };
         let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()), base };
         v.replay_all().await?;
@@ -1134,7 +1157,12 @@ impl SegVolume {
 
     /// A linked clone (reads fall through to the snapshot it came from).
     pub fn is_clone(&self) -> bool {
-        self.base.is_some()
+        matches!(self.base, Some(Base::Snapshot(_)))
+    }
+
+    /// A mounted backup (reads of unwritten blocks go to the object store).
+    pub fn is_mounted_backup(&self) -> bool {
+        matches!(self.base, Some(Base::Remote(_)))
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, State> {

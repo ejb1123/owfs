@@ -259,6 +259,13 @@ Layout-agnostic: a push reads the snapshot through `Session::open("vol@snap")`
   creates the volume (size from the manifest) and writes every chunk,
   verifying its SHA-256, 8 in parallel. Zero chunks are skipped (new volumes
   are sparse).
+- **Mount** `owfsctl backup mount <volume>/<id> <new-volume>` (WEKA's
+  "a new cluster mounts the manifest"): a new segment volume whose
+  `SegLog.remote` (op `SetRemoteBase`, level 12) names the bucket inline
+  and the manifest key. Blocks its own log hasn't written read from the
+  backup's chunks (SHA-256 checked, cached); writes stay local. Usable at
+  once, in any cluster that can reach the bucket. `owfsctl tier fetch`
+  copies every data chunk in under the write lease and detaches the base.
 - **Delete / prune**: `backup delete` removes a manifest; `backup prune`
   deletes chunks no manifest references, refusing to run while a `pending/`
   marker younger than 24 h exists (a push writes one first and removes it

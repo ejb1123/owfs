@@ -541,3 +541,74 @@ async fn packs_units_into_64_mib_objects() {
     let sizes: Vec<usize> = c.objects("c1/tier/v1/").iter().map(|k| c.s3srv.object("bkt", k).unwrap().len()).collect();
     assert!(sizes.iter().all(|&s| s <= (64 << 20) + (1 << 20)), "{sizes:?}");
 }
+
+/// A snapshot pushed from one cluster is mounted in another without a
+/// restore: reads of unwritten blocks come from the bucket, writes stay
+/// local, hydration makes it independent of the bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mount_pushed_snapshot_in_another_cluster() {
+    let a = Cluster::start().await;
+    let size: u64 = 24 << 20;
+    let ino = a.seg_volume("src", size).await;
+    let mut image = vec![0u8; size as usize];
+    let mut w = a.open_seg(ino, true).await;
+    for i in 0..4u64 {
+        let off = i * (6 << 20) + 777;
+        let d = pattern(1 << 20, 40 + i);
+        w.write(off, &d).await.unwrap();
+        image[off as usize..off as usize + d.len()].copy_from_slice(&d);
+    }
+    w.snapshot("s").await.unwrap();
+    let store = Store::new(a.s3(), "c1/");
+    let src = SegSource(SegVolume::open_snapshot(a.meta(), a.data().await, ino, "s").await.unwrap());
+    let (m, _) = backup::push(&store, &src, "src", "s", 0, "segments", None, None).await.unwrap();
+
+    // Cluster B: its own metadata and chunk servers; the bucket is cluster A's.
+    let b = Cluster::start().await;
+    std::env::set_var("OWFS_S3_DRMOUNT_ACCESS_KEY_ID", AK);
+    std::env::set_var("OWFS_S3_DRMOUNT_SECRET_ACCESS_KEY", SK);
+    let store_b = owfs_meta::fs::TierTarget { endpoint: a.s3srv.endpoint(), bucket: "bkt".into(), region: String::new(), prefix: "c1/".into(), virtual_host: false };
+    let mino = b.seg_volume("mounted", size).await;
+    let base = owfs_meta::fs::RemoteBase { store: store_b, creds: "drmount".into(), manifest: store.manifest_key("src", &m.id), size };
+    b.meta().set_remote_base(mino, Some(base.clone())).await.unwrap();
+    assert!(b.meta().set_remote_base(mino, Some(base)).await.is_err(), "already mounted");
+
+    let mut v = b.open_seg(mino, true).await;
+    assert!(v.is_mounted_backup());
+    assert_eq!(v.read(0, size).await.unwrap(), image, "reads come from the pushed snapshot");
+    // Writes stay local and win over the backup.
+    v.write(100, &pattern(5000, 99)).await.unwrap();
+    image[100..5100].copy_from_slice(&pattern(5000, 99));
+    v.flush().await.unwrap();
+    assert_eq!(b.open_seg(mino, false).await.read(0, size).await.unwrap(), image);
+
+    // Hydrate (the writer copies every data chunk in), detach, drop the bucket.
+    let img = owfs_client::tier::RemoteImage::open(&b.meta().inode(mino).await.unwrap().seg.unwrap().remote.unwrap()).await.unwrap();
+    let both = SegBoth(v);
+    let n = backup::hydrate(&img, &both, &both).await.unwrap();
+    assert_eq!(n, m.chunks.len() as u64 * backup::CHUNK);
+    both.0.flush().await.unwrap();
+    let mut v = both.0;
+    v.checkpoint().await.unwrap();
+    b.meta().set_remote_base(mino, None).await.unwrap();
+    a.s3srv.fail_next(u64::MAX / 2);
+    let fresh = b.open_seg(mino, false).await;
+    assert!(!fresh.is_mounted_backup());
+    assert_eq!(fresh.read(0, size).await.unwrap(), image, "independent of the bucket after hydration");
+    a.s3srv.fail_next(0);
+}
+
+struct SegBoth(SegVolume);
+impl Source for SegBoth {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, TierError> {
+        Ok(self.0.read(off, len).await?)
+    }
+}
+impl Sink for SegBoth {
+    async fn write(&self, off: u64, data: &[u8]) -> Result<(), TierError> {
+        Ok(self.0.write(off, data).await?)
+    }
+}

@@ -226,6 +226,10 @@ pub struct SegLog {
     /// node list is empty is *released*: its data is only there. Level 12.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiered: Vec<(u64, TierRef)>,
+    /// Mounted backup: blocks this log has never written read from a
+    /// snapshot pushed to an object store (`owfsctl backup mount`). Level 12.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteBase>,
 }
 
 /// Compression algorithm of a segment volume.
@@ -342,6 +346,19 @@ pub struct TierTarget {
     /// `bucket.host` addressing instead of `host/bucket`.
     #[serde(default)]
     pub virtual_host: bool,
+}
+
+/// A pushed snapshot (backup manifest) a segment volume reads through to.
+/// The store is inline (not a target name) so a cluster that never
+/// registered the bucket can mount it; credentials stay local, by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteBase {
+    pub store: TierTarget,
+    /// Credentials name (`owfs_s3::Credentials::lookup`).
+    pub creds: String,
+    /// Object key of the backup manifest.
+    pub manifest: String,
+    pub size: u64,
 }
 
 /// When a volume's cold data moves to an object store.
@@ -772,6 +789,9 @@ pub enum Op {
     /// Released units were written back to these nodes. Conditional on
     /// their node lists still being empty. Level 12.
     TierRehydrate { units: Vec<(TierUnit, Vec<u32>)> },
+    /// Mount (Some) a pushed snapshot under an empty segment volume, or
+    /// detach it (None) once every block is local. Level 12.
+    SetRemoteBase { ino: u64, base: Option<RemoteBase> },
 }
 
 /// Cluster level of encryption at rest (`SetVolumeKeys`, `Inode.crypt`).
@@ -888,7 +908,12 @@ impl Op {
             // every server checks fences.
             op if op.fence().is_some() => LEVEL_FENCING,
             Op::SetVolumeKeys { .. } => LEVEL_ENCRYPTION,
-            Op::TierTargetSet { .. } | Op::TierPolicySet { .. } | Op::TierCopied { .. } | Op::TierRelease { .. } | Op::TierRehydrate { .. } => {
+            Op::TierTargetSet { .. }
+            | Op::TierPolicySet { .. }
+            | Op::TierCopied { .. }
+            | Op::TierRelease { .. }
+            | Op::TierRehydrate { .. }
+            | Op::SetRemoteBase { .. } => {
                 LEVEL_TIERING
             }
             _ => 1,
@@ -2047,6 +2072,29 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
             }
+            Op::SetRemoteBase { ino, base } => {
+                let i = self.get(*ino)?;
+                let seg = i.seg.as_ref().ok_or(FsError::Invalid)?;
+                match base {
+                    Some(b) => {
+                        let ok = (b.store.endpoint.starts_with("http://") || b.store.endpoint.starts_with("https://"))
+                            && !b.store.bucket.is_empty()
+                            && !b.manifest.is_empty()
+                            && !b.creds.is_empty()
+                            && b.size <= i.size;
+                        if !ok {
+                            return Err(FsError::Invalid);
+                        }
+                        // Only under an empty volume of its own.
+                        if !seg.epochs.is_empty() || i.origin.is_some() || seg.remote.is_some() {
+                            return Err(FsError::Busy);
+                        }
+                    }
+                    None => {
+                        seg.remote.as_ref().ok_or(FsError::NotFound)?;
+                    }
+                }
+            }
             Op::TierTargetSet { name, target } => {
                 check_snap_name(name)?;
                 match target {
@@ -2501,6 +2549,9 @@ impl Fs {
                 for (u, nodes) in units {
                     self.set_unit_nodes(&u, nodes);
                 }
+            }
+            Op::SetRemoteBase { ino, base } => {
+                self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().remote = base;
             }
             Op::UpdateEpochPlacement { ino, epoch, nodes, .. } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
