@@ -402,6 +402,7 @@ impl Fs {
                         posix: Posix { uid, gid, atime_ns: now, change: 0, gen: now as u64, rdev, target, xattrs },
                         lease_gen: 0,
                         lease_holder: String::new(),
+                        crypt: None,
                     },
                 );
                 if kind == Kind::Dir {

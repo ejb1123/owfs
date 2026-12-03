@@ -25,7 +25,7 @@
 //! (one mount per file; volume leases for block devices).
 
 use crate::meta::MetaClient;
-use crate::{new_version, Client, ClientError};
+use crate::{Client, ClientError};
 use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_core::{ChunkId, StripeId};
 use owfs_meta::fs::{StripeLoc, StripeWrite, NO_NODE, WAL_STRIPE};
@@ -91,9 +91,30 @@ fn wal_chunk(ino: u64, epoch: u64, seq: u64, replica: usize) -> ChunkId {
 /// they're still read (their count can't collide with the magic).
 const WAL_MAGIC: &[u8; 4] = b"OWWL";
 const WAL_VERSION: u16 = 1;
+/// Incompat flag: the body after the 8-byte header is sealed with the
+/// volume's key (`VolumeCipher::seal`, bound to inode, epoch and sequence).
+const WAL_ENCRYPTED: u16 = 1;
 /// Flags this build understands; a record with others is refused (replay
 /// stops with an error rather than applying something it misreads).
-const WAL_KNOWN_FLAGS: u16 = 0;
+const WAL_KNOWN_FLAGS: u16 = WAL_ENCRYPTED;
+
+fn wal_aad(ino: u64, epoch: u64, seq: u64) -> Vec<u8> {
+    let mut a = b"owfs-wal".to_vec();
+    for v in [ino, epoch, seq] {
+        a.extend_from_slice(&v.to_le_bytes());
+    }
+    a
+}
+
+/// Encrypt a record made by `encode_record`.
+fn seal_record(c: &owfs_crypt::VolumeCipher, ino: u64, epoch: u64, seq: u64, plain: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(plain.len() + 8 + 1 + owfs_crypt::SEAL_OVERHEAD);
+    b.extend_from_slice(WAL_MAGIC);
+    b.extend_from_slice(&WAL_VERSION.to_le_bytes());
+    b.extend_from_slice(&WAL_ENCRYPTED.to_le_bytes());
+    b.extend_from_slice(&c.seal(&wal_aad(ino, epoch, seq), &plain[8..]));
+    b
+}
 
 fn encode_record(entries: &[(u64, Vec<u8>)]) -> Vec<u8> {
     let mut b = Vec::with_capacity(12 + entries.iter().map(|e| 12 + e.1.len()).sum::<usize>());
@@ -112,13 +133,22 @@ fn encode_record(entries: &[(u64, Vec<u8>)]) -> Vec<u8> {
 #[derive(Debug, PartialEq, Eq)]
 enum WalDecode {
     Ok(Vec<(u64, Vec<u8>)>),
-    /// Truncated or garbled.
+    /// Truncated or garbled (or, encrypted, failed authentication).
     Bad,
     /// Written by a newer owfs (version or flags this build doesn't know).
     TooNew,
+    /// Encrypted and no key to open it with.
+    NoKey,
 }
 
+#[cfg(test)]
 fn decode_record(b: &[u8]) -> WalDecode {
+    decode_record_with(b, None)
+}
+
+/// `open`: the volume's cipher and the record's AAD, for encrypted records.
+fn decode_record_with(b: &[u8], open: Option<(&owfs_crypt::VolumeCipher, &[u8])>) -> WalDecode {
+    let opened;
     let body = match b.get(0..4) {
         Some(m) if m == WAL_MAGIC => {
             let (Some(v), Some(f)) = (b.get(4..6), b.get(6..8)) else { return WalDecode::Bad };
@@ -126,7 +156,17 @@ fn decode_record(b: &[u8]) -> WalDecode {
             if version != WAL_VERSION || flags & !WAL_KNOWN_FLAGS != 0 {
                 return WalDecode::TooNew;
             }
-            &b[8..]
+            if flags & WAL_ENCRYPTED != 0 {
+                let Some((c, aad)) = open else { return WalDecode::NoKey };
+                match c.open(aad, &b[8..]) {
+                    Ok(p) => opened = p,
+                    Err(owfs_crypt::CryptError::NoKey(_)) => return WalDecode::NoKey,
+                    Err(_) => return WalDecode::Bad, // another replica may be intact
+                }
+                &opened[..]
+            } else {
+                &b[8..]
+            }
         }
         _ => b, // legacy: no header
     };
@@ -222,6 +262,23 @@ pub struct StripeCache {
     overlay: HashMap<u64, Vec<u8>>,
 }
 
+/// Make `data` encrypt/decrypt file `inode` with its current keys (or not,
+/// for a plain file). Keys are unwrapped only when the generations changed.
+async fn install_keys(data: &Client, inode: &owfs_meta::fs::Inode) -> Result<(), ClientError> {
+    match &inode.crypt {
+        None => data.set_cipher(inode.ino, None),
+        Some(c) => {
+            let fresh = data.cipher(inode.ino).is_some_and(|h| {
+                c.keys.iter().all(|k| h.has(k.gen)) && c.keys.iter().map(|k| k.gen).max() == Some(h.current())
+            });
+            if !fresh {
+                data.set_cipher(inode.ino, Some(crate::crypt::cipher(inode.ino, c).await?));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl StripeCache {
     pub async fn open(
         meta: MetaClient,
@@ -232,6 +289,7 @@ impl StripeCache {
     ) -> Result<Self, ClientError> {
         let inode = meta.inode(ino).await?;
         let data = data.for_inode(&inode)?; // the file's own layout
+        install_keys(&data, &inode).await?;
         let map = std::sync::Mutex::new(meta.stripes(ino).await?.into_iter().collect());
         let mut cache = Self {
             meta,
@@ -264,8 +322,10 @@ impl StripeCache {
 
     /// Read-only view of snapshot `name` of a file or volume.
     pub async fn open_snapshot(meta: MetaClient, data: Client, ino: u64, name: &str) -> Result<Self, ClientError> {
-        let data = data.for_inode(&meta.inode(ino).await?)?; // the file's own layout
+        let inode = meta.inode(ino).await?;
+        let data = data.for_inode(&inode)?; // the file's own layout
         let snap = meta.snapshot_map(ino, name).await?;
+        install_keys(&data, &inode).await?;
         Ok(Self {
             meta,
             data,
@@ -298,6 +358,7 @@ impl StripeCache {
             return Ok(());
         }
         let inode = self.meta.inode(self.ino).await?;
+        install_keys(&self.data, &inode).await?; // picks up a rekey
         let map = self.meta.stripes(self.ino).await?;
         self.size = inode.size;
         *self.map.lock().unwrap() = map.into_iter().collect();
@@ -314,7 +375,8 @@ impl StripeCache {
         'records: loop {
             for (replica, &node) in w.nodes.iter().enumerate() {
                 if let Some(b) = self.data.get_raw(node, &wal_chunk(self.ino, w.epoch, seq, replica)).await {
-                    match decode_record(&b) {
+                    let (cipher, aad) = (self.data.cipher(self.ino), wal_aad(self.ino, w.epoch, seq));
+                    match decode_record_with(&b, cipher.as_deref().map(|c| (c, &aad[..]))) {
                         WalDecode::Ok(r) => {
                             records.push(r);
                             seq += 1;
@@ -324,6 +386,12 @@ impl StripeCache {
                         // drop acknowledged writes.
                         WalDecode::TooNew => {
                             return Err(ClientError::TooNew(format!("write-ahead log record {seq} of inode {}", self.ino)))
+                        }
+                        WalDecode::NoKey => {
+                            return Err(ClientError::Crypt(format!(
+                                "write-ahead log record {seq} of inode {} is encrypted with a key this client doesn't have",
+                                self.ino
+                            )))
                         }
                         WalDecode::Bad => {}
                     }
@@ -488,6 +556,12 @@ impl StripeCache {
                 let c = ChunkId { stripe: StripeId { inode: loc.ino, stripe }, version: loc.version, index: i as u8 };
                 reads.push(async move {
                     let d = self.data.get_shard_range(node, &c, first as u32, count as u32).await?;
+                    if self.data.cipher(self.ino).is_some() {
+                        // Whole 4 KiB blocks (shards are padded to chunk size).
+                        let mut d = d.into_vec();
+                        self.data.decrypt_shard(self.ino, &c, first as u32, &mut d).ok()?;
+                        return d.get(lo_i - first * BLK..hi_i - first * BLK).map(|s| s.to_vec());
+                    }
                     d.get(lo_i - first * BLK..hi_i - first * BLK).map(|s| s.to_vec())
                 });
             }
@@ -721,6 +795,11 @@ impl StripeCache {
             size += 12 + d.len();
         }
         records.push(encode_record(&batch));
+        if let Some(c) = self.data.cipher(ino) {
+            for (k, r) in records.iter_mut().enumerate() {
+                *r = seal_record(&c, ino, epoch, first + k as u64, r);
+            }
+        }
         let puts: FuturesUnordered<_> = records
             .iter()
             .enumerate()
@@ -992,7 +1071,7 @@ async fn write_slot(data: &Client, ino: u64, stripe: u64, slot: &Slot, size: u64
             if len == 0 {
                 return Ok(hole); // beyond EOF after a truncate
             }
-            let version = new_version();
+            let version = data.new_version_for(ino); // carries the key generation if encrypted
             let nodes = data.write_stripe(ino, stripe, version, &buf[..len]).await?;
             Ok(StripeWrite { stripe, version, nodes })
         }
@@ -1016,9 +1095,33 @@ mod wal_format_tests {
         v2[4..6].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(decode_record(&v2), WalDecode::TooNew);
         let mut flagged = b.clone();
-        flagged[6..8].copy_from_slice(&1u16.to_le_bytes());
+        flagged[6..8].copy_from_slice(&2u16.to_le_bytes());
         assert_eq!(decode_record(&flagged), WalDecode::TooNew);
         // Truncated: bad (a torn record ends the log).
         assert_eq!(decode_record(&b[..b.len() - 1]), WalDecode::Bad);
+    }
+
+    #[test]
+    fn encrypted_wal_records() {
+        let mut k = vec![0u8; 64];
+        k.iter_mut().enumerate().for_each(|(i, x)| *x = i as u8);
+        let c = owfs_crypt::VolumeCipher::new(owfs_crypt::FORMAT, [(1, zeroize_vec(k))]).unwrap();
+        let e = vec![(4096u64, b"secret bytes".to_vec())];
+        let sealed = seal_record(&c, 7, 2, 5, &encode_record(&e));
+        assert_eq!(u16::from_le_bytes([sealed[6], sealed[7]]), WAL_ENCRYPTED);
+        assert!(!sealed.windows(6).any(|w| w == b"secret"));
+        let aad = wal_aad(7, 2, 5);
+        assert_eq!(decode_record_with(&sealed, Some((&c, &aad))), WalDecode::Ok(e));
+        // No key: an error, never "end of log" (that would drop acked writes).
+        assert_eq!(decode_record(&sealed), WalDecode::NoKey);
+        // Another record's place, or a flipped bit: fails authentication.
+        assert_eq!(decode_record_with(&sealed, Some((&c, &wal_aad(7, 2, 6)))), WalDecode::Bad);
+        let mut bad = sealed.clone();
+        bad[20] ^= 1;
+        assert_eq!(decode_record_with(&bad, Some((&c, &aad))), WalDecode::Bad);
+    }
+
+    fn zeroize_vec(v: Vec<u8>) -> owfs_crypt::zeroize::Zeroizing<Vec<u8>> {
+        owfs_crypt::zeroize::Zeroizing::new(v)
     }
 }

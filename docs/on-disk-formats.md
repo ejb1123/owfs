@@ -143,6 +143,7 @@ leader, and reports why.
 | 5* | `LEVEL_TENANCY` (placeholder number): `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone` across filesystems |
 | 5 (placeholder `LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), and `Create.layout` validated (3..=16 data, 2..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
 | 5* | `SetReduce` (`LEVEL_REDUCE`, *placeholder number): per-volume data reduction (`SegLog.reduce`); from this level writers emit segment summary v2 (integrity tags) and, with reduction, packed units, references and map checkpoint v2 |
+| 10 (`LEVEL_ENCRYPTION`) | `SetVolumeKeys`; `Inode.crypt` (encrypted volumes); `CommitStripes` on an encrypted inode requires each version's low byte to be a live key generation. At this level the metadata service refuses requests without `x-owfs-features: crypt1` (412 `EUPGRADE`), except `/health`, `/config`, `/raft/*`, `/cluster/*` |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -163,6 +164,16 @@ next_cred}`; credentials store only the hex SHA-256 of their secret.
 `fs_next = [(fs, next local inode)]` for filesystems other than 0. Usage
 counters are derived on load, never stored. See
 [design-tenancy.md](design-tenancy.md).
+
+## Encrypted volumes (`owfs-crypt`, docs/design-security.md)
+
+`Inode.crypt = { fmt: 1, cipher: "aes-256-xts", keys: [{gen, provider, kek,
+wrapped (base64)}] }`. Data blocks are XTS-AES-256 with tweak
+`block u24 LE | first 13 bytes of SHA-256("owfs-xts-v1" | ino | stripe |
+version)` over the chunk family they are stored in (stripes: block =
+offset in the stripe / 4096). Encrypted stripe versions carry the key
+generation in their low byte. Chunk contents are otherwise unchanged
+(length-preserving); the chunk store never sees the difference.
 
 ## Segment-log volumes (client → chunk servers)
 
@@ -238,6 +249,10 @@ Stored as chunks `{inode, stripe: 1<<63 | epoch, version: seq, index: replica}`.
 "OWWL" | version u16 (1) | incompat flags u16 | count u32 | (offset u64 | len u32 | bytes)*
 ```
 
+Incompat flag 1 `ENCRYPTED`: after the 8-byte header comes `gen u8 |
+nonce[12] | AES-256-GCM(count | entries) | tag[16]`, key = HKDF(volume key,
+"owfs-wal-v1"), associated data `"owfs-wal" | ino | epoch | seq`.
+
 Records written before the header existed start with the count and are still
 read. A record with a newer version or unknown flags makes replay fail
 (`TooNew`) instead of being treated as the end of the log, which would drop
@@ -265,6 +280,11 @@ Both sides speak a range (`PROTO_MIN..=PROTO_MAX`, currently 1..=3) and use
 the highest version in common, so mixed releases interoperate during a
 rolling upgrade. No overlap → status 9 `Unsupported` with a message naming
 both ranges.
+
+**TLS** (`OWFS_TLS`): a connection may start with a TLS 1.3 handshake
+(first byte 0x16, ALPN `owd1`) and then carry exactly the protocol above;
+the version range doesn't change. A server requiring TLS answers a
+plaintext handshake with status 6.
 
 Status codes: 0 ok, 1 not found, 2 corrupt, 3 too large, 4 no space, 5 I/O,
 6 denied, 7 bad request, 8 read-only, 9 unsupported.

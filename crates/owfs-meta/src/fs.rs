@@ -149,10 +149,54 @@ pub struct Inode {
     /// The holder `lease_gen` was issued to.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lease_holder: String,
+    /// Encryption at rest: the volume's wrapped keys (docs/design-security.md).
+    /// Level `LEVEL_ENCRYPTION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypt: Option<VolCrypt>,
 }
 
 fn is_zero_u64(n: &u64) -> bool {
     *n == 0
+}
+
+/// An encrypted volume's key material, as stored in metadata: only wrapped
+/// keys (the metadata service never sees a usable key). Clones and their
+/// origin share it (they share chunks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolCrypt {
+    /// Cipher + tweak scheme (`owfs_crypt::FORMAT`); clients refuse unknown ones.
+    pub fmt: u32,
+    pub cipher: String,
+    /// Key generations, ascending; new data uses the highest.
+    pub keys: Vec<VolKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolKey {
+    /// 1..=255; stripe versions carry it in their low byte.
+    pub gen: u8,
+    /// Key provider kind (`file`, `vault`) and which KEK wrapped it.
+    pub provider: String,
+    pub kek: String,
+    /// The wrapped key, base64.
+    pub wrapped: String,
+}
+
+impl VolCrypt {
+    pub fn gens(&self) -> Vec<u8> {
+        self.keys.iter().map(|k| k.gen).collect()
+    }
+    fn has(&self, gen: u8) -> bool {
+        self.keys.iter().any(|k| k.gen == gen)
+    }
+    fn valid(&self) -> bool {
+        let gens = self.gens();
+        self.fmt != 0
+            && !gens.is_empty()
+            && gens.iter().all(|&g| g != 0)
+            && gens.windows(2).all(|w| w[0] < w[1])
+            && self.keys.iter().all(|k| !k.wrapped.is_empty() && k.provider.len() <= 32 && k.kek.len() <= 256 && k.wrapped.len() <= 4096)
+    }
 }
 
 /// Segment-log volume state kept in metadata: where each epoch's segments
@@ -616,7 +660,16 @@ pub enum Op {
     /// previous holder's in-flight commits. `LEVEL_FENCING`. See
     /// docs/design-fencing.md.
     LeaseFence { ino: u64, holder: String },
+    /// Set a volume's encryption keys (`LEVEL_ENCRYPTION`). Conditional:
+    /// `expect` must be the generations it has now (empty: not encrypted,
+    /// and then the volume must hold no data yet). Generations can be added
+    /// (rekey), rewrapped (KEK rotation) or dropped once no data uses them.
+    SetVolumeKeys { ino: u64, expect: Vec<u8>, crypt: VolCrypt },
 }
+
+/// Cluster level of encryption at rest (`SetVolumeKeys`, `Inode.crypt`).
+/// Assigned by the main session (merge order).
+pub const LEVEL_ENCRYPTION: u32 = 10;
 
 /// Highest cluster feature level this build understands.
 ///
@@ -639,7 +692,8 @@ pub enum Op {
 /// | 8     | `Create` with a non-default layout; `Create.layout` validated (`LEVEL_FILE_LAYOUT`) |
 /// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries and map checkpoints (`LEVEL_REDUCE`) |
 
-/// | 10-12 | reserved: security, observe, tiering (assigned, merged separately) |
+/// | 10    | `SetVolumeKeys`, `Inode.crypt` (encryption at rest; `LEVEL_ENCRYPTION`) |
+/// | 11-12 | reserved: observe, tiering (assigned, merged separately) |
 /// | 13    | `LeaseFence`, `fence` on writer ops (write-lease fencing; `LEVEL_FENCING`) |
 pub const MAX_LEVEL: u32 = 13;
 
@@ -722,6 +776,7 @@ impl Op {
             // A fenced writer op means more than the plain one: only once
             // every server checks fences.
             op if op.fence().is_some() => LEVEL_FENCING,
+            Op::SetVolumeKeys { .. } => LEVEL_ENCRYPTION,
             _ => 1,
         }
     }
@@ -992,6 +1047,7 @@ impl Fs {
             origin: None,
             wal: None,
             seg: None,
+            crypt: None,
             posix: Posix::default(),
             lease_gen: 0,
             lease_holder: String::new(),
@@ -1320,6 +1376,13 @@ impl Fs {
         }
     }
 
+    /// Does any data of `ino` (its map, its snapshots) use key generation
+    /// `gen`? Stripe versions of encrypted volumes carry it in the low byte.
+    fn gen_in_use(&self, ino: u64, gen: u8) -> bool {
+        let uses = |m: &BTreeMap<u64, MapEntry>| m.values().any(|&(_, v)| v != 0 && v as u8 == gen);
+        self.maps.get(&ino).is_some_and(uses) || self.snaps.get(&ino).is_some_and(|ss| ss.values().any(|s| uses(&s.map)))
+    }
+
     /// A new inode must be numbered in its parent directory's filesystem.
     fn check_new_ino(&self, parent: u64, ino: u64) -> FsResult<()> {
         if fs_of(ino) != fs_of(parent) || self.inodes.contains_key(&ino) {
@@ -1358,14 +1421,6 @@ impl Fs {
             }
             Op::Rename { new_parent, new_name, .. } => self.lookup(*new_parent, new_name).map(|i| vec![i.ino]).unwrap_or_default(),
             Op::FsCreate { id, .. } | Op::FsDelete { id } => vec![fs_root(*id)],
-            // POSIX ops (LEVEL_POSIX): every inode they create, resize,
-            // replace or free.
-            Op::MkNode { ino, .. } | Op::Link { ino, .. } | Op::SetAttrs { ino, .. } | Op::Reap { ino } => vec![*ino],
-            Op::Orphan { parent, name, .. } => self.lookup(*parent, name).map(|i| vec![i.ino]).unwrap_or_default(),
-            Op::Rename2 { parent, name, new_parent, new_name, .. } => {
-                // EXCHANGE and replace both touch two inodes.
-                [self.lookup(*parent, name).ok(), self.lookup(*new_parent, new_name).ok()].into_iter().flatten().map(|i| i.ino).collect()
-            }
             _ => vec![],
         }
     }
@@ -1513,6 +1568,13 @@ impl Fs {
                 }
                 let final_size = size.unwrap_or(i.size);
                 let sb = Self::stripe_bytes(i);
+                // Encrypted: each version names a live key generation in its
+                // low byte (a writer with a dropped key must not commit).
+                if let Some(c) = &i.crypt {
+                    if stripes.iter().any(|w| w.version != 0 && !c.has(w.version as u8)) {
+                        return Err(FsError::Stale);
+                    }
+                }
                 for w in stripes.iter().filter(|w| w.version != 0) {
                     if w.stripe.saturating_mul(sb) >= final_size {
                         return Err(FsError::Invalid); // stripe beyond end of file
@@ -1653,6 +1715,41 @@ impl Fs {
                     return Err(FsError::NotFound);
                 }
             }
+            Op::SetVolumeKeys { ino, expect, crypt } => {
+                let i = self.get(*ino)?;
+                if i.kind != Kind::File || !crypt.valid() {
+                    return Err(FsError::Invalid);
+                }
+                // Segment volumes need per-epoch key generations (round 2).
+                if i.seg.is_some() {
+                    return Err(FsError::NotSupported);
+                }
+                match &i.crypt {
+                    None => {
+                        // Encrypting a volume that already holds plaintext
+                        // would make that data read as garbage.
+                        let has_data = self.maps.get(ino).is_some_and(|m| !m.is_empty())
+                            || self.snaps.get(ino).is_some_and(|s| !s.is_empty());
+                        if !expect.is_empty() || has_data || i.wal.is_some() || i.origin.is_some() {
+                            return Err(FsError::Invalid);
+                        }
+                    }
+                    Some(cur) => {
+                        if cur.gens() != *expect {
+                            return Err(FsError::Stale); // changed meanwhile: re-read and retry
+                        }
+                        if cur.fmt != crypt.fmt {
+                            return Err(FsError::Invalid);
+                        }
+                        // A generation may go only when nothing references it.
+                        for g in cur.gens().into_iter().filter(|&g| !crypt.has(g)) {
+                            if self.gen_in_use(*ino, g) {
+                                return Err(FsError::Busy);
+                            }
+                        }
+                    }
+                }
+            }
             Op::SegInit { ino } => {
                 let i = self.get(*ino)?;
                 if i.kind != Kind::File {
@@ -1788,6 +1885,7 @@ impl Fs {
                         posix: Posix::default(),
                         lease_gen: 0,
                         lease_holder: String::new(),
+                        crypt: None,
                     },
                 );
                 self.dirs.insert(ino, BTreeMap::new());
@@ -1814,6 +1912,7 @@ impl Fs {
                         posix: Posix::default(),
                         lease_gen: 0,
                         lease_holder: String::new(),
+                        crypt: None,
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -1952,6 +2051,7 @@ impl Fs {
                         origin: Some(Origin { ino: src, snapshot }),
                         wal: None,
                         seg: Some(SegLog::default()),
+                        crypt: self.inodes[&src].crypt.clone(),
                         posix: Posix::default(),
                         lease_gen: 0,
                         lease_holder: String::new(),
@@ -1982,6 +2082,7 @@ impl Fs {
                         posix: Posix::default(),
                         lease_gen: 0,
                         lease_holder: String::new(),
+                        crypt: self.inodes[&src].crypt.clone(),
                     },
                 );
                 self.maps.insert(ino, snap.map);
@@ -2001,6 +2102,9 @@ impl Fs {
             }
             Op::SetNodeDomain { id, domain } => {
                 self.nodes.get_mut(&id).unwrap().domain = domain;
+            }
+            Op::SetVolumeKeys { ino, crypt, .. } => {
+                self.inodes.get_mut(&ino).unwrap().crypt = Some(crypt);
             }
             Op::SetNodeDrain { id, drain, .. } => {
                 self.nodes.get_mut(&id).unwrap().draining = drain;
@@ -2087,6 +2191,7 @@ impl Fs {
                         posix: Posix::default(),
                         lease_gen: 0,
                         lease_holder: String::new(),
+                        crypt: None,
                     },
                 );
                 self.dirs.insert(root, BTreeMap::new());
@@ -2548,6 +2653,14 @@ mod tests {
         assert_eq!(serde_json::from_str::<Op>(&s).unwrap(), op);
     }
 
+    fn crypt(gens: &[u8]) -> VolCrypt {
+        VolCrypt {
+            fmt: 1,
+            cipher: "aes-256-xts".into(),
+            keys: gens.iter().map(|&g| VolKey { gen: g, provider: "file".into(), kek: "k1".into(), wrapped: format!("w{g}") }).collect(),
+        }
+    }
+
     #[test]
     fn drain_and_remove_nodes() {
         let mut fs = new_fs();
@@ -2694,6 +2807,48 @@ mod tests {
             Op::MkNode { ino, .. } => ino,
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn volume_keys_rules() {
+        let mut fs = new_fs();
+        let f = create(&mut fs, ROOT, "v").unwrap();
+        let set = |fs: &mut Fs, expect: &[u8], gens: &[u8]| run(fs, Op::SetVolumeKeys { ino: f, expect: expect.to_vec(), crypt: crypt(gens) });
+        // Needs the level.
+        assert_eq!(set(&mut fs, &[], &[1]), Err(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: LEVEL_ENCRYPTION }).unwrap();
+        // Bad key sets.
+        assert_eq!(set(&mut fs, &[], &[]), Err(FsError::Invalid));
+        assert_eq!(set(&mut fs, &[], &[0]), Err(FsError::Invalid));
+        assert_eq!(set(&mut fs, &[], &[2, 1]), Err(FsError::Invalid));
+        set(&mut fs, &[], &[1]).unwrap();
+        assert_eq!(fs.get(f).unwrap().crypt.as_ref().unwrap().gens(), vec![1]);
+        // Conditional on the generations it has now.
+        assert_eq!(set(&mut fs, &[], &[1, 2]), Err(FsError::Stale));
+        // Commits must name a live generation in the version's low byte.
+        let commit = |fs: &mut Fs, v: u64| run(fs, Op::CommitStripes { ino: f, stripes: vec![w(0, v)], size: Some(10), now: 2, wal: None, fence: None });
+        assert_eq!(commit(&mut fs, 0x1200 | 2), Err(FsError::Stale));
+        commit(&mut fs, 0x1200 | 1).unwrap();
+        // Add generation 2 (rekey); gen 1 can't be dropped while used.
+        set(&mut fs, &[1], &[1, 2]).unwrap();
+        commit(&mut fs, 0x3400 | 2).unwrap(); // stripe 0 now gen 2, old version freed
+        run(&mut fs, Op::Snapshot { ino: f, name: "s".into(), now: 3 }).unwrap();
+        assert_eq!(set(&mut fs, &[1, 2], &[2]), Ok(vec![]), "gen 1 unused: may go");
+        assert_eq!(set(&mut fs, &[2], &[]), Err(FsError::Invalid));
+        set(&mut fs, &[2], &[2, 3]).unwrap();
+        commit(&mut fs, 0x5600 | 3).unwrap();
+        assert_eq!(set(&mut fs, &[2, 3], &[3]), Err(FsError::Busy), "the snapshot still uses gen 2");
+        // Clones share the origin's keys.
+        let c = fs.next_ino();
+        run(&mut fs, Op::Clone { src: f, snapshot: "s".into(), parent: ROOT, name: "c".into(), ino: c, mode: 0o600, now: 4 }).unwrap();
+        assert_eq!(fs.get(c).unwrap().crypt, fs.get(f).unwrap().crypt);
+        // A file holding plaintext can't become encrypted.
+        let p = create(&mut fs, ROOT, "plain").unwrap();
+        run(&mut fs, Op::CommitStripes { ino: p, stripes: vec![w(0, 7)], size: Some(10), now: 2, wal: None, fence: None }).unwrap();
+        assert_eq!(run(&mut fs, Op::SetVolumeKeys { ino: p, expect: vec![], crypt: crypt(&[1]) }), Err(FsError::Invalid));
+        // Survives snapshot/restore (the journal).
+        let back = Fs::restore(serde_json::from_str(&serde_json::to_string(&fs.snapshot()).unwrap()).unwrap());
+        assert_eq!(back.get(f).unwrap().crypt, fs.get(f).unwrap().crypt);
     }
 
     #[test]

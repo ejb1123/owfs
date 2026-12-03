@@ -26,7 +26,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | Clients | ublk block devices: `owfs-ublk map/unmap/list`; Proxmox `owfs-attach ublk` | Linux 6.0+, `ublk_drv` |
 | Clients | Proxmox storage plugin (API 10–12) | tested with stand-in PVE modules |
 | Ops | `.deb` packages, systemd units, single-node setup script | |
-| Security | Cluster token auth on every API | no encryption yet |
+| Security | Cluster token auth on every API; TLS 1.3 mTLS between nodes (kernel TLS on the data path) and per-volume encryption at rest: in progress (branch security, docs/design-security.md) | `OWFS_TLS`, `OWFS_KMS` |
 | Ops | Versioned formats: feature masks, cluster feature level, protocol negotiation | `owfsctl cluster level/upgrade` |
 | Data | Failure domains: per-node domain label, domain-spread placement, repair and rebalance | `owfsctl node domain` (cluster level 2) |
 
@@ -43,7 +43,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 7 | wip | Data | 4 KiB redirect-on-write placement + allocator + GC ([design](design-4k-placement.md)) | **P1 done** (chunk store v3, range reads); **P2 steps 4–5 done** (segment log, epochs, block map, checkpoints + replay; `--layout segments`, opt-in); manager repair of sealed epochs, epoch sealing, degraded epochs and a v1 cleaner done; snapshots + rollback on maps done; epoch rebalance done; linked clones of segment volumes done (cluster level 4); next: cost-benefit cleaning, flattening clones; P3 files |
 | 7a | done | Data | Partial-chunk reads (GET_RANGE, wire v2) | small reads fetch only their 4 KiB blocks, verified end to end |
 | 8 | later | Data | SPDK userspace NVMe backend, core pinning | remove the kernel from the drive path |
-| 9 | later | Security | TLS between nodes | token auth doesn't encrypt |
+| 9 | in progress | Security | TLS between nodes, encryption at rest, key management | docs/design-security.md |
 | 10 | wip | Data | Wider stripes (16+2, 16+4), per-filesystem layout ([design](design-wide-stripes.md)) | capacity efficiency at scale. **Per-file layouts done** (`owfsctl volume create --ec 16+2`, cluster level `LEVEL_FILE_LAYOUT`): stripes and segment volumes, degraded and partial reads, snapshots/clones, domain-aware placement, tested on 18-24 chunk servers; next: manager repair per file (with resil), EC numbers, per-filesystem default (tenancy) |
 | 11 | later | Healing | Rebuild priority (2-lost before 1-lost) | shortens the window of risk |
 | 12 | later | Metadata | Raft membership changes (add/remove servers online) | |
@@ -65,4 +65,6 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
   slots. Fine for testing, too much for large drives; the 4 KiB allocator (#7)
   replaces it.
 - Metadata is one Raft group: every metadata change goes through one leader.
-- No TLS: keep the storage network private.
+- TLS and encryption at rest are in progress (docs/design-security.md); until
+  they land, keep the storage network private. RDMA is never encrypted by
+  the transport.

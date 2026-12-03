@@ -56,8 +56,11 @@ then a cluster) it's much shorter.
   rest (keys from a key server). *In progress* ([design](design-tenancy.md)):
   filesystems with their own namespace, layout and quota; tenants with
   scoped tokens; every metadata route isolated. Left: chunk server
-  capabilities (data path), encryption at rest (security).
-- **TLS** between all nodes.
+  capabilities (data path). Per-volume encryption (XTS-AES-256 in the
+  client, keys wrapped by a file or Vault KEK) is in progress
+  ([design](design-security.md)); filesystem keys follow (W9, with tenancy).
+- **TLS** between all nodes: in progress (rustls mTLS with a cluster CA;
+  kernel TLS on the data path; `owfsctl tls`).
 - **Kubernetes CSI driver.**
 
 ### 5. Operations
