@@ -18,6 +18,7 @@ members = [
     "crates/owfs-nfs",
     "crates/owfs-s3gw",
     "crates/owfs-capi",
+    "crates/owfs-posixvfs",
 ]
 
 [workspace.package]

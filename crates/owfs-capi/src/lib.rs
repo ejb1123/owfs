@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 enum Backend {
     Mem(Arc<MemFs>),
+    Owfs(Arc<owfs_posixvfs::PosixVfs>),
 }
 
 /// Run `$body` with `$fs` bound to the backend's Vfs.
@@ -18,6 +19,10 @@ macro_rules! with_fs {
         match &$gw.backend {
             Backend::Mem(m) => {
                 let $fs = &**m;
+                $gw.rt.block_on(async { $body })
+            }
+            Backend::Owfs(p) => {
+                let $fs = &**p;
                 $gw.rt.block_on(async { $body })
             }
         }
@@ -270,10 +275,13 @@ pub unsafe extern "C" fn owfs_gw_mount(spec: *const c_char, err: *mut c_char, er
             }
             Backend::Mem(m)
         }
-        s if s.starts_with("owfs:") => {
-            report("the owfs cluster backend needs owfs-posix (posixfs); not built into this library yet");
-            return std::ptr::null_mut();
-        }
+        s if s.starts_with("owfs:") => match rt.block_on(owfs_posixvfs::connect(s)) {
+            Ok(v) => Backend::Owfs(v),
+            Err(e) => {
+                report(&e);
+                return std::ptr::null_mut();
+            }
+        },
         other => {
             report(&format!("unknown backend {other:?}"));
             return std::ptr::null_mut();
@@ -294,6 +302,7 @@ pub unsafe extern "C" fn owfs_gw_unmount(gw: *mut OwfsGw) {
 pub unsafe extern "C" fn owfs_gw_root(gw: *mut OwfsGw) -> u64 {
     match &(*gw).backend {
         Backend::Mem(m) => m.root(),
+        Backend::Owfs(p) => p.root(),
     }
 }
 

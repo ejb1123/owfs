@@ -26,7 +26,8 @@ struct Args {
     /// recovery after a restart).
     #[arg(long)]
     state_dir: Option<std::path::PathBuf>,
-    /// Backend. `mem` serves an in-memory filesystem (testing).
+    /// Backend: `owfs:<meta urls>[#filesystem]` (a cluster) or `mem` (an
+    /// in-memory filesystem, for testing).
     #[arg(long, default_value = "mem")]
     backend: String,
 }
@@ -43,27 +44,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind(&args.listen).await?;
         tracing::info!(listen = %listener.local_addr()?, backend = %args.backend, "owfs-nfsd serving");
         match args.backend.as_str() {
-            "mem" => {
-                let opts = Options { state_dir: args.state_dir.clone(), ..Default::default() };
-                let srv = Arc::new(NfsServer::with_options(Arc::new(MemFs::new()), exports, opts).await?);
-                srv.set_addr(listener.local_addr()?);
-                owfs_nfs::nlm::spawn_tasks(&srv);
-                if let Some(pm) = &args.portmap {
-                    let l = tokio::net::TcpListener::bind(pm).await?;
-                    tracing::info!(listen = %l.local_addr()?, "portmapper serving");
-                    tokio::spawn(owfs_nfs::rpc::serve(srv.clone(), l));
-                }
-                if let Some(rb) = &args.register {
-                    owfs_nfs::portmap::register(rb.parse()?, listener.local_addr()?.port()).await?;
-                    tracing::info!(rpcbind = %rb, "registered with rpcbind");
-                }
-                tokio::select! {
-                    r = owfs_nfs::rpc::serve(srv, listener) => r?,
-                    _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
-                }
-            }
-            other => return Err(format!("unknown backend {other:?}").into()),
+            "mem" => run(Arc::new(MemFs::new()), exports, &args, listener).await,
+            spec => run(owfs_posixvfs::connect(spec).await?, exports, &args, listener).await,
         }
-        Ok::<_, Box<dyn std::error::Error>>(())
     })
+}
+
+async fn run<V: owfs_vfs::Vfs>(
+    vfs: Arc<V>,
+    exports: Vec<ExportConfig>,
+    args: &Args,
+    listener: tokio::net::TcpListener,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let opts = Options { state_dir: args.state_dir.clone(), ..Default::default() };
+    let srv = Arc::new(NfsServer::with_options(vfs, exports, opts).await?);
+    srv.set_addr(listener.local_addr()?);
+    owfs_nfs::nlm::spawn_tasks(&srv);
+    if let Some(pm) = &args.portmap {
+        let l = tokio::net::TcpListener::bind(pm).await?;
+        tracing::info!(listen = %l.local_addr()?, "portmapper serving");
+        tokio::spawn(owfs_nfs::rpc::serve(srv.clone(), l));
+    }
+    if let Some(rb) = &args.register {
+        owfs_nfs::portmap::register(rb.parse()?, listener.local_addr()?.port()).await?;
+        tracing::info!(rpcbind = %rb, "registered with rpcbind");
+    }
+    tokio::select! {
+        r = owfs_nfs::rpc::serve(srv, listener) => r?,
+        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+    }
+    Ok(())
 }

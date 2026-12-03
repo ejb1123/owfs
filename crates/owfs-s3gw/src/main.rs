@@ -19,7 +19,8 @@ struct Args {
     /// Without --credentials: accept unsigned requests as this uid:gid.
     #[arg(long)]
     anonymous: Option<String>,
-    /// Backend. `mem` serves an in-memory filesystem (testing).
+    /// Backend: `owfs:<meta urls>[#filesystem]` (a cluster) or `mem` (an
+    /// in-memory filesystem, for testing).
     #[arg(long, default_value = "mem")]
     backend: String,
 }
@@ -51,13 +52,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match args.backend.as_str() {
             "mem" => {
                 let gw = Gateway::new(Arc::new(MemFs::with_capacity(16 << 30)), &args.root, users, anonymous).await?;
-                tokio::select! {
-                    r = owfs_s3gw::serve(gw, listener) => r?,
-                    _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
-                }
+                serve(gw, listener).await?;
             }
-            other => return Err(format!("unknown backend {other:?}").into()),
+            spec => {
+                let gw = Gateway::new(owfs_posixvfs::connect(spec).await?, &args.root, users, anonymous).await?;
+                serve(gw, listener).await?;
+            }
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     })
+}
+
+async fn serve<V: owfs_vfs::Vfs>(gw: Gateway<V>, listener: tokio::net::TcpListener) -> Result<(), Box<dyn std::error::Error>> {
+    tokio::select! {
+        r = owfs_s3gw::serve(gw, listener) => r?,
+        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+    }
+    Ok(())
 }
