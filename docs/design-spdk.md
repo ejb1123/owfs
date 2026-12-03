@@ -270,3 +270,22 @@ SPDK at the 128 KiB max transfer, 2000 concurrent ops on a 128-entry queue,
 group commit, spec windows, target loss → errors not hangs); the whole
 chunk store suite (v2 + v3, 23 tests) on `SpdkQueue`; the chunk server
 binary formatting, serving and `--inspect`ing an `spdk:` device.
+
+**Benchmark and drive tools:**
+- `cargo run --release -p owfs-spdk --features spdk --example iobench --
+  <device> [--rw randread|randwrite|read|write] [--bs 4K] [--qd 1,32,128]
+  [--spin] [--json]`: the same IoEngine workload on `spdk:` devices, block
+  devices (io_uring/threads) or image files; IOPS, latency percentiles,
+  CPU-µs per I/O for the process and for the driver thread alone.
+- `scripts/spdk-drive.sh check|bind|unbind|status <by-id path>`: hands one
+  drained drive to vfio-pci (with hugepages) and back. Refuses non-by-id
+  names, Micron (boot RAID) drives, and drives that are mounted, held,
+  open, named by a running chunk server or /etc/owfs, or that share an
+  IOMMU group.
+
+**First observation (NVMe/TCP loopback, not a drive):** with an op in
+flight, the driver thread polls continuously, so at qd 1 it spends about
+the whole I/O latency in CPU (~60 µs per I/O against the TCP target). On a
+real drive at ~80 µs that is ~80 CPU-µs per qd-1 read, against io_uring's
+sleep-in-the-kernel. Whether to nap between polls at low depth (timer
+slack ~1 µs) is decided on the real drive.
