@@ -276,3 +276,69 @@ async fn layouts_are_checked_at_create() {
     meta.set_node_state(17, NodeState::Out).await.unwrap();
     assert!(meta.create_with_layout(ROOT, "z", 0o644, Layout { data: 16, parity: 2, chunk_size: 0 }).await.is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filesystem_default_layout_applies_to_its_files() {
+    let c = Cluster::start(18).await;
+    let meta = c.meta();
+    let wide = Layout { data: 16, parity: 2, chunk_size: 0 };
+    let req = owfs_meta::access::FsCreateReq { tenant: None, name: "wide".into(), layout: Some(wide), volume_layout: None, quota: Default::default() };
+    let f = meta.fs_create(&req).await.unwrap();
+    let resolved = Layout { chunk_size: DEFAULT.chunk_size, ..wide };
+    assert_eq!(f.fs.layout, Some(resolved), "chunk size 0 = the server's");
+
+    // A file in it gets 16+2 without asking; an explicit layout wins.
+    let ino = meta.create(f.root, "data", 0o644).await.unwrap().inode.unwrap().ino;
+    assert_eq!(meta.inode(ino).await.unwrap().layout, Some(resolved));
+    let own = Layout { data: 8, parity: 2, chunk_size: 8192 };
+    let other = meta.create_with_layout(f.root, "other", 0o644, own).await.unwrap().inode.unwrap();
+    assert_eq!(other.layout, Some(own));
+    // Files elsewhere keep the server default.
+    let plain = meta.create(ROOT, "plain", 0o644).await.unwrap().inode.unwrap();
+    assert_eq!(plain.layout, Some(DEFAULT));
+
+    let data = sample(2 * 16 * 16384 + 777, 5);
+    c.write_file(ino, 0, &data).await;
+    assert!(c.placements(ino).await.iter().all(|p| p.len() == 18));
+    assert_eq!(c.read_file(ino, 0, data.len() as u64).await, data);
+
+    // Too wide for the cluster: refused for filesystems too.
+    let req = owfs_meta::access::FsCreateReq { layout: Some(Layout { data: 16, parity: 4, chunk_size: 0 }), name: "w2".into(), ..req };
+    assert!(meta.fs_create(&req).await.is_err());
+}
+
+/// W5: new data goes preferentially to emptier nodes (weighted by free
+/// space), with every stripe still on distinct nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn placement_prefers_emptier_nodes() {
+    let c = Cluster::start(12).await;
+    let dc = c.dc().await;
+    // Fill nodes 0..4 to ~75% (32 MiB drives) with unrelated chunks.
+    let junk = vec![0xa5u8; 65536];
+    for node in 0..4u32 {
+        for i in 0..380u64 {
+            let id = owfs_core::ChunkId { stripe: StripeId { inode: 999_999, stripe: i }, version: 1, index: node as u8 };
+            assert!(dc.put_shard(node, &id, junk.clone()).await);
+        }
+    }
+    dc.refresh_load().await;
+    assert!(dc.node_free(0).unwrap() < 0.3 && dc.node_free(5).unwrap() > 0.9, "{:?} {:?}", dc.node_free(0), dc.node_free(5));
+
+    let ino = c.meta().create(ROOT, "f", 0o644).await.unwrap().inode.unwrap().ino;
+    let data = sample(200 * 4 * 16384, 3); // 200 stripes of 4+2
+    let mut cache = StripeCache::open(c.meta(), dc.clone(), ino, true, 1000).await.unwrap();
+    cache.write(0, &data).await.unwrap();
+    cache.flush().await.unwrap();
+    let mut per_node = [0usize; 12];
+    for p in c.placements(ino).await {
+        assert_eq!(p.iter().collect::<std::collections::HashSet<_>>().len(), 6, "distinct: {p:?}");
+        for n in p {
+            per_node[n as usize] += 1;
+        }
+    }
+    let full: usize = per_node[..4].iter().sum::<usize>() / 4;
+    let empty: usize = per_node[4..].iter().sum::<usize>() / 8;
+    // Free ~0.25 vs ~1.0: full nodes get well under half the shards each.
+    assert!(full * 2 < empty, "full nodes {full} vs empty {empty} shards each: {per_node:?}");
+    assert_eq!(c.read_file(ino, 0, data.len() as u64).await, data);
+}

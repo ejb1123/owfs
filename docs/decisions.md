@@ -285,3 +285,11 @@ The node plugin installs its own `owfs-ublk`/`owfs-nbd` under
 namespaces (`hostPID`, `nsenter -t 1`), so plugin restarts and upgrades
 never touch mapped volumes. The image is built on Debian bookworm so the
 copied binaries run on any newer host glibc.
+### 2026-12-03 — Placement weighted by free space, not just hashed
+New stripes and segment epochs rank nodes by weighted rendezvous (weight =
+quantized free fraction x a load factor for nodes with far more writes in
+flight). Rejected: picking the k+m emptiest nodes outright (herds every
+writer onto the same nodes and loses rendezvous' spread and rebuild
+parallelism); a background-only rebalancer (fills full nodes first, then
+moves data, doubling the writes). Quantizing free space keeps placement
+identical to plain rendezvous on an even cluster.
