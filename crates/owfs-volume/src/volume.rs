@@ -34,6 +34,32 @@ pub struct VolumeInfo {
     /// None if the origin has since been deleted; the clone is unaffected).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<VolumeOrigin>,
+    /// How the data is laid out.
+    #[serde(default)]
+    pub layout: VolumeLayout,
+}
+
+/// Data layout of a volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VolumeLayout {
+    /// Copy-on-write stripes with a write-ahead log (the default).
+    #[default]
+    Stripes,
+    /// Segment log: 4 KiB redirect-on-write (needs cluster feature level 3;
+    /// no snapshots, clones or shrinking yet).
+    Segments,
+}
+
+impl std::str::FromStr for VolumeLayout {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "stripes" => Ok(Self::Stripes),
+            "segments" => Ok(Self::Segments),
+            _ => Err(format!("unknown layout {s:?} (stripes, segments)")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,14 +153,30 @@ impl Volumes {
 
     /// Create a sparse volume: no space is used until blocks are written.
     pub async fn create(&self, name: &str, size: u64) -> Result<VolumeInfo, VolumeError> {
+        self.create_with(name, size, VolumeLayout::Stripes).await
+    }
+
+    /// Create a sparse volume with the given data layout.
+    pub async fn create_with(&self, name: &str, size: u64, layout: VolumeLayout) -> Result<VolumeInfo, VolumeError> {
         check_name(name)?;
         if size == 0 {
             return Err(VolumeError::Invalid("size must be > 0".into()));
         }
         let dir = self.dir().await?;
         let ino = self.meta.create(dir, name, 0o600).await.map_err(|e| map_err(name, e))?.inode.unwrap().ino;
+        if layout == VolumeLayout::Segments {
+            if let Err(e) = self.meta.seg_init(ino).await {
+                let _ = self.meta.unlink(dir, name).await;
+                return Err(match e {
+                    ClientError::Fs(FsError::NotSupported) => VolumeError::Invalid(
+                        "segment volumes need cluster feature level 3: upgrade every metadata server, then `owfsctl cluster upgrade`".into(),
+                    ),
+                    e => e.into(),
+                });
+            }
+        }
         self.meta.setattr(SetAttrReq { ino, size: Some(size), ..Default::default() }).await?;
-        Ok(VolumeInfo { name: name.into(), size, ino, origin: None })
+        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout })
     }
 
     pub async fn delete(&self, name: &str) -> Result<(), VolumeError> {
@@ -258,5 +300,6 @@ fn info_of(name: &str, i: &Inode, names: &std::collections::HashMap<u64, String>
         size: i.size,
         ino: i.ino,
         origin: i.origin.as_ref().map(|o| VolumeOrigin { volume: names.get(&o.ino).cloned(), snapshot: o.snapshot.clone() }),
+        layout: if i.seg.is_some() { VolumeLayout::Segments } else { VolumeLayout::Stripes },
     }
 }

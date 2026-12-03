@@ -1,0 +1,266 @@
+//! Segment-log volumes against a real metadata service and v3 chunk
+//! servers: writes/reads/holes, replay from checkpoints, node failures during
+//! writes, and a randomized crash/replay test against a reference model.
+
+use owfs_blockio::blockdev::FileDevice;
+use owfs_blockio::ioq::{IoEngine, IoOptions};
+use owfs_chunkserver::store::ChunkStore;
+use owfs_client::meta::{data_client, MetaClient};
+use owfs_client::seglog::{SegVolume, BLOCK};
+use owfs_client::ClientError;
+use owfs_meta::fs::{FsError, Layout, ROOT};
+use owfs_meta::{MetaService, SetAttrReq};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::task::JoinHandle;
+
+/// Small shards (16 KiB = 4 blocks) so tests produce many segments and epochs.
+const CS: usize = 16 * 1024;
+
+struct Cluster {
+    _dir: tempfile::TempDir,
+    meta_url: String,
+    servers: Vec<JoinHandle<()>>,
+}
+
+impl Cluster {
+    async fn start(n: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut urls, mut servers) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            let store = ChunkStore::create_image(dir.path().join(format!("cs{i}.img")), 48 << 20, 64 * 1024).await.unwrap();
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}", l.local_addr().unwrap()));
+            servers.push(tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() }));
+        }
+        let io = IoEngine::start(FileDevice::create_image(dir.path().join("meta.img"), 16 << 20).unwrap(), IoOptions::default())
+            .unwrap();
+        let svc = MetaService::format(io, Layout { data: 4, parity: 2, chunk_size: CS as u32 }, &urls).await.unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let meta_url = format!("http://{}", l.local_addr().unwrap());
+        let router = owfs_meta::router(Arc::new(svc));
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        Self { _dir: dir, meta_url, servers }
+    }
+
+    fn meta(&self) -> MetaClient {
+        MetaClient::new(&self.meta_url).unwrap()
+    }
+
+    async fn volume(&self, name: &str, size: u64) -> u64 {
+        let meta = self.meta();
+        let ino = meta.create(ROOT, name, 0o600).await.unwrap().inode.unwrap().ino;
+        meta.seg_init(ino).await.unwrap();
+        meta.setattr(SetAttrReq { ino, size: Some(size), ..Default::default() }).await.unwrap();
+        ino
+    }
+
+    /// Open as a reader (replays), optionally becoming the writer.
+    async fn open(&self, ino: u64, writer: bool) -> SegVolume {
+        let meta = self.meta();
+        let dc = data_client(&meta.config().await.unwrap()).unwrap();
+        let mut v = SegVolume::open(meta, dc, ino).await.unwrap();
+        if writer {
+            v.reload(true).await.unwrap();
+        }
+        v
+    }
+
+    async fn kill(&mut self, i: usize) {
+        self.servers[i].abort();
+        let _ = (&mut self.servers[i]).await;
+    }
+}
+
+fn pattern(n: usize, seed: u64) -> Vec<u8> {
+    (0..n as u64).map(|i| (i.wrapping_mul(2654435761).wrapping_add(seed * 977) >> 7) as u8).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_reads_holes_and_replay() {
+    let c = Cluster::start(6).await;
+    let size = 4 << 20;
+    let ino = c.volume("v", size).await;
+    let mut image = vec![0u8; size as usize];
+    let mut v = c.open(ino, true).await;
+
+    // Unaligned writes of many sizes, some overlapping.
+    let writes = [(0usize, 4096usize), (4096 * 3 + 7, 10_000), (100_000, 300_000), (5000, 3), (1 << 20, 65536), (2_000_000, 1)];
+    for (i, &(off, len)) in writes.iter().enumerate() {
+        let d = pattern(len, i as u64);
+        v.write(off as u64, &d).await.unwrap();
+        image[off..off + len].copy_from_slice(&d);
+    }
+    // Readable before and after it's durable.
+    assert_eq!(v.read(0, 400_000).await.unwrap(), &image[..400_000]);
+    v.flush().await.unwrap();
+    assert_eq!(v.read(0, size).await.unwrap(), image);
+
+    // Holes: a big aligned range and an unaligned one.
+    v.zero(4096, 1 << 20).await.unwrap();
+    image[4096..4096 + (1 << 20)].fill(0);
+    v.zero(1_999_990, 20).await.unwrap();
+    image[1_999_990..2_000_010].fill(0);
+    v.flush().await.unwrap();
+    assert_eq!(v.read(0, size).await.unwrap(), image);
+
+    // A fresh reader replays the log to the same contents.
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image);
+
+    // Checkpoint, write more, replay = checkpoint + later segments.
+    v.checkpoint().await.unwrap();
+    let ck = c.meta().inode(ino).await.unwrap().seg.unwrap().checkpoint.expect("recorded");
+    assert!(ck.nsegs >= 1 && ck.bytes > 0);
+    v.write(3_000_000, &pattern(50_000, 9)).await.unwrap();
+    image[3_000_000..3_050_000].copy_from_slice(&pattern(50_000, 9));
+    v.flush().await.unwrap();
+    let r = c.open(ino, false).await;
+    assert_eq!(r.read(0, size).await.unwrap(), image);
+    assert!(r.map_extents() < 40, "map stays compact: {} extents", r.map_extents());
+
+    // Out of range is refused.
+    assert!(matches!(v.write(size - 10, &[1; 20]).await, Err(ClientError::OutOfRange { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_failure_moves_to_a_new_epoch_and_data_survives() {
+    let mut c = Cluster::start(8).await;
+    let size = 2 << 20;
+    let ino = c.volume("v", size).await;
+    let mut image = vec![0u8; size as usize];
+    let mut v = c.open(ino, true).await;
+    for i in 0..20u64 {
+        let off = (i * 37_123) as usize % (size as usize - 9000);
+        let d = pattern(9000, i);
+        v.write(off as u64, &d).await.unwrap();
+        image[off..off + 9000].copy_from_slice(&d);
+    }
+    v.flush().await.unwrap();
+    let epochs_before = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.len();
+
+    // Kill two nodes the current epoch uses: the next segment write fails
+    // there, the epoch is abandoned, and the write goes to a new epoch.
+    let used: Vec<u32> = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().1.clone();
+    c.kill(used[0] as usize).await;
+    c.kill(used[5] as usize).await;
+    for i in 20..40u64 {
+        let off = (i * 37_123) as usize % (size as usize - 9000);
+        let d = pattern(9000, i);
+        v.write(off as u64, &d).await.unwrap();
+        image[off..off + 9000].copy_from_slice(&d);
+    }
+    v.flush().await.unwrap();
+    let seg = c.meta().inode(ino).await.unwrap().seg.unwrap();
+    assert!(seg.epochs.len() > epochs_before, "a new epoch was opened");
+    let last = &seg.epochs.last().unwrap().1;
+    assert!(!last.contains(&used[0]) && !last.contains(&used[5]), "it avoids the dead nodes: {last:?}");
+
+    // Everything reads back (old segments degraded: 2 of 6 shards gone),
+    // in this writer and after a fresh replay.
+    assert_eq!(v.read(0, size).await.unwrap(), image);
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image);
+}
+
+/// Reference model: after a crash, every block holds either its last
+/// acknowledged (flushed) contents or one of the versions written after
+/// that; nothing else, and acknowledged data never goes missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn randomized_crash_replay_matches_the_model() {
+    let mut c = Cluster::start(8).await;
+    let size: u64 = 1 << 20; // 256 blocks
+    let nblocks = size as usize / BLOCK;
+    let ino = c.volume("model", size).await;
+    let mut cur = vec![0u8; size as usize]; // what reads must return now
+    let mut durable = cur.clone(); // as of the last flush
+    // Block -> versions it has had since the last flush.
+    let mut since: HashMap<usize, Vec<Vec<u8>>> = HashMap::new();
+    let mut v = c.open(ino, true).await;
+    // OWFS_SEED=n to explore other sequences.
+    let mut x = 0x9e3779b97f4a7c15u64 ^ std::env::var("OWFS_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let (mut crashes, mut killed, mut checkpoints) = (0, 0, 0);
+    for step in 0..400u64 {
+        match rnd(100) {
+            0..=59 => {
+                let off = rnd(size - 1);
+                let len = 1 + rnd(20_000.min(size - off));
+                let d = pattern(len as usize, step);
+                v.write(off, &d).await.unwrap();
+                cur[off as usize..(off + len) as usize].copy_from_slice(&d);
+                for b in off as usize / BLOCK..=(off + len - 1) as usize / BLOCK {
+                    since.entry(b).or_default().push(cur[b * BLOCK..(b + 1) * BLOCK].to_vec());
+                }
+            }
+            60..=67 => {
+                let off = rnd(size - 1);
+                let len = 1 + rnd((64 * 1024).min(size - off));
+                v.zero(off, len).await.unwrap();
+                cur[off as usize..(off + len) as usize].fill(0);
+                for b in off as usize / BLOCK..=(off + len - 1) as usize / BLOCK {
+                    since.entry(b).or_default().push(cur[b * BLOCK..(b + 1) * BLOCK].to_vec());
+                }
+            }
+            68..=79 => {
+                v.flush().await.unwrap();
+                durable.clone_from(&cur);
+                since.clear();
+            }
+            80..=83 => {
+                v.destage(true).await.unwrap();
+                durable.clone_from(&cur);
+                since.clear();
+                checkpoints += 1;
+            }
+            84..=85 if killed < 2 => {
+                // A chunk server dies (at most m = 2 over the run).
+                let i = (step as usize * 3 + killed) % 8;
+                c.kill(i).await;
+                killed += 1;
+            }
+            _ => {
+                // Crash: drop the writer without flushing; a new one replays.
+                drop(v);
+                crashes += 1;
+                v = c.open(ino, true).await;
+                let got = v.read(0, size).await.unwrap();
+                for b in 0..nblocks {
+                    let blk = &got[b * BLOCK..(b + 1) * BLOCK];
+                    let ok = blk == &durable[b * BLOCK..(b + 1) * BLOCK]
+                        || since.get(&b).is_some_and(|vs| vs.iter().any(|s| s.as_slice() == blk));
+                    assert!(ok, "step {step}: block {b} after crash is neither acknowledged nor a later write");
+                }
+                cur = got;
+                durable.clone_from(&cur);
+                since.clear();
+            }
+        }
+        if step % 50 == 0 {
+            assert_eq!(v.read(0, size).await.unwrap(), cur, "step {step}: live reads");
+        }
+    }
+    v.flush().await.unwrap();
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), cur, "final replay");
+    let seg = c.meta().inode(ino).await.unwrap().seg.unwrap();
+    eprintln!("model test: {crashes} crashes, {checkpoints} checkpoints, {killed} nodes killed, {} epochs", seg.epochs.len());
+    assert!(crashes > 3 && checkpoints > 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_operations_are_refused() {
+    let c = Cluster::start(6).await;
+    let ino = c.volume("v", 1 << 20).await;
+    let meta = c.meta();
+    assert!(matches!(meta.snapshot(ino, "s1").await, Err(ClientError::Fs(FsError::NotSupported))));
+    // Shrinking is refused (growing is fine).
+    let shrink = meta.setattr(SetAttrReq { ino, size: Some(4096), ..Default::default() }).await;
+    assert!(matches!(shrink, Err(ClientError::Fs(FsError::NotSupported))), "{shrink:?}");
+    meta.setattr(SetAttrReq { ino, size: Some(2 << 20), ..Default::default() }).await.unwrap();
+    // A segment volume never takes stripes or a write-ahead log.
+    assert!(matches!(meta.wal_start(ino, vec![0, 1, 2]).await, Err(ClientError::Fs(FsError::Invalid))));
+    assert!(matches!(meta.seg_init(ino).await, Err(ClientError::Fs(FsError::Exists))));
+}

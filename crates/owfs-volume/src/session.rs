@@ -12,6 +12,7 @@
 
 use crate::volume::{VolumeError, Volumes};
 use owfs_client::cache::StripeCache;
+use owfs_client::seglog::SegVolume;
 use owfs_client::meta::MetaClient;
 use owfs_client::ClientError;
 use owfs_meta::fs::FsError;
@@ -52,8 +53,81 @@ pub struct Session {
     name: String,
     ino: u64,
     read_only: bool,
-    cache: RwLock<StripeCache>,
+    cache: RwLock<Data>,
     lease: Mutex<WriteLease>,
+}
+
+/// A volume's data path: stripes (write-back cache + write-ahead log) or a
+/// segment log (4 KiB redirect-on-write).
+pub enum Data {
+    Stripes(StripeCache),
+    Segments(SegVolume),
+}
+
+impl Data {
+    fn read_only(&self) -> bool {
+        match self {
+            Data::Stripes(c) => c.read_only(),
+            Data::Segments(_) => false,
+        }
+    }
+    fn size(&self) -> u64 {
+        match self {
+            Data::Stripes(c) => c.size(),
+            Data::Segments(v) => v.size(),
+        }
+    }
+    async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
+        match self {
+            Data::Stripes(c) => c.read(off, len).await,
+            Data::Segments(v) => v.read(off, len).await,
+        }
+    }
+    async fn write(&mut self, off: u64, data: &[u8]) -> Result<(), ClientError> {
+        match self {
+            Data::Stripes(c) => c.write(off, data).await,
+            Data::Segments(v) => v.write(off, data).await,
+        }
+    }
+    async fn zero(&mut self, off: u64, len: u64) -> Result<(), ClientError> {
+        match self {
+            Data::Stripes(c) => c.zero(off, len).await,
+            Data::Segments(v) => v.zero(off, len).await,
+        }
+    }
+    async fn flush(&mut self) -> Result<(), ClientError> {
+        match self {
+            Data::Stripes(c) => c.flush().await,
+            Data::Segments(v) => v.flush().await,
+        }
+    }
+    async fn reload(&mut self, as_writer: bool) -> Result<(), ClientError> {
+        match self {
+            Data::Stripes(c) => c.reload(as_writer).await,
+            Data::Segments(v) => v.reload(as_writer).await,
+        }
+    }
+    /// Everything durable in its final place (handover, close): stripes
+    /// written back; a segment log flushed and its map checkpointed.
+    async fn destage(&mut self) -> Result<(), ClientError> {
+        match self {
+            Data::Stripes(c) => c.destage().await,
+            Data::Segments(v) => v.destage(true).await,
+        }
+    }
+    /// Background work while idle.
+    async fn idle_writeback(&mut self) -> Result<(), ClientError> {
+        match self {
+            Data::Stripes(c) => c.destage().await,
+            Data::Segments(v) => v.destage(false).await,
+        }
+    }
+    fn dirty(&self) -> bool {
+        match self {
+            Data::Stripes(c) => c.dirty_stripes() > 0,
+            Data::Segments(v) => v.dirty(),
+        }
+    }
 }
 
 impl Session {
@@ -69,6 +143,14 @@ impl Session {
             Err(e) => return Err(OpenError::Invalid(e.to_string())),
         };
         let (meta, data) = (vols.meta().clone(), vols.data().clone());
+        if vol.seg.is_some() {
+            if snap.is_some() {
+                return Err(OpenError::Invalid(format!("{export}: snapshots are not supported yet for segment volumes")));
+            }
+            let v = SegVolume::open(meta, data, vol.ino).await.map_err(|e| OpenError::Invalid(e.to_string()))?;
+            let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
+            return Ok(Self { name: export.to_string(), ino: vol.ino, read_only: false, cache: RwLock::new(Data::Segments(v)), lease: Mutex::new(lease) });
+        }
         let cache = match snap {
             Some(s) => StripeCache::open_snapshot(meta, data, vol.ino, s).await,
             None => StripeCache::open(meta, data, vol.ino, false, max_dirty).await.map(|mut c| {
@@ -81,7 +163,7 @@ impl Session {
             e => OpenError::Invalid(e.to_string()),
         })?;
         let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
-        Ok(Self { name: export.to_string(), ino: vol.ino, read_only: cache.read_only(), cache: RwLock::new(cache), lease: Mutex::new(lease) })
+        Ok(Self { name: export.to_string(), ino: vol.ino, read_only: cache.read_only(), cache: RwLock::new(Data::Stripes(cache)), lease: Mutex::new(lease) })
     }
 
     pub fn name(&self) -> &str {
@@ -152,7 +234,7 @@ impl Session {
     pub async fn close(&self) {
         let mut l = self.lease.lock().await;
         let mut c = self.cache.write().await;
-        if c.dirty_stripes() > 0 {
+        if c.dirty() {
             if let Err(e) = c.destage().await {
                 tracing::error!(volume = %self.name, error = %e, "failed to write back on close");
             }
@@ -189,7 +271,7 @@ impl WriteLease {
     }
 
     /// Become the writer, waiting for a current holder to hand over.
-    async fn ensure(&mut self, cache: &mut StripeCache) -> Result<(), ClientError> {
+    async fn ensure(&mut self, cache: &mut Data) -> Result<(), ClientError> {
         if self.holding || cache.read_only() {
             return Ok(());
         }
@@ -210,7 +292,7 @@ impl WriteLease {
     }
 
     /// Renew; hand over if asked and nothing is buffered.
-    async fn tick(&mut self, cache: &mut StripeCache) {
+    async fn tick(&mut self, cache: &mut Data) {
         if !self.holding {
             return;
         }
@@ -225,14 +307,14 @@ impl WriteLease {
             }
             Ok(_) => {
                 // Idle-ish: fold logged writes into stripes so logs stay short.
-                if cache.dirty_stripes() > 0 {
-                    if let Err(e) = cache.destage().await {
+                if cache.dirty() {
+                    if let Err(e) = cache.idle_writeback().await {
                         tracing::warn!(error = %e, "background write-back failed; will retry");
                     }
                 }
             }
             Err(ClientError::Fs(FsError::Busy)) => {
-                tracing::error!(holder = %self.holder, dirty = cache.dirty_stripes(), "write lease lost (renewal missed)");
+                tracing::error!(holder = %self.holder, dirty = cache.dirty(), "write lease lost (renewal missed)");
                 self.holding = false;
             }
             Err(e) => tracing::warn!(error = %e, "lease renewal failed; retrying"),
@@ -243,7 +325,7 @@ impl WriteLease {
         !self.holding && self.last_reload.elapsed() > Duration::from_secs(1)
     }
 
-    async fn before_read(&mut self, cache: &mut StripeCache) {
+    async fn before_read(&mut self, cache: &mut Data) {
         if !self.holding && !cache.read_only() && self.last_reload.elapsed() > Duration::from_secs(1) {
             let _ = cache.reload(false).await;
             self.last_reload = Instant::now();

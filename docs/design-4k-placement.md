@@ -1,6 +1,10 @@
 # Design: 4 KiB redirect-on-write placement
 
-Status: **P1 implemented** (2026-12-03); P2 and P3 proposed. Roadmap items #7 and #7a.
+Status: **P1 implemented**; **P2 steps 4–5 implemented** (segment writer,
+epochs, block map, read path, checkpoints + replay; opt-in per volume with
+`--layout segments`); P2 steps 6–9 and P3 proposed. Roadmap items #7 and #7a.
+See "As built (P2 steps 4–5)" at the end for where the code differs from
+this design.
 
 ## Summary
 
@@ -304,3 +308,39 @@ P2:
 9. `owfsctl volume convert`; benchmarks; switch the default for new volumes.
 
 P3 is designed after P2 is measured on real hardware.
+
+## As built (P2 steps 4–5, 2026-12-03)
+
+Implemented in `crates/owfs-client/src/seglog.rs`, metadata ops `SegInit`,
+`EpochStart`, `MapCheckpoint` (cluster feature level 3), wired into
+`owfs-volume::session` so NBD and ublk serve segment volumes. Differences
+from the design above, and why:
+
+- **Summary in the segment, not in chunk headers.** The LBA list sits in
+  the segment's first slot(s), inside the erasure-coded data, so it survives
+  any `m` lost shards without changing the chunk store or wire protocol.
+  Cost: one extra block per segment (a 1-block synced write stores 2 data
+  blocks + m parity blocks instead of 1 + m).
+- **Every shard stored, empty ones as zero-length chunks.** Completeness is
+  then just "≥ k shards present", even when shard 0 is lost. Cost: up to
+  k − 2 extra small puts for tiny segments. Fix later by recording which
+  shards a segment has (e.g. in chunk-store header metadata).
+- **Segments written one at a time.** Ordering ("ack only when earlier
+  segments are durable") is trivially true; no pipelining yet, so a writer
+  has at most one segment in flight.
+- **Checkpoints are full map dumps** (as the design's v1 said), taken on
+  handover/close and every 64 segments during idle write-back.
+- **Writers always open a new epoch**; a failed shard write abandons the
+  epoch and rewrites the segment in a new one (≤ 4 attempts).
+- **Not yet for segment volumes:** snapshots, rollback, clones (refused
+  with EOPNOTSUPP), shrinking (refused), cleaner (no space is reclaimed;
+  overwritten blocks stay in their segments), manager repair/rebalance
+  (segment chunks on a dead node are *not rebuilt*; reads reconstruct from
+  parity, and after more than `m` failures data is lost). Scrub keeps every
+  chunk of a live epoch and collects deleted volumes' chunks as orphans.
+- **Tests:** map vs a naive model (3000 random ops), summary/segment layout,
+  writes/holes/replay/checkpoints, node failures mid-write (new epoch,
+  degraded reads), a randomized crash/replay test checking every block
+  against the last acknowledged state or a later write (8 seeds, 54–79
+  crashes each; a replay mutation is caught), NBD block I/O, TRIM/zeroes,
+  reconnect and write-lease handover on segment volumes.

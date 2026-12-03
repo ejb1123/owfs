@@ -357,3 +357,71 @@ async fn write_ahead_log_survives_a_writer_crash() {
         assert_eq!(fresh.read(i * 100_000 + 7, 4096).await.unwrap(), pattern(4096, i as u8));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segment_volume_over_nbd() {
+    use owfs_volume::volume::VolumeLayout;
+    let dir = tempfile::tempdir().unwrap();
+    let (vols, sock) = cluster(&dir).await;
+    let v = vols.create_with("seg", 2 << 20, VolumeLayout::Segments).await.unwrap();
+    assert_eq!(v.layout, VolumeLayout::Segments);
+    assert_eq!(vols.info("seg").await.unwrap().layout, VolumeLayout::Segments);
+
+    let mut n = Nbd::connect(&sock, "seg").await.unwrap();
+    assert_eq!(n.size, 2 << 20);
+    let mut want = vec![0u8; 2 << 20];
+    for i in 0..30u64 {
+        let off = (i * 61_441) as usize % ((2 << 20) - 20_000);
+        let d = pattern(1 + (i as usize * 997) % 20_000, i as u8);
+        n.write(off as u64, &d, i % 7 == 0).await;
+        want[off..off + d.len()].copy_from_slice(&d);
+    }
+    n.flush().await;
+    // TRIM and WRITE_ZEROES become holes.
+    assert_eq!(n.cmd(4, 0, 65_536, 300_000, &[]).await.0, 0);
+    want[65_536..365_536].fill(0);
+    assert_eq!(n.cmd(6, 1, 1_000_001, 5_000, &[]).await.0, 0);
+    want[1_000_001..1_005_001].fill(0);
+    assert_eq!(n.read(0, 2 << 20).await, want);
+    n.disconnect().await;
+
+    // Reconnect: everything comes back from the log (replayed).
+    let mut n = connect_retry(&sock, "seg").await;
+    assert_eq!(n.read(0, 2 << 20).await, want);
+    n.disconnect().await;
+
+    // Not supported yet: snapshots (and their exports), shrinking.
+    assert!(vols.snapshot("seg", "s1").await.is_err());
+    assert!(Nbd::connect(&sock, "seg@s1").await.is_err());
+    assert!(vols.resize("seg", 1 << 20).await.is_err());
+    vols.resize("seg", 4 << 20).await.unwrap();
+    assert_eq!(read_all(&sock, "seg", 2 << 20).await, want);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segment_volume_hands_over_the_write_lease() {
+    use owfs_volume::volume::VolumeLayout;
+    let dir = tempfile::tempdir().unwrap();
+    let (vols, sock) = cluster(&dir).await;
+    vols.create_with("vm", 1 << 20, VolumeLayout::Segments).await.unwrap();
+    let mut src = Nbd::connect(&sock, "vm").await.unwrap();
+    let mut dst = Nbd::connect(&sock, "vm").await.unwrap();
+
+    src.write(0, &pattern(70_000, 1), false).await;
+    src.flush().await;
+    let t = std::time::Instant::now();
+    dst.write(10_000, &pattern(1000, 2), true).await;
+    assert!(t.elapsed() < std::time::Duration::from_secs(8), "handover took {:?}", t.elapsed());
+    let mut want = pattern(70_000, 1);
+    want[10_000..11_000].copy_from_slice(&pattern(1000, 2));
+    assert_eq!(dst.read(0, 70_000).await, want, "dst replayed src's log, not a stale view");
+
+    // src is a reader now: it refreshes from the log and sees dst's write.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(src.read(0, 70_000).await, want);
+    src.write(0, &pattern(10, 3), true).await;
+    want[..10].copy_from_slice(&pattern(10, 3));
+    dst.disconnect().await;
+    assert_eq!(src.read(0, 70_000).await, want);
+    src.disconnect().await;
+}

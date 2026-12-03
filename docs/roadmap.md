@@ -40,7 +40,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 4 | next | Validation | Run on the NVMe server: real numbers, real Proxmox | everything so far ran in a VM on RAM-backed files |
 | 5 | next | Data | RDMA (RoCE v2) transport for the wire protocol | ConnectX-5, biggest network win |
 | 6 | done | Clients | `ublk` block device (`owfs-ublk`) | 2× sequential read, 5× sequential write vs kernel NBD |
-| 7 | wip | Data | 4 KiB redirect-on-write placement + allocator + GC ([design](design-4k-placement.md)) | **P1 done** (chunk store v3, range reads); next P2 volume segment log + cleaner; P3 files |
+| 7 | wip | Data | 4 KiB redirect-on-write placement + allocator + GC ([design](design-4k-placement.md)) | **P1 done** (chunk store v3, range reads); **P2 steps 4–5 done** (segment log, epochs, block map, checkpoints + replay; `--layout segments`, opt-in); next: cleaner, snapshots/clones on maps, manager repair of segment volumes; P3 files |
 | 7a | done | Data | Partial-chunk reads (GET_RANGE, wire v2) | small reads fetch only their 4 KiB blocks, verified end to end |
 | 8 | later | Data | SPDK userspace NVMe backend, core pinning | remove the kernel from the drive path |
 | 9 | later | Security | TLS between nodes | token auth doesn't encrypt |

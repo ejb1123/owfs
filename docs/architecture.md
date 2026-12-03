@@ -107,6 +107,15 @@ memory with a 10 s TTL. A new leader waits one TTL before granting (unless the
 cluster never had an earlier leader). Handover is cooperative: the holder
 writes back and releases when another client asks (live migration).
 
+## Segment-log volumes (opt-in)
+
+`owfsctl volume create --layout segments` makes a volume a log of
+erasure-coded segments of new 4 KiB blocks (`owfs-client::seglog`): no
+read-modify-write, a per-volume block map owned by the write-lease holder,
+checkpointed into the log. Readers replay the log. No snapshots, clones,
+shrink, cleaner or manager repair yet. Design:
+[design-4k-placement.md](design-4k-placement.md).
+
 ## Volume front ends
 
 `owfs-nbd` and `owfs-ublk` share `owfs-volume::session::Session`: the stripe
