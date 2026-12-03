@@ -1117,9 +1117,12 @@ impl Fs {
         m
     }
 
-    /// Widest erasure-coding layout any file uses (0 if none).
+    /// Widest erasure-coding layout in use: by any file, or as a
+    /// filesystem's default for new files (0 if none).
     pub fn widest_layout(&self) -> u32 {
-        self.inodes.values().filter_map(|i| i.layout).map(|l| l.data as u32 + l.parity as u32).max().unwrap_or(0)
+        let files = self.inodes.values().filter_map(|i| i.layout);
+        let defaults = self.tenancy.filesystems.values().filter_map(|f| f.layout);
+        files.chain(defaults).map(|l| l.data as u32 + l.parity as u32).max().unwrap_or(0)
     }
 
     fn check_placement(&self, ino: u64, nodes: &[u32]) -> FsResult<()> {
@@ -2527,23 +2530,24 @@ mod tests {
         let g = mk(&mut fs, d, "disk", false).unwrap();
         size(&mut fs, g, 1 << 20).unwrap();
 
-        // Quota usage is checked below with injected drift; here it's left
-        // out so this test is about tree, kinds and ids only (MkNode/Link
-        // accounting is tenancy/posixfs follow-up #2).
-        let found: Vec<Problem> = fs.fsck().into_iter().filter(|p| p.kind != "usage").collect();
+        let found: Vec<Problem> = fs.fsck();
         let kinds: Vec<&str> = found.iter().map(|p| p.kind.as_str()).collect();
         assert_eq!(kinds, vec!["orphan-inode"], "only the orphan is noted: {found:?}");
         assert_eq!(fs.path_of(g), "vms:/dir/disk");
         assert_eq!(fs.path_of(fs_root(a)), "vms:/");
-        let no_usage = |fs: &Fs| fs.fsck().into_iter().filter(|p| p.kind != "usage").collect::<Vec<_>>();
-        assert_eq!(no_usage(&Fs::restore(fs.snapshot())), found, "same after a snapshot round trip");
-        // Restoring recounts usage, so a restored state agrees with itself.
-        assert!(Fs::restore(fs.snapshot()).fsck().iter().all(|p| p.kind != "usage"));
+        assert_eq!(Fs::restore(fs.snapshot()).fsck(), found, "same after a snapshot round trip");
 
-        // Reaped: nothing left to note.
+        // Reaped: nothing left to note (usage included: the kept counters
+        // match a recount through MkNode, Orphan and Reap).
         run(&mut fs, Op::Reap { ino: f }).unwrap();
-        assert_eq!(no_usage(&fs), vec![]);
-        let mut fs = Fs::restore(fs.snapshot());
+        assert_eq!(fs.fsck(), vec![]);
+
+        // A filesystem whose default layout is wider than any file yet:
+        // draining must keep enough nodes for it too.
+        assert_eq!(fs.widest_layout(), 6);
+        let wide = Layout { data: 8, parity: 3, chunk_size: 65536 };
+        exec(&mut fs, Op::FsCreate { id: ALLOCATE_ID, tenant: t, name: "wide".into(), layout: Some(wide), volume_layout: VolumeLayout::Stripes, quota: Quota::default(), now: 1 }).unwrap();
+        assert_eq!(fs.widest_layout(), 11);
 
         // Damage: a symlink without a target, a FIFO with data, a counter
         // behind its inodes, drifted usage, a filesystem without a root.
