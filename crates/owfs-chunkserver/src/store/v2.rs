@@ -1,4 +1,5 @@
-//! Chunk storage engine that owns a raw block device. No filesystem.
+//! Chunk store **v2** (fixed slots). Still opened for existing devices;
+//! new devices are formatted as v3 (`v3.rs`).
 //!
 //! # On-device layout
 //!
@@ -40,18 +41,22 @@
 //! loss, and neighbours in the block are rewritten with unchanged bytes, so a
 //! torn block write can't damage a neighbour.
 
-use owfs_blockio::blockdev::{round_up, AlignedBuf, FileDevice, BLOCK};
-use owfs_blockio::ioq::{IoEngine, IoOptions};
+use owfs_blockio::blockdev::{round_up, AlignedBuf, BLOCK};
+#[cfg(test)]
+use owfs_blockio::blockdev::FileDevice;
+use owfs_blockio::ioq::IoEngine;
+#[cfg(test)]
+use owfs_blockio::ioq::IoOptions;
+use super::{key, FormatInfo, Key, StoreError};
 use owfs_core::format::{self, Access, Features, Support};
 use owfs_core::{ChunkId, StripeId};
-use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use thiserror::Error;
 
 const SB_MAGIC: &[u8; 8] = b"OWBDEV01";
 /// Major on-disk version. v2: chunk ids carry a stripe version.
@@ -59,36 +64,13 @@ const SB_VERSION: u32 = 2;
 /// What this binary can open. New on-disk features add a bit to the
 /// weakest safe mask here (see `owfs_core::format`) instead of bumping
 /// `SB_VERSION`.
-pub const SUPPORT: Support = Support { what: "chunk store", oldest: 2, current: SB_VERSION, known: Features::NONE };
+const SUPPORT: Support = Support { what: "chunk store (v2)", oldest: 2, current: SB_VERSION, known: Features::NONE };
 /// Features this binary sets when formatting.
 const FORMAT_FEATURES: Features = Features::NONE;
 const ENTRY: usize = 64;
 const ENTRY_MAGIC: &[u8; 4] = b"OWSE";
 const ZERO_ENTRY: [u8; ENTRY] = [0; ENTRY];
 
-#[derive(Debug, Error)]
-pub enum StoreError {
-    #[error("chunk not found")]
-    NotFound,
-    #[error("chunk corrupt: {0}")]
-    Corrupt(&'static str),
-    #[error("chunk of {len} bytes exceeds slot size {max}")]
-    TooLarge { len: usize, max: usize },
-    #[error("device full: no free slots")]
-    NoSpace,
-    #[error("bad device: {0}")]
-    BadDevice(String),
-    #[error("device is read-only: it uses on-disk features this owfs doesn't know (ro_compat {0:#x})")]
-    ReadOnly(u64),
-    #[error("io: {0}")]
-    Io(#[from] io::Error),
-}
-
-type Key = (u64, u64, u64, u8); // (inode, stripe, version, shard index), ordered for range scans
-
-fn key(id: &ChunkId) -> Key {
-    (id.stripe.inode, id.stripe.stripe, id.version, id.index)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Loc {
@@ -180,18 +162,6 @@ impl Geometry {
     }
 }
 
-/// On-disk format of an opened device, as reported by `/health` and `--inspect`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct FormatInfo {
-    pub version: u32,
-    pub compat: u64,
-    pub ro_compat: u64,
-    pub incompat: u64,
-    /// owfs release that formatted the device ("" before this was recorded).
-    pub created_by: String,
-    /// Opened read-only because of unknown `ro_compat` features.
-    pub read_only: bool,
-}
 
 fn encode_entry(k: Key, loc: &Loc) -> [u8; ENTRY] {
     let mut e = [0u8; ENTRY];
@@ -255,11 +225,11 @@ const BLOCK_LOCKS: usize = 1024;
 
 /// Thread-safe handle to a formatted device. Cheap to clone.
 #[derive(Clone)]
-pub struct ChunkStore {
+pub(super) struct SlotStore {
     inner: Arc<Inner>,
 }
 
-impl ChunkStore {
+impl SlotStore {
     /// Write a fresh owfs layout to the device. Destroys whatever was there.
     pub async fn format(io: IoEngine, slot_size: usize) -> Result<Self, StoreError> {
         if slot_size == 0 || slot_size % BLOCK != 0 {
@@ -372,6 +342,8 @@ impl ChunkStore {
     }
 
     /// Dev convenience: create an image file, format it, open it.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub async fn create_image(path: impl AsRef<Path>, size: u64, slot_size: usize) -> Result<Self, StoreError> {
         let io = IoEngine::start(FileDevice::create_image(path, size)?, IoOptions::default())?;
         Self::format(io, slot_size).await
@@ -564,14 +536,14 @@ mod tests {
         IoEngine::start(FileDevice::open(p).unwrap(), IoOptions { backend: b, poll: PollMode::Adaptive }).unwrap()
     }
 
-    async fn fresh(dir: &tempfile::TempDir, size: u64, b: Backend) -> (ChunkStore, PathBuf) {
+    async fn fresh(dir: &tempfile::TempDir, size: u64, b: Backend) -> (SlotStore, PathBuf) {
         let p = dir.path().join("dev.img");
         drop(FileDevice::create_image(&p, size).unwrap());
-        (ChunkStore::format(engine(&p, b), SLOT).await.unwrap(), p)
+        (SlotStore::format(engine(&p, b), SLOT).await.unwrap(), p)
     }
 
-    async fn reopen(p: &PathBuf, b: Backend) -> ChunkStore {
-        ChunkStore::open(engine(p, b)).await.unwrap()
+    async fn reopen(p: &PathBuf, b: Backend) -> SlotStore {
+        SlotStore::open(engine(p, b)).await.unwrap()
     }
 
     /// Rewrite the superblock with `edit` applied (re-checksummed), as an
@@ -618,7 +590,7 @@ mod tests {
             b[60..68].copy_from_slice(&(1u64 << 3).to_le_bytes());
         })
         .await;
-        let e = ChunkStore::open(engine(&p, Backend::Threads)).await.err().expect("must refuse");
+        let e = SlotStore::open(engine(&p, Backend::Threads)).await.err().expect("must refuse");
         assert!(e.to_string().contains("features this owfs doesn't know"), "{e}");
 
         // Newer major version: refuse, saying so.
@@ -627,7 +599,7 @@ mod tests {
             b[8..12].copy_from_slice(&(SB_VERSION + 1).to_le_bytes());
         })
         .await;
-        let e = ChunkStore::open(engine(&p, Backend::Threads)).await.err().expect("must refuse");
+        let e = SlotStore::open(engine(&p, Backend::Threads)).await.err().expect("must refuse");
         assert!(e.to_string().contains("newer than this owfs supports"), "{e}");
 
         // Unknown compat feature: harmless.
@@ -785,7 +757,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("blank");
         drop(FileDevice::create_image(&p, 1 << 20).unwrap());
-        assert!(matches!(ChunkStore::open(engine(&p, Backend::Threads)).await, Err(StoreError::BadDevice(_))));
+        assert!(matches!(SlotStore::open(engine(&p, Backend::Threads)).await, Err(StoreError::BadDevice(_))));
     }
 
     #[tokio::test]
@@ -811,7 +783,7 @@ mod tests {
         };
         let p = PathBuf::from(path);
         for b in backends() {
-            let s = ChunkStore::format(engine(&p, b), 64 * 1024).await.unwrap();
+            let s = SlotStore::format(engine(&p, b), 64 * 1024).await.unwrap();
             let mut set = tokio::task::JoinSet::new();
             for i in 0..256u64 {
                 let s = s.clone();

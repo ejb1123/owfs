@@ -32,7 +32,7 @@ use owfs_core::{ChunkId, StripeId};
 use store::{ChunkStore, StoreError};
 
 pub fn router(store: ChunkStore) -> Router {
-    let max_body = store.slot_size();
+    let max_body = store.max_chunk();
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route(
@@ -73,11 +73,7 @@ pub fn router(store: ChunkStore) -> Router {
             "/usage",
             get(|State(store): State<ChunkStore>| async move {
                 let (used, total) = store.usage();
-                let slot = store.slot_size() as u64;
-                axum::Json(serde_json::json!({
-                    "used_bytes": used as u64 * slot,
-                    "total_bytes": total as u64 * slot,
-                }))
+                axum::Json(serde_json::json!({ "used_bytes": used, "total_bytes": total }))
             }),
         )
         .route(
@@ -132,6 +128,7 @@ fn error_response(e: StoreError) -> Response {
             (StatusCode::INTERNAL_SERVER_ERROR, h, why).into_response()
         }
         StoreError::ReadOnly(_) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+        StoreError::BadRange { .. } => (StatusCode::RANGE_NOT_SATISFIABLE, e.to_string()).into_response(),
         StoreError::BadDevice(err) => {
             tracing::error!(%err, "device error");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -192,6 +189,7 @@ fn wire_status(e: StoreError) -> owfs_wire::Status {
         StoreError::TooLarge { .. } => Status::TooLarge,
         StoreError::NoSpace => Status::NoSpace,
         StoreError::ReadOnly(_) => Status::ReadOnly,
+        StoreError::BadRange { .. } => Status::BadRequest,
         StoreError::BadDevice(_) | StoreError::Io(_) => {
             tracing::error!(error = %e, "chunk I/O error");
             Status::Io
@@ -220,7 +218,7 @@ pub async fn serve(listener: tokio::net::TcpListener, store: ChunkStore, token: 
 
     let app = owfs_auth::protect(router(store.clone()), token.clone());
     let token = token.map(std::sync::Arc::new);
-    let max_payload = store.slot_size();
+    let max_payload = store.max_chunk();
     let mut conns = tokio::task::JoinSet::new();
     loop {
         let (stream, _) = tokio::select! {

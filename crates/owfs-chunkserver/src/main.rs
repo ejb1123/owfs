@@ -19,9 +19,10 @@ struct Args {
     /// Write a fresh owfs layout to the device. DESTROYS ALL DATA ON IT.
     #[arg(long)]
     format: bool,
-    /// Slot size used when formatting: the largest chunk a slot can hold.
-    #[arg(long, default_value = "1M", value_parser = parse_size)]
-    slot_size: u64,
+    /// Largest chunk accepted, set when formatting (a multiple of 4K, at most
+    /// ~3.9M). `--slot-size` is the old name.
+    #[arg(long, alias = "slot-size", default_value = "1M", value_parser = parse_size)]
+    max_chunk: u64,
     /// I/O backend: auto (io_uring on Linux if allowed), threads, uring.
     #[arg(long, default_value = "auto", value_parser = parse_backend)]
     io_backend: Backend,
@@ -83,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Never format implicitly unless we just created the image ourselves.
     let store = if args.format || created {
         tracing::warn!(device = %args.device.display(), "formatting device");
-        ChunkStore::format(io, args.slot_size as usize).await?
+        ChunkStore::format(io, args.max_chunk as usize).await?
     } else {
         ChunkStore::open(io).await?
     };
@@ -95,9 +96,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "format": store.format_info(),
             "supports": { "oldest": owfs_chunkserver::store::SUPPORT.oldest, "current": owfs_chunkserver::store::SUPPORT.current },
             "build": owfs_core::format::BUILD,
-            "slot_size": store.slot_size(),
-            "slots_used": used,
-            "slots_total": total,
+            "max_chunk": store.max_chunk(),
+            "chunks": store.chunks(),
+            "used_bytes": used,
+            "total_bytes": total,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());

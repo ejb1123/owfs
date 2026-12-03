@@ -1,0 +1,222 @@
+//! Chunk storage engine that owns a raw block device. No filesystem.
+//!
+//! Two on-device formats, chosen by the superblock's version:
+//!
+//! - **v3** (`v3.rs`, new devices): chunks are variable-length extents in
+//!   4 KiB blocks with a CRC per block, indexed by an append-only log.
+//!   Supports reading part of a chunk (`get_range`).
+//! - **v2** (`v2.rs`): fixed-size slots with one CRC per chunk. Existing
+//!   devices keep working; migrate by taking the node out, reformatting, and
+//!   adding it back (the manager moves the data).
+//!
+//! Both share the superblock prefix: magic "OWBDEV01" at 0, version u32 at 8,
+//! block size u32 at 12, feature masks at 44..68, `created_by` at 68..100.
+
+mod v2;
+mod v3;
+
+use owfs_blockio::blockdev::{FileDevice, BLOCK};
+use owfs_blockio::ioq::{IoEngine, IoOptions};
+use owfs_core::format::{Features, Support};
+use owfs_core::{ChunkId, StripeId};
+use serde::Serialize;
+use std::io;
+use std::path::Path;
+use thiserror::Error;
+
+/// What this binary can open (v2 and v3 devices).
+pub const SUPPORT: Support = Support { what: "chunk store", oldest: 2, current: 3, known: Features::NONE };
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("chunk not found")]
+    NotFound,
+    #[error("chunk corrupt: {0}")]
+    Corrupt(&'static str),
+    #[error("chunk of {len} bytes exceeds the maximum chunk size {max}")]
+    TooLarge { len: usize, max: usize },
+    #[error("device full")]
+    NoSpace,
+    #[error("bad device: {0}")]
+    BadDevice(String),
+    #[error("device is read-only: it uses on-disk features this owfs doesn't know (ro_compat {0:#x})")]
+    ReadOnly(u64),
+    #[error("range {first}+{count} blocks is outside the chunk")]
+    BadRange { first: u32, count: u32 },
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// On-disk format of an opened device, as reported by `/format` and `--inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FormatInfo {
+    pub version: u32,
+    pub compat: u64,
+    pub ro_compat: u64,
+    pub incompat: u64,
+    /// owfs release that formatted the device ("" before this was recorded).
+    pub created_by: String,
+    /// Opened read-only because of unknown `ro_compat` features.
+    pub read_only: bool,
+}
+
+/// (inode, stripe, version, shard index), ordered for range scans.
+type Key = (u64, u64, u64, u8);
+
+fn key(id: &ChunkId) -> Key {
+    (id.stripe.inode, id.stripe.stripe, id.version, id.index)
+}
+
+fn chunk_id(k: &Key) -> ChunkId {
+    ChunkId { stripe: StripeId { inode: k.0, stripe: k.1 }, version: k.2, index: k.3 }
+}
+
+/// Part of a chunk: whole 4 KiB blocks (the last may be short if the chunk
+/// ends there), and the CRC32C of each block as stored, so the caller can
+/// check the data end to end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Range {
+    pub data: Vec<u8>,
+    pub crcs: Vec<u32>,
+}
+
+/// CRC32C of each 4 KiB block of `data` (a short last block as is).
+pub fn block_crcs(data: &[u8]) -> Vec<u32> {
+    data.chunks(BLOCK).map(crc32c::crc32c).collect()
+}
+
+/// Thread-safe handle to a formatted device. Cheap to clone.
+#[derive(Clone)]
+pub struct ChunkStore(Kind);
+
+#[derive(Clone)]
+enum Kind {
+    V2(v2::SlotStore),
+    V3(v3::ExtentStore),
+}
+
+macro_rules! each {
+    ($self:ident, $s:ident => $e:expr) => {
+        match &$self.0 {
+            Kind::V2($s) => $e,
+            Kind::V3($s) => $e,
+        }
+    };
+}
+
+impl ChunkStore {
+    /// Write a fresh (v3) owfs layout to the device. Destroys whatever was
+    /// there. `max_chunk`: largest chunk accepted, a multiple of 4 KiB.
+    pub async fn format(io: IoEngine, max_chunk: usize) -> Result<Self, StoreError> {
+        Ok(Self(Kind::V3(v3::ExtentStore::format(io, max_chunk).await?)))
+    }
+
+    /// Format with the older fixed-slot layout (tests, compatibility).
+    pub async fn format_v2(io: IoEngine, slot_size: usize) -> Result<Self, StoreError> {
+        Ok(Self(Kind::V2(v2::SlotStore::format(io, slot_size).await?)))
+    }
+
+    /// Open a formatted device of either version (this is also crash recovery).
+    pub async fn open(io: IoEngine) -> Result<Self, StoreError> {
+        let sb = io.read(0, BLOCK).await?;
+        if &sb[0..8] != b"OWBDEV01" {
+            return Err(StoreError::BadDevice("no owfs superblock (format the device first)".into()));
+        }
+        match u32::from_le_bytes(sb[8..12].try_into().unwrap()) {
+            2 => Ok(Self(Kind::V2(v2::SlotStore::open(io).await?))),
+            3 => Ok(Self(Kind::V3(v3::ExtentStore::open(io).await?))),
+            v => {
+                let e = SUPPORT.check(v, Features::decode(&sb[44..68])).err();
+                Err(StoreError::BadDevice(e.map_or_else(|| format!("unsupported on-disk version {v}"), |e| e.to_string())))
+            }
+        }
+    }
+
+    /// Dev convenience: create an image file, format it (v3), open it.
+    pub async fn create_image(path: impl AsRef<Path>, size: u64, max_chunk: usize) -> Result<Self, StoreError> {
+        let io = IoEngine::start(FileDevice::create_image(path, size)?, IoOptions::default())?;
+        Self::format(io, max_chunk).await
+    }
+
+    /// Largest chunk this device accepts.
+    pub fn max_chunk(&self) -> usize {
+        each!(self, s => s.slot_size())
+    }
+
+    pub fn io(&self) -> &IoEngine {
+        each!(self, s => s.io())
+    }
+
+    pub fn format_info(&self) -> &FormatInfo {
+        each!(self, s => s.format_info())
+    }
+
+    /// (bytes used, bytes total) for chunk data.
+    pub fn usage(&self) -> (u64, u64) {
+        match &self.0 {
+            Kind::V2(s) => {
+                let (used, total) = s.usage();
+                let slot = s.slot_size() as u64;
+                (used as u64 * slot, total as u64 * slot)
+            }
+            Kind::V3(s) => s.usage(),
+        }
+    }
+
+    /// Number of chunks stored.
+    pub fn chunks(&self) -> usize {
+        match &self.0 {
+            Kind::V2(s) => s.usage().0,
+            Kind::V3(s) => s.chunks(),
+        }
+    }
+
+    /// Durably store a chunk, replacing any previous copy.
+    pub async fn put(&self, id: &ChunkId, payload: &[u8]) -> Result<(), StoreError> {
+        each!(self, s => s.put(id, payload).await)
+    }
+
+    /// Read a whole chunk, verifying its checksums.
+    pub async fn get(&self, id: &ChunkId) -> Result<Vec<u8>, StoreError> {
+        each!(self, s => s.get(id).await)
+    }
+
+    /// Read `count` 4 KiB blocks of a chunk starting at block `first`,
+    /// verifying just those blocks (v3; v2 reads and verifies the whole
+    /// chunk, then slices).
+    pub async fn get_range(&self, id: &ChunkId, first: u32, count: u32) -> Result<Range, StoreError> {
+        match &self.0 {
+            Kind::V3(s) => s.get_range(id, first, count).await,
+            Kind::V2(s) => {
+                let data = s.get(id).await?;
+                let start = first as usize * BLOCK;
+                let end = (start + count as usize * BLOCK).min(data.len());
+                if count == 0 || start >= data.len() {
+                    return Err(StoreError::BadRange { first, count });
+                }
+                let data = data[start..end].to_vec();
+                Ok(Range { crcs: block_crcs(&data), data })
+            }
+        }
+    }
+
+    pub async fn delete(&self, id: &ChunkId) -> Result<(), StoreError> {
+        each!(self, s => s.delete(id).await)
+    }
+
+    /// (version, shard index) pairs held for one stripe.
+    pub fn list_stripe(&self, stripe: &StripeId) -> Result<Vec<(u64, u8)>, StoreError> {
+        each!(self, s => s.list_stripe(stripe))
+    }
+
+    /// Read back every chunk and verify it. Corrupt chunks are deleted (so
+    /// they read as missing and repair rebuilds them) and returned.
+    pub async fn verify_all(&self) -> Vec<ChunkId> {
+        each!(self, s => s.verify_all().await)
+    }
+
+    /// Every chunk on this device (for scrub / orphan collection).
+    pub fn inventory(&self) -> Vec<ChunkId> {
+        each!(self, s => s.inventory())
+    }
+}
