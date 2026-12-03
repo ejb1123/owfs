@@ -8,6 +8,7 @@ license.workspace = true
 owfs-core.workspace = true
 owfs-auth = { path = "../owfs-auth" }
 owfs-wire = { path = "../owfs-wire" }
+owfs-crypt = { path = "../owfs-crypt" }
 owfs-client = { path = "../owfs-client" }
 owfs-meta = { path = "../owfs-meta" }
 owfs-tier = { path = "../owfs-tier" }

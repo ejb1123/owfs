@@ -216,6 +216,10 @@ enum FsCmd {
         /// Object quota (files + directories).
         #[arg(long, value_parser = parse_limit)]
         max_inodes: Option<Limit>,
+        /// Encrypt every volume and file in it: a filesystem key wrapped by
+        /// the KMS master key ($OWFS_KMS), wrapping their keys.
+        #[arg(long)]
+        encrypt: bool,
     },
     /// List filesystems you can see.
     List,
@@ -242,8 +246,21 @@ enum FsCmd {
         #[arg(long, value_parser = parse_limit)]
         max_inodes: Option<Limit>,
     },
-    /// Delete an empty filesystem.
+    /// Delete an empty filesystem (and its keys: crypto-erase).
     Delete { name: String },
+    /// Rotate a filesystem's keys. `--kek`: rewrap them with the KMS's
+    /// current master key (nothing else changes). `--new-gen`: a new
+    /// filesystem key for new volumes. `--retire N`: stop using generation N.
+    /// Without a flag: turn encryption on for an unencrypted filesystem.
+    Rekey {
+        name: String,
+        #[arg(long)]
+        kek: bool,
+        #[arg(long)]
+        new_gen: bool,
+        #[arg(long)]
+        retire: Option<u8>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -982,6 +999,20 @@ async fn fs_id(meta: &MetaClient, spec: &str) -> Result<u32, VolumeError> {
     }
 }
 
+fn keys_text(c: &Option<owfs_meta::tenancy::FsCrypt>) -> String {
+    match c {
+        None => "not encrypted".into(),
+        Some(c) => {
+            let gens: Vec<String> = c
+                .keys
+                .iter()
+                .map(|k| format!("gen {} ({}:{}{})", k.gen, k.provider, k.kek, if k.retired { ", retired" } else { "" }))
+                .collect();
+            format!("encrypted{}: {}", if c.encrypt_new { ", new volumes/files encrypted" } else { "" }, gens.join(", "))
+        }
+    }
+}
+
 fn layout_text(l: Option<owfs_meta::fs::Layout>) -> String {
     l.map_or("cluster default".into(), |l| format!("{}+{} {}", l.data, l.parity, human(l.chunk_size as u64)))
 }
@@ -1006,7 +1037,8 @@ async fn tenancy_cmd(meta: &MetaClient, cli: Cli) -> Result<(), VolumeError> {
                 }
             }
         }
-        Cmd::Filesystem(FsCmd::Create { name, tenant, ec, chunk_size, volume_layout, max_bytes, max_inodes }) => {
+        Cmd::Filesystem(FsCmd::Create { name, tenant, ec, chunk_size, volume_layout, max_bytes, max_inodes, encrypt }) => {
+            let kms = if encrypt { Some(owfs_client::crypt::kms()?) } else { None }; // fail before creating anything
             let tenant = match tenant {
                 Some(t) => Some(tenant_id(meta, &t).await?),
                 None => None,
@@ -1016,8 +1048,28 @@ async fn tenancy_cmd(meta: &MetaClient, cli: Cli) -> Result<(), VolumeError> {
                 None => None,
             };
             let req = FsCreateReq { tenant, name, layout, volume_layout, quota: quota(Quota::default(), max_bytes, max_inodes) };
-            let f = meta.fs_create(&req).await.map_err(|e| fs_err(&req.name, e))?;
-            if cli.json { json(&f) } else { println!("created filesystem {}/{} (id {})", f.tenant_name, f.fs.name, f.fs.id) }
+            let mut f = meta.fs_create(&req).await.map_err(|e| fs_err(&req.name, e))?;
+            if let Some(kms) = kms {
+                f = owfs_volume::fskeys::enable(meta, kms, f.fs.id).await.map_err(|e| fs_err(&req.name, e))?;
+            }
+            let enc = if f.fs.crypt.is_some() { ", encrypted" } else { "" };
+            if cli.json { json(&f) } else { println!("created filesystem {}/{} (id {}{enc})", f.tenant_name, f.fs.name, f.fs.id) }
+        }
+        Cmd::Filesystem(FsCmd::Rekey { name, kek, new_gen, retire }) => {
+            let id = fs_id(meta, &name).await?;
+            let f = match (kek, new_gen, retire) {
+                (true, false, None) => owfs_volume::fskeys::rewrap(meta, owfs_client::crypt::kms()?, id).await,
+                (false, true, None) => owfs_volume::fskeys::new_generation(meta, owfs_client::crypt::kms()?, id).await,
+                (false, false, Some(g)) => owfs_volume::fskeys::retire(meta, id, g).await,
+                (false, false, None) => owfs_volume::fskeys::enable(meta, owfs_client::crypt::kms()?, id).await,
+                _ => return Err(VolumeError::Invalid("give one of --kek, --new-gen, --retire".into())),
+            }
+            .map_err(|e| fs_err(&name, e))?;
+            if cli.json {
+                json(&f)
+            } else {
+                println!("filesystem {}/{}: {}", f.tenant_name, f.fs.name, keys_text(&f.fs.crypt));
+            }
         }
         Cmd::Filesystem(FsCmd::List) => {
             let list = meta.filesystems().await?;
@@ -1049,6 +1101,7 @@ async fn tenancy_cmd(meta: &MetaClient, cli: Cli) -> Result<(), VolumeError> {
                 println!("filesystem {}/{} (id {}), root inode {}", f.tenant_name, f.fs.name, f.fs.id, f.root);
                 println!("  layout {}, new volumes: {}", layout_text(f.fs.layout), format!("{:?}", f.fs.volume_layout).to_lowercase());
                 println!("  {} in {} inodes; quota {} / {} inodes", human(f.usage.bytes), f.usage.inodes, opt(f.fs.quota.bytes), count(f.fs.quota.inodes));
+                println!("  {}", keys_text(&f.fs.crypt));
             }
         }
         Cmd::Filesystem(FsCmd::Usage { name }) => {
