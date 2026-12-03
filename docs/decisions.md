@@ -301,3 +301,12 @@ writer onto the same nodes and loses rendezvous' spread and rebuild
 parallelism); a background-only rebalancer (fills full nodes first, then
 moves data, doubling the writes). Quantizing free space keeps placement
 identical to plain rendezvous on an even cluster.
+
+### 2026-12-03 — Layout limits widened to 1..=16 data, 1..=4 parity
+For two-server clusters (resil's small-cluster task) no server may hold
+more than `parity` shards of a stripe, so k <= m: 1+1 (mirroring) and 2+2
+are the natural layouts and WEKA's 3+2 minimum excludes them. Reed-Solomon
+handles k, m >= 1. This changes what `Create` accepts at LEVEL_FILE_LAYOUT
+(8), done before any cluster was raised to 8. A parity of 1 has no
+redundancy left after one failure; owfsctl documents the range, the
+choice stays the operator's.
