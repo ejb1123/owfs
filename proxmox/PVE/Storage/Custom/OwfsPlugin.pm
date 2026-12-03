@@ -1,0 +1,319 @@
+package PVE::Storage::Custom::OwfsPlugin;
+
+# Proxmox VE storage plugin for owfs.
+#
+# VM disks are owfs block volumes (sparse, erasure-coded across the cluster).
+# QEMU attaches them directly over NBD through the local owfs-nbd daemon:
+#
+#   path() -> nbd+unix:///vm-100-disk-0?socket=/run/owfs/nbd.sock
+#
+# so there's no kernel block device on the VM I/O path. map_volume() can still
+# create a /dev/nbdX for host-side tools (and containers) via nbd-client.
+#
+# Install on every node:
+#   /usr/share/perl5/PVE/Storage/Custom/OwfsPlugin.pm   (this file)
+#   /usr/bin/owfsctl, /usr/bin/owfs-nbd                  (owfs-nbd running as a service)
+# then: systemctl restart pvedaemon pveproxy pvestatd
+#
+# /etc/pve/storage.cfg:
+#   owfs: owfs
+#       owfs-meta http://10.0.0.1:7000
+#       content images
+#       shared 1
+
+use strict;
+use warnings;
+
+use JSON;
+use PVE::Tools qw(run_command);
+
+use base qw(PVE::Storage::Plugin);
+
+my $OWFSCTL = '/usr/bin/owfsctl';
+my $DEFAULT_SOCKET = '/run/owfs/nbd.sock';
+
+# Storage plugin API version. Proxmox refuses plugins outside
+# [APIVER - APIAGE, APIVER]; report the host's version when it's one we've
+# checked this plugin against.
+my @TESTED_APIVER = (10 .. 12);
+
+sub api {
+    my $host = eval { PVE::Storage::APIVER() };
+    return $host if defined($host) && grep { $_ == $host } @TESTED_APIVER;
+    return $TESTED_APIVER[0];
+}
+
+sub type { return 'owfs'; }
+
+sub plugindata {
+    return {
+        content => [ { images => 1 }, { images => 1 } ],
+        format => [ { raw => 1 }, 'raw' ],
+    };
+}
+
+sub properties {
+    return {
+        'owfs-meta' => {
+            description => "owfs metadata service URL.",
+            type => 'string',
+        },
+        'owfs-nbd-socket' => {
+            description => "Unix socket of the local owfs-nbd daemon.",
+            type => 'string',
+            optional => 1,
+        },
+    };
+}
+
+sub options {
+    return {
+        'owfs-meta' => { fixed => 1 },
+        'owfs-nbd-socket' => { optional => 1 },
+        nodes => { optional => 1 },
+        disable => { optional => 1 },
+        content => { optional => 1 },
+        shared => { optional => 1 },
+    };
+}
+
+# ---------------------------------------------------------------- helpers
+
+sub owfsctl {
+    my ($scfg, @args) = @_;
+    my $meta = $scfg->{'owfs-meta'} or die "owfs: 'owfs-meta' not configured\n";
+    my $out = '';
+    run_command(
+        [ $OWFSCTL, '--meta', $meta, '--json', @args ],
+        outfunc => sub { $out .= shift() . "\n" },
+        errmsg => "owfsctl @args failed",
+    );
+    return $out =~ /\S/ ? decode_json($out) : undef;
+}
+
+sub nbd_socket {
+    my ($scfg) = @_;
+    return $scfg->{'owfs-nbd-socket'} // $DEFAULT_SOCKET;
+}
+
+# ------------------------------------------------------------- volume names
+
+# Volume names: "vm-100-disk-0", "base-100-disk-0" (template), or a linked
+# clone "base-100-disk-0/vm-101-disk-0" (base prefix is Proxmox bookkeeping;
+# the owfs volume is "vm-101-disk-0").
+sub parse_volname {
+    my ($class, $volname) = @_;
+    if ($volname =~ m!^((base-(\d+)-[A-Za-z0-9._-]+)/)?((base)?(vm)?-(\d+)-[A-Za-z0-9._-]+)$!) {
+        return ('images', $4, $7, $2, $3, $5, 'raw');
+    }
+    die "unable to parse owfs volume name '$volname'\n";
+}
+
+sub path {
+    my ($class, $scfg, $volname, $storeid, $snapname) = @_;
+    my ($vtype, $name, $vmid) = $class->parse_volname($volname);
+    my $sock = nbd_socket($scfg);
+    # Snapshots are exported read-only as "<volume>@<snapshot>".
+    my $export = defined($snapname) ? "$name\@$snapname" : $name;
+    return ("nbd+unix:///$export?socket=$sock", $vmid, $vtype);
+}
+
+# ------------------------------------------------------------ images
+
+sub alloc_image {
+    my ($class, $storeid, $scfg, $vmid, $fmt, $name, $size_kib) = @_;
+    die "owfs: unsupported format '$fmt' (only raw)\n" if $fmt ne 'raw';
+    if (defined($name)) {
+        my (undef, undef, $owner) = $class->parse_volname($name);
+        die "owfs: volume '$name' does not belong to VM $vmid\n" if $owner != $vmid;
+    } else {
+        $name = $class->find_free_diskname($storeid, $scfg, $vmid, $fmt);
+    }
+    owfsctl($scfg, 'volume', 'create', $name, '--size', $size_kib * 1024);
+    return $name;
+}
+
+sub free_image {
+    my ($class, $storeid, $scfg, $volname, $isBase, $format) = @_;
+    my (undef, $name) = $class->parse_volname($volname);
+    owfsctl($scfg, 'volume', 'delete', $name);
+    return undef;
+}
+
+sub list_images {
+    my ($class, $storeid, $scfg, $vmid, $vollist, $cache) = @_;
+    my $vols = owfsctl($scfg, 'volume', 'list') // [];
+    my %wanted = map { $_ => 1 } @{ $vollist // [] };
+    my $res = [];
+    for my $v (@$vols) {
+        my ($owner) = $v->{name} =~ m/^(?:vm|base)-(\d+)-/ or next; # not a Proxmox disk
+        next if defined($vmid) && $owner != $vmid;
+        my $volname = $v->{name};
+        my $parent;
+        my $origin = $v->{origin} && $v->{origin}->{volume};
+        if ($origin && $origin =~ m/^base-/) {   # linked clone of a template
+            $volname = "$origin/$v->{name}";
+            $parent = "$storeid:$origin";
+        }
+        my $volid = "$storeid:$volname";
+        next if $vollist && !$wanted{$volid};
+        my $info = { volid => $volid, format => 'raw', size => $v->{size}, vmid => $owner };
+        $info->{parent} = $parent if $parent;
+        push @$res, $info;
+    }
+    return $res;
+}
+
+sub volume_size_info {
+    my ($class, $scfg, $storeid, $volname, $timeout) = @_;
+    my (undef, $name) = $class->parse_volname($volname);
+    my $v = owfsctl($scfg, 'volume', 'info', $name);
+    # Volumes are sparse; we don't track per-volume allocation yet.
+    return wantarray ? ($v->{size}, 'raw', $v->{size}, undef) : $v->{size};
+}
+
+sub volume_resize {
+    my ($class, $scfg, $storeid, $volname, $size, $running) = @_;
+    my (undef, $name) = $class->parse_volname($volname);
+    # A running VM's NBD connection keeps the old size until it reconnects;
+    # QEMU's block_resize is issued by qemu-server after this returns.
+    owfsctl($scfg, 'volume', 'resize', $name, '--size', $size);
+    return undef;
+}
+
+# Same feature model as Proxmox's RBD plugin: snapshots are instant and
+# copy-on-write; templates + linked clones share stripes until written.
+my $FEATURES = {
+    snapshot => { current => 1, snap => 1 },
+    clone => { base => 1, snap => 1 },
+    template => { current => 1 },
+    copy => { base => 1, current => 1, snap => 1 },
+    sparseinit => { base => 1, current => 1 },
+    rename => { current => 1 },
+};
+
+sub volume_has_feature {
+    my ($class, $scfg, $feature, $storeid, $volname, $snapname, $running, $opts) = @_;
+    my (undef, undef, undef, undef, undef, $isBase) = $class->parse_volname($volname);
+    my $key = defined($snapname) ? 'snap' : $isBase ? 'base' : 'current';
+    return $FEATURES->{$feature} && $FEATURES->{$feature}->{$key} ? 1 : undef;
+}
+
+sub volume_snapshot {
+    my ($class, $scfg, $storeid, $volname, $snap) = @_;
+    my (undef, $name) = $class->parse_volname($volname);
+    owfsctl($scfg, 'volume', 'snapshot', 'create', $name, $snap);
+    return undef;
+}
+
+sub volume_snapshot_rollback {
+    my ($class, $scfg, $storeid, $volname, $snap) = @_;
+    my (undef, $name) = $class->parse_volname($volname);
+    owfsctl($scfg, 'volume', 'snapshot', 'rollback', $name, $snap);
+    return undef;
+}
+
+sub volume_snapshot_delete {
+    my ($class, $scfg, $storeid, $volname, $snap, $running) = @_;
+    my (undef, $name) = $class->parse_volname($volname);
+    owfsctl($scfg, 'volume', 'snapshot', 'delete', $name, $snap);
+    return undef;
+}
+
+# Convert a VM disk into a template base: rename vm-* -> base-* and freeze it
+# with a "__base__" snapshot that linked clones are made from.
+sub create_base {
+    my ($class, $storeid, $scfg, $volname) = @_;
+    my ($vtype, $name, $vmid, $basename, $basevmid, $isBase) = $class->parse_volname($volname);
+    die "create_base not possible with base image\n" if $isBase;
+    die "create_base not possible on a linked clone\n" if $basename;
+    (my $newname = $name) =~ s/^vm-/base-/;
+    owfsctl($scfg, 'volume', 'rename', $name, $newname);
+    owfsctl($scfg, 'volume', 'snapshot', 'create', $newname, '__base__');
+    return $newname;
+}
+
+sub clone_image {
+    my ($class, $scfg, $storeid, $volname, $vmid, $snap) = @_;
+    my ($vtype, $basename, $basevmid, undef, undef, $isBase) = $class->parse_volname($volname);
+    die "$volname is not a base image and no snapshot was given\n" if !$isBase && !defined($snap);
+    $snap //= '__base__';
+    my $name = $class->find_free_diskname($storeid, $scfg, $vmid, 'raw');
+    owfsctl($scfg, 'volume', 'clone', $basename, $snap, $name);
+    return $isBase ? "$basename/$name" : $name;
+}
+
+sub rename_volume {
+    my ($class, $scfg, $storeid, $source_volname, $target_vmid, $target_volname) = @_;
+    my (undef, $name, undef, $base) = $class->parse_volname($source_volname);
+    $target_volname //= $class->find_free_diskname($storeid, $scfg, $target_vmid, 'raw');
+    owfsctl($scfg, 'volume', 'rename', $name, $target_volname);
+    return "$storeid:" . ($base ? "$base/" : '') . $target_volname;
+}
+
+# ------------------------------------------------------------ storage
+
+sub status {
+    my ($class, $storeid, $scfg, $cache) = @_;
+    my $c = eval { owfsctl($scfg, 'status') };
+    if (my $err = $@) {
+        warn "owfs: status failed: $err";
+        return (0, 0, 0, 0); # inactive
+    }
+    return ($c->{total}, $c->{available}, $c->{used}, $c->{nodes_up} > 0 ? 1 : 0);
+}
+
+sub activate_storage {
+    my ($class, $storeid, $scfg, $cache) = @_;
+    my $sock = nbd_socket($scfg);
+    die "owfs: owfs-nbd is not running (no socket at $sock)\n" if !-S $sock;
+    return 1;
+}
+
+sub deactivate_storage { return 1; }
+
+sub activate_volume { return 1; }   # QEMU connects over NBD on its own
+sub deactivate_volume { return 1; }
+
+# ----------------------------------------------- kernel block devices
+
+my $MAP_DIR = '/run/owfs/map';
+
+sub map_volume {
+    my ($class, $storeid, $scfg, $volname, $snapname) = @_;
+    my (undef, $name) = $class->parse_volname($volname);
+    $name .= "\@$snapname" if defined($snapname);
+    my $record = "$MAP_DIR/$name";
+    if (-f $record) {
+        chomp(my $dev = PVE::Tools::file_get_contents($record));
+        return $dev if -b $dev;
+    }
+    run_command([ 'modprobe', 'nbd' ]);
+    my $dev;
+    for my $i (0 .. 127) {
+        next if -e "/sys/block/nbd$i/pid"; # in use
+        next if !-b "/dev/nbd$i";
+        $dev = "/dev/nbd$i";
+        last;
+    }
+    die "owfs: no free /dev/nbd device\n" if !$dev;
+    run_command([ 'nbd-client', '-unix', nbd_socket($scfg), '-N', $name, $dev ],
+        errmsg => "nbd-client failed for $name");
+    PVE::Tools::mkdir_p($MAP_DIR);
+    PVE::Tools::file_set_contents($record, "$dev\n");
+    return $dev;
+}
+
+sub unmap_volume {
+    my ($class, $storeid, $scfg, $volname, $snapname) = @_;
+    my (undef, $name) = $class->parse_volname($volname);
+    $name .= "\@$snapname" if defined($snapname);
+    my $record = "$MAP_DIR/$name";
+    return 1 if !-f $record;
+    chomp(my $dev = PVE::Tools::file_get_contents($record));
+    run_command([ 'nbd-client', '-d', $dev ], errmsg => "nbd-client -d $dev failed");
+    unlink $record;
+    return 1;
+}
+
+1;

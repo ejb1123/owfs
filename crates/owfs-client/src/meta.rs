@@ -1,0 +1,226 @@
+//! Client for the owfs metadata service.
+
+use crate::{ClientError, Node};
+use owfs_core::layout::StripeLayout;
+use owfs_core::NodeId;
+use owfs_meta::fs::{DirEntry, FsError, Inode, NodeInfo, NodeState, SnapshotInfo, StripeLoc, Wal};
+use owfs_meta::{
+    AddNodeReq, CloneReq, ClusterConfig, CommitReq, ErrorBody, LeaseReq, LeaseResp, Mutated, NameReq, NodeStateReq,
+    PlacementReq, RenameReq, SetAttrReq, SnapReq, SnapshotMap, WalStartReq,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Default metadata service URL(s): `$OWFS_META`, else `OWFS_META=` from
+/// `/etc/owfs/owfs.env` (written by packaging/setup), else localhost.
+pub fn default_meta_url() -> String {
+    if let Ok(m) = std::env::var("OWFS_META") {
+        if !m.trim().is_empty() {
+            return m;
+        }
+    }
+    let conf = std::env::var("OWFS_CONF").unwrap_or_else(|_| "/etc/owfs/owfs.env".into());
+    std::fs::read_to_string(conf)
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.trim().strip_prefix("OWFS_META=").map(|v| v.trim().trim_matches('"').to_string())))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:7000".into())
+}
+
+/// Client for the metadata service. Accepts a comma-separated list of
+/// metadata servers (a Raft cluster): requests go to the current leader,
+/// following "not leader" redirects and failing over on connection errors.
+#[derive(Clone)]
+pub struct MetaClient {
+    bases: Arc<Vec<String>>,
+    current: Arc<AtomicUsize>,
+    http: reqwest::Client,
+}
+
+/// How long a request keeps retrying through leader elections / restarts.
+const FAILOVER_WAIT: Duration = Duration::from_secs(20);
+
+impl MetaClient {
+    pub fn new(base: &str) -> Result<Self, ClientError> {
+        let http = owfs_auth::http_builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        let bases: Vec<String> =
+            base.split(',').map(|b| b.trim().trim_end_matches('/').to_string()).filter(|b| !b.is_empty()).collect();
+        if bases.is_empty() {
+            return Err(ClientError::Meta("no metadata server URL given".into()));
+        }
+        Ok(Self { bases: Arc::new(bases), current: Arc::new(AtomicUsize::new(0)), http })
+    }
+
+    fn rotate(&self, from: usize) {
+        let _ = self.current.compare_exchange(from, (from + 1) % self.bases.len(), Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    /// Send to the leader, retrying through redirects and failovers.
+    async fn send(&self, build: impl Fn(&str) -> reqwest::RequestBuilder) -> Result<reqwest::Response, ClientError> {
+        let deadline = std::time::Instant::now() + FAILOVER_WAIT;
+        let mut backoff = Duration::from_millis(25);
+        loop {
+            let i = self.current.load(Ordering::Relaxed) % self.bases.len();
+            let result = build(&self.bases[i]).send().await;
+            let retry = match result {
+                Ok(r) if r.status() == reqwest::StatusCode::MISDIRECTED_REQUEST => {
+                    let hint = r.json::<ErrorBody>().await.ok().and_then(|b| b.leader);
+                    match hint.and_then(|l| self.bases.iter().position(|b| *b == l)) {
+                        Some(j) => self.current.store(j, Ordering::Relaxed),
+                        None => self.rotate(i), // election in progress: try another
+                    }
+                    ClientError::Meta("no metadata leader available".into())
+                }
+                Ok(r) => return Ok(r),
+                Err(e) if e.is_connect() || e.is_timeout() || e.is_request() => {
+                    self.rotate(i);
+                    ClientError::Http(e)
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if std::time::Instant::now() + backoff > deadline {
+                return Err(retry);
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_millis(500));
+        }
+    }
+
+    async fn decode<T: DeserializeOwned>(r: reqwest::Response) -> Result<T, ClientError> {
+        if r.status().is_success() {
+            return Ok(r.json().await?);
+        }
+        let status = r.status();
+        let body: Option<ErrorBody> = r.json().await.ok();
+        match body.as_ref().and_then(|b| FsError::from_errno_name(&b.error)) {
+            Some(e) => Err(ClientError::Fs(e)),
+            None => Err(ClientError::Meta(format!("{status}: {}", body.map(|b| b.error).unwrap_or_default()))),
+        }
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+        Self::decode(self.send(|base| self.http.get(format!("{base}{path}"))).await?).await
+    }
+
+    async fn post<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T, ClientError> {
+        Self::decode(self.send(|base| self.http.post(format!("{base}{path}")).json(body)).await?).await
+    }
+
+    pub async fn config(&self) -> Result<ClusterConfig, ClientError> {
+        self.get("/config").await
+    }
+    pub async fn inode(&self, ino: u64) -> Result<Inode, ClientError> {
+        self.get(&format!("/inode/{ino}")).await
+    }
+    pub async fn lookup(&self, parent: u64, name: &str) -> Result<Inode, ClientError> {
+        self.get(&format!("/lookup/{parent}/{}", encode(name))).await
+    }
+    pub async fn readdir(&self, ino: u64) -> Result<Vec<DirEntry>, ClientError> {
+        self.get(&format!("/readdir/{ino}")).await
+    }
+    pub async fn mkdir(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, ClientError> {
+        self.post("/mkdir", &NameReq { parent, name: name.into(), mode }).await
+    }
+    pub async fn create(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, ClientError> {
+        self.post("/create", &NameReq { parent, name: name.into(), mode }).await
+    }
+    pub async fn unlink(&self, parent: u64, name: &str) -> Result<Mutated, ClientError> {
+        self.post("/unlink", &NameReq { parent, name: name.into(), mode: 0 }).await
+    }
+    pub async fn rmdir(&self, parent: u64, name: &str) -> Result<Mutated, ClientError> {
+        self.post("/rmdir", &NameReq { parent, name: name.into(), mode: 0 }).await
+    }
+    pub async fn rename(&self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<Mutated, ClientError> {
+        self.post("/rename", &RenameReq { parent, name: name.into(), new_parent, new_name: new_name.into() }).await
+    }
+    pub async fn setattr(&self, req: SetAttrReq) -> Result<Mutated, ClientError> {
+        self.post("/setattr", &req).await
+    }
+    /// Current stripe map of a file.
+    pub async fn stripes(&self, ino: u64) -> Result<Vec<(u64, StripeLoc)>, ClientError> {
+        self.get(&format!("/stripes/{ino}")).await
+    }
+    /// Every stripe in the filesystem (manager scans).
+    pub async fn all_stripes(&self) -> Result<Vec<(u64, u64, StripeLoc)>, ClientError> {
+        self.get("/allstripes").await
+    }
+    /// Conditional shard move; `FsError::Stale` if the stripe was rewritten.
+    pub async fn update_placement(&self, req: PlacementReq) -> Result<Mutated, ClientError> {
+        self.post("/placement", &req).await
+    }
+    pub async fn snapshot(&self, ino: u64, name: &str) -> Result<Mutated, ClientError> {
+        self.post("/snapshot", &SnapReq { ino, name: name.into() }).await
+    }
+    pub async fn delete_snapshot(&self, ino: u64, name: &str) -> Result<Mutated, ClientError> {
+        self.post("/snapshot/delete", &SnapReq { ino, name: name.into() }).await
+    }
+    pub async fn rollback(&self, ino: u64, name: &str) -> Result<Mutated, ClientError> {
+        self.post("/rollback", &SnapReq { ino, name: name.into() }).await
+    }
+    pub async fn snapshots(&self, ino: u64) -> Result<Vec<SnapshotInfo>, ClientError> {
+        self.get(&format!("/snapshots/{ino}")).await
+    }
+    pub async fn snapshot_map(&self, ino: u64, name: &str) -> Result<SnapshotMap, ClientError> {
+        self.get(&format!("/snapshot/{ino}/{}", encode(name))).await
+    }
+    pub async fn clone_file(&self, req: CloneReq) -> Result<Mutated, ClientError> {
+        self.post("/clone", &req).await
+    }
+    /// Take or renew the exclusive write lease (`FsError::Busy` if another
+    /// live holder has it; that holder is then asked to hand over).
+    pub async fn lease_acquire(&self, ino: u64, holder: &str, renewal: bool) -> Result<LeaseResp, ClientError> {
+        self.post("/lease/acquire", &LeaseReq { ino, holder: holder.into(), renewal }).await
+    }
+    pub async fn lease_release(&self, ino: u64, holder: &str) -> Result<(), ClientError> {
+        self.post("/lease/release", &LeaseReq { ino, holder: holder.into(), renewal: true }).await
+    }
+    /// Start a new write-ahead-log epoch for a file (returns the inode, whose
+    /// `wal` names the epoch).
+    pub async fn wal_start(&self, ino: u64, nodes: Vec<u32>) -> Result<Mutated, ClientError> {
+        self.post("/wal/start", &WalStartReq { ino, nodes }).await
+    }
+    /// Every file with a write-ahead log (scrub).
+    pub async fn wals(&self) -> Result<Vec<(u64, Wal)>, ClientError> {
+        self.get("/wals").await
+    }
+    pub async fn add_node(&self, url: &str) -> Result<NodeInfo, ClientError> {
+        self.post("/nodes", &AddNodeReq { url: url.into() }).await
+    }
+    pub async fn set_node_state(&self, id: u32, state: NodeState) -> Result<(), ClientError> {
+        self.post("/nodes/state", &NodeStateReq { id, state }).await
+    }
+    /// Commit newly written stripe versions (the commit point of a write).
+    pub async fn commit(&self, req: CommitReq) -> Result<Mutated, ClientError> {
+        self.post("/commit", &req).await
+    }
+}
+
+/// Percent-encode a path segment (file names can contain anything but '/').
+fn encode(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Build a data-path client from the cluster config the metadata service
+/// hands out.
+pub fn data_client(cfg: &ClusterConfig) -> Result<crate::Client, ClientError> {
+    let l = cfg.layout;
+    let layout = StripeLayout::new(l.data, l.parity, l.chunk_size as usize)
+        .map_err(|e| ClientError::Meta(format!("bad layout from metadata service: {e}")))?;
+    let nodes = cfg.nodes.iter().map(|n| Node { id: NodeId(n.id), url: n.url.clone() }).collect();
+    let client = crate::Client::new(nodes, layout)?;
+    client.update_nodes(&cfg.nodes);
+    Ok(client)
+}

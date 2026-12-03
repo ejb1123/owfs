@@ -1,0 +1,301 @@
+//! Manager against an in-process cluster: real chunk servers (raw image
+//! devices) and a real metadata service, with nodes killed and added.
+
+use owfs_blockio::blockdev::FileDevice;
+use owfs_blockio::ioq::{IoEngine, IoOptions};
+use owfs_chunkserver::store::ChunkStore;
+use owfs_client::cache::StripeCache;
+use owfs_client::meta::{data_client, MetaClient};
+use owfs_client::WriteQuorum;
+use owfs_core::{ChunkId, StripeId};
+use owfs_manager::{Manager, ManagerConfig};
+use owfs_meta::fs::{Layout, NodeState, ROOT, NO_NODE};
+use owfs_meta::MetaService;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::task::JoinHandle;
+
+struct Cluster {
+    dir: TempDir,
+    meta_url: String,
+    servers: Vec<(String, JoinHandle<()>)>,
+}
+
+async fn serve(router: axum::Router) -> (String, JoinHandle<()>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    (url, tokio::spawn(async move { axum::serve(l, router).await.unwrap() }))
+}
+
+impl Cluster {
+    async fn chunkserver(dir: &TempDir, i: usize) -> (String, JoinHandle<()>) {
+        let store = ChunkStore::create_image(dir.path().join(format!("cs{i}.img")), 32 << 20, 16384).await.unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        (url, tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() }))
+    }
+
+    async fn start(n: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut servers = Vec::new();
+        for i in 0..n {
+            servers.push(Self::chunkserver(&dir, i).await);
+        }
+        let urls: Vec<String> = servers.iter().map(|s| s.0.clone()).collect();
+        let io = IoEngine::start(FileDevice::create_image(dir.path().join("meta.img"), 8 << 20).unwrap(), IoOptions::default())
+            .unwrap();
+        let layout = Layout { data: 4, parity: 2, chunk_size: 16384 };
+        let svc = MetaService::format(io, layout, &urls).await.unwrap();
+        let (meta_url, _) = serve(owfs_meta::router(Arc::new(svc))).await;
+        Self { dir, meta_url, servers }
+    }
+
+    async fn kill(&mut self, i: usize) {
+        self.servers[i].1.abort();
+        let _ = (&mut self.servers[i].1).await;
+    }
+
+    /// Start a brand-new chunk server and register it.
+    async fn add(&mut self) -> u32 {
+        let i = self.servers.len();
+        let s = Self::chunkserver(&self.dir, i).await;
+        let id = self.meta().add_node(&s.0).await.unwrap().id;
+        self.servers.push(s);
+        id
+    }
+
+    fn meta(&self) -> MetaClient {
+        MetaClient::new(&self.meta_url).unwrap()
+    }
+
+    async fn manager(&self) -> Manager {
+        let cfg = ManagerConfig { down_out: Duration::ZERO, orphan_grace: Duration::ZERO, max_moves: 1000 };
+        Manager::connect(&self.meta_url, cfg).await.unwrap()
+    }
+
+    /// Write `data` as a new file through the normal client path.
+    async fn write_file(&self, name: &str, data: &[u8], quorum: WriteQuorum) -> u64 {
+        let meta = self.meta();
+        let ino = meta.create(ROOT, name, 0o644).await.unwrap().inode.unwrap().ino;
+        let dc = data_client(&meta.config().await.unwrap()).unwrap().with_quorum(quorum).unwrap();
+        let mut c = StripeCache::open(meta, dc, ino, true, 1000).await.unwrap();
+        c.write(0, data).await.unwrap();
+        c.flush().await.unwrap();
+        ino
+    }
+
+    /// Read a file back with a fresh client (no cached placements).
+    async fn read_file(&self, ino: u64, len: u64) -> Vec<u8> {
+        let meta = self.meta();
+        let dc = data_client(&meta.config().await.unwrap()).unwrap();
+        StripeCache::open(meta, dc, ino, true, 1).await.unwrap().read(0, len).await.unwrap()
+    }
+}
+
+fn sample(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect()
+}
+
+/// (stripe count, nodes used anywhere, any pending NO_NODE shards)
+async fn placements(c: &Cluster) -> Vec<Vec<u32>> {
+    c.meta().all_stripes().await.unwrap().into_iter().map(|(_, _, l)| l.nodes).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebuilds_shards_of_a_node_that_goes_out() {
+    let mut c = Cluster::start(8).await;
+    let data = sample(1_000_000); // ~16 stripes over 8 nodes
+    let ino = c.write_file("f", &data, WriteQuorum::All).await;
+    assert!(placements(&c).await.iter().any(|p| p.contains(&2)), "node 2 holds shards");
+
+    c.kill(2).await;
+    let mut m = c.manager().await;
+    assert_eq!(m.health_pass().await.unwrap(), vec![(2, NodeState::Down)]);
+    assert_eq!(m.repair_pass().await.unwrap().stripes_repaired, 0, "Down: expected back, nothing moves");
+    assert_eq!(m.health_pass().await.unwrap(), vec![(2, NodeState::Out)]);
+
+    let r = m.repair_pass().await.unwrap();
+    assert!(r.shards_rebuilt > 0 && r.stuck == 0, "{r:?}");
+    for p in placements(&c).await {
+        assert!(!p.contains(&2) && !p.contains(&NO_NODE), "still degraded: {p:?}");
+    }
+    assert_eq!(m.repair_pass().await.unwrap(), Default::default(), "idempotent");
+
+    // Redundancy is fully restored: two *more* failures are survivable
+    // (without the rebuild, stripes on 2+5+6 would have lost 3 shards).
+    c.kill(5).await;
+    c.kill(6).await;
+    assert_eq!(c.read_file(ino, data.len() as u64).await, data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adding_nodes_fills_pending_shards_and_rebalances() {
+    let mut c = Cluster::start(6).await;
+    c.kill(4).await;
+    // Only 5 live nodes for 6 shards: a relaxed write leaves one pending.
+    let data = sample(600_000);
+    let ino = c.write_file("f", &data, WriteQuorum::DataPlus(1)).await;
+    assert!(placements(&c).await.iter().all(|p| p.contains(&NO_NODE)));
+
+    let mut m = c.manager().await;
+    m.health_pass().await.unwrap();
+    m.health_pass().await.unwrap(); // node 4 -> Out
+    assert!(m.repair_pass().await.unwrap().stuck > 0, "no spare node yet");
+
+    let n6 = c.add().await;
+    let n7 = c.add().await;
+    let r = m.repair_pass().await.unwrap();
+    assert_eq!(r.stuck, 0, "new nodes take the pending shards: {r:?}");
+    assert!(placements(&c).await.iter().all(|p| !p.contains(&NO_NODE)));
+
+    let moves = m.rebalance_pass().await.unwrap();
+    assert!(moves > 0, "new nodes should receive shards");
+    assert_eq!(m.rebalance_pass().await.unwrap(), 0, "balanced after one pass");
+    let mut load = std::collections::HashMap::new();
+    for p in placements(&c).await {
+        for n in p {
+            *load.entry(n).or_insert(0usize) += 1;
+        }
+    }
+    assert!(load.contains_key(&n6) && load.contains_key(&n7));
+    let (lo, hi) = (load.values().min().unwrap(), load.values().max().unwrap());
+    assert!(hi - lo <= 1, "balanced: {load:?}");
+
+    // Data still intact, and protected against two original nodes failing.
+    c.kill(0).await;
+    c.kill(1).await;
+    assert_eq!(c.read_file(ino, data.len() as u64).await, data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scrub_finds_missing_shards_and_collects_orphans() {
+    let c = Cluster::start(6).await;
+    let data = sample(300_000);
+    let ino = c.write_file("f", &data, WriteQuorum::All).await;
+    let (_, stripe, loc) = c.meta().all_stripes().await.unwrap().remove(0);
+    let http = reqwest::Client::new();
+    let url = |node: u32, version: u64, idx: u8| format!("{}/chunks/{ino}/{stripe}/{version}/{idx}", c.servers[node as usize].0);
+
+    // A shard silently vanishes from its node (lost sectors, operator error).
+    http.delete(url(loc.nodes[1], loc.version, 1)).send().await.unwrap();
+    // And a stray chunk nobody references (e.g. a writer crashed pre-commit).
+    http.put(url(0, 999, 0)).body(vec![1u8; 16384]).send().await.unwrap();
+
+    let mut m = c.manager().await;
+    let s = m.scrub_pass().await.unwrap();
+    assert_eq!((s.missing, s.corrupt), (1, 0), "{s:?}");
+    assert_eq!(s.orphans_deleted, 1, "stray chunk collected (grace period is zero here)");
+    let r = m.repair_pass().await.unwrap();
+    assert_eq!(r.shards_rebuilt, 1, "{r:?}");
+
+    let s = m.scrub_pass().await.unwrap();
+    assert_eq!(s, Default::default(), "repaired shard is back, nothing else to do");
+    let gone = http.get(url(0, 999, 0)).send().await.unwrap().status();
+    assert_eq!(gone, 404);
+
+    // Every shard of that stripe is readable again.
+    let cfg = c.meta().config().await.unwrap();
+    let dc = data_client(&cfg).unwrap();
+    let fresh = c.meta().stripes(ino).await.unwrap().into_iter().find(|(s, _)| *s == stripe).unwrap().1;
+    for (i, &n) in fresh.nodes.iter().enumerate() {
+        let id = ChunkId { stripe: StripeId { inode: ino, stripe }, version: fresh.version, index: i as u8 };
+        assert!(dc.get_shard(n, &id).await.is_some(), "shard {i} on node {n}");
+    }
+    assert_eq!(c.read_file(ino, data.len() as u64).await, data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moves_never_clobber_a_concurrent_rewrite() {
+    let mut c = Cluster::start(7).await;
+    let ino = c.write_file("f", &sample(65536), WriteQuorum::All).await; // one stripe
+    let (_, _, old) = c.meta().all_stripes().await.unwrap().remove(0);
+    let victim = old.nodes[0];
+    c.kill(victim as usize).await;
+
+    // Rewrite the stripe *after* the manager would have read the old
+    // placement: the conditional update must refuse the stale move.
+    let mut m = c.manager().await;
+    m.health_pass().await.unwrap();
+    m.health_pass().await.unwrap(); // victim -> Out
+    let new_data = sample(65536).into_iter().map(|b| !b).collect::<Vec<_>>();
+    let meta = c.meta();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let mut cache = StripeCache::open(meta, dc, ino, true, 10).await.unwrap();
+    cache.write(0, &new_data).await.unwrap();
+    cache.flush().await.unwrap();
+
+    let req = owfs_meta::PlacementReq { ino, stripe: 0, version: old.version, nodes: old.nodes.clone() };
+    let err = c.meta().update_placement(req).await.unwrap_err();
+    assert!(matches!(err, owfs_client::ClientError::Fs(owfs_meta::fs::FsError::Stale)), "{err}");
+    assert_eq!(m.repair_pass().await.unwrap().stuck, 0);
+    assert_eq!(c.read_file(ino, 65536).await, new_data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scrub_keeps_live_write_ahead_log_and_collects_applied_records() {
+    let c = Cluster::start(6).await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "vol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(4 << 20), ..Default::default() }).await.unwrap();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let mut w = StripeCache::open(meta.clone(), dc.clone(), ino, false, 64).await.unwrap();
+    w.enable_wal();
+    w.write(5000, b"only in the log").await.unwrap();
+    w.flush().await.unwrap();
+    drop(w); // crash before write-back
+
+    // Scrub with zero grace must not touch the log: it's the only copy.
+    let mut m = c.manager().await;
+    let s = m.scrub_pass().await.unwrap();
+    assert_eq!(s.orphans_deleted, 0, "{s:?}");
+    let r = StripeCache::open(meta.clone(), dc.clone(), ino, false, 64).await.unwrap();
+    assert_eq!(r.read(5000, 15).await.unwrap(), b"only in the log");
+
+    // After takeover + write-back the records are dead; whatever the
+    // background GC missed, scrub collects.
+    let mut w2 = StripeCache::open(meta.clone(), dc, ino, false, 64).await.unwrap();
+    w2.enable_wal();
+    w2.reload(true).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    m.scrub_pass().await.unwrap();
+    let r = StripeCache::open(meta, data_client(&c.meta().config().await.unwrap()).unwrap(), ino, false, 64).await.unwrap();
+    assert_eq!(r.read(5000, 15).await.unwrap(), b"only in the log", "now in stripes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_log_append_retires_the_epoch_safely() {
+    let mut c = Cluster::start(8).await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "vol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(4 << 20), ..Default::default() }).await.unwrap();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let mut w = StripeCache::open(meta.clone(), dc.clone(), ino, false, 64).await.unwrap();
+    w.enable_wal();
+    w.write(0, b"first").await.unwrap();
+    w.flush().await.unwrap(); // epoch 1, record 1
+    let wal = meta.inode(ino).await.unwrap().wal.unwrap();
+    assert_eq!(wal.epoch, 1);
+
+    // Two of the three log nodes die: the next append can't reach 2 copies.
+    c.kill(wal.nodes[0] as usize).await;
+    c.kill(wal.nodes[1] as usize).await;
+    w.write(100, b"second").await.unwrap();
+    w.flush().await.unwrap(); // falls back to a full write-back, still durable
+    let after = meta.inode(ino).await.unwrap().wal.unwrap();
+    assert_eq!(after.epoch, 1);
+    assert!(after.applied >= 2, "retired epoch marked applied past the failed record: {after:?}");
+
+    // The next flush goes to a fresh epoch on live nodes, never epoch 1.
+    w.write(200, b"third").await.unwrap();
+    w.flush().await.unwrap();
+    let fresh = meta.inode(ino).await.unwrap().wal.unwrap();
+    assert_eq!(fresh.epoch, 2);
+    assert!(!fresh.nodes.contains(&wal.nodes[0]) && !fresh.nodes.contains(&wal.nodes[1]));
+    drop(w); // crash with "third" only in the log
+
+    let r = StripeCache::open(meta.clone(), dc, ino, false, 64).await.unwrap();
+    assert_eq!(r.read(0, 5).await.unwrap(), b"first");
+    assert_eq!(r.read(100, 6).await.unwrap(), b"second");
+    assert_eq!(r.read(200, 5).await.unwrap(), b"third");
+}

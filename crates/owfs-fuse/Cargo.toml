@@ -1,0 +1,17 @@
+[package]
+name = "owfs-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Linux only for now: pure-Rust mount via fusermount3 (no libfuse needed).
+# macOS would need macFUSE + fuser's "libfuse" feature.
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = { version = "0.15", default-features = false }
+owfs-client = { path = "../owfs-client" }
+owfs-meta = { path = "../owfs-meta" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,242 @@
+//! Chunk server: exposes a node's `ChunkStore` over HTTP.
+//!
+//! Routes:
+//!   PUT    /chunks/{inode}/{stripe}/{version}/{index}   body = chunk bytes
+//!   GET    /chunks/{inode}/{stripe}/{version}/{index}
+//!   DELETE /chunks/{inode}/{stripe}/{version}/{index}
+//!   GET    /inventory                                   all chunk ids (scrub)
+//!   POST   /scrub                                       verify all checksums, drop corrupt chunks
+//!   GET    /health
+//!   GET    /usage                             {used_bytes, total_bytes}
+//!
+//! The same port also speaks the binary data protocol (`owfs-wire`), which
+//! clients use for shard I/O; `serve` tells the two apart by the first bytes
+//! of each connection. HTTP remains for admin, scrub and debugging (curl).
+//!
+//! A corrupt chunk is reported as 500 with `x-owfs-error: corrupt`, so the
+//! client can treat it as a lost shard and rebuild it from parity.
+
+pub use owfs_blockio::{blockdev, ioq};
+pub mod store;
+
+use axum::{
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use owfs_core::{ChunkId, StripeId};
+use store::{ChunkStore, StoreError};
+
+pub fn router(store: ChunkStore) -> Router {
+    let max_body = store.slot_size();
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route(
+            "/inventory",
+            get(|State(store): State<ChunkStore>| async move {
+                let ids: Vec<[u64; 4]> = store
+                    .inventory()
+                    .into_iter()
+                    .map(|c| [c.stripe.inode, c.stripe.stripe, c.version, c.index as u64])
+                    .collect();
+                axum::Json(ids)
+            }),
+        )
+        .route(
+            "/scrub",
+            axum::routing::post(|State(store): State<ChunkStore>| async move {
+                let bad: Vec<[u64; 4]> = store
+                    .verify_all()
+                    .await
+                    .into_iter()
+                    .map(|c| [c.stripe.inode, c.stripe.stripe, c.version, c.index as u64])
+                    .collect();
+                axum::Json(bad)
+            }),
+        )
+        .route(
+            "/usage",
+            get(|State(store): State<ChunkStore>| async move {
+                let (used, total) = store.usage();
+                let slot = store.slot_size() as u64;
+                axum::Json(serde_json::json!({
+                    "used_bytes": used as u64 * slot,
+                    "total_bytes": total as u64 * slot,
+                }))
+            }),
+        )
+        .route(
+            "/chunks/{inode}/{stripe}/{version}/{index}",
+            get(get_chunk).put(put_chunk).delete(delete_chunk),
+        )
+        .layer(DefaultBodyLimit::max(max_body))
+        .with_state(store)
+}
+
+fn chunk_id((inode, stripe, version, index): (u64, u64, u64, u8)) -> ChunkId {
+    ChunkId { stripe: StripeId { inode, stripe }, version, index }
+}
+
+async fn put_chunk(
+    State(store): State<ChunkStore>,
+    Path(p): Path<(u64, u64, u64, u8)>,
+    body: Bytes,
+) -> Response {
+    let id = chunk_id(p);
+    match store.put(&id, &body).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn get_chunk(State(store): State<ChunkStore>, Path(p): Path<(u64, u64, u64, u8)>) -> Response {
+    let id = chunk_id(p);
+    match store.get(&id).await {
+        Ok(data) => (StatusCode::OK, data).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn delete_chunk(State(store): State<ChunkStore>, Path(p): Path<(u64, u64, u64, u8)>) -> Response {
+    let id = chunk_id(p);
+    match store.delete(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+fn error_response(e: StoreError) -> Response {
+    match e {
+        StoreError::NotFound => StatusCode::NOT_FOUND.into_response(),
+        StoreError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        StoreError::NoSpace => StatusCode::INSUFFICIENT_STORAGE.into_response(),
+        StoreError::Corrupt(why) => {
+            tracing::warn!(why, "corrupt chunk");
+            let mut h = HeaderMap::new();
+            h.insert("x-owfs-error", HeaderValue::from_static("corrupt"));
+            (StatusCode::INTERNAL_SERVER_ERROR, h, why).into_response()
+        }
+        StoreError::BadDevice(err) => {
+            tracing::error!(%err, "device error");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        StoreError::Io(err) => {
+            tracing::error!(%err, "io error");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn req(method: &str, uri: &str, body: Vec<u8>) -> Request<Body> {
+        Request::builder().method(method).uri(uri).body(Body::from(body)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(ChunkStore::create_image(dir.path().join("dev.img"), 1 << 20, 4096).await.unwrap());
+
+        let r = app.clone().oneshot(req("PUT", "/chunks/1/2/7/3", b"abc".to_vec())).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+        let r = app.clone().oneshot(req("GET", "/chunks/1/2/7/3", vec![])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.into_body().collect().await.unwrap().to_bytes(), &b"abc"[..]);
+
+        let r = app.clone().oneshot(req("DELETE", "/chunks/1/2/7/3", vec![])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+        let r = app.oneshot(req("GET", "/chunks/1/2/7/3", vec![])).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+// ------------------------------------------------------------ serving
+
+/// Shard I/O for the binary protocol.
+#[derive(Clone)]
+struct WireBackend(ChunkStore);
+
+fn wire_status(e: StoreError) -> owfs_wire::Status {
+    use owfs_wire::Status;
+    match e {
+        StoreError::NotFound => Status::NotFound,
+        StoreError::Corrupt(why) => {
+            tracing::warn!(why, "corrupt chunk");
+            Status::Corrupt
+        }
+        StoreError::TooLarge { .. } => Status::TooLarge,
+        StoreError::NoSpace => Status::NoSpace,
+        StoreError::BadDevice(_) | StoreError::Io(_) => {
+            tracing::error!(error = %e, "chunk I/O error");
+            Status::Io
+        }
+    }
+}
+
+impl owfs_wire::Backend for WireBackend {
+    async fn put(&self, id: ChunkId, data: Vec<u8>) -> owfs_wire::Status {
+        self.0.put(&id, &data).await.err().map_or(owfs_wire::Status::Ok, wire_status)
+    }
+    async fn get(&self, id: ChunkId) -> Result<Vec<u8>, owfs_wire::Status> {
+        self.0.get(&id).await.map_err(wire_status)
+    }
+    async fn delete(&self, id: ChunkId) -> owfs_wire::Status {
+        self.0.delete(&id).await.err().map_or(owfs_wire::Status::Ok, wire_status)
+    }
+}
+
+/// Serve a chunk server on `listener`: the binary data protocol and the
+/// HTTP API on the same port. Every connection is owned by this future, so
+/// dropping/aborting it stops the node completely.
+pub async fn serve(listener: tokio::net::TcpListener, store: ChunkStore, token: Option<String>) -> std::io::Result<()> {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::service::TowerToHyperService;
+
+    let app = owfs_auth::protect(router(store.clone()), token.clone());
+    let token = token.map(std::sync::Arc::new);
+    let max_payload = store.slot_size();
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        let (stream, _) = tokio::select! {
+            r = listener.accept() => r?,
+            Some(_) = conns.join_next(), if !conns.is_empty() => continue,
+        };
+        let (app, store, token) = (app.clone(), store.clone(), token.clone());
+        conns.spawn(async move {
+            // Peek (don't consume) the first bytes to pick the protocol.
+            let mut magic = [0u8; 4];
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                match stream.peek(&mut magic).await {
+                    Ok(n) if n >= 4 => break,
+                    Ok(0) | Err(_) => return,
+                    Ok(_) if tokio::time::Instant::now() > deadline => return,
+                    Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
+                }
+            }
+            if &magic == owfs_wire::MAGIC {
+                if let Err(e) = owfs_wire::serve_conn(stream, WireBackend(store), token, max_payload).await {
+                    tracing::debug!(error = %e, "wire connection closed");
+                }
+            } else {
+                let _ = stream.set_nodelay(true);
+                let svc = TowerToHyperService::new(app);
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            }
+        });
+    }
+}

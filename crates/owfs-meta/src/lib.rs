@@ -1,0 +1,724 @@
+//! owfs metadata service: the namespace (`fs`) as a deterministic state
+//! machine, its log journaled on a raw device (`journal`) and replicated
+//! across metadata servers with Raft (`raft`), served over HTTP/JSON.
+//!
+//! Mutation path: the leader appends the Op to its log, replicates it, and
+//! once a majority has it durably (commit), every replica applies it in log
+//! order. The client is answered after its entry is committed and applied.
+//! Reads are served by the leader. A standalone server is a cluster of one.
+//!
+//! Volumes for block devices / Proxmox are plain files under a reserved
+//! directory, so they need nothing special here.
+
+pub mod fs;
+pub mod journal;
+pub mod raft;
+
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use fs::{
+    DirEntry, FreedStripe, Fs, FsError, Inode, Layout, NodeInfo, NodeState, Op, SnapshotInfo, StripeLoc, StripeWrite, ALLOCATE, ALLOCATE_NODE,
+};
+use raft::{Core, Entry, RaftConfig};
+use journal::{Journal, JournalError};
+use owfs_blockio::ioq::IoEngine;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+/// Cluster settings handed to clients: the EC layout for new files and the
+/// chunk server registry (journaled, so it survives restarts).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterConfig {
+    pub layout: Layout,
+    pub nodes: Vec<NodeInfo>,
+}
+
+#[derive(Debug, Error)]
+pub enum MetaError {
+    #[error(transparent)]
+    Fs(#[from] FsError),
+    #[error(transparent)]
+    Journal(#[from] JournalError),
+    /// Ask the leader instead (its URL, if known).
+    #[error("not the metadata leader (leader: {0:?})")]
+    NotLeader(Option<String>),
+}
+
+pub struct MetaService {
+    fs: tokio::sync::Mutex<Fs>,
+    journal: Journal,
+    layout: Layout,
+    leases: std::sync::Mutex<HashMap<u64, WriteLease>>,
+    started: std::sync::Mutex<Instant>,
+    raft: RaftConfig,
+    core: std::sync::Mutex<Core>,
+    /// Serializes log appends so journal seq == Raft index.
+    append_lock: tokio::sync::Mutex<()>,
+    /// Proposals waiting for their entry to commit: index -> (term, reply).
+    #[allow(clippy::type_complexity)]
+    waiters: std::sync::Mutex<HashMap<u64, (u64, tokio::sync::oneshot::Sender<Result<Mutated, FsError>>)>>,
+    replicate: Arc<tokio::sync::Notify>,
+    http: reqwest::Client,
+    /// Latest snapshot (index, term, blob) for InstallSnapshot.
+    #[allow(clippy::type_complexity)]
+    snapshot_blob: std::sync::Mutex<Option<(u64, u64, Arc<String>)>>,
+    compact_lock: tokio::sync::Mutex<()>,
+}
+
+/// What replaying a journal yields: the snapshot (if any) and the entries after it.
+struct Replayed {
+    snapshot: Option<(u64, raft::SnapshotBlob, String)>,
+    entries: Vec<Entry>,
+}
+
+/// Exclusive write lease on a file/volume (soft state, not journaled).
+struct WriteLease {
+    holder: String,
+    expires: Instant,
+    /// Another client asked for the lease: the holder should flush and
+    /// release (cooperative handover, e.g. VM live migration).
+    wanted_by: Option<String>,
+}
+
+/// How long a lease lives without renewal. Holders renew every TTL/3.
+pub const LEASE_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseReq {
+    pub ino: u64,
+    pub holder: String,
+    /// Holder believes it already holds the lease (renewal, or re-claiming
+    /// after a metadata restart).
+    #[serde(default)]
+    pub renewal: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseResp {
+    /// Someone else wants to write: flush and release when idle.
+    pub release_requested: bool,
+}
+
+fn now_ns() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64
+}
+
+/// Result of a mutation: the affected inode (if it still exists) and stripe
+/// versions that are no longer referenced, whose shards the caller should
+/// delete from the chunk servers. (If the caller crashes first, scrub
+/// collects them as orphans.)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mutated {
+    pub inode: Option<Inode>,
+    pub freed: Vec<FreedStripe>,
+}
+
+/// Apply one committed op to the namespace. Deterministic: every replica
+/// gets the same result (including the same "failed" result for an op that
+/// became invalid between proposal and commit).
+pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
+    let op = fs.resolve_ids(op);
+    fs.check(&op)?;
+    let freed = fs.apply(&op);
+    let target = match &op {
+        Op::Mkdir { ino, .. }
+        | Op::Create { ino, .. }
+        | Op::SetAttr { ino, .. }
+        | Op::CommitStripes { ino, .. }
+        | Op::WalStart { ino, .. }
+        | Op::UpdatePlacement { ino, .. }
+        | Op::Snapshot { ino, .. }
+        | Op::DeleteSnapshot { ino, .. }
+        | Op::Rollback { ino, .. }
+        | Op::Clone { ino, .. } => Some(*ino),
+        Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
+        Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. } | Op::Noop => None,
+    };
+    Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
+}
+
+impl MetaService {
+    /// Standalone server, fresh journal, registering `chunkservers`.
+    pub async fn format(io: IoEngine, layout: Layout, chunkservers: &[String]) -> Result<Self, MetaError> {
+        let svc = Self::load(Journal::format(io).await?, layout, RaftConfig::standalone(), Replayed { snapshot: None, entries: vec![] })
+            .await;
+        *svc.started.lock().unwrap() = Instant::now() - LEASE_TTL; // fresh cluster: no grace
+        for url in chunkservers {
+            svc.add_node(url).await?;
+        }
+        Ok(svc)
+    }
+
+    /// Standalone server from an existing journal.
+    pub async fn open(io: IoEngine, layout: Layout) -> Result<Self, MetaError> {
+        Self::open_with(io, layout, RaftConfig::standalone()).await
+    }
+
+    /// Standalone server from an existing journal, with a custom config.
+    pub async fn open_with(io: IoEngine, layout: Layout, raft: RaftConfig) -> Result<Self, MetaError> {
+        let (journal, replayed) = Self::replay(io).await?;
+        Ok(Self::load(journal, layout, raft, replayed).await)
+    }
+
+    /// Start a (possibly replicated) server and its Raft background tasks.
+    pub async fn start(io: IoEngine, layout: Layout, raft: RaftConfig, format: bool) -> Result<Arc<Self>, MetaError> {
+        let (journal, replayed) = if format {
+            (Journal::format(io).await?, Replayed { snapshot: None, entries: vec![] })
+        } else {
+            Self::replay(io).await?
+        };
+        let svc = Arc::new(Self::load(journal, layout, raft, replayed).await);
+        if svc.raft.size() > 1 {
+            tokio::spawn(raft::ticker(Arc::downgrade(&svc)));
+            for peer in 0..svc.raft.size() {
+                if peer as u32 != svc.raft.id {
+                    tokio::spawn(raft::replicator(Arc::downgrade(&svc), peer));
+                }
+            }
+        }
+        Ok(svc)
+    }
+
+    async fn replay(io: IoEngine) -> Result<(Journal, Replayed), MetaError> {
+        let mut r = Replayed { snapshot: None, entries: Vec::new() };
+        let journal = Journal::open(io, |seq, rec| {
+            match rec {
+                journal::Record::Snapshot(b) => {
+                    let text = String::from_utf8(b.to_vec()).map_err(|e| e.to_string())?;
+                    let blob: raft::SnapshotBlob = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                    r.snapshot = Some((seq, blob, text));
+                }
+                journal::Record::Entry(b) => r.entries.push(serde_json::from_slice::<Entry>(b).map_err(|e| e.to_string())?),
+            }
+            Ok(())
+        })
+        .await?;
+        Ok((journal, r))
+    }
+
+    async fn load(journal: Journal, layout: Layout, raft: RaftConfig, replayed: Replayed) -> Self {
+        let hs = journal.hard_state().await;
+        let (mut fs, snap_index, snap_term, blob) = match replayed.snapshot {
+            Some((index, blob, text)) => (Fs::restore(blob.fs), index, blob.term, Some((index, blob.term, Arc::new(text)))),
+            None => (Fs::new(), 0, 0, None),
+        };
+        let mut core = Core::new(&raft, snap_index, snap_term, replayed.entries, hs);
+        // Rebuild the namespace from entries known to be committed; the rest
+        // are applied once the leader confirms them.
+        for i in snap_index + 1..=core.commit {
+            let _ = apply_op(&mut fs, core.entry(i).op.clone());
+        }
+        core.applied = core.commit;
+        let http = owfs_auth::http_builder().build().expect("http client");
+        Self {
+            fs: tokio::sync::Mutex::new(fs),
+            journal,
+            layout,
+            leases: Default::default(),
+            started: std::sync::Mutex::new(Instant::now()),
+            raft,
+            core: std::sync::Mutex::new(core),
+            append_lock: Default::default(),
+            waiters: Default::default(),
+            replicate: Default::default(),
+            http,
+            snapshot_blob: std::sync::Mutex::new(blob),
+            compact_lock: Default::default(),
+        }
+    }
+
+    pub async fn config(&self) -> Result<ClusterConfig, MetaError> {
+        self.check_read()?;
+        Ok(ClusterConfig { layout: self.layout, nodes: self.fs.lock().await.nodes() })
+    }
+
+    async fn mutate(&self, op: impl FnOnce(i64) -> Op) -> Result<Mutated, MetaError> {
+        self.propose(op(now_ns())).await
+    }
+
+    pub async fn get(&self, ino: u64) -> Result<Inode, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.get(ino)?.clone())
+    }
+    pub async fn lookup(&self, parent: u64, name: &str) -> Result<Inode, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.lookup(parent, name)?.clone())
+    }
+    pub async fn readdir(&self, ino: u64) -> Result<Vec<DirEntry>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.readdir(ino)?)
+    }
+
+    pub async fn mkdir(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::Mkdir { parent, name: name.into(), ino: ALLOCATE, mode, now }).await
+    }
+    pub async fn create(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
+        let layout = self.layout;
+        self.mutate(|now| Op::Create { parent, name: name.into(), ino: ALLOCATE, mode, now, layout }).await
+    }
+    pub async fn unlink(&self, parent: u64, name: &str) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::Unlink { parent, name: name.into(), now }).await
+    }
+    pub async fn rmdir(&self, parent: u64, name: &str) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::Rmdir { parent, name: name.into(), now }).await
+    }
+    pub async fn rename(&self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::Rename { parent, name: name.into(), new_parent, new_name: new_name.into(), now }).await
+    }
+    pub async fn setattr(&self, req: SetAttrReq) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::SetAttr { ino: req.ino, size: req.size, mode: req.mode, mtime_ns: req.mtime_ns, now }).await
+    }
+
+    pub async fn stripes(&self, ino: u64) -> Result<Vec<(u64, StripeLoc)>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.stripe_map(ino)?)
+    }
+
+    pub async fn all_stripes(&self) -> Result<Vec<(u64, u64, StripeLoc)>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.all_stripes())
+    }
+
+    /// Conditional shard move (see `Op::UpdatePlacement`).
+    pub async fn update_placement(&self, req: PlacementReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::UpdatePlacement { ino: req.ino, stripe: req.stripe, version: req.version, nodes: req.nodes })
+            .await
+    }
+
+    pub async fn add_node(&self, url: &str) -> Result<NodeInfo, MetaError> {
+        let url = url.trim_end_matches('/').to_string();
+        self.mutate(|_| Op::AddNode { id: ALLOCATE_NODE, url: url.clone() }).await?;
+        let fs = self.fs.lock().await;
+        Ok(fs.nodes().into_iter().find(|n| n.url == url).expect("node just added"))
+    }
+
+    pub async fn set_node_state(&self, id: u32, state: NodeState) -> Result<(), MetaError> {
+        self.mutate(|_| Op::SetNodeState { id, state }).await.map(|_| ())
+    }
+
+    /// Commit point of a write (see `Op::CommitStripes`).
+    pub async fn commit(&self, req: CommitReq) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::CommitStripes { ino: req.ino, stripes: req.stripes, size: req.size, now, wal: req.wal }).await
+    }
+
+    /// Start a new write-ahead-log epoch for a file on `nodes`.
+    pub async fn wal_start(&self, ino: u64, nodes: Vec<u32>) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::WalStart { ino, nodes }).await
+    }
+
+    pub async fn wals(&self) -> Result<Vec<(u64, fs::Wal)>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.wals())
+    }
+
+    // ------------------------------------------------------------ leases
+
+    /// Take (or renew) the write lease. Fails with EBUSY while another live
+    /// holder has it, and records that we want it so the holder hands over.
+    /// Leases are leader soft state; a new leader starts a grace period.
+    pub fn lease_acquire(&self, req: &LeaseReq) -> Result<LeaseResp, MetaError> {
+        self.check_read()?;
+        let now = Instant::now();
+        let started = *self.started.lock().unwrap();
+        let mut leases = self.leases.lock().unwrap();
+        if let Some(l) = leases.get_mut(&req.ino) {
+            if l.holder != req.holder && l.expires > now {
+                l.wanted_by = Some(req.holder.clone());
+                return Err(FsError::Busy.into());
+            }
+        } else if !req.renewal && now.duration_since(started) < LEASE_TTL {
+            // Just restarted / failed over: leases were lost. Let existing
+            // holders re-claim theirs before anyone new can take one.
+            return Err(FsError::Busy.into());
+        }
+        let wanted = leases.get(&req.ino).filter(|l| l.holder == req.holder).and_then(|l| l.wanted_by.clone());
+        let release_requested = wanted.is_some();
+        leases.insert(req.ino, WriteLease { holder: req.holder.clone(), expires: now + LEASE_TTL, wanted_by: wanted });
+        Ok(LeaseResp { release_requested })
+    }
+
+    pub fn lease_release(&self, req: &LeaseReq) {
+        let mut leases = self.leases.lock().unwrap();
+        if leases.get(&req.ino).is_some_and(|l| l.holder == req.holder) {
+            leases.remove(&req.ino);
+        }
+    }
+
+    pub async fn snapshot(&self, ino: u64, name: &str) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::Snapshot { ino, name: name.into(), now }).await
+    }
+    pub async fn delete_snapshot(&self, ino: u64, name: &str) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::DeleteSnapshot { ino, name: name.into() }).await
+    }
+    pub async fn rollback(&self, ino: u64, name: &str) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::Rollback { ino, name: name.into(), now }).await
+    }
+    pub async fn snapshots(&self, ino: u64) -> Result<Vec<SnapshotInfo>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.snapshots(ino)?)
+    }
+    pub async fn snapshot_map(&self, ino: u64, name: &str) -> Result<SnapshotMap, MetaError> {
+        self.check_read()?;
+        let (size, stripes) = self.fs.lock().await.snapshot_map(ino, name)?;
+        Ok(SnapshotMap { size, stripes })
+    }
+    pub async fn clone_file(&self, req: CloneReq) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::Clone {
+            src: req.src,
+            snapshot: req.snapshot,
+            parent: req.parent,
+            name: req.name,
+            ino: ALLOCATE,
+            mode: req.mode,
+            now,
+        })
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn dump(&self) -> String {
+        self.fs.lock().await.dump()
+    }
+}
+
+// ------------------------------------------------------------------ HTTP API
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NameReq {
+    pub parent: u64,
+    pub name: String,
+    #[serde(default)]
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameReq {
+    pub parent: u64,
+    pub name: String,
+    pub new_parent: u64,
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SetAttrReq {
+    pub ino: u64,
+    pub size: Option<u64>,
+    pub mode: Option<u32>,
+    pub mtime_ns: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommitReq {
+    pub ino: u64,
+    /// New stripe versions and where their shards are; version 0 = hole.
+    pub stripes: Vec<StripeWrite>,
+    pub size: Option<u64>,
+    /// (epoch, seq): the last write-ahead-log record this write-back covers.
+    #[serde(default)]
+    pub wal: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalStartReq {
+    pub ino: u64,
+    pub nodes: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlacementReq {
+    pub ino: u64,
+    pub stripe: u64,
+    pub version: u64,
+    pub nodes: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapReq {
+    pub ino: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotMap {
+    pub size: u64,
+    pub stripes: Vec<(u64, StripeLoc)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloneReq {
+    pub src: u64,
+    pub snapshot: String,
+    pub parent: u64,
+    pub name: String,
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddNodeReq {
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeStateReq {
+    pub id: u32,
+    pub state: NodeState,
+}
+
+/// Error body: `{"error": "ENOENT"}`; for ENOTLEADER also the leader's URL.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<String>,
+}
+
+impl IntoResponse for MetaError {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            MetaError::Fs(FsError::NotFound) => StatusCode::NOT_FOUND,
+            MetaError::Fs(FsError::Exists) | MetaError::Fs(FsError::Stale) | MetaError::Fs(FsError::Busy) => {
+                StatusCode::CONFLICT
+            }
+            MetaError::Fs(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            MetaError::Journal(JournalError::Full) => StatusCode::INSUFFICIENT_STORAGE,
+            MetaError::NotLeader(_) => StatusCode::MISDIRECTED_REQUEST,
+            MetaError::Journal(e) => {
+                tracing::error!(%e, "journal error");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        let (error, leader) = match self {
+            MetaError::Fs(e) => (e.errno_name(), None),
+            MetaError::Journal(JournalError::Full) => ("ENOSPC".into(), None),
+            MetaError::Journal(_) => ("EIO".into(), None),
+            MetaError::NotLeader(l) => ("ENOTLEADER".into(), l),
+        };
+        (status, Json(ErrorBody { error, leader })).into_response()
+    }
+}
+
+type Svc = State<Arc<MetaService>>;
+type R<T> = Result<Json<T>, MetaError>;
+
+pub fn router(svc: Arc<MetaService>) -> Router {
+    Router::new()
+        .route("/config", get(|State(s): Svc| async move { R::Ok(Json(s.config().await?)) }))
+        .route("/raft/vote", post(|State(s): Svc, Json(r): Json<raft::VoteReq>| async move { Json(s.handle_vote(r).await) }))
+        .route(
+            "/raft/append",
+            post(|State(s): Svc, Json(r): Json<raft::AppendReq>| async move { Json(s.handle_append(r).await) }),
+        )
+        .route(
+            "/raft/snapshot",
+            post(|State(s): Svc, Json(r): Json<raft::InstallSnapshotReq>| async move { Json(s.handle_snapshot(r).await) }),
+        )
+        .route("/raft/status", get(|State(s): Svc| async move { Json(s.status()) }))
+        .route("/nodes", post(|State(s): Svc, Json(r): Json<AddNodeReq>| async move { R::Ok(Json(s.add_node(&r.url).await?)) }))
+        .route(
+            "/nodes/state",
+            post(|State(s): Svc, Json(r): Json<NodeStateReq>| async move {
+                s.set_node_state(r.id, r.state).await?;
+                R::Ok(Json(()))
+            }),
+        )
+        .route("/snapshot", post(|State(s): Svc, Json(r): Json<SnapReq>| async move { R::Ok(Json(s.snapshot(r.ino, &r.name).await?)) }))
+        .route(
+            "/snapshot/delete",
+            post(|State(s): Svc, Json(r): Json<SnapReq>| async move { R::Ok(Json(s.delete_snapshot(r.ino, &r.name).await?)) }),
+        )
+        .route("/rollback", post(|State(s): Svc, Json(r): Json<SnapReq>| async move { R::Ok(Json(s.rollback(r.ino, &r.name).await?)) }))
+        .route(
+            "/snapshots/{ino}",
+            get(|State(s): Svc, Path(ino): Path<u64>| async move { R::Ok(Json(s.snapshots(ino).await?)) }),
+        )
+        .route(
+            "/snapshot/{ino}/{name}",
+            get(|State(s): Svc, Path((ino, n)): Path<(u64, String)>| async move { R::Ok(Json(s.snapshot_map(ino, &n).await?)) }),
+        )
+        .route("/clone", post(|State(s): Svc, Json(r): Json<CloneReq>| async move { R::Ok(Json(s.clone_file(r).await?)) }))
+        .route(
+            "/lease/acquire",
+            post(|State(s): Svc, Json(r): Json<LeaseReq>| async move { R::Ok(Json(s.lease_acquire(&r)?)) }),
+        )
+        .route(
+            "/lease/release",
+            post(|State(s): Svc, Json(r): Json<LeaseReq>| async move {
+                s.lease_release(&r);
+                R::Ok(Json(()))
+            }),
+        )
+        .route("/wal/start", post(|State(s): Svc, Json(r): Json<WalStartReq>| async move { R::Ok(Json(s.wal_start(r.ino, r.nodes).await?)) }))
+        .route("/wals", get(|State(s): Svc| async move { R::Ok(Json(s.wals().await?)) }))
+        .route("/allstripes", get(|State(s): Svc| async move { R::Ok(Json(s.all_stripes().await?)) }))
+        .route(
+            "/placement",
+            post(|State(s): Svc, Json(r): Json<PlacementReq>| async move { R::Ok(Json(s.update_placement(r).await?)) }),
+        )
+        .route("/inode/{ino}", get(|State(s): Svc, Path(ino): Path<u64>| async move { R::Ok(Json(s.get(ino).await?)) }))
+        .route(
+            "/lookup/{parent}/{name}",
+            get(|State(s): Svc, Path((p, n)): Path<(u64, String)>| async move { R::Ok(Json(s.lookup(p, &n).await?)) }),
+        )
+        .route(
+            "/readdir/{ino}",
+            get(|State(s): Svc, Path(ino): Path<u64>| async move { R::Ok(Json(s.readdir(ino).await?)) }),
+        )
+        .route(
+            "/mkdir",
+            post(|State(s): Svc, Json(r): Json<NameReq>| async move { R::Ok(Json(s.mkdir(r.parent, &r.name, r.mode).await?)) }),
+        )
+        .route(
+            "/create",
+            post(|State(s): Svc, Json(r): Json<NameReq>| async move { R::Ok(Json(s.create(r.parent, &r.name, r.mode).await?)) }),
+        )
+        .route(
+            "/unlink",
+            post(|State(s): Svc, Json(r): Json<NameReq>| async move { R::Ok(Json(s.unlink(r.parent, &r.name).await?)) }),
+        )
+        .route(
+            "/rmdir",
+            post(|State(s): Svc, Json(r): Json<NameReq>| async move { R::Ok(Json(s.rmdir(r.parent, &r.name).await?)) }),
+        )
+        .route(
+            "/rename",
+            post(|State(s): Svc, Json(r): Json<RenameReq>| async move {
+                R::Ok(Json(s.rename(r.parent, &r.name, r.new_parent, &r.new_name).await?))
+            }),
+        )
+        .route(
+            "/stripes/{ino}",
+            get(|State(s): Svc, Path(ino): Path<u64>| async move { R::Ok(Json(s.stripes(ino).await?)) }),
+        )
+        .route("/commit", post(|State(s): Svc, Json(r): Json<CommitReq>| async move { R::Ok(Json(s.commit(r).await?)) }))
+        .route("/setattr", post(|State(s): Svc, Json(r): Json<SetAttrReq>| async move { R::Ok(Json(s.setattr(r).await?)) }))
+        .with_state(svc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs::ROOT;
+    use owfs_blockio::blockdev::FileDevice;
+    use owfs_blockio::ioq::IoOptions;
+
+    const L: Layout = Layout { data: 4, parity: 2, chunk_size: 65536 };
+    fn seeds() -> Vec<String> {
+        (0..6).map(|i| format!("http://n{i}")).collect()
+    }
+    fn engine(p: &std::path::Path) -> IoEngine {
+        IoEngine::start(FileDevice::open(p).unwrap(), IoOptions::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn namespace_survives_restart_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 4 << 20).unwrap());
+
+        let svc = MetaService::format(engine(&p), L, &seeds()).await.unwrap();
+        let home = svc.mkdir(ROOT, "home", 0o755).await.unwrap().inode.unwrap().ino;
+        let f = svc.create(home, "notes.txt", 0o644).await.unwrap().inode.unwrap().ino;
+        svc.setattr(SetAttrReq { ino: f, size: Some(12345), ..Default::default() }).await.unwrap();
+        svc.commit(CommitReq { ino: f, stripes: vec![StripeWrite { stripe: 0, version: 77, nodes: (0..6).collect() }], size: None, wal: None })
+            .await
+            .unwrap();
+        svc.set_node_state(3, NodeState::Down).await.unwrap();
+        svc.add_node("http://n6").await.unwrap();
+        svc.snapshot(f, "before").await.unwrap();
+        svc.clone_file(CloneReq { src: f, snapshot: "before".into(), parent: home, name: "copy".into(), mode: 0o600 })
+            .await
+            .unwrap();
+        svc.create(home, "tmp", 0o600).await.unwrap();
+        svc.unlink(home, "tmp").await.unwrap();
+        svc.mkdir(ROOT, "archive", 0o755).await.unwrap();
+        svc.rename(home, "notes.txt", ROOT, "notes-final.txt").await.unwrap();
+        assert!(matches!(svc.rmdir(ROOT, "nope").await, Err(MetaError::Fs(FsError::NotFound))));
+        let before = (svc.dump().await, svc.config().await.unwrap());
+        drop(svc);
+
+        let svc = MetaService::open(engine(&p), L).await.unwrap();
+        assert_eq!((svc.dump().await, svc.config().await.unwrap()), before, "replayed namespace + node registry must match");
+        assert_eq!(svc.lookup(ROOT, "notes-final.txt").await.unwrap().size, 12345);
+        // Inode numbers keep increasing after replay (no reuse).
+        let n = svc.create(ROOT, "new", 0o644).await.unwrap().inode.unwrap().ino;
+        assert!(n > f);
+    }
+
+    #[tokio::test]
+    async fn compacted_log_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 4 << 20).unwrap());
+        let mut cfg = RaftConfig::standalone();
+        cfg.compact_after = 25;
+        let svc = MetaService::format(engine(&p), L, &seeds()).await.unwrap();
+        drop(svc);
+        let svc = MetaService::open_with(engine(&p), L, cfg.clone()).await.unwrap();
+        for i in 0..100 {
+            svc.create(ROOT, &format!("f{i}"), 0o644).await.unwrap();
+        }
+        let st = svc.status();
+        assert!(st.snapshot_index >= 75, "log was compacted: {st:?}");
+        let before = svc.dump().await;
+        drop(svc);
+        let svc = MetaService::open_with(engine(&p), L, cfg).await.unwrap();
+        assert_eq!(svc.dump().await, before, "snapshot + tail replay rebuilds the same namespace");
+        assert_eq!(svc.readdir(ROOT).await.unwrap().len(), 100);
+    }
+
+    #[tokio::test]
+    async fn write_leases_hand_over_cooperatively() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 4 << 20).unwrap());
+        let svc = MetaService::format(engine(&p), L, &seeds()).await.unwrap();
+        let req = |holder: &str, renewal| LeaseReq { ino: 9, holder: holder.into(), renewal };
+
+        assert!(!svc.lease_acquire(&req("src", false)).unwrap().release_requested);
+        // Migration target wants to write: refused, but the holder is told.
+        assert!(matches!(svc.lease_acquire(&req("dst", false)), Err(MetaError::Fs(FsError::Busy))));
+        assert!(svc.lease_acquire(&req("src", true)).unwrap().release_requested, "holder sees the request");
+        // Holder flushes and releases; the target gets it.
+        svc.lease_release(&req("src", true));
+        assert!(!svc.lease_acquire(&req("dst", false)).unwrap().release_requested);
+        assert!(matches!(svc.lease_acquire(&req("src", false)), Err(MetaError::Fs(FsError::Busy))));
+        drop(svc);
+
+        // After a metadata restart only re-claims (renewal) are granted
+        // until the old leases would have expired.
+        let svc = MetaService::open(engine(&p), L).await.unwrap();
+        assert!(matches!(svc.lease_acquire(&req("new", false)), Err(MetaError::Fs(FsError::Busy))));
+        assert!(svc.lease_acquire(&req("dst", true)).is_ok(), "existing holder re-claims");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_creates_are_durable_and_share_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 8 << 20).unwrap());
+        let svc = Arc::new(MetaService::format(engine(&p), L, &seeds()).await.unwrap());
+
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..200 {
+            let svc = svc.clone();
+            set.spawn(async move { svc.create(ROOT, &format!("f{i}"), 0o644).await.unwrap() });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+        let before = svc.dump().await;
+        drop(Arc::try_unwrap(svc).ok().unwrap());
+
+        let svc = MetaService::open(engine(&p), L).await.unwrap();
+        assert_eq!(svc.readdir(ROOT).await.unwrap().len(), 200);
+        assert_eq!(svc.dump().await, before);
+    }
+}

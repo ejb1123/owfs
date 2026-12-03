@@ -1,0 +1,59 @@
+//! owfs-nbd: export owfs volumes over NBD.
+//!
+//!   owfs-nbd --meta http://10.0.0.1:7000 --socket /run/owfs/nbd.sock
+//!   qemu ... -drive file=nbd+unix:///vm-100-disk-0?socket=/run/owfs/nbd.sock
+//!   nbd-client -unix /run/owfs/nbd.sock -N vm-100-disk-0 /dev/nbd0
+
+use clap::Parser;
+use owfs_volume::nbd::NbdServer;
+use owfs_volume::volume::Volumes;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Parser)]
+#[command(about = "Export owfs volumes as NBD block devices")]
+struct Args {
+    #[arg(long, default_value_t = owfs_client::meta::default_meta_url())]
+    meta: String,
+    /// Unix socket to listen on (local QEMU / nbd-client).
+    #[arg(long, default_value = "/run/owfs/nbd.sock")]
+    socket: PathBuf,
+    /// Also listen on TCP (e.g. 127.0.0.1:10809). No authentication: keep it private.
+    #[arg(long)]
+    tcp: Option<String>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let args = Args::parse();
+    // The metadata service may be on another host and not up yet (boot
+    // ordering across a cluster): wait for it rather than exiting.
+    let vols = loop {
+        match Volumes::connect(&args.meta).await {
+            Ok(v) => break v,
+            Err(e) => {
+                tracing::warn!(meta = %args.meta, error = %e, "metadata service unreachable; retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    };
+    let server = Arc::new(NbdServer::new(vols));
+    if let Some(dir) = args.socket.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let unix = tokio::spawn(server.clone().serve_unix_owned(args.socket.clone()));
+    if let Some(addr) = args.tcp {
+        tokio::spawn(async move { server.serve_tcp(&addr).await });
+    }
+    tokio::select! {
+        r = unix => r??,
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    let _ = std::fs::remove_file(&args.socket);
+    Ok(())
+}

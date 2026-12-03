@@ -1,0 +1,21 @@
+[Unit]
+Description=owfs manager (failure detection, rebuild, rebalance, scrub)
+After=network-online.target owfs-meta.service
+Wants=network-online.target
+# Keep retrying: peers (e.g. the metadata service) may come up later.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/owfs/owfs.env
+ExecStart=/usr/bin/owfs-manager --meta ${OWFS_META} $OWFS_MANAGER_ARGS
+Restart=on-failure
+RestartSec=5
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

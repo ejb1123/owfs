@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/owfs-auth",
+    "crates/owfs-blockio",
+    "crates/owfs-wire",
+    "crates/owfs-core",
+    "crates/owfs-ec",
+    "crates/owfs-chunkserver",
+    "crates/owfs-client",
+    "crates/owfs-meta",
+    "crates/owfs-fuse",
+    "crates/owfs-volume",
+    "crates/owfs-manager",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+owfs-core = { path = "crates/owfs-core" }
+thiserror = "2"

@@ -1,0 +1,131 @@
+//! Reed-Solomon erasure coding for one stripe.
+//!
+//! `encode_stripe` splits up to `layout.stripe_bytes()` of user data into
+//! `data` shards (zero-padded) and computes `parity` shards. `decode_stripe`
+//! rebuilds the original bytes from any `data` surviving shards.
+
+use owfs_core::layout::StripeLayout;
+use reed_solomon_erasure::galois_8::ReedSolomon;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum EcError {
+    #[error("input of {got} bytes exceeds stripe capacity of {cap}")]
+    TooLarge { got: usize, cap: usize },
+    #[error("expected {expected} shard slots, got {got}")]
+    WrongShardCount { expected: usize, got: usize },
+    #[error("reed-solomon: {0:?}")]
+    Rs(reed_solomon_erasure::Error),
+}
+
+impl From<reed_solomon_erasure::Error> for EcError {
+    fn from(e: reed_solomon_erasure::Error) -> Self {
+        EcError::Rs(e)
+    }
+}
+
+fn codec(layout: &StripeLayout) -> Result<ReedSolomon, EcError> {
+    Ok(ReedSolomon::new(layout.data_shards(), layout.parity_shards())?)
+}
+
+/// Encode `data` into `layout.width()` shards, each `layout.chunk_size()` long.
+pub fn encode_stripe(layout: &StripeLayout, data: &[u8]) -> Result<Vec<Vec<u8>>, EcError> {
+    let cap = layout.stripe_bytes();
+    if data.len() > cap {
+        return Err(EcError::TooLarge { got: data.len(), cap });
+    }
+    let cs = layout.chunk_size();
+    let mut shards: Vec<Vec<u8>> = (0..layout.width())
+        .map(|i| {
+            let mut s = vec![0u8; cs];
+            if i < layout.data_shards() {
+                let start = (i * cs).min(data.len());
+                let end = ((i + 1) * cs).min(data.len());
+                s[..end - start].copy_from_slice(&data[start..end]);
+            }
+            s
+        })
+        .collect();
+    codec(layout)?.encode(&mut shards)?;
+    Ok(shards)
+}
+
+/// Rebuild the original `len` bytes. `None` marks a lost shard; at most
+/// `layout.parity_shards()` may be missing.
+pub fn decode_stripe(
+    layout: &StripeLayout,
+    mut shards: Vec<Option<Vec<u8>>>,
+    len: usize,
+) -> Result<Vec<u8>, EcError> {
+    if shards.len() != layout.width() {
+        return Err(EcError::WrongShardCount { expected: layout.width(), got: shards.len() });
+    }
+    codec(layout)?.reconstruct_data(&mut shards)?;
+    let mut out = Vec::with_capacity(layout.stripe_bytes());
+    for s in shards.into_iter().take(layout.data_shards()) {
+        out.extend_from_slice(&s.expect("data shard reconstructed"));
+    }
+    out.truncate(len);
+    Ok(out)
+}
+
+/// Rebuild *every* shard (data and parity) from any `data` survivors. Used by
+/// repair to regenerate lost shards for new nodes.
+pub fn reconstruct_all(layout: &StripeLayout, mut shards: Vec<Option<Vec<u8>>>) -> Result<Vec<Vec<u8>>, EcError> {
+    if shards.len() != layout.width() {
+        return Err(EcError::WrongShardCount { expected: layout.width(), got: shards.len() });
+    }
+    codec(layout)?.reconstruct(&mut shards)?;
+    Ok(shards.into_iter().map(|s| s.expect("reconstructed")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn roundtrip_no_loss() {
+        let l = StripeLayout::new(4, 2, 4096).unwrap();
+        let data = sample(10_000);
+        let shards = encode_stripe(&l, &data).unwrap();
+        let back = decode_stripe(&l, shards.into_iter().map(Some).collect(), data.len()).unwrap();
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn survives_losing_parity_count_shards() {
+        let l = StripeLayout::new(6, 3, 4096).unwrap();
+        let data = sample(l.stripe_bytes());
+        let shards = encode_stripe(&l, &data).unwrap();
+        let mut opt: Vec<_> = shards.into_iter().map(Some).collect();
+        opt[0] = None; // lose a data shard
+        opt[4] = None; // another data shard
+        opt[7] = None; // and a parity shard
+        assert_eq!(decode_stripe(&l, opt, data.len()).unwrap(), data);
+    }
+
+    #[test]
+    fn reconstruct_all_regenerates_parity_too() {
+        let l = StripeLayout::new(4, 2, 4096).unwrap();
+        let full = encode_stripe(&l, &sample(9000)).unwrap();
+        let mut opt: Vec<_> = full.iter().cloned().map(Some).collect();
+        opt[1] = None;
+        opt[5] = None; // a parity shard
+        assert_eq!(reconstruct_all(&l, opt).unwrap(), full);
+    }
+
+    #[test]
+    fn fails_beyond_parity() {
+        let l = StripeLayout::new(4, 2, 4096).unwrap();
+        let shards = encode_stripe(&l, &sample(100)).unwrap();
+        let mut opt: Vec<_> = shards.into_iter().map(Some).collect();
+        opt[0] = None;
+        opt[1] = None;
+        opt[2] = None;
+        assert!(decode_stripe(&l, opt, 100).is_err());
+    }
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=owfs NBD export daemon (VM disks for QEMU / Proxmox)
+After=network-online.target
+Wants=network-online.target
+# Keep retrying: peers (e.g. the metadata service) may come up later.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/owfs/owfs.env
+ExecStart=/usr/bin/owfs-nbd --meta ${OWFS_META} --socket /run/owfs/nbd.sock
+Restart=on-failure
+RestartSec=1
+RuntimeDirectory=owfs
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

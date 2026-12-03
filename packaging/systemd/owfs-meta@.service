@@ -1,0 +1,23 @@
+[Unit]
+Description=owfs metadata server %i
+After=network-online.target
+Wants=network-online.target
+# Keep retrying: peers may come up later.
+StartLimitIntervalSec=0
+
+# One instance per metadata server on this host (Raft members), e.g.
+#   systemctl enable --now owfs-meta@0   (reads /etc/owfs/meta-0.env)
+[Service]
+Type=simple
+EnvironmentFile=/etc/owfs/meta-%i.env
+ExecStart=/usr/bin/owfs-meta $OWFS_META_ARGS
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

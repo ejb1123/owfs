@@ -1,0 +1,377 @@
+//! owfs manager: keeps the cluster healthy.
+//!
+//! - **health**: probes chunk servers; Up -> Down on failure, Down -> Out
+//!   after `down_out` (a Down node is expected back, so nothing moves yet).
+//! - **repair**: for every stripe with a shard on an Out node, a pending
+//!   (`NO_NODE`) shard from a relaxed-quorum write, or a shard scrub found
+//!   missing/corrupt: reconstruct it from survivors, store it on a healthy
+//!   node, conditionally commit the new placement.
+//! - **rebalance**: moves shards from the most- to the least-loaded node
+//!   (e.g. after adding nodes).
+//! - **scrub**: asks every node to verify checksums (corrupt chunks are
+//!   dropped and become "missing"), compares inventories against metadata to
+//!   find missing shards, and garbage-collects unreferenced (orphan) chunks
+//!   after a grace period.
+//!
+//! Every data movement is: copy/reconstruct shard -> conditional metadata
+//! update ("only if the stripe is still at version V") -> delete the old
+//! copy. If a client rewrote the stripe meanwhile, the update fails with
+//! ESTALE and the copy is discarded, so moves can never clobber new data.
+
+use owfs_client::meta::{data_client, MetaClient};
+use owfs_client::{Client, ClientError};
+use owfs_core::{ChunkId, StripeId};
+use owfs_meta::fs::{FsError, NodeInfo, NodeState, StripeLoc, NO_NODE};
+use owfs_meta::{ClusterConfig, PlacementReq};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct ManagerConfig {
+    /// How long a node may be Down before it's marked Out and rebuilt away.
+    pub down_out: Duration,
+    /// How long an unreferenced chunk must stay unreferenced before scrub
+    /// deletes it (protects writes that are stored but not yet committed).
+    pub orphan_grace: Duration,
+    /// Max shard moves per rebalance pass.
+    pub max_moves: usize,
+}
+
+impl Default for ManagerConfig {
+    fn default() -> Self {
+        Self { down_out: Duration::from_secs(600), orphan_grace: Duration::from_secs(3600), max_moves: 64 }
+    }
+}
+
+/// (ino, stripe, version, shard index)
+type ShardKey = (u64, u64, u64, u8);
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RepairReport {
+    pub stripes_repaired: usize,
+    pub shards_rebuilt: usize,
+    /// Degraded stripes that couldn't be repaired this pass (no spare healthy
+    /// node, or too few survivors to reconstruct).
+    pub stuck: usize,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ScrubReport {
+    pub corrupt: usize,
+    pub missing: usize,
+    pub orphans_deleted: usize,
+}
+
+pub struct Manager {
+    meta: MetaClient,
+    data: Client,
+    http: reqwest::Client,
+    cfg: ManagerConfig,
+    down_since: HashMap<u32, Instant>,
+    /// Shards scrub found missing or corrupt; repair rebuilds them.
+    missing: HashSet<ShardKey>,
+    /// Unreferenced chunks and when scrub first saw them.
+    orphan_seen: HashMap<(u32, ShardKey), Instant>,
+}
+
+impl Manager {
+    pub async fn connect(meta_url: &str, cfg: ManagerConfig) -> Result<Self, ClientError> {
+        let meta = MetaClient::new(meta_url)?;
+        let data = data_client(&meta.config().await?)?;
+        let http = owfs_auth::http_builder().timeout(Duration::from_secs(5)).build()?;
+        Ok(Self {
+            meta,
+            data,
+            http,
+            cfg,
+            down_since: HashMap::new(),
+            missing: HashSet::new(),
+            orphan_seen: HashMap::new(),
+        })
+    }
+
+    async fn refresh(&self) -> Result<ClusterConfig, ClientError> {
+        let cfg = self.meta.config().await?;
+        self.data.update_nodes(&cfg.nodes);
+        Ok(cfg)
+    }
+
+    async fn healthy(&self, n: &NodeInfo) -> bool {
+        let probe = self.http.get(format!("{}/health", n.url)).timeout(Duration::from_secs(2)).send();
+        matches!(probe.await, Ok(r) if r.status().is_success())
+    }
+
+    /// Probe every node and update states. Returns state changes made.
+    pub async fn health_pass(&mut self) -> Result<Vec<(u32, NodeState)>, ClientError> {
+        let cfg = self.refresh().await?;
+        let mut changes = Vec::new();
+        for n in cfg.nodes.iter().filter(|n| n.state != NodeState::Out) {
+            let next = match (self.healthy(n).await, n.state) {
+                (true, NodeState::Down) => {
+                    self.down_since.remove(&n.id);
+                    Some(NodeState::Up)
+                }
+                (true, _) => None,
+                (false, NodeState::Up) => {
+                    self.down_since.insert(n.id, Instant::now());
+                    Some(NodeState::Down)
+                }
+                (false, _) => {
+                    let since = *self.down_since.entry(n.id).or_insert_with(Instant::now);
+                    (since.elapsed() >= self.cfg.down_out).then_some(NodeState::Out)
+                }
+            };
+            if let Some(state) = next {
+                tracing::warn!(node = n.id, url = %n.url, ?state, "node state change");
+                self.meta.set_node_state(n.id, state).await?;
+                changes.push((n.id, state));
+            }
+        }
+        if !changes.is_empty() {
+            self.refresh().await?;
+        }
+        Ok(changes)
+    }
+
+    /// Rebuild every degraded shard we can.
+    pub async fn repair_pass(&mut self) -> Result<RepairReport, ClientError> {
+        let cfg = self.refresh().await?;
+        let state: HashMap<u32, NodeState> = cfg.nodes.iter().map(|n| (n.id, n.state)).collect();
+        let mut report = RepairReport::default();
+        let mut live: HashSet<(u64, u64, u64)> = HashSet::new();
+
+        for (ino, stripe, loc) in self.meta.all_stripes().await? {
+            live.insert((ino, stripe, loc.version));
+            let bad: Vec<usize> = (0..loc.nodes.len())
+                .filter(|&i| {
+                    let n = loc.nodes[i];
+                    n == NO_NODE
+                        || state.get(&n).is_none_or(|s| *s == NodeState::Out)
+                        || self.missing.contains(&(ino, stripe, loc.version, i as u8))
+                })
+                .collect();
+            if bad.is_empty() {
+                continue;
+            }
+            match self.repair_stripe(ino, stripe, &loc, &bad, &state).await {
+                Ok(0) => report.stuck += 1,
+                Ok(n) => {
+                    report.stripes_repaired += 1;
+                    report.shards_rebuilt += n;
+                    for &i in &bad {
+                        self.missing.remove(&(ino, stripe, loc.version, i as u8));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(ino, stripe, error = %e, "stripe repair failed");
+                    report.stuck += 1;
+                }
+            }
+        }
+        // Missing records for stripe versions that no longer exist (rewritten
+        // or deleted since scrub saw them) are moot.
+        self.missing.retain(|&(ino, stripe, version, _)| live.contains(&(ino, stripe, version)));
+        Ok(report)
+    }
+
+    /// Returns the number of shards rebuilt (0 = no healthy target).
+    async fn repair_stripe(
+        &self,
+        ino: u64,
+        stripe: u64,
+        loc: &StripeLoc,
+        bad: &[usize],
+        state: &HashMap<u32, NodeState>,
+    ) -> Result<usize, ClientError> {
+        let sid = StripeId { inode: ino, stripe };
+        let (shards, _) = self.data.reconstruct(ino, stripe, loc).await?;
+        let mut nodes = loc.nodes.clone();
+        let mut placed = Vec::new();
+        for &i in bad {
+            // Prefer a healthy node holding no shard of this stripe; if there
+            // is none, a healthy node can take back its own lost shard.
+            let in_use: HashSet<u32> = nodes.iter().copied().collect();
+            let own = loc.nodes[i];
+            let target = self
+                .data
+                .candidates(sid)
+                .into_iter()
+                .filter(|n| state.get(n) == Some(&NodeState::Up))
+                .find(|n| !in_use.contains(n))
+                .or_else(|| (own != NO_NODE && state.get(&own) == Some(&NodeState::Up)).then_some(own));
+            let Some(target) = target else { continue };
+            let c = ChunkId { stripe: sid, version: loc.version, index: i as u8 };
+            if self.data.put_shard(target, &c, shards[i].clone()).await {
+                nodes[i] = target;
+                placed.push((target, c));
+            }
+        }
+        if placed.is_empty() {
+            return Ok(0);
+        }
+        let req = PlacementReq { ino, stripe, version: loc.version, nodes };
+        match self.meta.update_placement(req).await {
+            Ok(_) => {
+                tracing::info!(ino, stripe, shards = placed.len(), "repaired stripe");
+                Ok(placed.len())
+            }
+            Err(ClientError::Fs(FsError::Stale)) => {
+                // Rewritten meanwhile: the new version is fully written by
+                // its writer; our rebuilt copies of the old one are garbage.
+                for (n, c) in &placed {
+                    if !loc.nodes.contains(n) {
+                        self.data.delete_shard(*n, c).await;
+                    }
+                }
+                Ok(0)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Move shards from the most- to the least-loaded Up nodes until balanced
+    /// (within one shard) or `max_moves`. Returns moves made.
+    pub async fn rebalance_pass(&mut self) -> Result<usize, ClientError> {
+        let cfg = self.refresh().await?;
+        let up: Vec<u32> = cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| n.id).collect();
+        if up.len() < 2 {
+            return Ok(0);
+        }
+        let mut stripes = self.meta.all_stripes().await?;
+        let mut load: HashMap<u32, usize> = up.iter().map(|&n| (n, 0)).collect();
+        for (_, _, loc) in &stripes {
+            for n in &loc.nodes {
+                if let Some(c) = load.get_mut(n) {
+                    *c += 1;
+                }
+            }
+        }
+
+        let mut moves = 0;
+        while moves < self.cfg.max_moves {
+            let (&src, &hi) = load.iter().max_by_key(|(id, c)| (**c, std::cmp::Reverse(**id))).unwrap();
+            let (&dst, &lo) = load.iter().min_by_key(|(id, c)| (**c, **id)).unwrap();
+            if hi <= lo + 1 {
+                break;
+            }
+            // A stripe with a shard on `src` and none on `dst`.
+            let Some(pos) = stripes.iter().position(|(_, _, l)| l.nodes.contains(&src) && !l.nodes.contains(&dst)) else {
+                break;
+            };
+            let (ino, stripe, loc) = stripes[pos].clone();
+            let i = loc.nodes.iter().position(|&n| n == src).unwrap();
+            let c = ChunkId { stripe: StripeId { inode: ino, stripe }, version: loc.version, index: i as u8 };
+
+            let copied = match self.data.get_shard(src, &c).await {
+                Some(bytes) => self.data.put_shard(dst, &c, bytes).await,
+                None => false,
+            };
+            let moved = match copied {
+                true => {
+                    let mut nodes = loc.nodes.clone();
+                    nodes[i] = dst;
+                    match self.meta.update_placement(PlacementReq { ino, stripe, version: loc.version, nodes: nodes.clone() }).await {
+                        Ok(_) => {
+                            self.data.delete_shard(src, &c).await;
+                            stripes[pos].2.nodes = nodes;
+                            true
+                        }
+                        Err(ClientError::Fs(FsError::Stale)) => {
+                            self.data.delete_shard(dst, &c).await;
+                            false
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                false => false,
+            };
+            if moved {
+                *load.get_mut(&src).unwrap() -= 1;
+                *load.get_mut(&dst).unwrap() += 1;
+                moves += 1;
+            } else {
+                stripes.remove(pos); // skip it this pass
+            }
+        }
+        if moves > 0 {
+            tracing::info!(moves, "rebalanced");
+        }
+        Ok(moves)
+    }
+
+    /// Verify checksums everywhere, detect missing shards, collect orphans.
+    pub async fn scrub_pass(&mut self) -> Result<ScrubReport, ClientError> {
+        let cfg = self.refresh().await?;
+        let up: Vec<&NodeInfo> = cfg.nodes.iter().filter(|n| n.state == NodeState::Up).collect();
+        let mut report = ScrubReport::default();
+
+        // 1. Checksums: nodes drop corrupt chunks and report them.
+        for n in &up {
+            if let Ok(r) = self.http.post(format!("{}/scrub", n.url)).timeout(Duration::from_secs(600)).send().await {
+                let bad: Vec<[u64; 4]> = r.json().await.unwrap_or_default();
+                report.corrupt += bad.len();
+            }
+        }
+
+        // 2. Referenced shards (metadata first, then inventories: anything
+        //    referenced in this snapshot was stored before it was committed).
+        let mut referenced: HashSet<(u32, ShardKey)> = HashSet::new();
+        for (ino, stripe, loc) in self.meta.all_stripes().await? {
+            for (i, &n) in loc.nodes.iter().enumerate() {
+                if n != NO_NODE {
+                    referenced.insert((n, (ino, stripe, loc.version, i as u8)));
+                }
+            }
+        }
+        let mut present: HashSet<(u32, ShardKey)> = HashSet::new();
+        let mut scanned: HashSet<u32> = HashSet::new();
+        for n in &up {
+            let Ok(r) = self.http.get(format!("{}/inventory", n.url)).send().await else { continue };
+            let Ok(inv) = r.json::<Vec<[u64; 4]>>().await else { continue };
+            scanned.insert(n.id);
+            for [ino, stripe, version, index] in inv {
+                present.insert((n.id, (ino, stripe, version, index as u8)));
+            }
+        }
+
+        // 3. Missing: referenced on a scanned node but not there.
+        for (node, key) in &referenced {
+            if scanned.contains(node) && !present.contains(&(*node, *key)) && self.missing.insert(*key) {
+                report.missing += 1;
+            }
+        }
+
+        // Write-ahead-log records not yet folded into stripes are live data
+        // (a crashed writer's acknowledged writes): never collect them.
+        let wals: HashMap<u64, owfs_meta::fs::Wal> = self.meta.wals().await?.into_iter().collect();
+        let live_wal = |node: u32, (ino, stripe, version, _): ShardKey| {
+            stripe & owfs_meta::fs::WAL_STRIPE != 0
+                && wals.get(&ino).is_some_and(|w| {
+                    stripe == owfs_meta::fs::WAL_STRIPE | w.epoch && version > w.applied && w.nodes.contains(&node)
+                })
+        };
+        for k in present.iter() {
+            if live_wal(k.0, k.1) {
+                referenced.insert(*k);
+            }
+        }
+
+        // 4. Orphans: present but unreferenced for longer than the grace.
+        let now = Instant::now();
+        self.orphan_seen.retain(|k, _| present.contains(k) && !referenced.contains(k));
+        for k in present.difference(&referenced) {
+            let first = *self.orphan_seen.entry(*k).or_insert(now);
+            if now.duration_since(first) >= self.cfg.orphan_grace {
+                let (node, (ino, stripe, version, index)) = *k;
+                let c = ChunkId { stripe: StripeId { inode: ino, stripe }, version, index };
+                self.data.delete_shard(node, &c).await;
+                self.orphan_seen.remove(k);
+                report.orphans_deleted += 1;
+            }
+        }
+        if report != ScrubReport::default() {
+            tracing::info!(?report, "scrub");
+        }
+        Ok(report)
+    }
+}

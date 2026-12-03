@@ -1,0 +1,150 @@
+# owfs (working name)
+
+An open-source, WEKA-inspired distributed filesystem in Rust: distributed
+erasure coding, sharded metadata, NVMe-first data path.
+
+## Layout
+
+| Crate | Purpose |
+|---|---|
+| `owfs-auth` | Cluster token authentication for every API (`/etc/owfs/token`) |
+| `owfs-wire` | Binary data protocol: pipelined, multiplexed shard I/O over persistent connections |
+| `owfs-blockio` | Raw block devices (O_DIRECT), SQ/CQ I/O engine: io_uring + portable backends, group commit |
+| `owfs-core` | IDs, stripe layout (N+P), stripe placement |
+| `owfs-ec` | Reed-Solomon encode/decode of a stripe |
+| `owfs-chunkserver` | Per-node daemon: owns a raw block device (no filesystem), serves chunks over HTTP |
+| `owfs-client` | Write/read files as EC stripes across chunk servers; metadata client |
+| `owfs-meta` | Metadata service: deterministic state machine, journaled on a raw device, replicated with Raft |
+| `owfs-fuse` | POSIX mount (Linux) with stripe-aligned write-back buffering |
+| `owfs-manager` | Health checks (up/down/out), shard rebuild, rebalance, scrub (checksums, missing shards, orphans) |
+| `owfs-volume` | Block volumes: `owfs-nbd` (NBD server for QEMU / `/dev/nbdX`) and `owfsctl` (CLI) |
+| `proxmox/` | Proxmox VE storage plugin (`PVE::Storage::Custom::OwfsPlugin`) |
+
+## Roadmap
+
+1. **Data path primitives** (done): layout, EC, placement
+2. **Chunk server** (done): own on-disk format on raw devices, O_DIRECT, crash-safe without a filesystem
+3. **Metadata service** (done): journal on raw device, exact replay; sharding across nodes next
+4. **Client library** (done): write = stripe → encode → place → fan out
+5. **FUSE mount** (done, Linux): cp/mv/rm/truncate/sparse files, survives metadata crash + 2 node failures
+5b. **Copy-on-write stripes** (done): versioned stripes, atomic commits; a failed write can't corrupt data
+5c. **Cluster map** (done): per-stripe placements in metadata, node registry (up/down/out), writes route around dead nodes
+6. **Rebuild / rebalance / scrub** (done): `owfs-manager`; conditional moves never clobber concurrent writes
+6b. **Block volumes** (done): sparse EC volumes over NBD (QEMU-native + kernel); ublk for faster host-side devices later
+6c. **Proxmox storage plugin** (done, validated with stand-in PVE modules + real QEMU tools; needs a run on real Proxmox)
+6d. **Snapshots, templates, linked clones** (done): copy-on-write, refcounted stripes; instant
+6e. **Cluster-wide write leases** (done): one writer per volume, cooperative handover (live migration)
+6f. **Packaging** (done): `.deb` packages + systemd units (`packaging/build-deb.sh`)
+6g. **Authentication** (done): shared cluster token; TLS later
+6h. **Metadata HA** (done): Raft across 3 or 5 metadata servers (`--peer`/`--id`); clients take a comma-separated list
+6i. **Binary data path** (done): shard I/O off HTTP (same port, detected per connection); HTTP kept for admin
+6j. **Raft log compaction** (done): namespace snapshots + InstallSnapshot for lagging followers
+6k. **Write-ahead log for volumes** (done): synced small writes append one record to 3 chunk servers
+    (2 must be durable) instead of rewriting stripes; written back later; replayed after a writer crash
+6l. Next: 4K-granularity redirect-on-write placement, metadata sharding (many Raft groups), TLS, RDMA
+7. **Kernel bypass**: SQ/CQ engine with group commit + polling (done), io_uring backend (done), SPDK (user-space NVMe) next
+8. Later: S3 tiering, snapshots, DPDK networking
+
+## Dev
+
+```sh
+cargo test
+# dev: an image file stands in for a drive
+cargo run -p owfs-chunkserver -- --device ./nvme0.img --create-size 1G
+# Linux, real drive (destroys its contents):
+# owfs-chunkserver --device /dev/nvme0n1 --format --io-backend uring --spin
+```
+
+### Linux backends from macOS
+
+io_uring needs a Linux kernel. `scripts/vm.sh` runs the test suite in a Lima VM
+with a raw virtual disk at `/dev/vdb`:
+
+```sh
+scripts/vm.sh test      # full suite in the VM, both backends, incl. raw /dev/vdb
+scripts/vm.sh e2e       # 6 chunk servers + metadata + FUSE mount, crash and failure checks
+scripts/vm.sh volumes   # NBD volumes: ext4 on /dev/nbd0, Proxmox plugin + qemu-img/qemu-io
+scripts/vm.sh heal      # kill nodes under a running manager: rebuild, then rebalance onto a new node
+scripts/vm.sh ha        # 3 metadata servers (Raft): kill leaders under load, catch-up, no split brain
+```
+
+## Proxmox VE
+
+On every node: install `owfsctl` and `owfs-nbd` to `/usr/bin`, run
+`owfs-nbd --meta http://<meta>:7000` as a service (socket `/run/owfs/nbd.sock`),
+copy `proxmox/PVE/Storage/Custom/OwfsPlugin.pm` to
+`/usr/share/perl5/PVE/Storage/Custom/`, then
+`systemctl restart pvedaemon pveproxy pvestatd`. Add to `/etc/pve/storage.cfg`:
+
+```
+owfs: owfs
+    owfs-meta http://10.0.0.1:7000
+    content images
+    shared 1
+```
+
+VM disks attach to QEMU as `nbd+unix:///vm-<id>-disk-<n>?socket=/run/owfs/nbd.sock`.
+Supported: create/delete/list/resize/rename disks, snapshots (create/rollback/delete,
+read-only `vol@snap` exports), templates + linked clones, move/import (qemu-img),
+status, live migration (write lease handover). Easiest install: the `.deb`s below.
+
+## Install (Debian / Ubuntu / Proxmox)
+
+```sh
+cargo build --release && packaging/build-deb.sh
+apt install ./target/debian/owfs_*.deb            # every node
+apt install ./target/debian/libpve-storage-owfs-perl_*.deb   # Proxmox nodes
+head -c 32 /dev/urandom | base64 > /etc/owfs/token  # once per cluster; copy to all nodes
+```
+
+Then configure `/etc/owfs/meta.env` and one `/etc/owfs/chunkserver-<name>.env`
+per drive (examples in `/usr/share/doc/owfs/`), and enable `owfs-meta`,
+`owfs-chunkserver@<name>`, `owfs-manager`, `owfs-nbd`.
+
+## Security
+
+Every API requires the cluster token (`Authorization: Bearer`, from
+`$OWFS_TOKEN`, `$OWFS_TOKEN_FILE` or `/etc/owfs/token`). It authenticates but
+doesn't encrypt: keep the storage network private until TLS lands.
+
+## Single storage server
+
+`owfs-setup-single-node` (in the `owfs` package) configures one server with
+several NVMe drives: one chunk server per drive, 3 Raft metadata servers on
+small partitions of the first three drives, manager, NBD daemon, token. Dry
+run by default:
+
+```sh
+owfs-setup-single-node --drives "/dev/nvme0n1 ... /dev/nvme5n1" --address 10.0.0.5          # show plan
+owfs-setup-single-node --drives "..." --address 10.0.0.5 --apply                             # do it
+scripts/bench-single-node.sh                                                                 # QEMU/NBD throughput
+```
+
+## Write-ahead log (VM disks)
+
+Synced small writes (a guest's `fsync`, NBD FLUSH/FUA) don't rewrite stripes:
+the bytes written since the last flush are appended as a record to a per-volume
+log on 3 chunk servers and acknowledged once 2 have it durable. Dirty stripes
+are written back (erasure coded) later: under cache pressure, when idle, on
+lease handover and on disconnect. The write-back records how far the log is
+applied, atomically with the stripe commit. If a writer crashes, the next one
+replays the log; other readers overlay it, so acknowledged writes are never
+invisible. A failed append retires its log epoch; scrub never collects live
+log records.
+
+## Highly available metadata
+
+Run 3 (or 5) metadata servers, each with its own journal device, listing all
+of them in the same order on every server:
+
+```sh
+owfs-meta --listen 0.0.0.0:7000 --device /dev/nvme1n1 --id 0 \
+  --peer http://m0:7000 --peer http://m1:7000 --peer http://m2:7000
+```
+
+Clients and daemons take the list: `--meta http://m0:7000,http://m1:7000,http://m2:7000`
+(or `OWFS_META`). Writes commit on a majority; any one server can fail.
+The journal is compacted automatically (`--compact-after`, default 50k
+changes): a namespace snapshot is written to the journal's other region and
+made active atomically; followers too far behind receive the snapshot.
+Not yet: adding/removing metadata servers online.

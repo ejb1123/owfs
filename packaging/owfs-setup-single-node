@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Set up a complete owfs cluster on ONE server with several NVMe drives:
+#   - one chunk server per drive (erasure coding across drives)
+#   - 3 Raft metadata servers on small partitions of the first 3 drives
+#   - owfs-manager + owfs-nbd, cluster token, Proxmox storage hint
+#
+# Safe by default: without --apply it only prints what it would do.
+#
+#   owfs-setup-single-node --drives "/dev/nvme0n1 /dev/nvme1n1 ... /dev/nvme5n1"           # dry run
+#   owfs-setup-single-node --drives "..." --apply                                            # DESTROYS those drives
+#
+# Options: --address IP  storage-network address that Proxmox hosts/clients reach
+#          (default 127.0.0.1 = local clients only; use the bond's IP),
+#          --layout 4+2|3+2 (default 4+2), --chunk-size 64K, --meta-size 16G,
+#          --spin (dedicate a polling core per chunk server), --force (allow
+#          drives that carry old signatures), --no-start (configure only).
+set -euo pipefail
+
+ADDR=127.0.0.1; LAYOUT=4+2; CHUNK=64K; META_SIZE=16G; APPLY=0; FORCE=0; START=1; SPIN=""; DRIVES=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --drives) DRIVES="$2"; shift 2 ;;
+    --address) ADDR="$2"; shift 2 ;;
+    --layout) LAYOUT="$2"; shift 2 ;;
+    --chunk-size) CHUNK="$2"; shift 2 ;;
+    --meta-size) META_SIZE="$2"; shift 2 ;;
+    --apply) APPLY=1; shift ;;
+    --force) FORCE=1; shift ;;
+    --no-start) START=0; shift ;;
+    --spin) SPIN="--spin"; shift ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+done
+
+die() { echo "owfs-setup: $*" >&2; exit 1; }
+run() { if [ $APPLY = 1 ]; then echo "+ $*"; "$@"; else echo "  would run: $*"; fi; }
+ETC=${OWFS_ETC:-/etc/owfs}
+
+read -ra DEVS <<< "$DRIVES"
+[ ${#DEVS[@]} -gt 0 ] || die "--drives is required (whole drives, e.g. /dev/nvme0n1)"
+DATA=${LAYOUT%+*}; PARITY=${LAYOUT#*+}
+WIDTH=$((DATA + PARITY))
+[ ${#DEVS[@]} -ge $WIDTH ] || die "layout $LAYOUT needs at least $WIDTH drives, got ${#DEVS[@]}"
+[ ${#DEVS[@]} -ge 3 ] || die "need at least 3 drives (metadata servers)"
+command -v sgdisk >/dev/null || die "sgdisk not found (apt install gdisk)"
+
+# Stable name for a block device: its /dev/disk/by-id link if there is one.
+by_id() {
+  local real; real=$(readlink -f "$1")
+  for l in /dev/disk/by-id/nvme-*; do
+    [ -e "$l" ] && [ "$(readlink -f "$l")" = "$real" ] && case "$l" in *eui.*|*_1) ;; *) echo "$l"; return ;; esac
+  done
+  for l in /dev/disk/by-id/*; do
+    [ -e "$l" ] && [ "$(readlink -f "$l")" = "$real" ] && { echo "$l"; return; }
+  done
+  echo "$1"
+}
+part() {  # partition N of a drive, by-id when possible
+  local d; d=$(by_id "$1")
+  case "$d" in
+    /dev/disk/by-id/*) echo "$d-part$2" ;;
+    *[0-9]) echo "${1}p$2" ;;   # nvme0n1 -> nvme0n1p1, loop0 -> loop0p1
+    *) echo "$1$2" ;;
+  esac
+}
+
+echo "== checking drives"
+for d in "${DEVS[@]}"; do
+  [ -b "$d" ] || die "$d is not a block device"
+  if lsblk -nro MOUNTPOINTS "$d" | grep -q .; then die "$d (or a partition) is mounted"; fi
+  if lsblk -nro FSTYPE "$d" | grep -q . && [ $FORCE = 0 ]; then
+    die "$d carries signatures ($(lsblk -nro FSTYPE "$d" | grep . | sort -u | tr '\n' ' ')): pass --force to wipe it"
+  fi
+  if command -v pvs >/dev/null && pvs --noheadings 2>/dev/null | grep -q "$(readlink -f "$d")"; then die "$d is an LVM PV"; fi
+  if command -v zpool >/dev/null && zpool status 2>/dev/null | grep -q "$(basename "$(readlink -f "$d")")"; then die "$d is in a ZFS pool"; fi
+  echo "  $d  $(lsblk -dnro SIZE,MODEL "$d" 2>/dev/null | tr -s ' ')  -> $(by_id "$d")"
+done
+
+echo "== plan: $LAYOUT erasure coding over ${#DEVS[@]} drives, chunk $CHUNK, 3 metadata servers"
+if [ ${#DEVS[@]} -eq $WIDTH ]; then
+  echo "  note: no spare drive. Survives $PARITY drive failures; replace a failed drive to rebuild."
+else
+  echo "  $(( ${#DEVS[@]} - WIDTH )) drive(s) of headroom: rebuild after a drive failure is automatic."
+fi
+
+echo "== partitioning"
+META_DEVS=(); DATA_DEVS=()
+for i in "${!DEVS[@]}"; do
+  d=${DEVS[$i]}
+  run sgdisk --zap-all "$d"
+  if [ $i -lt 3 ]; then
+    run sgdisk -n1:0:+$META_SIZE -c1:owfs-meta-$i -n2:0:0 -c2:owfs-data-$i "$d"
+    META_DEVS+=("$(part "$d" 1)"); DATA_DEVS+=("$(part "$d" 2)")
+  else
+    run sgdisk -n1:0:0 -c1:owfs-data-$i "$d"
+    DATA_DEVS+=("$(part "$d" 1)")
+  fi
+done
+[ $APPLY = 1 ] && { command -v partprobe >/dev/null && partprobe "${DEVS[@]}" || true; udevadm settle || true; }
+
+echo "== configuration in $ETC"
+PEERS=""; METAS=""
+for i in 0 1 2; do PEERS="$PEERS --peer http://$ADDR:700$i"; METAS="$METAS${METAS:+,}http://$ADDR:700$i"; done
+CS=""
+for i in "${!DATA_DEVS[@]}"; do CS="$CS --chunkserver http://$ADDR:71$(printf %02d $i)"; done
+write() {  # file, content
+  if [ $APPLY = 1 ]; then printf '%s\n' "$2" > "$1"; echo "  wrote $1"; else echo "  would write $1: $2"; fi
+}
+[ $APPLY = 1 ] && mkdir -p "$ETC"
+for i in 0 1 2; do
+  write "$ETC/meta-$i.env" "OWFS_META_ARGS=--listen $ADDR:700$i --device ${META_DEVS[$i]} --id $i$PEERS --layout $LAYOUT --chunk-size $CHUNK --format$CS"
+done
+for i in "${!DATA_DEVS[@]}"; do
+  write "$ETC/chunkserver-d$i.env" "OWFS_CHUNKSERVER_ARGS=--listen $ADDR:71$(printf %02d $i) --device ${DATA_DEVS[$i]} --slot-size $CHUNK --io-backend auto $SPIN --format"
+done
+write "$ETC/owfs.env" "OWFS_META=$METAS
+OWFS_MANAGER_ARGS=--down-out-secs 600"
+if [ ! -s "$ETC/token" ]; then
+  if [ $APPLY = 1 ]; then umask 077; head -c 32 /dev/urandom | base64 > "$ETC/token"; echo "  generated $ETC/token"; else echo "  would generate $ETC/token"; fi
+fi
+
+[ $START = 1 ] || { echo "== configured (--no-start): start owfs-chunkserver@d*, owfs-meta@0..2, owfs-manager, owfs-nbd"; exit 0; }
+echo "== starting"
+CSUNITS=(); for i in "${!DATA_DEVS[@]}"; do CSUNITS+=("owfs-chunkserver@d$i"); done
+run systemctl daemon-reload
+run systemctl enable --now "${CSUNITS[@]}"
+run systemctl enable --now owfs-meta@0 owfs-meta@1 owfs-meta@2
+if [ $APPLY = 1 ]; then
+  export OWFS_TOKEN_FILE=$ETC/token
+  for _ in $(seq 150); do
+    owfsctl --meta "$METAS" --json health 2>/dev/null | grep -q "\"nodes\":${#DATA_DEVS[@]}" && break; sleep 0.2
+  done
+  owfsctl --meta "$METAS" --json health | grep -q "\"nodes\":${#DATA_DEVS[@]}" || die "cluster didn't come up; see journalctl -u 'owfs-*'"
+  # Formatting is for the first start only: never wipe on a restart.
+  sed -i 's/ --format//' "$ETC"/meta-?.env "$ETC"/chunkserver-d*.env
+  echo "  removed --format from configs (restarts keep data)"
+fi
+run systemctl enable --now owfs-manager owfs-nbd
+
+echo "== done"
+[ $APPLY = 1 ] && OWFS_TOKEN_FILE=$ETC/token owfsctl --meta "$METAS" status
+cat <<HINT
+
+On every Proxmox host (they reach this server at $ADDR):
+  apt install ./owfs_*.deb ./libpve-storage-owfs-perl_*.deb
+  scp root@$ADDR:$ETC/token $ETC/token          # same cluster token everywhere
+  echo "OWFS_META=$METAS" > $ETC/owfs.env
+  systemctl enable --now owfs-nbd                 # local NBD endpoint for QEMU
+Then once, on any host:
+  pvesm add owfs owfs --owfs-meta $METAS --content images --shared 1
+HINT
+[ "$ADDR" = 127.0.0.1 ] && echo "note: --address 127.0.0.1 means only local clients can reach this cluster." || true

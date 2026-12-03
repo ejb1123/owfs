@@ -1,0 +1,429 @@
+//! owfs client: turns file bytes into erasure-coded stripes spread across
+//! chunk servers, and back.
+//!
+//! Write path, per stripe:
+//!   bytes -> encode (N data + P parity shards) -> place (rendezvous) ->
+//!   PUT every shard in parallel -> succeed if the write quorum acked.
+//!
+//! Read path, per stripe:
+//!   GET all N+P shards in parallel -> stop as soon as any N valid shards
+//!   arrive -> decode.
+//!
+//! Stripes are copy-on-write: every write stores a new version and the
+//! metadata service's stripe map says which version is current. A stripe
+//! missing from the map is a hole and reads as zeros (sparse files).
+//!
+//! `meta::MetaClient` talks to the metadata service.
+
+pub mod cache;
+pub mod meta;
+
+use futures::stream::{FuturesUnordered, StreamExt};
+use owfs_core::layout::StripeLayout;
+use owfs_core::placement::{rank_nodes, PlacementError};
+use owfs_core::{ChunkId, NodeId, StripeId};
+use owfs_ec::{decode_stripe, encode_stripe, reconstruct_all, EcError};
+use owfs_meta::fs::{FreedStripe, NodeInfo, NodeState, StripeLoc, StripeWrite, NO_NODE};
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error(transparent)]
+    Placement(#[from] PlacementError),
+    #[error(transparent)]
+    Ec(#[from] EcError),
+    #[error("invalid write quorum: {0}")]
+    BadQuorum(String),
+    #[error("stripe {stripe}: only {acked} of {needed} required shards were written")]
+    WriteQuorum { stripe: u64, acked: usize, needed: usize },
+    #[error("stripe {stripe}: only {got} of {needed} shards readable; data unavailable")]
+    Unreadable { stripe: u64, got: usize, needed: usize },
+    #[error("http client: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("metadata: {0}")]
+    Fs(#[from] owfs_meta::fs::FsError),
+    #[error("metadata service: {0}")]
+    Meta(String),
+    #[error("range {off}+{len} is outside a volume of {size} bytes")]
+    OutOfRange { off: u64, len: u64, size: u64 },
+    #[error("snapshot {0:?} is read-only")]
+    ReadOnly(String),
+}
+
+/// How many shards of a stripe must be durably stored before a write is
+/// acknowledged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteQuorum {
+    /// Every shard (N+P). Writes stall or fail if any target node is down,
+    /// but an acked stripe always has full protection. This is the default,
+    /// and matches WEKA's rule of only acking fully protected data.
+    All,
+    /// N + k shards, for 1 <= k <= P. Writes keep working with up to P-k nodes
+    /// down, but an acked stripe may start out degraded (it survives only k
+    /// more failures until rebuild repairs it).
+    DataPlus(u8),
+}
+
+impl WriteQuorum {
+    fn required(&self, l: &StripeLayout) -> usize {
+        match *self {
+            WriteQuorum::All => l.width(),
+            WriteQuorum::DataPlus(k) => l.data_shards() + k as usize,
+        }
+    }
+
+    fn validate(&self, l: &StripeLayout) -> Result<(), ClientError> {
+        if let WriteQuorum::DataPlus(k) = *self {
+            // k = 0 would ack a stripe with zero redundancy, so a single later
+            // failure loses data. Refuse it.
+            if k == 0 || k as usize > l.parity_shards() {
+                return Err(ClientError::BadQuorum(format!(
+                    "DataPlus({k}) needs 1..={} for a {}+{} layout",
+                    l.parity_shards(),
+                    l.data_shards(),
+                    l.parity_shards()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A chunk server the client can talk to.
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub id: NodeId,
+    /// Base URL, e.g. `http://10.0.0.5:7100`.
+    pub url: String,
+}
+
+/// Known chunk servers and their states. Shared by clones of a `Client` and
+/// refreshed from the metadata service as membership changes.
+#[derive(Default)]
+struct NodeTable {
+    urls: HashMap<u32, String>,
+    state: HashMap<u32, NodeState>,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    nodes: Arc<RwLock<NodeTable>>,
+    /// Binary data-protocol connection pools, per node (keyed with its URL
+    /// so a node that moves gets a fresh pool).
+    wire: Arc<std::sync::Mutex<HashMap<u32, (String, Arc<owfs_wire::WireClient>)>>>,
+    layout: StripeLayout,
+    quorum: WriteQuorum,
+    http: reqwest::Client,
+}
+
+impl Client {
+    pub fn new(nodes: Vec<Node>, layout: StripeLayout) -> Result<Self, ClientError> {
+        // Short timeouts: a dead node should look like a missing shard
+        // quickly, not hang the whole stripe.
+        let http = owfs_auth::http_builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        let mut t = NodeTable::default();
+        for n in nodes {
+            t.urls.insert(n.id.0, n.url.trim_end_matches('/').to_string());
+            t.state.insert(n.id.0, NodeState::Up);
+        }
+        Ok(Self { nodes: Arc::new(RwLock::new(t)), wire: Arc::default(), layout, quorum: WriteQuorum::All, http })
+    }
+
+    /// Replace the node table (from the metadata service's cluster config).
+    pub fn update_nodes(&self, infos: &[NodeInfo]) {
+        let mut t = self.nodes.write().unwrap();
+        t.urls = infos.iter().map(|n| (n.id, n.url.trim_end_matches('/').to_string())).collect();
+        t.state = infos.iter().map(|n| (n.id, n.state)).collect();
+    }
+
+    pub fn with_quorum(mut self, q: WriteQuorum) -> Result<Self, ClientError> {
+        q.validate(&self.layout)?;
+        self.quorum = q;
+        Ok(self)
+    }
+
+    /// Replace the HTTP client (e.g. custom timeouts or connection pooling).
+    pub fn with_http(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
+    pub fn layout(&self) -> &StripeLayout {
+        &self.layout
+    }
+
+    /// Placement candidates for a stripe: rendezvous order over nodes that
+    /// aren't Out, with Up nodes before Down ones. The first `width` are the
+    /// preferred placement; the rest are fallbacks.
+    pub fn candidates(&self, sid: StripeId) -> Vec<u32> {
+        let t = self.nodes.read().unwrap();
+        let ids: Vec<NodeId> =
+            t.state.iter().filter(|(_, s)| **s != NodeState::Out).map(|(&id, _)| NodeId(id)).collect();
+        let mut ranked: Vec<u32> = rank_nodes(sid.key(), &ids).into_iter().map(|n| n.0).collect();
+        ranked.sort_by_key(|id| t.state[id] != NodeState::Up); // stable: keeps rendezvous order
+        ranked
+    }
+
+    // ---------------------------------------------------------- shard ops
+
+    /// The binary-protocol client for a node.
+    fn wire(&self, node: u32) -> Option<Arc<owfs_wire::WireClient>> {
+        let url = self.nodes.read().unwrap().urls.get(&node)?.clone();
+        let mut pools = self.wire.lock().unwrap();
+        match pools.get(&node) {
+            Some((u, w)) if *u == url => Some(w.clone()),
+            _ => {
+                let w = Arc::new(owfs_wire::WireClient::from_url(&url, owfs_auth::token()));
+                pools.insert(node, (url, w.clone()));
+                Some(w)
+            }
+        }
+    }
+
+    pub async fn put_shard(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> bool {
+        let Some(w) = self.wire(node) else { return false };
+        matches!(w.put(c, data).await, Ok(owfs_wire::Status::Ok))
+    }
+
+    /// A shard's bytes, or None if the node is down, lacks it, or it's corrupt.
+    pub async fn get_shard(&self, node: u32, c: &ChunkId) -> Option<Vec<u8>> {
+        let w = self.wire(node)?;
+        match w.get(c).await {
+            Ok(Ok(body)) if body.len() == self.layout.chunk_size() => Some(body),
+            _ => None,
+        }
+    }
+
+    /// A chunk's bytes regardless of size (write-ahead-log records).
+    pub async fn get_raw(&self, node: u32, c: &ChunkId) -> Option<Vec<u8>> {
+        match self.wire(node)?.get(c).await {
+            Ok(Ok(body)) => Some(body),
+            _ => None,
+        }
+    }
+
+    /// Up nodes in rendezvous order for a key (first is preferred).
+    pub fn up_candidates(&self, sid: StripeId) -> Vec<u32> {
+        let ranked = self.candidates(sid); // takes the read lock itself
+        let t = self.nodes.read().unwrap();
+        ranked.into_iter().filter(|n| t.state.get(n) == Some(&NodeState::Up)).collect()
+    }
+
+    pub async fn delete_shard(&self, node: u32, c: &ChunkId) {
+        if let Some(w) = self.wire(node) {
+            let _ = w.delete(c).await;
+        }
+    }
+
+    // ------------------------------------------------------- stripe ops
+
+    /// Write all of `data` as fresh stripe versions of `inode`. Returns what
+    /// to commit to the metadata service.
+    pub async fn write(&self, inode: u64, data: &[u8]) -> Result<Vec<StripeWrite>, ClientError> {
+        let mut out = Vec::new();
+        for (stripe, chunk) in data.chunks(self.layout.stripe_bytes()).enumerate() {
+            let version = new_version();
+            let nodes = self.write_stripe(inode, stripe as u64, version, chunk).await?;
+            out.push(StripeWrite { stripe: stripe as u64, version, nodes });
+        }
+        Ok(out)
+    }
+
+    /// Store one version of one stripe (up to `stripe_bytes()`; shorter is
+    /// zero-padded) and return where each shard went (`NO_NODE` if a shard
+    /// couldn't be placed, allowed under a relaxed quorum). Nothing
+    /// references it until the metadata commit, so a failed write leaves the
+    /// current version untouched.
+    ///
+    /// A shard whose preferred node fails goes to the next candidate, so
+    /// writes stay fully protected whenever enough nodes are alive.
+    pub async fn write_stripe(&self, inode: u64, stripe: u64, version: u64, bytes: &[u8]) -> Result<Vec<u32>, ClientError> {
+        assert_ne!(version, 0, "version 0 means hole");
+        let sid = StripeId { inode, stripe };
+        let width = self.layout.width();
+        let shards = encode_stripe(&self.layout, bytes)?;
+        let cands = self.candidates(sid);
+        let mut placement = vec![NO_NODE; width];
+
+        // First round, in parallel: shard i -> i-th candidate.
+        let mut puts: FuturesUnordered<_> = shards
+            .iter()
+            .enumerate()
+            .filter_map(|(i, shard)| cands.get(i).map(|&n| (i, n, shard.clone())))
+            .map(|(i, node, shard)| async move {
+                let c = ChunkId { stripe: sid, version, index: i as u8 };
+                (i, node, self.put_shard(node, &c, shard).await)
+            })
+            .collect();
+        let mut failed = Vec::new();
+        // Wait for *all* PUTs: returning early would cancel stragglers.
+        while let Some((i, node, ok)) = puts.next().await {
+            if ok {
+                placement[i] = node;
+            } else {
+                failed.push(i);
+            }
+        }
+        drop(puts);
+        failed.extend(cands.len()..width); // not enough candidates at all
+
+        // Fallbacks: retry each failed shard on the remaining candidates.
+        let mut next = width.min(cands.len());
+        for i in failed {
+            while next < cands.len() {
+                let node = cands[next];
+                next += 1;
+                let c = ChunkId { stripe: sid, version, index: i as u8 };
+                if self.put_shard(node, &c, shards[i].clone()).await {
+                    placement[i] = node;
+                    break;
+                }
+            }
+        }
+
+        let acked = placement.iter().filter(|&&n| n != NO_NODE).count();
+        let needed = self.quorum.required(&self.layout);
+        if acked < needed {
+            // Clean up the partial version; it was never committed.
+            let _ = self.delete_stripe(inode, stripe, version, &placement).await;
+            return Err(ClientError::WriteQuorum { stripe, acked, needed });
+        }
+        Ok(placement)
+    }
+
+    /// Read `len` bytes of a file given its stripe map.
+    pub async fn read(&self, inode: u64, map: &[(u64, StripeLoc)], len: usize) -> Result<Vec<u8>, ClientError> {
+        let locs: HashMap<u64, &StripeLoc> = map.iter().map(|(s, l)| (*s, l)).collect();
+        let hole = StripeLoc { ino: inode, version: 0, nodes: vec![] };
+        let sb = self.layout.stripe_bytes();
+        let mut out = Vec::with_capacity(len);
+        let mut stripe = 0u64;
+        while out.len() < len {
+            let this_len = (len - out.len()).min(sb);
+            out.extend(self.read_stripe(inode, stripe, locs.get(&stripe).copied().unwrap_or(&hole), this_len).await?);
+            stripe += 1;
+        }
+        Ok(out)
+    }
+
+    /// Fetch shards of a stripe version, stopping once `want` have arrived.
+    async fn fetch_shards(&self, sid: StripeId, loc: &StripeLoc, want: usize) -> Vec<Option<Vec<u8>>> {
+        let mut gets: FuturesUnordered<_> = loc
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, &n)| n != NO_NODE)
+            .map(|(i, &node)| async move {
+                let c = ChunkId { stripe: sid, version: loc.version, index: i as u8 };
+                (i, self.get_shard(node, &c).await)
+            })
+            .collect();
+        // Tail latency is set by the `want`-th fastest node, not the slowest.
+        // Every shard has the same version, so decoding never mixes versions.
+        let mut shards: Vec<Option<Vec<u8>>> = vec![None; self.layout.width()];
+        let mut got = 0;
+        while let Some((i, shard)) = gets.next().await {
+            if let Some(s) = shard {
+                shards[i] = Some(s);
+                got += 1;
+                if got == want {
+                    break;
+                }
+            }
+        }
+        shards
+    }
+
+    /// Read the first `len` bytes of one stripe version. Version 0 is a hole
+    /// and reads as zeros without touching the network.
+    pub async fn read_stripe(&self, inode: u64, stripe: u64, loc: &StripeLoc, len: usize) -> Result<Vec<u8>, ClientError> {
+        if loc.version == 0 {
+            return Ok(vec![0; len]);
+        }
+        let need = self.layout.data_shards();
+        let _ = inode; // chunks live under the owner inode (differs for clones)
+        let shards = self.fetch_shards(StripeId { inode: loc.ino, stripe }, loc, need).await;
+        let got = shards.iter().filter(|s| s.is_some()).count();
+        if got < need {
+            return Err(ClientError::Unreadable { stripe, got, needed: need });
+        }
+        Ok(decode_stripe(&self.layout, shards, len)?)
+    }
+
+    /// All `width` shards of a stripe version, regenerating missing ones from
+    /// the survivors (repair). Also returns which indexes were readable.
+    pub async fn reconstruct(&self, inode: u64, stripe: u64, loc: &StripeLoc) -> Result<(Vec<Vec<u8>>, Vec<bool>), ClientError> {
+        let need = self.layout.data_shards();
+        let _ = inode;
+        let shards = self.fetch_shards(StripeId { inode: loc.ino, stripe }, loc, usize::MAX).await;
+        let present: Vec<bool> = shards.iter().map(|s| s.is_some()).collect();
+        let got = present.iter().filter(|&&p| p).count();
+        if got < need {
+            return Err(ClientError::Unreadable { stripe, got, needed: need });
+        }
+        Ok((reconstruct_all(&self.layout, shards)?, present))
+    }
+}
+
+/// A fresh, non-zero, practically unique stripe version. Uniqueness is all
+/// that matters: ordering between versions is decided by metadata commits.
+pub fn new_version() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let v = owfs_core::mix64(t ^ owfs_core::mix64(c) ^ ((std::process::id() as u64) << 40));
+    v.max(1)
+}
+
+impl Client {
+    /// Best-effort removal of one stripe version's shards. Unreachable nodes
+    /// keep orphans until scrub collects them.
+    pub async fn delete_stripe(&self, inode: u64, stripe: u64, version: u64, nodes: &[u32]) -> Result<(), ClientError> {
+        if version == 0 {
+            return Ok(());
+        }
+        let sid = StripeId { inode, stripe };
+        let dels: FuturesUnordered<_> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, &n)| n != NO_NODE)
+            .map(|(i, &node)| async move {
+                self.delete_shard(node, &ChunkId { stripe: sid, version, index: i as u8 }).await;
+            })
+            .collect();
+        dels.collect::<Vec<()>>().await;
+        Ok(())
+    }
+
+    /// Delete stripe versions the metadata service reported as freed.
+    pub async fn delete_freed(&self, freed: &[FreedStripe]) -> Result<(), ClientError> {
+        for batch in freed.chunks(8) {
+            let dels: FuturesUnordered<_> =
+                batch.iter().map(|f| self.delete_stripe(f.ino, f.stripe, f.version, &f.nodes)).collect();
+            let _ = dels.collect::<Vec<_>>().await;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quorum_validation() {
+        let l = StripeLayout::new(4, 2, 4096).unwrap();
+        assert_eq!(WriteQuorum::All.required(&l), 6);
+        assert_eq!(WriteQuorum::DataPlus(1).required(&l), 5);
+        assert!(WriteQuorum::DataPlus(0).validate(&l).is_err());
+        assert!(WriteQuorum::DataPlus(3).validate(&l).is_err());
+        assert!(WriteQuorum::DataPlus(2).validate(&l).is_ok());
+    }
+}

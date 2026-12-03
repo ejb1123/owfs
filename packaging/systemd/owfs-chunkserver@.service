@@ -1,0 +1,25 @@
+[Unit]
+Description=owfs chunk server %i
+Documentation=https://github.com/
+After=network-online.target
+Wants=network-online.target
+# Keep retrying: peers (e.g. the metadata service) may come up later.
+StartLimitIntervalSec=0
+
+# One instance per drive: /etc/owfs/chunkserver-%i.env, e.g.
+#   systemctl enable --now owfs-chunkserver@nvme0n1
+[Service]
+Type=simple
+EnvironmentFile=/etc/owfs/chunkserver-%i.env
+ExecStart=/usr/bin/owfs-chunkserver $OWFS_CHUNKSERVER_ARGS
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

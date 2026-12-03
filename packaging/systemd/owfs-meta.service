@@ -1,0 +1,23 @@
+[Unit]
+Description=owfs metadata service
+Documentation=https://github.com/
+After=network-online.target
+Wants=network-online.target
+# Keep retrying: peers (e.g. the metadata service) may come up later.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/owfs/meta.env
+ExecStart=/usr/bin/owfs-meta $OWFS_META_ARGS
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+# Needs the raw journal device; otherwise locked down.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,745 @@
+//! Copy-on-write stripe cache for one file or volume.
+//!
+//! Callers (FUSE, NBD, ...) issue small reads/writes at arbitrary offsets, but
+//! erasure coding works on whole stripes. Writes patch an in-memory copy of
+//! the stripe. `flush`:
+//!   1. stores every dirty stripe as a *new version* (in parallel),
+//!   2. commits all of them, plus the size, in one metadata operation,
+//!   3. deletes the versions that were replaced.
+//! A crash or failure before step 2 leaves the previous versions untouched,
+//! so a stripe never mixes old and new shards.
+//!
+//! Durability contract: data is durable only after `flush` returns Ok (like a
+//! disk's volatile write cache). NBD FLUSH/FUA and fsync map onto it.
+//!
+//! **Write-ahead log (volumes).** With `enable_wal`, `flush` doesn't write
+//! stripes back: it appends the byte ranges written since the last flush as
+//! one record to 3 chunk servers and returns once 2 have it durable (one
+//! round trip, no erasure coding, no metadata commit). Dirty stripes stay in
+//! memory and `destage` writes them back later (cache pressure, idle,
+//! handover, close), recording atomically in the same metadata commit how
+//! far the log has been applied. After a writer crash, the next writer
+//! replays the log tail; readers overlay it on what they read.
+//!
+//! The cached stripe map assumes this cache is the only writer of the file
+//! (one mount per file; volume leases for block devices).
+
+use crate::meta::MetaClient;
+use crate::{new_version, Client, ClientError};
+use futures::stream::{FuturesUnordered, StreamExt};
+use owfs_core::{ChunkId, StripeId};
+use owfs_meta::fs::{StripeLoc, StripeWrite, WAL_STRIPE};
+use owfs_meta::CommitReq;
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+/// How often the node table is refreshed from the metadata service.
+const NODE_REFRESH: Duration = Duration::from_secs(5);
+
+/// Stripes written concurrently during a flush.
+const FLUSH_PARALLELISM: usize = 32;
+/// Stripes fetched concurrently for one large read.
+const READ_PARALLELISM: usize = 16;
+/// Clean stripes kept in memory (recently read or written).
+const CLEAN_CAPACITY: usize = 256;
+/// Write-ahead-log replicas per record, and how many must be durable.
+const WAL_COPIES: usize = 3;
+const WAL_QUORUM: usize = 2;
+/// Records appended before the log is folded into stripes regardless.
+const WAL_MAX_RECORDS: u64 = 1024;
+/// Records one flush may append (in parallel). Beyond this, write back.
+const WAL_RECORDS_PER_FLUSH: usize = 16;
+
+/// Write-ahead-log state of a writable cache.
+#[derive(Default)]
+struct WalState {
+    /// 0 = no epoch started yet (started lazily at the first append).
+    epoch: u64,
+    nodes: Vec<u32>,
+    /// Last record appended / last record covered by a write-back.
+    seq: u64,
+    applied: u64,
+    /// Ranges written since the last record (or write-back).
+    pending: Vec<(u64, Vec<u8>)>,
+    pending_bytes: usize,
+    /// Too much (or something unloggable, like a TRIM) since the last
+    /// record: the next flush must write back instead.
+    overflow: bool,
+    /// An append failed part-way in this (epoch, highest attempted seq):
+    /// some of its records may exist. The epoch is never appended to again;
+    /// the next write-back marks it applied up to that seq, which kills any
+    /// partial records, and the next append starts a fresh epoch.
+    retire: Option<(u64, u64)>,
+    /// Nodes that recently failed a log write: skipped when choosing the
+    /// next epoch's nodes, until they've been quiet for a while (the
+    /// manager may not have marked them down yet).
+    avoid: HashMap<u32, Instant>,
+}
+
+/// How long a node that failed a log write is avoided for new epochs.
+const WAL_AVOID: Duration = Duration::from_secs(60);
+
+fn wal_chunk(ino: u64, epoch: u64, seq: u64, replica: usize) -> ChunkId {
+    ChunkId { stripe: StripeId { inode: ino, stripe: WAL_STRIPE | epoch }, version: seq, index: replica as u8 }
+}
+
+fn encode_record(entries: &[(u64, Vec<u8>)]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(4 + entries.iter().map(|e| 12 + e.1.len()).sum::<usize>());
+    b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (off, data) in entries {
+        b.extend_from_slice(&off.to_le_bytes());
+        b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        b.extend_from_slice(data);
+    }
+    b
+}
+
+fn decode_record(b: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
+    let n = u32::from_le_bytes(b.get(0..4)?.try_into().ok()?) as usize;
+    let mut out = Vec::with_capacity(n);
+    let mut p = 4;
+    for _ in 0..n {
+        let off = u64::from_le_bytes(b.get(p..p + 8)?.try_into().ok()?);
+        let len = u32::from_le_bytes(b.get(p + 8..p + 12)?.try_into().ok()?) as usize;
+        out.push((off, b.get(p + 12..p + 12 + len)?.to_vec()));
+        p += 12 + len;
+    }
+    Some(out)
+}
+
+/// Recently used clean stripes, keyed by (stripe, version): a rewritten
+/// stripe has a new version, so a stale copy can never be returned.
+#[derive(Default)]
+struct CleanCache {
+    map: HashMap<(u64, u64), std::sync::Arc<Vec<u8>>>,
+    order: std::collections::VecDeque<(u64, u64)>,
+}
+
+impl CleanCache {
+    fn get(&self, k: (u64, u64)) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.map.get(&k).cloned()
+    }
+    fn insert(&mut self, k: (u64, u64), v: Vec<u8>) {
+        if self.map.insert(k, std::sync::Arc::new(v)).is_none() {
+            self.order.push_back(k);
+        }
+        while self.order.len() > CLEAN_CAPACITY {
+            if let Some(old) = self.order.pop_front() {
+                self.map.remove(&old);
+            }
+        }
+    }
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+enum Slot {
+    Data(Vec<u8>),
+    /// Zeroed whole stripe: committed as a hole (version 0), freeing space.
+    Hole,
+}
+
+pub struct StripeCache {
+    meta: MetaClient,
+    data: Client,
+    ino: u64,
+    size: u64,
+    size_dirty: bool,
+    /// Volumes have a fixed size; files grow on write past the end.
+    growable: bool,
+    /// Committed stripe versions and their placements. Behind a lock so a
+    /// read can refresh an entry after the manager moved shards.
+    map: std::sync::Mutex<HashMap<u64, StripeLoc>>,
+    last_refresh: Instant,
+    dirty: BTreeMap<u64, Slot>,
+    max_dirty: usize,
+    /// Read-only view of a snapshot (writes are refused).
+    snapshot: Option<String>,
+    clean: std::sync::Mutex<CleanCache>,
+    wal: Option<WalState>,
+    /// Log data replayed for reading (we're not the writer): stripe -> full
+    /// contents including logged-but-not-written-back bytes.
+    overlay: HashMap<u64, Vec<u8>>,
+}
+
+impl StripeCache {
+    pub async fn open(
+        meta: MetaClient,
+        data: Client,
+        ino: u64,
+        growable: bool,
+        max_dirty: usize,
+    ) -> Result<Self, ClientError> {
+        let inode = meta.inode(ino).await?;
+        let map = std::sync::Mutex::new(meta.stripes(ino).await?.into_iter().collect());
+        let mut cache = Self {
+            meta,
+            data,
+            ino,
+            size: inode.size,
+            size_dirty: false,
+            growable,
+            map,
+            last_refresh: Instant::now(),
+            dirty: BTreeMap::new(),
+            max_dirty: max_dirty.max(1),
+            snapshot: None,
+            clean: Default::default(),
+            wal: None,
+            overlay: HashMap::new(),
+        };
+        // A writer may have crashed with acknowledged writes only in its log.
+        cache.replay_wal(false).await?;
+        Ok(cache)
+    }
+
+    /// Use a write-ahead log for `flush` (volumes; see module docs).
+    pub fn enable_wal(&mut self) {
+        if self.wal.is_none() && self.snapshot.is_none() {
+            self.wal = Some(WalState::default());
+        }
+    }
+
+    /// Read-only view of snapshot `name` of a file or volume.
+    pub async fn open_snapshot(meta: MetaClient, data: Client, ino: u64, name: &str) -> Result<Self, ClientError> {
+        let snap = meta.snapshot_map(ino, name).await?;
+        Ok(Self {
+            meta,
+            data,
+            ino,
+            size: snap.size,
+            size_dirty: false,
+            growable: false,
+            map: std::sync::Mutex::new(snap.stripes.into_iter().collect()),
+            last_refresh: Instant::now(),
+            dirty: BTreeMap::new(),
+            max_dirty: 1,
+            snapshot: Some(name.to_string()),
+            clean: Default::default(),
+            wal: None,
+            overlay: HashMap::new(),
+        })
+    }
+
+    /// Re-read size and stripe map from the metadata service (only when
+    /// nothing is buffered). Called when this client becomes the writer, so
+    /// it never patches a stripe based on another writer's stale contents.
+    ///
+    /// `as_writer`: we're taking over writing. Any log records a previous
+    /// writer left (e.g. it crashed) are replayed into our dirty stripes and
+    /// written back, and our own log starts a fresh epoch. As a reader, log
+    /// records are overlaid on reads instead.
+    pub async fn reload(&mut self, as_writer: bool) -> Result<(), ClientError> {
+        if !self.dirty.is_empty() || self.size_dirty || self.snapshot.is_some() {
+            return Ok(());
+        }
+        let inode = self.meta.inode(self.ino).await?;
+        let map = self.meta.stripes(self.ino).await?;
+        self.size = inode.size;
+        *self.map.lock().unwrap() = map.into_iter().collect();
+        self.clean.lock().unwrap().clear();
+        self.overlay.clear();
+        self.replay_wal(as_writer).await
+    }
+
+    /// Replay log records after the last write-back (see `reload`).
+    async fn replay_wal(&mut self, as_writer: bool) -> Result<(), ClientError> {
+        let Some(w) = self.meta.inode(self.ino).await?.wal else { return Ok(()) };
+        let mut records = Vec::new();
+        let mut seq = w.applied + 1;
+        'records: loop {
+            for (replica, &node) in w.nodes.iter().enumerate() {
+                if let Some(b) = self.data.get_raw(node, &wal_chunk(self.ino, w.epoch, seq, replica)).await {
+                    if let Some(r) = decode_record(&b) {
+                        records.push(r);
+                        seq += 1;
+                        continue 'records;
+                    }
+                }
+            }
+            break; // records are contiguous: the first gap is the end
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let last = seq - 1;
+        tracing::info!(ino = self.ino, epoch = w.epoch, records = records.len(), as_writer, "replaying write-ahead log");
+        let sb = self.sb() as usize;
+        for (off, data) in records.into_iter().flatten() {
+            let mut src = 0;
+            for (stripe, a, b) in self.pieces(off, data.len() as u64) {
+                let mut buf = match (as_writer, self.dirty.get(&stripe), self.overlay.get(&stripe)) {
+                    (true, Some(Slot::Data(d)), _) => d.clone(),
+                    (false, _, Some(o)) => o.clone(),
+                    _ => self.load(stripe).await?,
+                };
+                buf.resize(sb, 0);
+                buf[a..b].copy_from_slice(&data[src..src + (b - a)]);
+                src += b - a;
+                if as_writer {
+                    self.dirty.insert(stripe, Slot::Data(buf));
+                } else {
+                    self.overlay.insert(stripe, buf);
+                }
+            }
+        }
+        if as_writer {
+            // Fold the old epoch into stripes; our own appends start a new one.
+            let mut st = WalState { epoch: w.epoch, nodes: w.nodes.clone(), seq: last, applied: w.applied, ..Default::default() };
+            std::mem::swap(self.wal.get_or_insert_with(WalState::default), &mut st);
+            self.destage().await?;
+            if let Some(cur) = self.wal.as_mut() {
+                *cur = WalState::default();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    fn check_writable(&self) -> Result<(), ClientError> {
+        match &self.snapshot {
+            Some(s) => Err(ClientError::ReadOnly(s.clone())),
+            None => Ok(()),
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn dirty_stripes(&self) -> usize {
+        self.dirty.len()
+    }
+
+    fn sb(&self) -> u64 {
+        self.data.layout().stripe_bytes() as u64
+    }
+
+    /// Full-length (zero-padded) current contents of one stripe.
+    async fn load(&self, stripe: u64) -> Result<Vec<u8>, ClientError> {
+        let sb = self.sb() as usize;
+        match self.dirty.get(&stripe) {
+            Some(Slot::Data(d)) => return Ok(d.clone()),
+            Some(Slot::Hole) => return Ok(vec![0; sb]),
+            None => {}
+        }
+        if let Some(o) = self.overlay.get(&stripe) {
+            return Ok(o.clone());
+        }
+        let start = stripe * sb as u64;
+        let cached = self.map.lock().unwrap().get(&stripe).cloned();
+        let Some(loc) = cached.filter(|_| start < self.size) else {
+            return Ok(vec![0; sb]);
+        };
+        if let Some(hit) = self.clean.lock().unwrap().get((stripe, loc.version)) {
+            return Ok(hit.as_ref().clone());
+        }
+        let len = (self.size - start).min(sb as u64) as usize;
+        let mut v = match self.data.read_stripe(self.ino, stripe, &loc, len).await {
+            Ok(v) => v,
+            // The manager may have moved shards (rebuild/rebalance) or the
+            // node table changed since we loaded: refresh both, retry once.
+            Err(ClientError::Unreadable { .. }) => {
+                self.data.update_nodes(&self.meta.config().await?.nodes);
+                let map = match &self.snapshot {
+                    Some(name) => self.meta.snapshot_map(self.ino, name).await?.stripes,
+                    None => self.meta.stripes(self.ino).await?,
+                };
+                let fresh = map.into_iter().find(|(s, _)| *s == stripe).map(|(_, l)| l);
+                let Some(fresh) = fresh else { return Ok(vec![0; sb]) };
+                self.map.lock().unwrap().insert(stripe, fresh.clone());
+                self.data.read_stripe(self.ino, stripe, &fresh, len).await?
+            }
+            Err(e) => return Err(e),
+        };
+        v.resize(sb, 0);
+        let version = self.map.lock().unwrap().get(&stripe).map_or(0, |l| l.version);
+        if version != 0 {
+            self.clean.lock().unwrap().insert((stripe, version), v.clone());
+        }
+        Ok(v)
+    }
+
+    fn check_range(&self, off: u64, len: u64) -> Result<(), ClientError> {
+        if !self.growable && off.checked_add(len).is_none_or(|end| end > self.size) {
+            return Err(ClientError::OutOfRange { off, len, size: self.size });
+        }
+        Ok(())
+    }
+
+    /// (stripe, start-in-stripe, end-in-stripe) pieces of a byte range.
+    fn pieces(&self, off: u64, len: u64) -> Vec<(u64, usize, usize)> {
+        if len == 0 {
+            return vec![];
+        }
+        let sb = self.sb();
+        let end = off + len;
+        (off / sb..=(end - 1) / sb)
+            .map(|s| {
+                let s0 = s * sb;
+                (s, (off.max(s0) - s0) as usize, (end.min(s0 + sb) - s0) as usize)
+            })
+            .collect()
+    }
+
+    pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
+        let len = if self.growable { len.min(self.size.saturating_sub(off)) } else { len };
+        self.check_range(off, len)?;
+        let pieces = self.pieces(off, len);
+        // Fetch every non-dirty stripe the range touches, concurrently.
+        let mut loaded: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut todo = pieces.iter().map(|p| p.0).filter(|s| !self.dirty.contains_key(s));
+        let mut inflight = FuturesUnordered::new();
+        loop {
+            while inflight.len() < READ_PARALLELISM {
+                let Some(s) = todo.next() else { break };
+                inflight.push(async move { (s, self.load(s).await) });
+            }
+            match inflight.next().await {
+                Some((s, r)) => {
+                    loaded.insert(s, r?);
+                }
+                None => break,
+            }
+        }
+        let mut out = Vec::with_capacity(len as usize);
+        for (stripe, a, b) in pieces {
+            match self.dirty.get(&stripe) {
+                Some(Slot::Data(d)) => out.extend_from_slice(&d[a..b]),
+                Some(Slot::Hole) => out.resize(out.len() + (b - a), 0),
+                None => out.extend_from_slice(&loaded[&stripe][a..b]),
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn write(&mut self, off: u64, data: &[u8]) -> Result<(), ClientError> {
+        self.check_writable()?;
+        self.check_range(off, data.len() as u64)?;
+        let sb = self.sb() as usize;
+        let mut src = 0;
+        for (stripe, a, b) in self.pieces(off, data.len() as u64) {
+            if !matches!(self.dirty.get(&stripe), Some(Slot::Data(_))) {
+                // A write covering the whole stripe doesn't need the old contents.
+                let buf = if a == 0 && b == sb { vec![0; sb] } else { self.load(stripe).await? };
+                self.dirty.insert(stripe, Slot::Data(buf));
+            }
+            if let Some(Slot::Data(d)) = self.dirty.get_mut(&stripe) {
+                d[a..b].copy_from_slice(&data[src..src + (b - a)]);
+            }
+            src += b - a;
+        }
+        let end = off + data.len() as u64;
+        if end > self.size {
+            self.size = end;
+            self.size_dirty = true;
+        }
+        let flush_max = self.data.layout().chunk_size().saturating_sub(64) * WAL_RECORDS_PER_FLUSH;
+        if let Some(w) = self.wal.as_mut() {
+            if !w.overflow {
+                w.pending_bytes += 12 + data.len();
+                if w.pending_bytes > flush_max {
+                    w.overflow = true; // too big for one record: write back instead
+                    w.pending.clear();
+                } else {
+                    w.pending.push((off, data.to_vec()));
+                }
+            }
+        }
+        if self.dirty.len() > self.max_dirty {
+            self.destage().await?;
+        }
+        Ok(())
+    }
+
+    /// Zero a range. Whole stripes become holes (space freed at flush);
+    /// partial stripes are written as zeros. Backs NBD TRIM / WRITE_ZEROES.
+    pub async fn zero(&mut self, off: u64, len: u64) -> Result<(), ClientError> {
+        self.check_writable()?;
+        self.check_range(off, len)?;
+        let sb = self.sb();
+        for (stripe, a, b) in self.pieces(off, len) {
+            let stripe_end = ((stripe + 1) * sb).min(self.size);
+            let covers_rest = stripe * sb + b as u64 >= stripe_end;
+            if a == 0 && (b as u64 == sb || covers_rest) {
+                self.dirty.insert(stripe, Slot::Hole);
+            } else {
+                let zeros = vec![0u8; b - a];
+                self.write(stripe * sb + a as u64, &zeros).await?;
+            }
+        }
+        if let Some(w) = self.wal.as_mut() {
+            w.overflow = true; // holes aren't logged: next flush writes back
+            w.pending.clear();
+        }
+        if self.dirty.len() > self.max_dirty {
+            self.destage().await?;
+        }
+        Ok(())
+    }
+
+    /// Change the size (files only) and commit it immediately.
+    pub async fn truncate(&mut self, new_size: u64) -> Result<(), ClientError> {
+        if !self.growable {
+            return Err(ClientError::OutOfRange { off: new_size, len: 0, size: self.size });
+        }
+        let sb = self.sb();
+        if new_size < self.size {
+            let first_gone = new_size.div_ceil(sb);
+            self.dirty.retain(|&s, _| s < first_gone);
+            // Zero the tail of the new last stripe, so a later extend reads
+            // zeros. (Stripes wholly past the end are freed by the commit.)
+            if new_size % sb != 0 {
+                let last = new_size / sb;
+                let mut buf = self.load(last).await?;
+                buf[(new_size % sb) as usize..].fill(0);
+                self.dirty.insert(last, Slot::Data(buf));
+            }
+        }
+        self.size = new_size;
+        self.size_dirty = true;
+        self.destage().await
+    }
+
+    /// Make everything written so far durable. With a write-ahead log this
+    /// appends one small record; otherwise (or if logging isn't possible) it
+    /// writes the dirty stripes back.
+    pub async fn flush(&mut self) -> Result<(), ClientError> {
+        if let Some(w) = &self.wal {
+            if !w.overflow && !self.size_dirty {
+                if w.pending.is_empty() {
+                    return Ok(()); // everything dirty is already in the log
+                }
+                if w.seq - w.applied < WAL_MAX_RECORDS {
+                    match self.wal_append().await {
+                        Ok(()) => return Ok(()),
+                        Err(e) => tracing::warn!(error = %e, "write-ahead log append failed; writing back instead"),
+                    }
+                }
+            }
+        }
+        self.destage().await
+    }
+
+    /// Append the pending ranges as the next log record(s), all in parallel,
+    /// each with 2 of 3 copies durable. Replay stops at the first missing
+    /// record, so a crash mid-append leaves a clean prefix (and this flush
+    /// wasn't acknowledged).
+    async fn wal_append(&mut self) -> Result<(), ClientError> {
+        let ino = self.ino;
+        if self.wal.as_ref().is_some_and(|w| w.epoch == 0) {
+            let w = self.wal.as_mut().unwrap();
+            w.avoid.retain(|_, t| t.elapsed() < WAL_AVOID);
+            let avoid: Vec<u32> = w.avoid.keys().copied().collect();
+            let nodes: Vec<u32> = self
+                .data
+                .up_candidates(StripeId { inode: ino, stripe: WAL_STRIPE })
+                .into_iter()
+                .filter(|n| !avoid.contains(n))
+                .take(WAL_COPIES)
+                .collect();
+            if nodes.len() < WAL_QUORUM {
+                return Err(ClientError::Meta("not enough nodes for a write-ahead log".into()));
+            }
+            let inode = self.meta.wal_start(ino, nodes).await?.inode.expect("inode exists");
+            let started = inode.wal.expect("wal just started");
+            let w = self.wal.as_mut().unwrap();
+            (w.epoch, w.nodes, w.seq, w.applied) = (started.epoch, started.nodes, 0, 0);
+            w.retire = None; // metadata now points at the new epoch
+        }
+        let record_max = self.data.layout().chunk_size().saturating_sub(64);
+        let w = self.wal.as_ref().unwrap();
+        let (epoch, first, nodes) = (w.epoch, w.seq + 1, w.nodes.clone());
+        // Split into records that each fit one chunk.
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut batch: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut size = 4;
+        for (off, d) in &w.pending {
+            if size + 12 + d.len() > record_max && !batch.is_empty() {
+                records.push(encode_record(&batch));
+                batch.clear();
+                size = 4;
+            }
+            batch.push((*off, d.clone()));
+            size += 12 + d.len();
+        }
+        records.push(encode_record(&batch));
+        let puts: FuturesUnordered<_> = records
+            .iter()
+            .enumerate()
+            .flat_map(|(k, rec)| nodes.iter().enumerate().map(move |(replica, &node)| (k, replica, node, rec)))
+            .map(|(k, replica, node, rec)| {
+                let data = &self.data;
+                async move { (k, node, data.put_shard(node, &wal_chunk(ino, epoch, first + k as u64, replica), rec.clone()).await) }
+            })
+            .collect();
+        let acks: Vec<(usize, u32, bool)> = puts.collect().await;
+        let need = WAL_QUORUM.min(nodes.len());
+        {
+            let w = self.wal.as_mut().unwrap();
+            for (_, node, ok) in &acks {
+                if !ok {
+                    w.avoid.insert(*node, Instant::now());
+                }
+            }
+        }
+        for k in 0..records.len() {
+            let acked = acks.iter().filter(|(i, _, ok)| *i == k && *ok).count();
+            if acked < need {
+                let w = self.wal.as_mut().unwrap();
+                w.retire = Some((epoch, first + records.len() as u64 - 1));
+                w.epoch = 0;
+                return Err(ClientError::WriteQuorum { stripe: WAL_STRIPE | epoch, acked, needed: need });
+            }
+        }
+        let seq = first + records.len() as u64 - 1;
+        let w = self.wal.as_mut().unwrap();
+        w.seq = seq;
+        w.pending.clear();
+        w.pending_bytes = 0;
+        Ok(())
+    }
+
+    /// Write back every dirty stripe and the size (and fold the log in).
+    /// Durable when Ok.
+    pub async fn destage(&mut self) -> Result<(), ClientError> {
+        if self.dirty.is_empty() && !self.size_dirty {
+            return Ok(());
+        }
+        if self.last_refresh.elapsed() > NODE_REFRESH {
+            // Pick up node state changes (Down/Out/new nodes) before placing.
+            if let Ok(cfg) = self.meta.config().await {
+                self.data.update_nodes(&cfg.nodes);
+            }
+            self.last_refresh = Instant::now();
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        let (sb, size, ino, data) = (self.sb(), self.size, self.ino, &self.data);
+
+        // 1. New versions for every dirty data stripe (holes need no data),
+        //    up to FLUSH_PARALLELISM at a time.
+        let mut written = Vec::with_capacity(dirty.len());
+        let mut pending = dirty.iter();
+        let mut inflight = FuturesUnordered::new();
+        let mut failure = None;
+        loop {
+            while inflight.len() < FLUSH_PARALLELISM {
+                let Some((&stripe, slot)) = pending.next() else { break };
+                inflight.push(write_slot(data, ino, stripe, slot, size, sb));
+            }
+            match inflight.next().await {
+                Some(Ok(w)) => written.push(w),
+                Some(Err(e)) => {
+                    failure = Some(e);
+                    break;
+                }
+                None => break,
+            }
+        }
+        drop(inflight);
+        if let Some(e) = failure {
+            // Nothing committed: the previous versions are intact. Keep the
+            // dirty data so a retry can succeed. (Versions that did get
+            // written before the failure are orphans for scrub.)
+            self.dirty = dirty;
+            return Err(e);
+        }
+
+        // 2. Commit point.
+        let wal_mark = self.wal.as_ref().and_then(|w| {
+            w.retire.or_else(|| (w.epoch > 0 && w.seq > w.applied).then_some((w.epoch, w.seq)))
+        });
+        let retiring = self.wal.as_ref().is_some_and(|w| w.retire.is_some());
+        let req = CommitReq { ino, stripes: written.clone(), size: self.size_dirty.then_some(size), wal: wal_mark };
+        let m = match self.meta.commit(req).await {
+            Ok(m) => m,
+            Err(e) => {
+                for w in written.iter().filter(|w| w.version != 0) {
+                    let _ = data.delete_stripe(ino, w.stripe, w.version, &w.nodes).await;
+                }
+                self.dirty = dirty;
+                return Err(e);
+            }
+        };
+        {
+            let mut map = self.map.lock().unwrap();
+            for w in written {
+                if w.version == 0 {
+                    map.remove(&w.stripe);
+                } else {
+                    map.insert(w.stripe, StripeLoc { ino, version: w.version, nodes: w.nodes });
+                }
+            }
+            let first_gone = size.div_ceil(sb);
+            map.retain(|&s, _| s < first_gone);
+        }
+        self.size_dirty = false;
+
+        // Just-written stripes are the freshest copies: keep them for reads.
+        {
+            let mut clean = self.clean.lock().unwrap();
+            for (stripe, slot) in &dirty {
+                if let Slot::Data(buf) = slot {
+                    if let Some(l) = self.map.lock().unwrap().get(stripe) {
+                        clean.insert((*stripe, l.version), buf.clone());
+                    }
+                }
+            }
+        }
+
+        // The log up to `wal_mark` is now in stripes: its records can go.
+        let mut wal_garbage = Vec::new();
+        if let Some(w) = self.wal.as_mut() {
+            if retiring {
+                w.retire = None; // its leftovers are dead now; scrub collects them
+            } else if let Some((epoch, seq)) = wal_mark {
+                for s in w.applied + 1..=seq {
+                    for (replica, &node) in w.nodes.iter().enumerate() {
+                        wal_garbage.push((node, wal_chunk(ino, epoch, s, replica)));
+                    }
+                }
+                w.applied = seq;
+            }
+            w.pending.clear();
+            w.pending_bytes = 0;
+            w.overflow = false;
+        }
+
+        // 3. Garbage-collect replaced versions and applied log records in the
+        //    background (best effort; scrub catches anything missed).
+        let data = self.data.clone();
+        tokio::spawn(async move {
+            let _ = data.delete_freed(&m.freed).await;
+            for (node, c) in wal_garbage {
+                data.delete_shard(node, &c).await;
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Store one dirty slot as a new version (version 0 for holes).
+async fn write_slot(data: &Client, ino: u64, stripe: u64, slot: &Slot, size: u64, sb: u64) -> Result<StripeWrite, ClientError> {
+    let hole = StripeWrite { stripe, version: 0, nodes: vec![] };
+    match slot {
+        Slot::Hole => Ok(hole),
+        Slot::Data(buf) => {
+            let len = size.saturating_sub(stripe * sb).min(sb) as usize;
+            if len == 0 {
+                return Ok(hole); // beyond EOF after a truncate
+            }
+            let version = new_version();
+            let nodes = data.write_stripe(ino, stripe, version, &buf[..len]).await?;
+            Ok(StripeWrite { stripe, version, nodes })
+        }
+    }
+}

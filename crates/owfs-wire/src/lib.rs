@@ -1,0 +1,465 @@
+//! owfs data-path wire protocol: binary, pipelined and multiplexed over a
+//! few persistent TCP connections per (client, chunk server) pair. Replaces
+//! HTTP for shard PUT/GET/DELETE; HTTP stays for admin endpoints.
+//!
+//! ```text
+//! handshake  C->S  "OWD1" | token_len u16 | token        S->C  status u8 (0 = ok)
+//! request    C->S  op u8 | index u8 | 0u16 | len u32 | id u64 | inode u64 | stripe u64 | version u64 | payload[len]
+//! response   S->C  id u64 | status u8 | 0u8 x3 | len u32 | payload[len]
+//! ```
+//! All integers little-endian. Responses may come back in any order (matched
+//! by `id`), so a slow GET never blocks the requests behind it. The chunk
+//! server tells this protocol apart from HTTP on the same port by the magic.
+//!
+//! The framing is transport-agnostic: an RDMA transport can carry the same
+//! headers with the payload moved by the NIC.
+
+use owfs_core::{ChunkId, StripeId};
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot, Semaphore};
+
+pub const MAGIC: &[u8; 4] = b"OWD1";
+const REQ_HDR: usize = 40;
+const RESP_HDR: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Op {
+    Put = 1,
+    Get = 2,
+    Delete = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Status {
+    Ok = 0,
+    NotFound = 1,
+    Corrupt = 2,
+    TooLarge = 3,
+    NoSpace = 4,
+    Io = 5,
+    Denied = 6,
+    BadRequest = 7,
+}
+
+impl Status {
+    fn from_u8(b: u8) -> Self {
+        match b {
+            0 => Self::Ok,
+            1 => Self::NotFound,
+            2 => Self::Corrupt,
+            3 => Self::TooLarge,
+            4 => Self::NoSpace,
+            6 => Self::Denied,
+            7 => Self::BadRequest,
+            _ => Self::Io,
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn encode_req(op: Op, c: &ChunkId, id: u64, len: u32) -> [u8; REQ_HDR] {
+    let mut h = [0u8; REQ_HDR];
+    h[0] = op as u8;
+    h[1] = c.index;
+    h[4..8].copy_from_slice(&len.to_le_bytes());
+    h[8..16].copy_from_slice(&id.to_le_bytes());
+    h[16..24].copy_from_slice(&c.stripe.inode.to_le_bytes());
+    h[24..32].copy_from_slice(&c.stripe.stripe.to_le_bytes());
+    h[32..40].copy_from_slice(&c.version.to_le_bytes());
+    h
+}
+
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+// ---------------------------------------------------------------- server
+
+/// What a chunk server must provide to the protocol.
+pub trait Backend: Clone + Send + Sync + 'static {
+    fn put(&self, id: ChunkId, data: Vec<u8>) -> impl Future<Output = Status> + Send;
+    fn get(&self, id: ChunkId) -> impl Future<Output = Result<Vec<u8>, Status>> + Send;
+    fn delete(&self, id: ChunkId) -> impl Future<Output = Status> + Send;
+}
+
+/// Requests processed concurrently per connection.
+const SERVER_CONCURRENCY: usize = 256;
+
+/// Serve one connection whose first bytes are `MAGIC` (not yet consumed).
+/// Aborting the future (e.g. node shutdown) aborts its in-flight requests.
+pub async fn serve_conn<B: Backend>(stream: TcpStream, backend: B, token: Option<Arc<String>>, max_payload: usize) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let (r, w) = stream.into_split();
+    let mut r = BufReader::with_capacity(256 * 1024, r);
+    let mut w = BufWriter::with_capacity(256 * 1024, w);
+
+    // Handshake.
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).await?;
+    let tlen = r.read_u16_le().await? as usize;
+    let mut presented = vec![0u8; tlen];
+    r.read_exact(&mut presented).await?;
+    let ok = token.as_ref().is_none_or(|t| constant_time_eq(t.as_bytes(), &presented));
+    w.write_u8(if ok { 0 } else { Status::Denied as u8 }).await?;
+    w.flush().await?;
+    if magic != *MAGIC || !ok {
+        return Ok(());
+    }
+
+    // Writer: batches responses, flushing only when the queue is empty.
+    let (tx, mut rx) = mpsc::channel::<([u8; RESP_HDR], Vec<u8>)>(1024);
+    let writer = async move {
+        while let Some((h, body)) = rx.recv().await {
+            w.write_all(&h).await?;
+            w.write_all(&body).await?;
+            if rx.is_empty() {
+                w.flush().await?;
+            }
+        }
+        w.flush().await
+    };
+
+    let reader = async move {
+        let limit = Arc::new(Semaphore::new(SERVER_CONCURRENCY));
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            let mut h = [0u8; REQ_HDR];
+            match r.read_exact(&mut h).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            }
+            let len = u32_at(&h, 4) as usize;
+            let id = u64_at(&h, 8);
+            let chunk = ChunkId { stripe: StripeId { inode: u64_at(&h, 16), stripe: u64_at(&h, 24) }, version: u64_at(&h, 32), index: h[1] };
+            if len > max_payload {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("payload of {len} bytes exceeds {max_payload}")));
+            }
+            let mut payload = vec![0u8; len];
+            r.read_exact(&mut payload).await?;
+            let permit = limit.clone().acquire_owned().await.expect("semaphore open");
+            let (backend, tx) = (backend.clone(), tx.clone());
+            let op = h[0];
+            tasks.spawn(async move {
+                let (status, body) = match op {
+                    1 => (backend.put(chunk, payload).await, vec![]),
+                    2 => match backend.get(chunk).await {
+                        Ok(d) => (Status::Ok, d),
+                        Err(s) => (s, vec![]),
+                    },
+                    3 => (backend.delete(chunk).await, vec![]),
+                    _ => (Status::BadRequest, vec![]),
+                };
+                let mut rh = [0u8; RESP_HDR];
+                rh[0..8].copy_from_slice(&id.to_le_bytes());
+                rh[8] = status as u8;
+                rh[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
+                let _ = tx.send((rh, body)).await;
+                drop(permit);
+            });
+            while tasks.try_join_next().is_some() {} // reap finished ones
+        }
+        while tasks.join_next().await.is_some() {} // finish in-flight before closing
+        Ok::<_, io::Error>(())
+    };
+
+    let (wr, rd) = tokio::join!(writer, reader);
+    rd.and(wr)
+}
+
+// ---------------------------------------------------------------- client
+
+type Reply = Result<(Status, Vec<u8>), io::Error>;
+
+struct Conn {
+    tx: mpsc::Sender<([u8; REQ_HDR], Vec<u8>)>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+    alive: Arc<AtomicBool>,
+}
+
+fn broken(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, msg.to_string())
+}
+
+impl Conn {
+    async fn connect(addr: &str, token: Option<&str>) -> io::Result<Self> {
+        let stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
+        stream.set_nodelay(true)?;
+        let (r, w) = stream.into_split();
+        let mut r = BufReader::with_capacity(256 * 1024, r);
+        let mut w = BufWriter::with_capacity(256 * 1024, w);
+        let t = token.unwrap_or("").as_bytes();
+        w.write_all(MAGIC).await?;
+        w.write_u16_le(t.len() as u16).await?;
+        w.write_all(t).await?;
+        w.flush().await?;
+        if r.read_u8().await? != 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "chunk server rejected the cluster token"));
+        }
+
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+        let (tx, mut rx) = mpsc::channel::<([u8; REQ_HDR], Vec<u8>)>(1024);
+
+        let (p, a) = (pending.clone(), alive.clone());
+        tokio::spawn(async move {
+            let res: io::Result<()> = async {
+                while let Some((h, body)) = rx.recv().await {
+                    w.write_all(&h).await?;
+                    w.write_all(&body).await?;
+                    if rx.is_empty() {
+                        w.flush().await?;
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            if res.is_err() {
+                a.store(false, Ordering::Relaxed);
+                fail_all(&p);
+            }
+        });
+
+        let (p, a) = (pending.clone(), alive.clone());
+        tokio::spawn(async move {
+            let res: io::Result<()> = async {
+                loop {
+                    let mut h = [0u8; RESP_HDR];
+                    r.read_exact(&mut h).await?;
+                    let id = u64_at(&h, 0);
+                    let len = u32_at(&h, 12) as usize;
+                    let mut body = vec![0u8; len];
+                    r.read_exact(&mut body).await?;
+                    if let Some(w) = p.lock().unwrap().remove(&id) {
+                        let _ = w.send(Ok((Status::from_u8(h[8]), body)));
+                    }
+                }
+            }
+            .await;
+            let _ = res;
+            a.store(false, Ordering::Relaxed);
+            fail_all(&p);
+        });
+
+        Ok(Self { tx, pending, alive })
+    }
+}
+
+fn fail_all(p: &Mutex<HashMap<u64, oneshot::Sender<Reply>>>) {
+    for (_, w) in p.lock().unwrap().drain() {
+        let _ = w.send(Err(broken("connection lost")));
+    }
+}
+
+/// Pooled, multiplexed client for one chunk server.
+pub struct WireClient {
+    addr: String,
+    token: Option<String>,
+    conns: tokio::sync::Mutex<Vec<Option<Arc<Conn>>>>,
+    next: AtomicUsize,
+    ids: AtomicU64,
+    timeout: Duration,
+}
+
+/// Connections per chunk server (requests are spread round-robin).
+pub const POOL: usize = 4;
+
+impl WireClient {
+    /// `addr` is `host:port` (the chunk server's HTTP port; same socket).
+    pub fn new(addr: impl Into<String>, token: Option<String>) -> Self {
+        Self {
+            addr: addr.into(),
+            token,
+            conns: tokio::sync::Mutex::new((0..POOL).map(|_| None).collect()),
+            next: AtomicUsize::new(0),
+            ids: AtomicU64::new(1),
+            timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// From a node URL like `http://10.0.0.5:7100`.
+    pub fn from_url(url: &str, token: Option<String>) -> Self {
+        let hostport = url.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
+        Self::new(hostport, token)
+    }
+
+    async fn conn(&self) -> io::Result<Arc<Conn>> {
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % POOL;
+        let mut conns = self.conns.lock().await;
+        if let Some(c) = &conns[slot] {
+            if c.alive.load(Ordering::Relaxed) {
+                return Ok(c.clone());
+            }
+        }
+        let c = Arc::new(Conn::connect(&self.addr, self.token.as_deref()).await?);
+        conns[slot] = Some(c.clone());
+        Ok(c)
+    }
+
+    async fn call(&self, op: Op, chunk: &ChunkId, payload: Vec<u8>) -> Reply {
+        let conn = self.conn().await?;
+        let id = self.ids.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        conn.pending.lock().unwrap().insert(id, tx);
+        let h = encode_req(op, chunk, id, payload.len() as u32);
+        if conn.tx.send((h, payload)).await.is_err() {
+            conn.pending.lock().unwrap().remove(&id);
+            return Err(broken("connection closed"));
+        }
+        match tokio::time::timeout(self.timeout, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(broken("connection lost")),
+            Err(_) => {
+                conn.pending.lock().unwrap().remove(&id);
+                Err(io::Error::new(io::ErrorKind::TimedOut, "request timed out"))
+            }
+        }
+    }
+
+    pub async fn put(&self, chunk: &ChunkId, data: Vec<u8>) -> io::Result<Status> {
+        Ok(self.call(Op::Put, chunk, data).await?.0)
+    }
+
+    pub async fn get(&self, chunk: &ChunkId) -> io::Result<Result<Vec<u8>, Status>> {
+        let (s, body) = self.call(Op::Get, chunk, vec![]).await?;
+        Ok(if s == Status::Ok { Ok(body) } else { Err(s) })
+    }
+
+    pub async fn delete(&self, chunk: &ChunkId) -> io::Result<Status> {
+        Ok(self.call(Op::Delete, chunk, vec![]).await?.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[derive(Clone, Default)]
+    struct Mem(Arc<Mutex<HashMap<(u64, u64, u64, u8), Vec<u8>>>>);
+
+    fn key(c: &ChunkId) -> (u64, u64, u64, u8) {
+        (c.stripe.inode, c.stripe.stripe, c.version, c.index)
+    }
+
+    impl Backend for Mem {
+        async fn put(&self, id: ChunkId, data: Vec<u8>) -> Status {
+            self.0.lock().unwrap().insert(key(&id), data);
+            Status::Ok
+        }
+        async fn get(&self, id: ChunkId) -> Result<Vec<u8>, Status> {
+            // Make some requests slow so responses come back out of order.
+            if id.index % 3 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.0.lock().unwrap().get(&key(&id)).cloned().ok_or(Status::NotFound)
+        }
+        async fn delete(&self, id: ChunkId) -> Status {
+            match self.0.lock().unwrap().remove(&key(&id)) {
+                Some(_) => Status::Ok,
+                None => Status::NotFound,
+            }
+        }
+    }
+
+    async fn server(token: Option<&str>) -> (String, tokio::task::JoinHandle<()>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let token = token.map(|t| Arc::new(t.to_string()));
+        let h = tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                conns.spawn(serve_conn(s, Mem::default().clone(), token.clone(), 1 << 20));
+            }
+        });
+        (addr, h)
+    }
+
+    fn cid(i: u64) -> ChunkId {
+        ChunkId { stripe: StripeId { inode: 7, stripe: i }, version: 3, index: (i % 6) as u8 }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pipelined_requests_out_of_order() {
+        // One backend shared by all connections of this server.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let mem = Mem::default();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(serve_conn(s, mem.clone(), None, 1 << 20));
+            }
+        });
+        let c = Arc::new(WireClient::new(addr, None));
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..500u64 {
+            let c = c.clone();
+            set.spawn(async move {
+                let data: Vec<u8> = (0..4096).map(|j| (i as u8).wrapping_add(j as u8)).collect();
+                assert_eq!(c.put(&cid(i), data.clone()).await.unwrap(), Status::Ok);
+                assert_eq!(c.get(&cid(i)).await.unwrap().unwrap(), data);
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+        assert_eq!(c.get(&cid(9999)).await.unwrap(), Err(Status::NotFound));
+        assert_eq!(c.delete(&cid(1)).await.unwrap(), Status::Ok);
+        assert_eq!(c.get(&cid(1)).await.unwrap(), Err(Status::NotFound));
+    }
+
+    #[tokio::test]
+    async fn token_is_enforced() {
+        let (addr, _h) = server(Some("secret")).await;
+        let bad = WireClient::new(addr.clone(), Some("wrong".into()));
+        let err = bad.get(&cid(1)).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let good = WireClient::new(addr, Some("secret".into()));
+        assert_eq!(good.get(&cid(1)).await.unwrap(), Err(Status::NotFound));
+    }
+
+    #[tokio::test]
+    async fn dead_server_fails_fast_and_reconnects_later() {
+        let (addr, h) = server(None).await;
+        let c = WireClient::new(addr.clone(), None);
+        assert_eq!(c.put(&cid(1), vec![1]).await.unwrap(), Status::Ok);
+        h.abort();
+        let _ = h.await; // server and all its connections gone
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for _ in 0..POOL + 1 {
+            assert!(c.get(&cid(1)).await.is_err(), "requests to a dead server must fail");
+        }
+        // A new server on the same address: the client reconnects by itself.
+        let l = tokio::net::TcpListener::bind(&addr).await.unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(serve_conn(s, Mem::default(), None, 1 << 20));
+            }
+        });
+        let mut ok = false;
+        for _ in 0..POOL + 1 {
+            ok |= matches!(c.get(&cid(1)).await, Ok(Err(Status::NotFound)));
+        }
+        assert!(ok, "client should reconnect to the restarted server");
+    }
+}

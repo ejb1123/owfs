@@ -1,0 +1,128 @@
+use clap::Parser;
+use owfs_blockio::blockdev::FileDevice;
+use owfs_blockio::ioq::{Backend, IoEngine, IoOptions, PollMode};
+use owfs_meta::fs::Layout;
+use owfs_meta::raft::RaftConfig;
+use owfs_meta::{router, MetaService};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(about = "owfs metadata service: namespace + journal on a raw block device")]
+struct Args {
+    #[arg(long, default_value = "127.0.0.1:7000")]
+    listen: String,
+    /// Block device or image file holding the metadata journal.
+    #[arg(long)]
+    device: PathBuf,
+    /// Create the image file with this size if it doesn't exist (e.g. 256M).
+    #[arg(long, value_parser = parse_size)]
+    create_size: Option<u64>,
+    /// Write a fresh, empty journal. DESTROYS THE NAMESPACE.
+    #[arg(long)]
+    format: bool,
+    /// Chunk server URL to register when formatting (repeat). Later nodes
+    /// are added with `owfsctl node add`.
+    #[arg(long = "chunkserver")]
+    chunkservers: Vec<String>,
+    /// Erasure coding for new files, as DATA+PARITY.
+    #[arg(long, default_value = "4+2")]
+    layout: String,
+    #[arg(long, default_value = "64K", value_parser = parse_size)]
+    chunk_size: u64,
+    #[arg(long, default_value = "auto")]
+    io_backend: String,
+    /// Metadata server URLs for a replicated (Raft) cluster: every server,
+    /// in the same order on each (repeat). Omit for a standalone server.
+    #[arg(long = "peer")]
+    peers: Vec<String>,
+    /// This server's position in the --peer list (0-based).
+    #[arg(long, default_value_t = 0)]
+    id: u32,
+    /// Snapshot the namespace and compact the journal every N applied changes.
+    #[arg(long, default_value_t = 50_000)]
+    compact_after: u64,
+}
+
+fn parse_size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last() {
+        Some('K' | 'k') => (&s[..s.len() - 1], 1u64 << 10),
+        Some('M' | 'm') => (&s[..s.len() - 1], 1 << 20),
+        Some('G' | 'g') => (&s[..s.len() - 1], 1 << 30),
+        _ => (s, 1),
+    };
+    num.parse::<u64>().map(|n| n * mult).map_err(|e| format!("bad size {s:?}: {e}"))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let args = Args::parse();
+
+    let (d, p) = args.layout.split_once('+').ok_or("layout must look like 4+2")?;
+    let layout = Layout { data: d.parse()?, parity: p.parse()?, chunk_size: args.chunk_size as u32 };
+
+    let backend = match args.io_backend.as_str() {
+        "threads" => Backend::Threads,
+        "uring" | "io_uring" => Backend::IoUring,
+        _ => Backend::Auto,
+    };
+    let (dev, created) = if args.device.exists() {
+        (FileDevice::open(&args.device)?, false)
+    } else if let Some(size) = args.create_size {
+        (FileDevice::create_image(&args.device, size)?, true)
+    } else {
+        return Err(format!("{} does not exist (pass --create-size)", args.device.display()).into());
+    };
+    let io = IoEngine::start(dev, IoOptions { backend, poll: PollMode::Adaptive })?;
+    let format = args.format || created;
+    if format {
+        tracing::warn!(device = %args.device.display(), "formatting metadata journal");
+        if (layout.data as usize + layout.parity as usize) > args.chunkservers.len() {
+            return Err(format!("layout {} needs at least {} --chunkserver", args.layout, layout.data + layout.parity).into());
+        }
+    }
+    if !args.peers.is_empty() && args.id as usize >= args.peers.len() {
+        return Err("--id must index into the --peer list".into());
+    }
+    let replicated = args.peers.len() > 1;
+    let mut raft = RaftConfig::cluster(args.id, args.peers.clone());
+    raft.compact_after = args.compact_after;
+    let svc = MetaService::start(io, layout, raft, format).await?;
+    if format && !args.chunkservers.is_empty() {
+        // Register the initial chunk servers once a leader exists. Every
+        // formatted server tries; duplicates are refused by the state machine.
+        let svc = svc.clone();
+        let seeds = args.chunkservers.clone();
+        tokio::spawn(async move {
+            loop {
+                for url in &seeds {
+                    match svc.add_node(url).await {
+                        Ok(_) | Err(owfs_meta::MetaError::Fs(owfs_meta::fs::FsError::Exists)) => {}
+                        Err(_) => break, // not leader (yet): retry below
+                    }
+                }
+                if svc.config().await.is_ok_and(|c| c.nodes.len() >= seeds.len()) || !replicated {
+                    return;
+                }
+                if svc.status().leader.is_some() && svc.status().role != owfs_meta::raft::Role::Leader {
+                    return; // another server leads and registers them
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        });
+    }
+
+    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    tracing::info!(listen = %args.listen, replicated, "metadata service up");
+    axum::serve(listener, owfs_auth::protect(router(svc), owfs_auth::token()))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
