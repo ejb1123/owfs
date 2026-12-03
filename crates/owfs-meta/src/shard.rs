@@ -364,6 +364,9 @@ pub struct Global {
     /// Tenants, filesystems, credentials, quotas (absent: unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenancy: Option<crate::tenancy::TenancyState>,
+    /// S3 tier targets (absent: unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_targets: Option<Vec<(String, crate::fs::TierTarget)>>,
 }
 
 #[cfg(test)]

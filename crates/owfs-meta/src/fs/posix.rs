@@ -403,6 +403,7 @@ impl Fs {
                         lease_gen: 0,
                         lease_holder: String::new(),
                         crypt: None,
+                        tier: None,
                     },
                 );
                 if kind == Kind::Dir {

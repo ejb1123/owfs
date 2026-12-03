@@ -65,6 +65,9 @@ impl Op {
                 | Op::FsDelete { .. }
                 | Op::CredCreate { .. }
                 | Op::CredDelete { .. }
+                | Op::FsSetKeys { .. }
+                | Op::TierTargetSet { .. }
+                | Op::Event { .. }
         )
     }
 }
@@ -91,6 +94,7 @@ impl Fs {
                 nodes: self.nodes(),
                 map: self.global.map.clone(),
                 tenancy: Some(self.tenancy.state()),
+                tier_targets: Some(self.tier_targets()),
             }
         } else {
             self.global.clone()
@@ -155,18 +159,18 @@ impl Fs {
                     Err(FsError::WrongGroup)
                 }
             }
-            Op::Mkdir { parent, ino, .. } | Op::Create { parent, ino, .. } => {
+            Op::Mkdir { parent, ino, .. } | Op::Create { parent, ino, .. } | Op::MkNode { parent, ino, .. } => {
                 self.writable(*parent)?;
                 if *ino != ALLOCATE {
                     second(*ino)?;
                 }
                 Ok(())
             }
-            Op::Unlink { parent, name, .. } | Op::Rmdir { parent, name, .. } => {
+            Op::Unlink { parent, name, .. } | Op::Rmdir { parent, name, .. } | Op::Orphan { parent, name, .. } => {
                 self.writable(*parent)?;
                 child(*parent, name)
             }
-            Op::Rename { parent, name, new_parent, new_name, .. } => {
+            Op::Rename { parent, name, new_parent, new_name, .. } | Op::Rename2 { parent, name, new_parent, new_name, .. } => {
                 self.writable(*parent)?;
                 second(*new_parent)?;
                 child(*parent, name)?;
@@ -180,6 +184,11 @@ impl Fs {
                     return Err(FsError::CrossGroup);
                 }
                 Ok(())
+            }
+            // A new name for an existing inode: both in this group.
+            Op::Link { ino, parent, .. } => {
+                self.writable(*parent)?;
+                second(*ino)
             }
             Op::Clone { src, parent, ino, .. } => {
                 self.writable(*src)?;
@@ -202,8 +211,41 @@ impl Fs {
             | Op::UpdateEpochPlacement { ino, .. }
             | Op::EpochFree { ino, .. }
             | Op::SegSnapshot { ino, .. }
-            | Op::SegSnapshotDelete { ino, .. } => self.writable(*ino),
+            | Op::SegSnapshotDelete { ino, .. }
+            | Op::UpdateWalPlacement { ino, .. }
+            | Op::SetAttrs { ino, .. }
+            | Op::SetXattr { ino, .. }
+            | Op::RemoveXattr { ino, .. }
+            | Op::Reap { ino }
+            | Op::SetReduce { ino, .. }
+            | Op::LeaseFence { ino, .. }
+            | Op::SetVolumeKeys { ino, .. }
+            | Op::TierPolicySet { ino, .. } => self.writable(*ino),
+            // Tier units of several volumes: all of them here, or none.
+            Op::TierCopied { units, .. } => self.tier_units(units.iter().map(|(u, _)| u)),
+            Op::TierRelease { units } | Op::TierRehydrate { units } => self.tier_units(units.iter().map(|(u, _)| u)),
+            // Shard and transaction ops have their own checks.
             _ => Ok(()),
+        }
+    }
+
+    fn tier_units<'a>(&self, units: impl Iterator<Item = &'a super::TierUnit>) -> FsResult<()> {
+        let mut here = 0;
+        let mut away = 0;
+        for u in units {
+            let ino = match u {
+                super::TierUnit::Epoch { ino, .. } | super::TierUnit::Stripe { ino, .. } => *ino,
+            };
+            match self.writable(ino) {
+                Ok(()) => here += 1,
+                Err(FsError::WrongGroup) => away += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        match (here, away) {
+            (_, 0) => Ok(()),
+            (0, _) => Err(FsError::WrongGroup),
+            _ => Err(FsError::CrossGroup),
         }
     }
 
@@ -453,6 +495,9 @@ impl Fs {
             Op::GlobalSync { global } => {
                 self.nodes = global.nodes.iter().map(|n| (n.id, n.clone())).collect();
                 self.level = self.level.max(global.level);
+                if let Some(t) = global.tier_targets.clone() {
+                    self.tier_targets = t.into_iter().collect();
+                }
                 if let Some(t) = global.tenancy.clone() {
                     self.tenancy = crate::tenancy::Tenancy::restore(t);
                     self.recount_usage();

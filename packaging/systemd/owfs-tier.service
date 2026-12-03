@@ -1,0 +1,22 @@
+[Unit]
+Description=owfs tier mover (cold data to object storage)
+Documentation=file:///usr/share/doc/owfs/README.md
+After=network-online.target owfs-meta.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/owfs/owfs.env
+# Not a DynamicUser: it reads S3 credentials from /etc/owfs/s3/<target> (0600).
+ExecStart=/usr/bin/owfs-tier --meta ${OWFS_META} --state /var/lib/owfs-tier/state.json $OWFS_TIER_ARGS
+StateDirectory=owfs-tier
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

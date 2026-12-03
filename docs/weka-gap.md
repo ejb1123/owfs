@@ -50,7 +50,8 @@ then a cluster) it's much shorter.
 ### 4. Features WEKA sells on
 
 - **Tiering to S3** (cold data goes to object storage) and snapshot-to-object
-  for backup and disaster recovery. A big one.
+  for backup and disaster recovery. A big one. *(In progress: see
+  [design-tiering.md](design-tiering.md).)*
 - **Protocol front ends:** NFS v3/v4, SMB and S3 *(in progress: [design-gateways.md](design-gateways.md))*. Plus full POSIX semantics:
   locks, xattrs, ACLs and `mmap` consistency.
 - **Multiple filesystems** with tenant isolation, quotas, and encryption at
@@ -72,7 +73,7 @@ then a cluster) it's much shorter.
 - **On-disk format versioning and migration.** The main blocker for real data:
   every format change so far meant a reformat. *(Done: see on-disk-formats.md.)*
 - Rolling upgrades, adding and removing drives online. *(Drives: done, `owfsctl node add|drain|remove`; see design-drain-fsck.md.)*
-- Metrics (Prometheus), alerts, an event log, and a web UI.
+- Metrics (Prometheus), alerts, an event log, and a web UI. *(Done: see monitoring.md.)*
 - An offline `fsck` *(done: `owfs-fsck`)*, plus fault-injection and Jepsen-style testing.
 
 ## Recommended order for the first deployment

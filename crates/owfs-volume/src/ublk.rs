@@ -263,6 +263,8 @@ fn serve(o: MapOpts) -> i32 {
         let s = Session::open(&vols, &o.export, o.max_dirty).await.map_err(|e| e.to_string())?;
         Ok::<_, String>(Arc::new(s))
     });
+    // `OWFS_METRICS_ADDR` / `OWFS_METRICS_TEXTFILE_DIR` (see `metrics::export_from_env`).
+    let _metrics = crate::metrics::export_from_env(&format!("ublk-{}", o.export), None);
     let session = match opened {
         Ok(s) => s,
         Err(e) => {

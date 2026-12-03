@@ -366,3 +366,136 @@ async fn bench_groups() {
     let three = run(&m, &dirs, "b").await;
     println!("W6 bench: 1 group {one:.0} ops/s, 3 groups {three:.0} ops/s ({:.2}x)", three / one);
 }
+
+/// The other features on a sharded cluster: a filesystem whose quota is
+/// enforced after it moved to another group, write-lease fencing there,
+/// POSIX ops (symlinks, hard links, sessions with open references), the
+/// event log in the root group, and a cross-group POSIX link refused whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn features_work_on_a_sharded_cluster() {
+    use owfs_meta::access::FsCreateReq;
+    use owfs_meta::posix_api::PosixReq;
+    use owfs_meta::tenancy::Quota;
+    let c = Cluster::start(3).await;
+    let m = c.client();
+    eventually("a root leader", 10, || async { m.config().await.is_ok() }).await;
+    for i in 0..6 {
+        m.add_node(&format!("http://cs{i}")).await.unwrap();
+    }
+    m.raise_level(None).await.unwrap();
+    let qfs = m.fs_create(&FsCreateReq { name: "q".into(), quota: Quota { bytes: None, inodes: Some(12) }, ..Default::default() }).await.unwrap();
+    let (fsid, root) = (qfs.fs.id, qfs.root);
+    for d in 0..6 {
+        m.mkdir(ROOT, &format!("p{d}"), 0o755).await.unwrap();
+    }
+    let g = m.group_create(&c.peers).await.unwrap();
+    eventually("group leader", 20, || async { m.group_members_of(g).await.is_ok_and(|i| i.leader.is_some()) }).await;
+    m.move_buckets(fsid, Buckets::All, g).await.unwrap();
+    m.move_buckets(0, Buckets::Some((0..NBUCKETS as u16).filter(|b| b % 2 == 0).collect()), g).await.unwrap();
+    eventually("moves", 30, || async { moves_done(&m).await }).await;
+    let map = m.routing().await.unwrap();
+    assert_eq!(map.group_of(root), g, "the whole filesystem moved");
+
+    // Fencing on a volume in the other group.
+    let vol = m.create(root, "vol", 0o600).await.unwrap().inode.unwrap().ino;
+    assert_eq!(map.group_of(vol), g);
+    m.setattr(SetAttrReq { ino: vol, size: Some(1 << 20), ..Default::default() }).await.unwrap();
+    let commit = |fence, version| CommitReq {
+        ino: vol,
+        stripes: vec![StripeWrite { stripe: 0, version, nodes: (0..6).collect() }],
+        size: None,
+        wal: None,
+        fence,
+    };
+    let ga = m.lease_acquire(vol, "a", false).await.unwrap().gen.unwrap();
+    m.commit(commit(Some(ga), 2)).await.unwrap();
+    m.lease_release(vol, "a").await.unwrap();
+    let gb = m.lease_acquire(vol, "b", false).await.unwrap().gen.unwrap();
+    assert_eq!(gb, ga + 1);
+    assert!(matches!(m.commit(commit(Some(ga), 3)).await, Err(ClientError::Fs(FsError::Stale))));
+    m.commit(commit(Some(gb), 4)).await.unwrap();
+
+    // POSIX ops in the moved filesystem.
+    let posix = |p| m.posix(p);
+    let sl = posix(PosixReq::MkNode {
+        parent: root,
+        name: "link".into(),
+        kind: Kind::Symlink,
+        mode: 0o777,
+        umask: 0,
+        uid: 1000,
+        gid: 1000,
+        rdev: 0,
+        target: Some("vol".into()),
+    })
+    .await
+    .unwrap()
+    .inode
+    .unwrap();
+    assert_eq!((sl.kind, sl.posix.target.as_deref()), (Kind::Symlink, Some("vol")));
+    let f = m.create(root, "f", 0o644).await.unwrap().inode.unwrap().ino;
+    posix(PosixReq::Link { ino: f, parent: root, name: "hard".into() }).await.unwrap();
+    assert_eq!(m.inode(f).await.unwrap().nlink, 2);
+    m.unlink(root, "f").await.unwrap();
+    assert_eq!(m.lookup(root, "hard").await.unwrap().nlink, 1, "the other name keeps it");
+    // Sessions span groups: an open reference on an inode in group g.
+    let sess = m.session(0).await.unwrap().id;
+    m.open_ref(sess, f).await.unwrap();
+    m.close_ref(sess, f).await.unwrap();
+    m.session_close(sess).await.unwrap();
+
+    // Quota of the moved filesystem, enforced by group g (root, vol, link,
+    // hard = 4 inodes so far of 12).
+    let mut made = 0;
+    let err = loop {
+        match m.create(root, &format!("q{made}"), 0o644).await {
+            Ok(_) => made += 1,
+            Err(e) => break e,
+        }
+        assert!(made < 50, "quota never enforced");
+    };
+    assert!(matches!(err, ClientError::Fs(FsError::QuotaExceeded)), "{err:?}");
+    assert_eq!(made, 8);
+
+    // A POSIX link whose inode and directory live in different groups is
+    // refused as a whole.
+    let mut pair = None;
+    for d in 0..6 {
+        let dir = m.lookup(ROOT, &format!("p{d}")).await.unwrap().ino;
+        for k in 0..20 {
+            let i = m.create(dir, &format!("x{k}"), 0o644).await.unwrap().inode.unwrap().ino;
+            for d2 in 0..6 {
+                let other = m.lookup(ROOT, &format!("p{d2}")).await.unwrap().ino;
+                if map.group_of(other) != map.group_of(i) {
+                    pair = Some((i, other));
+                }
+            }
+            if pair.is_some() {
+                break;
+            }
+        }
+        if pair.is_some() {
+            break;
+        }
+    }
+    let (i, other) = pair.expect("an inode and a directory in different groups");
+    let r = m.posix(PosixReq::Link { ino: i, parent: other, name: "cross".into() }).await;
+    assert!(matches!(r, Err(ClientError::Fs(FsError::CrossGroup))), "{r:?}");
+    assert!(m.lookup(other, "cross").await.is_err());
+
+    // The event log lives in the root group.
+    let seq = m
+        .post_event(&owfs_meta::events::NewEvent {
+            time: 0,
+            severity: Default::default(),
+            kind: "test".into(),
+            source: "metashard-test".into(),
+            node: None,
+            ino: Some(vol),
+            message: "sharded".into(),
+        })
+        .await
+        .unwrap();
+    let page = m.events(0, 100).await.unwrap();
+    assert!(page.events.iter().any(|e| e.seq == seq), "{page:?}");
+}

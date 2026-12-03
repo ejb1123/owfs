@@ -1276,6 +1276,20 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "webpki-roots",
+]
+
+[[package]]
+name = "hyper-timeout"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
+dependencies = [
+ "hyper",
+ "hyper-util",
+ "pin-project-lite",
+ "tokio",
+ "tower-service",
 ]
 
 [[package]]
@@ -1983,6 +1997,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "owfs-chaos"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "crc32c",
+ "owfs-blockio",
+ "owfs-chunkserver",
+ "owfs-client",
+ "owfs-core",
+ "owfs-fault",
+ "owfs-manager",
+ "owfs-meta",
+ "owfs-volume",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "owfs-chunkserver"
 version = "0.1.0"
 dependencies = [
@@ -1996,6 +2033,7 @@ dependencies = [
  "owfs-auth",
  "owfs-blockio",
  "owfs-core",
+ "owfs-metrics",
  "owfs-wire",
  "serde",
  "serde_json",
@@ -2023,7 +2061,10 @@ dependencies = [
  "owfs-core",
  "owfs-crypt",
  "owfs-ec",
+ "owfs-fault",
  "owfs-meta",
+ "owfs-metrics",
+ "owfs-s3",
  "owfs-wire",
  "reqwest",
  "serde",
@@ -2106,6 +2147,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "owfs-fault"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "owfs-fsck"
 version = "0.1.0"
 dependencies = [
@@ -2154,9 +2202,11 @@ dependencies = [
  "owfs-client",
  "owfs-core",
  "owfs-meta",
+ "owfs-metrics",
  "owfs-volume",
  "reqwest",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2174,6 +2224,7 @@ dependencies = [
  "owfs-auth",
  "owfs-blockio",
  "owfs-core",
+ "owfs-metrics",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -2185,6 +2236,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "owfs-metrics"
+version = "0.1.0"
 
 [[package]]
 name = "owfs-nfs"
@@ -2215,6 +2270,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "owfs-s3"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "rand 0.8.8",
+ "reqwest",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "owfs-s3gw"
 version = "0.1.0"
 dependencies = [
@@ -2231,6 +2300,33 @@ dependencies = [
  "reqwest",
  "s3s",
  "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "owfs-tier"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "crc32c",
+ "futures",
+ "owfs-auth",
+ "owfs-blockio",
+ "owfs-chunkserver",
+ "owfs-client",
+ "owfs-core",
+ "owfs-crypt",
+ "owfs-meta",
+ "owfs-s3",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2276,6 +2372,8 @@ dependencies = [
  "owfs-client",
  "owfs-core",
  "owfs-meta",
+ "owfs-metrics",
+ "owfs-tier",
  "owfs-wire",
  "reqwest",
  "serde",
@@ -2295,6 +2393,7 @@ dependencies = [
  "crc32c",
  "libc",
  "owfs-core",
+ "owfs-metrics",
  "owfs-tls",
  "rdma-mummy-sys",
  "sha2 0.10.9",
@@ -2853,6 +2952,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3944,6 +4044,15 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

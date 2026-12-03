@@ -15,12 +15,17 @@ members = [
     "crates/owfs-posix",
     "crates/owfs-volume",
     "crates/owfs-manager",
+    "crates/owfs-metrics",
     "crates/owfs-fsck",
     "crates/owfs-vfs",
     "crates/owfs-nfs",
     "crates/owfs-s3gw",
     "crates/owfs-capi",
     "crates/owfs-csi",
+    "crates/owfs-fault",
+    "crates/owfs-chaos",
+    "crates/owfs-s3",
+    "crates/owfs-tier",
 ]
 
 [workspace.package]

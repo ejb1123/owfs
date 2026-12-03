@@ -16,6 +16,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A failpoint fired (fault-injection tests only).
+fn fault(f: owfs_fault::Fault) -> ClientError {
+    ClientError::Meta(f.to_string())
+}
+
 /// Default metadata service URL(s): `$OWFS_META`, else `OWFS_META=` from
 /// `/etc/owfs/owfs.env` (written by packaging/setup), else localhost.
 pub fn default_meta_url() -> String {
@@ -369,37 +374,99 @@ impl MetaClient {
         self.post_at(Key::Ino(req.ino), "/setattr", &req).await
     }
     /// POSIX metadata op (`LEVEL_POSIX`): mknod/symlink/link/setattrs/xattrs/rename flags.
+    /// Goes to the group holding the directory (entry ops) or the inode;
+    /// an op whose keys span groups fails with ECROSSGROUP (never half-done).
     pub async fn posix(&self, req: owfs_meta::posix_api::PosixReq) -> Result<Mutated, ClientError> {
-        self.post("/posix", &req).await
+        use owfs_meta::posix_api::PosixReq::*;
+        let key = match &req {
+            MkNode { parent, .. } | Unlink { parent, .. } | Link { parent, .. } | Rename { parent, .. } => *parent,
+            SetAttrs { ino, .. } | SetXattr { ino, .. } | RemoveXattr { ino, .. } => *ino,
+        };
+        self.post_at(Key::Ino(key), "/posix", &req).await
+    }
+    /// Groups other than the root (empty in a single-group cluster).
+    async fn other_groups(&self) -> Vec<GroupId> {
+        let map = self.shard_map().await;
+        if map.single_group() {
+            return vec![];
+        }
+        map.groups.keys().copied().filter(|&g| g != ROOT_GROUP).collect()
+    }
+    /// POST to every other group, ignoring failures (sessions recreate
+    /// themselves on renew wherever they're missing).
+    async fn to_other_groups<B: Serialize>(&self, path: &str, body: &B) {
+        for g in self.other_groups().await {
+            let conn = self.conn(g).await;
+            let _ = self.send(&conn, |base| self.http.post(format!("{base}{path}")).json(body)).await;
+        }
     }
     /// Open (id 0) or renew a client session (locks belong to sessions).
+    /// The root hands out the id; every group learns the session, since a
+    /// session's opens and locks live with each inode's group.
     pub async fn session(&self, id: u64) -> Result<owfs_meta::lock_api::SessionResp, ClientError> {
-        self.post("/session", &owfs_meta::lock_api::SessionReq { id }).await
+        let r: owfs_meta::lock_api::SessionResp = self.post("/session", &owfs_meta::lock_api::SessionReq { id }).await?;
+        self.to_other_groups("/session", &owfs_meta::lock_api::SessionReq { id: r.id }).await;
+        Ok(r)
     }
     pub async fn session_close(&self, id: u64) -> Result<(), ClientError> {
+        self.to_other_groups("/session/close", &owfs_meta::lock_api::SessionReq { id }).await;
         self.post("/session/close", &owfs_meta::lock_api::SessionReq { id }).await
     }
     /// Take a lock (waits server-side up to a few seconds if `wait`).
     pub async fn lock(&self, req: &owfs_meta::lock_api::LockReq) -> Result<owfs_meta::lock_api::LockResp, ClientError> {
-        self.post("/lock", req).await
+        self.post_at(Key::Ino(req.ino), "/lock", req).await
     }
     pub async fn lock_test(&self, req: &owfs_meta::lock_api::LockReq) -> Result<owfs_meta::lock_api::LockResp, ClientError> {
-        self.post("/lock/test", req).await
+        self.post_at(Key::Ino(req.ino), "/lock/test", req).await
     }
     pub async fn unlock(&self, req: &owfs_meta::lock_api::UnlockReq) -> Result<(), ClientError> {
-        self.post("/unlock", req).await
+        self.post_at(Key::Ino(req.ino), "/unlock", req).await
+    }
+    /// Ask for a cache grant (W7); waits a few seconds server-side for holders.
+    pub async fn grant(&self, req: &owfs_meta::lock_api::GrantReq) -> Result<owfs_meta::lock_api::GrantResp, ClientError> {
+        self.post_at(Key::Ino(req.ino), "/grant", req).await
+    }
+    pub async fn grant_release(&self, req: &owfs_meta::lock_api::GrantReq) -> Result<(), ClientError> {
+        self.post_at(Key::Ino(req.ino), "/grant/release", req).await
+    }
+    /// Long poll for revokes (also renews the session). With several
+    /// groups, polls them all at once and merges what they report.
+    pub async fn session_events(&self, id: u64) -> Result<owfs_meta::lock_api::EventsResp, ClientError> {
+        let req = owfs_meta::lock_api::SessionReq { id };
+        let others = self.other_groups().await;
+        if others.is_empty() {
+            return self.post("/session/events", &req).await;
+        }
+        let polls = others.into_iter().map(|g| {
+            let req = req.clone();
+            async move {
+                let conn = self.conn(g).await;
+                match self.send(&conn, |base| self.http.post(format!("{base}/session/events")).json(&req)).await {
+                    Ok(r) => Self::decode::<owfs_meta::lock_api::EventsResp>(r).await.ok(),
+                    Err(_) => None,
+                }
+            }
+        });
+        let (root, rest) = futures::join!(self.post::<_, owfs_meta::lock_api::EventsResp>("/session/events", &req), futures::future::join_all(polls));
+        let mut root = root?;
+        for r in rest.into_iter().flatten() {
+            root.revoke.extend(r.revoke);
+        }
+        root.revoke.sort();
+        root.revoke.dedup();
+        Ok(root)
     }
     /// This client has `ino` open (keeps it alive as an orphan if unlinked).
     pub async fn open_ref(&self, session: u64, ino: u64) -> Result<(), ClientError> {
-        self.post("/open", &owfs_meta::lock_api::OpenReq { session, ino }).await
+        self.post_at(Key::Ino(ino), "/open", &owfs_meta::lock_api::OpenReq { session, ino }).await
     }
     /// Last close on this client; returns stripes of a reaped orphan to delete.
     pub async fn close_ref(&self, session: u64, ino: u64) -> Result<Vec<owfs_meta::fs::FreedStripe>, ClientError> {
-        self.post("/close", &owfs_meta::lock_api::OpenReq { session, ino }).await
+        self.post_at(Key::Ino(ino), "/close", &owfs_meta::lock_api::OpenReq { session, ino }).await
     }
     /// Entries (with attributes) after readdir cookie `after` (0 = start).
     pub async fn readdir_plus(&self, ino: u64, after: u64, limit: usize) -> Result<Vec<owfs_meta::fs::DirEntryPlus>, ClientError> {
-        self.get(&format!("/posix/readdir/{ino}?after={after}&limit={limit}")).await
+        self.get_at(Key::Ino(ino), &format!("/posix/readdir/{ino}?after={after}&limit={limit}")).await
     }
     /// Current stripe map of a file.
     pub async fn stripes(&self, ino: u64) -> Result<Vec<(u64, StripeLoc)>, ClientError> {
@@ -434,6 +501,7 @@ impl MetaClient {
     /// Take or renew the exclusive write lease (`FsError::Busy` if another
     /// live holder has it; that holder is then asked to hand over).
     pub async fn lease_acquire(&self, ino: u64, holder: &str, renewal: bool) -> Result<LeaseResp, ClientError> {
+        owfs_fault::point("meta.lease").map_err(fault)?;
         self.post_at(Key::Ino(ino), "/lease/acquire", &LeaseReq { ino, holder: holder.into(), renewal }).await
     }
     pub async fn lease_release(&self, ino: u64, holder: &str) -> Result<(), ClientError> {
@@ -473,12 +541,14 @@ impl MetaClient {
         seal: Option<(u64, u64)>,
         fence: Option<u64>,
     ) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.epoch_start").map_err(fault)?;
         self.post_at(Key::Ino(ino), "/seg/epoch", &owfs_meta::EpochStartReq { ino, nodes, seal, fence }).await
     }
     pub async fn map_checkpoint(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint) -> Result<Mutated, ClientError> {
         self.map_checkpoint_fenced(ino, ckpt, None).await
     }
     pub async fn map_checkpoint_fenced(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint, fence: Option<u64>) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.checkpoint").map_err(fault)?;
         self.post_at(Key::Ino(ino), "/seg/checkpoint", &owfs_meta::CheckpointReq { ino, ckpt, fence }).await
     }
     /// Every segment-log volume (scrub).
@@ -517,6 +587,38 @@ impl MetaClient {
     }
     pub async fn seglogs(&self) -> Result<Vec<(u64, owfs_meta::fs::SegLog)>, ClientError> {
         self.scan("/seglogs").await
+    }
+
+    // Tiering (docs/design-tiering.md).
+    pub async fn tier_targets(&self) -> Result<Vec<(String, owfs_meta::fs::TierTarget)>, ClientError> {
+        self.get("/tier/targets").await
+    }
+    /// Add/replace (Some) or remove (None) a tier target.
+    pub async fn tier_target_set(&self, name: &str, target: Option<owfs_meta::fs::TierTarget>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/targets", &owfs_meta::TierTargetReq { name: name.into(), target }).await?;
+        Ok(())
+    }
+    pub async fn tier_policy_set(&self, ino: u64, policy: Option<owfs_meta::fs::TierPolicy>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/policy", &owfs_meta::TierPolicyReq { ino, policy }).await?;
+        Ok(())
+    }
+    /// Record units copied to an object (ESTALE unless their current ref's key is `old`).
+    pub async fn tier_copied(&self, units: Vec<(owfs_meta::fs::TierUnit, owfs_meta::fs::TierRef)>, old: Option<String>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/copied", &owfs_meta::TierCopiedReq { units, old }).await?;
+        Ok(())
+    }
+    /// Drop the SSD copies (ESTALE unless each unit's nodes are still these).
+    pub async fn tier_release(&self, units: Vec<(owfs_meta::fs::TierUnit, Vec<u32>)>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/release", &owfs_meta::TierNodesReq { units }).await?;
+        Ok(())
+    }
+    /// Released units are on these nodes again (ESTALE unless still released).
+    pub async fn tier_rehydrate(&self, units: Vec<(owfs_meta::fs::TierUnit, Vec<u32>)>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/rehydrate", &owfs_meta::TierNodesReq { units }).await?;
+        Ok(())
+    }
+    pub async fn tier_view(&self) -> Result<owfs_meta::fs::TierView, ClientError> {
+        self.get("/tier/view").await
     }
     /// Cluster feature level and what every metadata server supports.
     pub async fn level(&self) -> Result<owfs_meta::LevelInfo, ClientError> {
@@ -573,6 +675,13 @@ impl MetaClient {
     /// whole clone families). Returns the move ids; see `routing().moves`.
     pub async fn move_buckets(&self, fs: u32, buckets: owfs_meta::shard::Buckets, to: GroupId) -> Result<Vec<u64>, ClientError> {
         self.post("/shard/move", &owfs_meta::node::MoveBucketsReq { fs, buckets, to }).await
+    /// Append to the cluster event log; returns its sequence number.
+    pub async fn post_event(&self, ev: &owfs_meta::events::NewEvent) -> Result<u64, ClientError> {
+        Ok(self.post::<_, owfs_meta::EventAppended>("/events", ev).await?.seq)
+    }
+    /// Events with `seq > since`, oldest first, at most `limit`.
+    pub async fn events(&self, since: u64, limit: usize) -> Result<owfs_meta::events::EventPage, ClientError> {
+        self.get(&format!("/events?since={since}&limit={limit}")).await
     }
     pub async fn add_node(&self, url: &str) -> Result<NodeInfo, ClientError> {
         self.post("/nodes", &AddNodeReq { url: url.into() }).await
@@ -603,6 +712,7 @@ impl MetaClient {
     }
     /// Commit newly written stripe versions (the commit point of a write).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.commit").map_err(fault)?;
         self.post_at(Key::Ino(req.ino), "/commit", &req).await
     }
 }
@@ -654,6 +764,10 @@ impl MetaClient {
     }
     pub async fn fs_delete(&self, id: u32) -> Result<(), ClientError> {
         self.post(&format!("/fs/{id}/delete"), &()).await
+    }
+    /// Replace a filesystem's keys (W9), conditional on `expect_gens`.
+    pub async fn fs_set_keys(&self, id: u32, req: &access::FsKeysReq) -> Result<access::FsInfo, ClientError> {
+        self.post(&format!("/fs/{id}/keys"), req).await
     }
     pub async fn fs_usage(&self, id: u32) -> Result<access::FsUsage, ClientError> {
         self.get(&format!("/fs/{id}/usage")).await

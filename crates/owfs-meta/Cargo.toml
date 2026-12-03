@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 owfs-core.workspace = true
+owfs-metrics = { path = "../owfs-metrics" }
 owfs-auth = { path = "../owfs-auth" }
 owfs-blockio = { path = "../owfs-blockio" }
 thiserror.workspace = true

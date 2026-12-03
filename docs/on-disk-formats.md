@@ -136,18 +136,23 @@ leader, and reports why.
 | 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
 | 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
 | 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
+| 11 (`LEVEL_EVENTS`) | `Event` (cluster event log). `FsSnapshot` gains `events` and `event_seq`, both `serde(default)` and omitted when empty, so snapshots without events are byte-identical to before. *Placeholder number (`events::LEVEL_EVENTS`), assigned at merge |
 | 5 (`LEVEL_DRAIN`, placeholder until merge) | `SetNodeDrain`, `RemoveNode`, `UpdateWalPlacement` (online drain and removal of chunk servers); `NodeInfo.draining` and `FsSnapshot.node_floor`, both omitted when unset so snapshots without them encode exactly as before |
 
 | `LEVEL_POSIX` (placeholder 5, see LEVELS.md) | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; `Kind` `symlink`/`fifo`/`socket`/`chardev`/`blockdev`; `Inode.posix` (`uid`, `gid`, `atime_ns`, `change`, `gen`, `rdev`, `target`, `xattrs` with base64 values; absent = all defaults); `change` counting by every op (only from this level on, so replicas agree); `Unlink`/`Rename` decrement `nlink` (files only reach `nlink > 1` through `Link`, so older entries replay the same) |
 
 | 5* | `LEVEL_TENANCY` (placeholder number): `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone` across filesystems |
+| 8 (`LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), filesystem default layouts, and `Create.layout` validated (1..=16 data, 1..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
 | 5 (placeholder `LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), and `Create.layout` validated (3..=16 data, 2..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
 | 5* | `SetReduce` (`LEVEL_REDUCE`, *placeholder number): per-volume data reduction (`SegLog.reduce`); from this level writers emit segment summary v2 (integrity tags) and, with reduction, packed units, references and map checkpoint v2 |
 | 10 (`LEVEL_ENCRYPTION`) | `SetVolumeKeys`; `Inode.crypt` (encrypted volumes); `CommitStripes` on an encrypted inode requires each version's low byte to be a live key generation. At this level the metadata service refuses requests without `x-owfs-features: crypt1` (412 `EUPGRADE`), except `/health`, `/config`, `/raft/*`, `/cluster/*` |
+| 7 (`LEVEL_TENANCY`) | `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone`/`Link`/`Rename2` across filesystems |
+| 14* (`LEVEL_FS_KEYS`, placeholder) | `FsSetKeys`; `Filesystem.crypt` = `{fmt: 1, keys: [{gen, provider, kek, wrapped (base64), retired}], encrypt_new}` (per-filesystem keys wrapped by the KMS, W9; omitted when unset) |
+| 12 (`LEVEL_TIERING`) | `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate`; `Inode.tier`, `SegLog.tiered`, `StripeLoc.tier`, `FsSnapshot.tier_targets` and `.tiered` (all serde-default, absent until used). A unit with a tier ref and an **empty node list** is released: its data is only in the object store |
 
 | 13 (`LEVEL_FENCING`) | `LeaseFence { ino, holder }`; `Inode.lease_gen`, `Inode.lease_holder` (absent = 0 / ""); `fence: Option<u64>` on `CommitStripes`, `WalStart`, `EpochStart`, `MapCheckpoint`, `SegSnapshot` and their requests (serialized only when set). A fenced op whose generation isn't the inode's current one is refused (`ESTALE`). The leader fences when a lease goes to a different holder than the recorded one; `LeaseResp.gen` hands out the generation. Below the level the server strips fences. See design-fencing.md |
-| 14 (`LEVEL_MEMBERSHIP`) | `ConfChange { members: [{id, url, voter}] }`: a Raft configuration (takes effect when appended). `SnapshotBlob.members` (absent = the `--peer` bootstrap list); `AppendReq.leader_url`, `VoteReq.transfer`, `RaftStatus.members`/`config_index` (all serde default) |
-| 15 (`LEVEL_METASHARD`) | Sharded metadata: `GlobalSync`, `GroupCreate`, `GroupMembers`, `MoveBegin/Commit/Abort/End` (root), `BucketFreeze/Unfreeze/Drop/Import/Activate`, `TxnPrepare/Commit/Abort` (participants), `TxnBegin/Decide/End` (root). `FsSnapshot` gains `group`, `own`, `frozen`, `importing`, `remote`, `bucket_next`, `global`, `txns`, `coord`, `next_txn` (absent = a single group owning everything). Ops on keys a group doesn't serve are refused (`EWRONGGROUP`, or `ECROSSGROUP` when only some are). Clones get a number in their source's bucket. Integer-keyed maps in `ShardMap`/`Ownership` are lists of pairs. See design-metashard.md |
+| 15 (`LEVEL_MEMBERSHIP`) | `ConfChange { members: [{id, url, voter}] }`: a Raft configuration (takes effect when appended). `SnapshotBlob.members` (absent = the `--peer` bootstrap list); `AppendReq.leader_url`, `VoteReq.transfer`, `RaftStatus.members`/`config_index` (all serde default) |
+| 16 (`LEVEL_METASHARD`) | Sharded metadata: `GlobalSync`, `GroupCreate`, `GroupMembers`, `MoveBegin/Commit/Abort/End` (root), `BucketFreeze/Unfreeze/Drop/Import/Activate`, `TxnPrepare/Commit/Abort` (participants), `TxnBegin/Decide/End` (root). `FsSnapshot` gains `group`, `own`, `frozen`, `importing`, `remote`, `bucket_next`, `global`, `txns`, `coord`, `next_txn` (absent = a single group owning everything). Ops on keys a group doesn't serve are refused (`EWRONGGROUP`, or `ECROSSGROUP` when only some are). Clones get a number in their source's bucket. Integer-keyed maps in `ShardMap`/`Ownership` are lists of pairs. See design-metashard.md |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -245,6 +250,39 @@ Replay: checkpoint (if any), then every later segment in (epoch, segment)
 order, moving to the next epoch at the first segment with fewer than k
 shards or a summary that doesn't check out.
 
+## Tier objects (client → S3; docs/design-tiering.md)
+
+One object per sealed epoch (`<prefix>tier/v1/<ino>/e<epoch>-<nonce>`) or
+per stripe group of one owner inode (`.../g<group>-<nonce>`, group =
+stripe / 256):
+
+```
+blocks (4 KiB, decoded data only: no parity) | index | index length u64 | "OWTE"
+index  "OWTI" | version u32 (1) | kind u8 (1 epoch, 2 stripe group) | 0u8 x3 | ino u64 @12 | unit u64 @20 |
+       entries u32 @28 | blocks u32 @32 | entries @36 | crc32c per block (u32 x blocks) | crc32c of the index so far
+  epoch entry  (24 B): segment u64 | first block u64 | slots u32 | 0u32
+  stripe entry (32 B): stripe u64 | version u64 | first block u64 | bytes u32 | 0u32
+```
+
+An epoch's slots are stored exactly as the writer laid them out (summary
+first), so its segments replay from the object. `TierRef` (metadata) =
+`{target, key, off, len, crc}`: for a stripe, its bytes in the object and
+their CRC-32C; for an epoch, `off` 0, `len` = object size, `crc` = the
+index's CRC. A newer index version is refused by readers (unknown version).
+
+## Backups (owfsctl backup; S3)
+
+```
+<prefix>backup/v1/chunks/<sha256[0..2]>/<sha256>   4 MiB of volume data, zero-padded at the end of the volume
+<prefix>backup/v1/manifests/<volume>/<id>.json      JSON: format "owfs-backup", version 1, id, volume, snapshot,
+                                                    snapshot_created, size, chunk_size, layout, parent, created,
+                                                    chunks [[index, sha256], ...] (all-zero chunks omitted), uploaded
+<prefix>backup/v1/pending/<id>                       a push in progress
+```
+
+Readers refuse a manifest with another `format` or a newer `version`;
+new fields are additive (serde defaults).
+
 ## Write-ahead-log records (client → chunk servers)
 
 Stored as chunks `{inode, stripe: 1<<63 | epoch, version: seq, index: replica}`.
@@ -322,6 +360,11 @@ always. Routing table: `GET /shard/map` on the root.
 
 ## Metadata HTTP API
 
+Tiering routes: `GET/POST /tier/targets`, `POST /tier/policy`,
+`/tier/copied`, `/tier/release`, `/tier/rehydrate`, `GET /tier/view`. Chunk
+servers: `GET /heat[?drain=1]` → `{"overflow": bool, "keys": [[inode,
+unit, unix secs]]}` (unit: `SEG_STRIPE | epoch`, or stripe / 256).
+
 JSON over HTTP. Additive fields use serde defaults (for example
 `RaftStatus.max_level` and `build`), so mixed versions read each other.
 `POST /create` takes an optional `layout: {data, parity, chunk_size}`
@@ -339,7 +382,8 @@ POSIX routes (design-posixfs.md): `POST /posix` (`PosixReq`, tagged by
 `req`: `mk_node`, `link`, `set_attrs`, `set_xattr`, `remove_xattr`, `rename`,
 `unlink`), `GET /posix/readdir/{ino}?after=&limit=` (entries with cookies and
 inodes), `POST /session` (`{id}`; 0 opens), `/session/close`, `/open`,
-`/close` (open references), `/lock`, `/lock/test`, `/unlock`.
+`/close` (open references), `/lock`, `/lock/test`, `/unlock`, `/grant`,
+`/grant/release` (cache grants), `/session/events` (long poll for revokes).
 
 ## Upgrade procedure
 

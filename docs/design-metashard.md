@@ -1,6 +1,6 @@
 # Design: metadata at scale (membership changes, sharding, cross-shard transactions)
 
-Status: implemented (branch `metashard`; levels 14 membership, 15 sharding). See "As built" at the end. Owner: metashard. Gap list item 2
+Status: implemented (branch `metashard`; levels 15 membership, 16 sharding). See "As built" at the end. Owner: metashard. Gap list item 2
 ([weka-gap.md](weka-gap.md#2-metadata-at-scale)). Agreed with tenancy
 (ino layout, where tenancy state lives): see the board, 2026-12-03.
 

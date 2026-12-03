@@ -149,11 +149,16 @@ impl Fs {
             Ok(())
         };
         match op {
-            Op::Mkdir { parent, name, .. } | Op::Create { parent, name, .. } | Op::Clone { parent, name, .. } => {
+            Op::Mkdir { parent, name, .. } | Op::Create { parent, name, .. } | Op::Clone { parent, name, .. } | Op::MkNode { parent, name, .. } => {
                 busy(Lock::Inode(*parent))?;
                 entry(*parent, name)
             }
-            Op::Unlink { parent, name, .. } => entry(*parent, name),
+            Op::Unlink { parent, name, .. } | Op::Orphan { parent, name, .. } => entry(*parent, name),
+            Op::Link { ino, parent, name, .. } => {
+                busy(Lock::Inode(*ino))?;
+                busy(Lock::Inode(*parent))?;
+                entry(*parent, name)
+            }
             Op::Rmdir { parent, name, .. } => {
                 entry(*parent, name)?;
                 match self.dirs.get(parent).and_then(|d| d.get(name)) {
@@ -161,7 +166,7 @@ impl Fs {
                     None => Ok(()),
                 }
             }
-            Op::Rename { parent, name, new_parent, new_name, .. } => {
+            Op::Rename { parent, name, new_parent, new_name, .. } | Op::Rename2 { parent, name, new_parent, new_name, .. } => {
                 entry(*parent, name)?;
                 entry(*new_parent, new_name)?;
                 if let Some(&c) = self.dirs.get(new_parent).and_then(|d| d.get(new_name)) {
@@ -175,7 +180,13 @@ impl Fs {
             | Op::Snapshot { ino, .. }
             | Op::DeleteSnapshot { ino, .. }
             | Op::Rollback { ino, .. }
-            | Op::SegInit { ino } => busy(Lock::Inode(*ino)),
+            | Op::SegInit { ino }
+            | Op::SetAttrs { ino, .. }
+            | Op::SetXattr { ino, .. }
+            | Op::RemoveXattr { ino, .. }
+            | Op::Reap { ino }
+            | Op::LeaseFence { ino, .. }
+            | Op::SetVolumeKeys { ino, .. } => busy(Lock::Inode(*ino)),
             _ => Ok(()),
         }
     }

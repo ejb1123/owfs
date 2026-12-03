@@ -184,6 +184,14 @@ impl MetaNode {
                 }
             }
         }
+        // Events other groups recorded go to the root's event log.
+        for svc in self.groups.read().unwrap().values().map(|h| h.svc.clone()).collect::<Vec<_>>() {
+            for ev in svc.take_forward_events() {
+                if let Err(e) = self.post::<_, serde_json::Value>(&global.map, ROOT_GROUP, "/events", &ev).await {
+                    tracing::debug!(error = %e, kind = %ev.kind, "event not forwarded");
+                }
+            }
+        }
         self.check_prepared().await;
         if self.root.status().role == Role::Leader {
             self.recover_txns().await;

@@ -75,6 +75,22 @@ never-written blocks = ublk + session overhead), `UBLK_ARGS`,
 build in `BIN=` for call stacks). Last run (2026-12-03): all RDMA tests pass on rxe and on
 mlx5; whole workspace passes.
 
+## Tiering and backups
+
+```sh
+scripts/remote.sh run 'source ~/.cargo/env; CARGO_PROFILE_DEV_DEBUG=0 cargo test -p owfs-s3 -p owfs-tier --features owfs-s3/server'
+scripts/remote.sh run 'source ~/.cargo/env; scripts/e2e-tier.sh'   # real processes, no sudo, ports 17300+ (BASE=...)
+```
+
+`owfs-tier/tests/tier.rs` runs an in-process cluster with the in-process S3
+server (`owfs_s3::testserver`); `tests/heat.rs` is separate because heat is
+per process. `e2e-tier.sh` drives `owfsctl tier ...`, `owfsctl backup ...`
+and the `owfs-tier` daemon against 6 chunk servers, a metadata server and
+the test S3 server as a process (`cargo run -p owfs-s3 --features server
+--example s3server`). `owfs-s3/tests/external.rs` runs the client against a
+real S3 server when `OWFS_S3_TEST_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY`,
+`_SECRET_KEY` are set (skipped otherwise).
+
 ## End-to-end (real processes)
 
 On the dev server: `scripts/remote.sh e2e volumes|heal|ha|fuse` (release

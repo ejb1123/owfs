@@ -4,15 +4,17 @@ use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LayoutError {
-    #[error("data shards must be in 3..=16, got {0}")]
+    #[error("data shards must be in 1..=16, got {0}")]
     DataShards(u8),
-    #[error("parity shards must be in 2..=4, got {0}")]
+    #[error("parity shards must be in 1..=4, got {0}")]
     ParityShards(u8),
     #[error("chunk size must be a non-zero multiple of 4096, got {0}")]
     ChunkSize(usize),
 }
 
-/// An N+P stripe layout. Ranges mirror what WEKA exposes (3+2 .. 16+4).
+/// An N+P stripe layout: 1..=16 data and 1..=4 parity shards. WEKA's range
+/// is 3+2 .. 16+4; smaller layouts (1+1 mirroring, 2+2) exist for clusters of
+/// two servers, where no server may hold more than `parity` shards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StripeLayout {
     data: u8,
@@ -22,10 +24,10 @@ pub struct StripeLayout {
 
 impl StripeLayout {
     pub fn new(data: u8, parity: u8, chunk_size: usize) -> Result<Self, LayoutError> {
-        if !(3..=16).contains(&data) {
+        if !(1..=16).contains(&data) {
             return Err(LayoutError::DataShards(data));
         }
-        if !(2..=4).contains(&parity) {
+        if !(1..=4).contains(&parity) {
             return Err(LayoutError::ParityShards(parity));
         }
         if chunk_size == 0 || chunk_size % 4096 != 0 {
@@ -60,8 +62,12 @@ mod tests {
     #[test]
     fn validates_ranges() {
         assert!(StripeLayout::new(4, 2, 4096).is_ok());
-        assert_eq!(StripeLayout::new(2, 2, 4096), Err(LayoutError::DataShards(2)));
-        assert_eq!(StripeLayout::new(4, 1, 4096), Err(LayoutError::ParityShards(1)));
+        // Small clusters: 1+1 (mirroring) and 2+2 are allowed.
+        assert!(StripeLayout::new(1, 1, 4096).is_ok() && StripeLayout::new(2, 2, 4096).is_ok());
+        assert_eq!(StripeLayout::new(0, 2, 4096), Err(LayoutError::DataShards(0)));
+        assert_eq!(StripeLayout::new(17, 2, 4096), Err(LayoutError::DataShards(17)));
+        assert_eq!(StripeLayout::new(4, 0, 4096), Err(LayoutError::ParityShards(0)));
+        assert_eq!(StripeLayout::new(4, 5, 4096), Err(LayoutError::ParityShards(5)));
         assert_eq!(StripeLayout::new(4, 2, 1000), Err(LayoutError::ChunkSize(1000)));
     }
 }
