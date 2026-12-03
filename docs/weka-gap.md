@@ -26,7 +26,7 @@ then a cluster) it's much shorter.
 | SPDK userspace NVMe driver, polling on dedicated cores | io_uring through the kernel | SPDK backend behind the existing `IoEngine`, plus core pinning |
 | DPDK / RDMA networking | TCP | RDMA (RoCE v2) transport for the wire protocol; fits the ConnectX-5s |
 | Writes placed in 4 KiB blocks, no read-modify-write | Whole-stripe copy-on-write (64 KiB slots) | Block allocator, a block map per file, garbage collection of dead blocks |
-| Kernel client (`wekafs`) | FUSE and NBD | A kernel module is a big job. A `ublk` block device (Linux 6.0+) is the practical step up from NBD for Proxmox |
+| Kernel client (`wekafs`) | FUSE (concurrent, POSIX: see design-posixfs.md) and NBD | A kernel module is a big job. A `ublk` block device (Linux 6.0+) is the practical step up from NBD for Proxmox |
 
 ### 2. Metadata at scale
 
@@ -40,7 +40,7 @@ then a cluster) it's much shorter.
 
 - **Failure domains** (drive, server, rack), so a stripe never puts two shards
   in the same domain. *(Done.)*
-- **Wider stripes**, configurable per filesystem: 16+2 and 16+4.
+- **Wider stripes**, configurable per filesystem: 16+2 and 16+4. *(Per volume: done, `--ec 16+2`; per filesystem comes with multiple filesystems. See [design-wide-stripes.md](design-wide-stripes.md).)*
 - **Rebuild priority.** Repair stripes that have lost two shards before those
   that have lost one.
 - **End-to-end checksums from the client.** Today: CRC per chunk, computed on
@@ -51,10 +51,13 @@ then a cluster) it's much shorter.
 - **Tiering to S3** (cold data goes to object storage) and snapshot-to-object
   for backup and disaster recovery. A big one. *(In progress: see
   [design-tiering.md](design-tiering.md).)*
-- **Protocol front ends:** NFS v3/v4, SMB and S3. Plus full POSIX semantics:
+- **Protocol front ends:** NFS v3/v4, SMB and S3 *(in progress: [design-gateways.md](design-gateways.md))*. Plus full POSIX semantics:
   locks, xattrs, ACLs and `mmap` consistency.
 - **Multiple filesystems** with tenant isolation, quotas, and encryption at
-  rest (keys from a key server).
+  rest (keys from a key server). *In progress* ([design](design-tenancy.md)):
+  filesystems with their own namespace, layout and quota; tenants with
+  scoped tokens; every metadata route isolated. Left: chunk server
+  capabilities (data path), encryption at rest (security).
 - **TLS** between all nodes.
 - **Kubernetes CSI driver.**
 
@@ -62,9 +65,9 @@ then a cluster) it's much shorter.
 
 - **On-disk format versioning and migration.** The main blocker for real data:
   every format change so far meant a reformat. *(Done: see on-disk-formats.md.)*
-- Rolling upgrades, adding and removing drives online.
+- Rolling upgrades, adding and removing drives online. *(Drives: done, `owfsctl node add|drain|remove`; see design-drain-fsck.md.)*
 - Metrics (Prometheus), alerts, an event log, and a web UI.
-- An offline `fsck`, plus fault-injection and Jepsen-style testing.
+- An offline `fsck` *(done: `owfs-fsck`)*, plus fault-injection and Jepsen-style testing.
 
 ## Recommended order for the first deployment
 

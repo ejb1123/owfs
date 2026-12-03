@@ -47,6 +47,8 @@ Notable integration tests:
 |---|---|
 | `owfs-meta/tests/raft.rs` | election, failover with catch-up, no writes without a majority, conflicting entries discarded, lagging follower catches up from a snapshot, feature level waits for every server and old binaries halt |
 | `owfs-volume/tests/nbd.rs` | NBD protocol, snapshots/clones over NBD, write-lease handover between two clients, WAL survives a writer crash |
+| `owfs-manager/tests/wide.rs` | 16+2 / 16+4 files and segment volumes next to 4+2 on 18-24 chunk servers: parity-many losses, degraded range reads move only their rows, 12 domains of 2 drives survive a server, create-time layout checks |
+| `owfs-volume/tests/wide.rs` | volumes with their own layout through `Session` (WAL, write-back, snapshot, linked clone) |
 | `owfs-manager/tests/repair.rs` | rebuild, rebalance, scrub, scrub keeps live WAL records, failed WAL append retires the epoch safely |
 | `proxmox/t/plugin.t` | 39 plugin tests against stand-in PVE modules (`prove -Iproxmox -Iproxmox/t/lib proxmox/t`) |
 
@@ -104,6 +106,9 @@ still works for offline use.
 | `scripts/vm.sh bench-ublk` | `bench-ublk-vs-nbd.sh` | fio and qemu-img bench, same volume via kernel NBD, ublk, QEMU NBD |
 | `scripts/vm.sh heal` | `e2e-heal.sh` | kill nodes under a running manager; rebuild, then rebalance onto a new node |
 | `scripts/vm.sh ha` | `e2e-ha.sh` | 3 Raft metadata servers; kill leaders under load, catch-up from snapshot, no split brain |
+| `scripts/remote.sh run 'cargo build --release -q && scripts/e2e-drain-fsck.sh'` | `e2e-drain-fsck.sh` | drain + remove a live node (`owfsctl node drain --wait --remove`), lose 3 nodes, data verifies; stop the cluster, `owfs-fsck` clean, damage a device, fsck finds it, `--repair` fixes it, restart and verify. Own ports (27400+) and temp dir, NBD only: fine under the shared lock |
+| `remote.sh run 'sudo scripts/gateway/nfs-client-test.sh'` | | Linux kernel NFS client (v3, v4.1, v4.2) against `owfs-nfsd` on 127.0.0.1 (build `owfs-nfs --release` first) |
+| `remote.sh run scripts/gateway/s3-client-test.sh` | | boto3 against `owfs-s3d` on 127.0.0.1 (build `owfs-s3gw --release` first) |
 
 Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
 

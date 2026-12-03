@@ -45,7 +45,7 @@ Writes never go to S3. New data lands on SSD as today. A rewritten stripe gets
 a new version (not tiered); an overwritten block of a segment volume goes into
 a new segment. The old copy in S3 becomes garbage once nothing references it.
 
-## Metadata (owfs-meta::fs), all at `LEVEL_TIERING` (placeholder 5)
+## Metadata (owfs-meta::fs), all at `LEVEL_TIERING` (12)
 
 ```rust
 /// Where a unit's data is in an object store.
@@ -76,7 +76,7 @@ version a `tier: Option<TierRef>` next to its nodes (exposed as
 `StripeLoc.tier`). All new fields are `serde(default)` and only ever set by
 level-5 ops, so older snapshots load unchanged.
 
-New ops (all level 5):
+New ops (all level 12):
 
 | op | check | apply |
 |---|---|---|

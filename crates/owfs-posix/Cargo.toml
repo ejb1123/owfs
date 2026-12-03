@@ -1,0 +1,20 @@
+[package]
+name = "owfs-posix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "POSIX file API over owfs (shared by the FUSE mount and the NFS/SMB/S3 gateways)"
+
+[dependencies]
+owfs-client = { path = "../owfs-client" }
+owfs-meta = { path = "../owfs-meta" }
+tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
+libc = "0.2"
+tracing = "0.1"
+
+[dev-dependencies]
+owfs-blockio = { path = "../owfs-blockio" }
+owfs-chunkserver = { path = "../owfs-chunkserver" }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tempfile = "3"
