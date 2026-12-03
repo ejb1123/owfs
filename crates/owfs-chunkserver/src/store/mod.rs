@@ -220,3 +220,43 @@ impl ChunkStore {
         each!(self, s => s.inventory())
     }
 }
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use std::time::Instant;
+
+    /// Put throughput, v2 vs v3, sequential and concurrent. Ignored by
+    /// default: `OWFS_BENCH_DIR=~/fake-nvme cargo test --release -p
+    /// owfs-chunkserver store_put_throughput -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore]
+    async fn store_put_throughput() {
+        let dir = std::env::var("OWFS_BENCH_DIR").unwrap_or_else(|_| std::env::temp_dir().display().to_string());
+        let path = std::path::Path::new(&dir).join("owfs-store-bench.img");
+        for v3 in [false, true] {
+            for (conc, size) in [(1usize, 4096usize), (32, 4096), (32, 65536)] {
+                let _ = std::fs::remove_file(&path);
+                let io = IoEngine::start(FileDevice::create_image(&path, 1 << 30).unwrap(), IoOptions::default()).unwrap();
+                let s = if v3 { ChunkStore::format(io, 65536).await.unwrap() } else { ChunkStore::format_v2(io, 65536).await.unwrap() };
+                let n = 2000usize;
+                let t = Instant::now();
+                let mut set = tokio::task::JoinSet::new();
+                for w in 0..conc {
+                    let s = s.clone();
+                    set.spawn(async move {
+                        let data = vec![w as u8; size];
+                        for i in (w..n).step_by(conc) {
+                            let id = ChunkId { stripe: StripeId { inode: 1, stripe: i as u64 }, version: 1, index: 0 };
+                            s.put(&id, &data).await.unwrap();
+                        }
+                    });
+                }
+                while set.join_next().await.is_some() {}
+                let secs = t.elapsed().as_secs_f64();
+                eprintln!("{} conc {conc:>2} size {size:>5}: {:>8.0} puts/s", if v3 { "v3" } else { "v2" }, n as f64 / secs);
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
