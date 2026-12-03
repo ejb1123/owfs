@@ -533,11 +533,9 @@ mod tests {
         assert_eq!(c, Credentials::new("ak", "sk"));
         assert!(Credentials::parse("AWS_ACCESS_KEY_ID=ak").is_none());
         assert_eq!(format!("{c:?}"), "Credentials(ak, <secret>)", "never print the secret");
-        // SAFETY: test-only env mutation, names unique to this test.
-        unsafe {
-            std::env::set_var("OWFS_S3_LOOKUP_T_1_ACCESS_KEY_ID", "a1");
-            std::env::set_var("OWFS_S3_LOOKUP_T_1_SECRET_ACCESS_KEY", "s1");
-        }
+        // Names unique to this test.
+        std::env::set_var("OWFS_S3_LOOKUP_T_1_ACCESS_KEY_ID", "a1");
+        std::env::set_var("OWFS_S3_LOOKUP_T_1_SECRET_ACCESS_KEY", "s1");
         assert_eq!(Credentials::lookup("lookup-t.1"), Some(Credentials::new("a1", "s1")));
     }
 
