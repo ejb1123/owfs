@@ -180,21 +180,59 @@ mod tests {
 mod bench {
     use super::*;
 
-    /// Encode throughput. Ignored by default:
-    /// `cargo test --release -p owfs-ec encode_throughput -- --ignored --nocapture`
+    fn mibs(bytes: usize, secs: f64) -> f64 {
+        bytes as f64 / secs / (1 << 20) as f64
+    }
+
+    /// Encode, degraded-decode and rebuild throughput per core for narrow
+    /// and wide layouts. Ignored by default:
+    /// `cargo test --release -p owfs-ec ec_throughput -- --ignored --nocapture`
     #[test]
     #[ignore]
-    fn encode_throughput() {
-        for (k, m) in [(3u8, 2u8), (4, 2)] {
-            let l = StripeLayout::new(k, m, 64 * 1024).unwrap();
-            let data = vec![7u8; l.stripe_bytes()];
-            let n = 2000;
-            let t = std::time::Instant::now();
-            for _ in 0..n {
-                std::hint::black_box(encode_stripe(&l, &data).unwrap());
+    fn ec_throughput() {
+        for (k, m) in [(3u8, 2u8), (4, 2), (8, 2), (16, 2), (16, 3), (16, 4)] {
+            for cs in [4096usize, 64 * 1024] {
+                let l = StripeLayout::new(k, m, cs).unwrap();
+                let data: Vec<u8> = (0..l.stripe_bytes()).map(|i| (i * 131 % 251) as u8).collect();
+                let n = (256 << 20) / l.stripe_bytes(); // ~256 MiB of user data per case
+                let t = std::time::Instant::now();
+                let mut shards = Vec::new();
+                for _ in 0..n {
+                    shards = std::hint::black_box(encode_stripe(&l, &data).unwrap());
+                }
+                let enc = mibs(n * l.stripe_bytes(), t.elapsed().as_secs_f64());
+                // Degraded read: lose m data shards, decode the stripe.
+                let lost = |sh: &Vec<Vec<u8>>| {
+                    let mut o: Vec<Option<Vec<u8>>> = sh.iter().cloned().map(Some).collect();
+                    for i in 0..l.parity_shards() {
+                        o[i * 2 % l.data_shards()] = None;
+                    }
+                    o
+                };
+                let mut dec_t = 0.0;
+                for _ in 0..n {
+                    let o = lost(&shards);
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(decode_stripe(&l, o, data.len()).unwrap());
+                    dec_t += t.elapsed().as_secs_f64();
+                }
+                let dec = mibs(n * l.stripe_bytes(), dec_t);
+                // Rebuild: one lost shard, regenerate it (repair).
+                let mut reb_t = 0.0;
+                for _ in 0..n {
+                    let mut o: Vec<Option<Vec<u8>>> = shards.iter().cloned().map(Some).collect();
+                    o[1] = None;
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(reconstruct_all(&l, o).unwrap());
+                    reb_t += t.elapsed().as_secs_f64();
+                }
+                // Rebuild rate in rebuilt-shard bytes: what a repair writes.
+                let reb = mibs(n * cs, reb_t);
+                eprintln!(
+                    "{k:>2}+{m} chunk {:>3} KiB: encode {enc:>7.0} MiB/s data | decode (m data lost) {dec:>7.0} MiB/s data | rebuild 1 shard {reb:>6.0} MiB/s rebuilt",
+                    cs / 1024
+                );
             }
-            let s = t.elapsed().as_secs_f64();
-            eprintln!("{k}+{m} 64 KiB chunks: {:.0} MiB/s of data per core", (n * l.stripe_bytes()) as f64 / s / (1 << 20) as f64);
         }
     }
 }

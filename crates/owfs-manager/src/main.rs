@@ -66,8 +66,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let health = m.health_pass().await?;
         let scrub = m.scrub_pass().await?;
         let repair = m.repair_pass().await?;
+        let drain = m.drain_pass().await?;
         let moves = m.rebalance_pass().await?;
-        println!("health changes: {health:?}\nscrub: {scrub:?}\nrepair: {repair:?}\nrebalance moves: {moves}");
+        println!("health changes: {health:?}\nscrub: {scrub:?}\nrepair: {repair:?}\ndrain: {drain:?}\nrebalance moves: {moves}");
         return Ok(());
     }
 
@@ -90,6 +91,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             if r.stripes_repaired > 0 || r.stuck > 0 {
                 tracing::info!(?r, "repair");
             }
+            m.drain_pass().await?;
             if last_rebalance.elapsed() >= Duration::from_secs(args.rebalance_secs) {
                 m.rebalance_pass().await?;
                 last_rebalance = tokio::time::Instant::now();

@@ -17,8 +17,13 @@
 
 pub mod cache;
 pub mod crypt;
+mod degraded;
+pub mod layouts;
 pub mod meta;
+pub mod reduce;
 pub mod seglog;
+
+pub use layouts::FileClients;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_core::layout::StripeLayout;
@@ -114,6 +119,8 @@ struct NodeTable {
     state: HashMap<u32, NodeState>,
     /// Failure domain per node (absent/empty = its own).
     domain: HashMap<u32, String>,
+    /// Nodes being drained: readable, but never chosen for new data.
+    draining: std::collections::HashSet<u32>,
 }
 
 impl NodeTable {
@@ -136,6 +143,9 @@ pub struct Client {
     /// Keys of the encrypted volumes this client has open, by file inode
     /// (docs/design-security.md). Shared by clones of the client.
     ciphers: Arc<RwLock<HashMap<u64, Arc<owfs_crypt::VolumeCipher>>>>,
+    /// Data-path handshake token, if not the cluster token (a tenant's
+    /// refreshed capability; see `MetaClient::capability_source`).
+    wire_token: Arc<RwLock<Option<owfs_wire::TokenSource>>>,
 }
 
 impl Client {
@@ -168,6 +178,7 @@ impl Client {
             http,
             shard_bytes: Arc::default(),
             ciphers: Arc::default(),
+            wire_token: Arc::default(),
         })
     }
 
@@ -228,6 +239,12 @@ impl Client {
         t.urls = infos.iter().map(|n| (n.id, owfs_auth::url(n.url.trim_end_matches('/')))).collect();
         t.state = infos.iter().map(|n| (n.id, n.state)).collect();
         t.domain = infos.iter().map(|n| (n.id, n.domain.clone())).collect();
+        t.draining = infos.iter().filter(|n| n.draining).map(|n| n.id).collect();
+    }
+
+    /// Is this node being drained (readable, but takes no new data)?
+    pub fn is_draining(&self, id: u32) -> bool {
+        self.nodes.read().unwrap().draining.contains(&id)
     }
 
     /// Failure domain key of a node (see `NodeInfo::domain_key`).
@@ -242,6 +259,13 @@ impl Client {
     }
 
     /// Replace the HTTP client (e.g. custom timeouts or connection pooling).
+    /// Use `source` instead of the cluster token for data-path connections
+    /// (shared with clones of this client; existing connections are dropped).
+    pub fn set_wire_token_source(&self, source: owfs_wire::TokenSource) {
+        *self.wire_token.write().unwrap() = Some(source);
+        self.wire.write().unwrap().clear();
+    }
+
     pub fn with_http(mut self, http: reqwest::Client) -> Self {
         self.http = http;
         self
@@ -252,14 +276,14 @@ impl Client {
     }
 
     /// Placement candidates for a stripe: rendezvous order over nodes that
-    /// aren't Out, with Up nodes before Down ones, each group spread over
+    /// aren't Out or draining, with Up nodes before Down ones, each group spread over
     /// failure domains (every domain's best node first, then the
     /// second-best...). The first `width` are the preferred placement; the
     /// rest are fallbacks.
     pub fn candidates(&self, sid: StripeId) -> Vec<u32> {
         let t = self.nodes.read().unwrap();
         let ids: Vec<NodeId> =
-            t.state.iter().filter(|(_, s)| **s != NodeState::Out).map(|(&id, _)| NodeId(id)).collect();
+            t.state.iter().filter(|(id, s)| **s != NodeState::Out && !t.draining.contains(id)).map(|(&id, _)| NodeId(id)).collect();
         let ranked: Vec<u32> = rank_nodes(sid.key(), &ids).into_iter().map(|n| n.0).collect();
         let (up, down): (Vec<u32>, Vec<u32>) = ranked.into_iter().partition(|id| t.state[id] == NodeState::Up);
         let mut out = spread_domains(&up, |n| t.domain_key(n));
@@ -287,7 +311,11 @@ impl Client {
         match pools.get(&node) {
             Some((u, w)) if *u == url => Some(w.clone()),
             _ => {
-                let w = Arc::new(owfs_wire::WireClient::from_url(&url, owfs_auth::token()));
+                let mut w = owfs_wire::WireClient::from_url(&url, owfs_auth::token());
+                if let Some(src) = self.wire_token.read().unwrap().clone() {
+                    w = w.with_token_source(src);
+                }
+                let w = Arc::new(w);
                 pools.insert(node, (url, w.clone()));
                 Some(w)
             }

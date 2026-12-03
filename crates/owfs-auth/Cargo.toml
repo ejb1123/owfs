@@ -10,6 +10,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 owfs-tls = { path = "../owfs-tls" }
 tokio = { version = "1", features = ["net"] }
 tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

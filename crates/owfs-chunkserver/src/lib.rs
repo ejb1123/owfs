@@ -245,6 +245,23 @@ impl owfs_wire::Backend for WireBackend {
 /// Serve a chunk server on `listener`: the binary data protocol and the
 /// HTTP API on the same port. Every connection is owned by this future, so
 /// dropping/aborting it stops the node completely.
+/// Accept tenant capabilities (signed by the metadata service with the
+/// cluster token) on the data path, as limited connections: chunks of the
+/// capability's filesystems only. Process-wide; call once at startup.
+/// Without a cluster token nothing is authenticated anyway.
+pub fn accept_capabilities(cluster_token: Option<String>) {
+    let Some(key) = cluster_token else { return };
+    owfs_wire::limits::set_verifier(Box::new(move |presented: &str| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+        let cap = owfs_auth::Capability::verify(presented, &key, now)?;
+        Some(owfs_wire::limits::Grant {
+            filesystems: cap.filesystems,
+            read_only: cap.read_only,
+            ttl: std::time::Duration::from_secs(cap.expires - now),
+        })
+    }));
+}
+
 pub async fn serve(listener: tokio::net::TcpListener, store: ChunkStore, token: Option<String>) -> std::io::Result<()> {
     serve_with_rdma(listener, store, token, None).await
 }

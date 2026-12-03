@@ -1,0 +1,15 @@
+[package]
+name = "owfs-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C ABI over owfs-vfs (libowfs_gw.so) for C front ends such as the Samba VFS module"
+
+[lib]
+name = "owfs_gw"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+owfs-vfs = { path = "../owfs-vfs" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+libc = "0.2"

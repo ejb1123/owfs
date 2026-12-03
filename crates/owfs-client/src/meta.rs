@@ -1,9 +1,10 @@
 //! Client for the owfs metadata service.
 
+use owfs_meta::access;
 use crate::{ClientError, Node};
 use owfs_core::layout::StripeLayout;
 use owfs_core::NodeId;
-use owfs_meta::fs::{DirEntry, FsError, Inode, NodeInfo, NodeState, SnapshotInfo, StripeLoc, Wal};
+use owfs_meta::fs::{DirEntry, FsError, Inode, Layout, NodeInfo, NodeState, SnapshotInfo, StripeLoc, Wal};
 use owfs_meta::{
     AddNodeReq, CloneReq, ClusterConfig, CommitReq, ErrorBody, LeaseReq, LeaseResp, Mutated, NameReq, NodeStateReq,
     PlacementReq, RenameReq, SetAttrReq, SnapReq, SnapshotMap, WalStartReq,
@@ -128,22 +129,73 @@ impl MetaClient {
         self.get(&format!("/readdir/{ino}")).await
     }
     pub async fn mkdir(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, ClientError> {
-        self.post("/mkdir", &NameReq { parent, name: name.into(), mode }).await
+        self.post("/mkdir", &NameReq { parent, name: name.into(), mode, layout: None }).await
     }
     pub async fn create(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, ClientError> {
-        self.post("/create", &NameReq { parent, name: name.into(), mode }).await
+        self.post("/create", &NameReq { parent, name: name.into(), mode, layout: None }).await
+    }
+    /// Create a file with an erasure-coding layout of its own (chunk size 0
+    /// = the cluster's). Fails, removing the file again, if the server
+    /// ignored the layout (a release without per-file layouts).
+    pub async fn create_with_layout(&self, parent: u64, name: &str, mode: u32, layout: Layout) -> Result<Mutated, ClientError> {
+        let m: Mutated = self.post("/create", &NameReq { parent, name: name.into(), mode, layout: Some(layout) }).await?;
+        let got = m.inode.as_ref().and_then(|i| i.layout);
+        let matches = got.is_some_and(|g| {
+            g.data == layout.data && g.parity == layout.parity && (layout.chunk_size == 0 || g.chunk_size == layout.chunk_size)
+        });
+        if !matches {
+            let _ = self.unlink(parent, name).await;
+            return Err(ClientError::Meta(format!(
+                "the metadata server created {name:?} as {} instead of {layout}: it doesn't support per-file layouts; upgrade it",
+                got.map_or("?".into(), |g| g.to_string())
+            )));
+        }
+        Ok(m)
     }
     pub async fn unlink(&self, parent: u64, name: &str) -> Result<Mutated, ClientError> {
-        self.post("/unlink", &NameReq { parent, name: name.into(), mode: 0 }).await
+        self.post("/unlink", &NameReq { parent, name: name.into(), mode: 0, layout: None }).await
     }
     pub async fn rmdir(&self, parent: u64, name: &str) -> Result<Mutated, ClientError> {
-        self.post("/rmdir", &NameReq { parent, name: name.into(), mode: 0 }).await
+        self.post("/rmdir", &NameReq { parent, name: name.into(), mode: 0, layout: None }).await
     }
     pub async fn rename(&self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<Mutated, ClientError> {
         self.post("/rename", &RenameReq { parent, name: name.into(), new_parent, new_name: new_name.into() }).await
     }
     pub async fn setattr(&self, req: SetAttrReq) -> Result<Mutated, ClientError> {
         self.post("/setattr", &req).await
+    }
+    /// POSIX metadata op (`LEVEL_POSIX`): mknod/symlink/link/setattrs/xattrs/rename flags.
+    pub async fn posix(&self, req: owfs_meta::posix_api::PosixReq) -> Result<Mutated, ClientError> {
+        self.post("/posix", &req).await
+    }
+    /// Open (id 0) or renew a client session (locks belong to sessions).
+    pub async fn session(&self, id: u64) -> Result<owfs_meta::lock_api::SessionResp, ClientError> {
+        self.post("/session", &owfs_meta::lock_api::SessionReq { id }).await
+    }
+    pub async fn session_close(&self, id: u64) -> Result<(), ClientError> {
+        self.post("/session/close", &owfs_meta::lock_api::SessionReq { id }).await
+    }
+    /// Take a lock (waits server-side up to a few seconds if `wait`).
+    pub async fn lock(&self, req: &owfs_meta::lock_api::LockReq) -> Result<owfs_meta::lock_api::LockResp, ClientError> {
+        self.post("/lock", req).await
+    }
+    pub async fn lock_test(&self, req: &owfs_meta::lock_api::LockReq) -> Result<owfs_meta::lock_api::LockResp, ClientError> {
+        self.post("/lock/test", req).await
+    }
+    pub async fn unlock(&self, req: &owfs_meta::lock_api::UnlockReq) -> Result<(), ClientError> {
+        self.post("/unlock", req).await
+    }
+    /// This client has `ino` open (keeps it alive as an orphan if unlinked).
+    pub async fn open_ref(&self, session: u64, ino: u64) -> Result<(), ClientError> {
+        self.post("/open", &owfs_meta::lock_api::OpenReq { session, ino }).await
+    }
+    /// Last close on this client; returns stripes of a reaped orphan to delete.
+    pub async fn close_ref(&self, session: u64, ino: u64) -> Result<Vec<owfs_meta::fs::FreedStripe>, ClientError> {
+        self.post("/close", &owfs_meta::lock_api::OpenReq { session, ino }).await
+    }
+    /// Entries (with attributes) after readdir cookie `after` (0 = start).
+    pub async fn readdir_plus(&self, ino: u64, after: u64, limit: usize) -> Result<Vec<owfs_meta::fs::DirEntryPlus>, ClientError> {
+        self.get(&format!("/posix/readdir/{ino}?after={after}&limit={limit}")).await
     }
     /// Current stripe map of a file.
     pub async fn stripes(&self, ino: u64) -> Result<Vec<(u64, StripeLoc)>, ClientError> {
@@ -218,6 +270,10 @@ impl MetaClient {
         let _: Mutated = self.post("/seg/snapshot/delete", &owfs_meta::SnapReq { ino, name: name.into() }).await?;
         Ok(())
     }
+    /// Set a segment volume's data reduction (cluster level `LEVEL_REDUCE`).
+    pub async fn seg_set_reduce(&self, ino: u64, reduce: owfs_meta::fs::Reduce) -> Result<Mutated, ClientError> {
+        self.post("/seg/reduce", &owfs_meta::SegReduceReq { ino, reduce }).await
+    }
     /// Forget a segment epoch the cleaner emptied.
     pub async fn epoch_free(&self, ino: u64, epoch: u64) -> Result<(), ClientError> {
         let _: Mutated = self.post("/seg/epoch/free", &owfs_meta::EpochFreeReq { ino, epoch }).await?;
@@ -249,10 +305,126 @@ impl MetaClient {
     pub async fn set_node_domain(&self, id: u32, domain: &str) -> Result<(), ClientError> {
         self.post("/nodes/domain", &owfs_meta::NodeDomainReq { id, domain: domain.into() }).await
     }
+    /// Start (`true`) or stop draining a node (see `Op::SetNodeDrain`).
+    pub async fn set_node_drain(&self, id: u32, drain: bool) -> Result<(), ClientError> {
+        self.post("/nodes/drain", &owfs_meta::NodeDrainReq { id, drain }).await
+    }
+    /// Unregister a drained or Out node nothing references any more.
+    pub async fn remove_node(&self, id: u32) -> Result<(), ClientError> {
+        self.post("/nodes/remove", &owfs_meta::NodeIdReq { id }).await
+    }
+    /// What metadata still places on each node.
+    pub async fn node_refs(&self) -> Result<Vec<(u32, owfs_meta::fs::NodeRefs)>, ClientError> {
+        self.get("/nodes/refs").await
+    }
+    /// Move a volume's write-ahead-log replicas (conditional: ESTALE if the
+    /// log moved on from `epoch` or `old`).
+    pub async fn update_wal_placement(&self, ino: u64, epoch: u64, old: Vec<u32>, nodes: Vec<u32>) -> Result<Mutated, ClientError> {
+        self.post("/wal/placement", &owfs_meta::WalPlacementReq { ino, epoch, old, nodes }).await
+    }
     /// Commit newly written stripe versions (the commit point of a write).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, ClientError> {
         self.post("/commit", &req).await
     }
+}
+
+/// Tenants, filesystems, credentials (docs/design-tenancy.md).
+impl MetaClient {
+    pub async fn whoami(&self) -> Result<owfs_auth::Principal, ClientError> {
+        self.get("/whoami").await
+    }
+    pub async fn tenants(&self) -> Result<Vec<access::TenantInfo>, ClientError> {
+        self.get("/tenants").await
+    }
+    pub async fn tenant(&self, id: u32) -> Result<access::TenantInfo, ClientError> {
+        self.get(&format!("/tenants/{id}")).await
+    }
+    pub async fn tenant_create(&self, req: &access::TenantCreateReq) -> Result<access::TenantInfo, ClientError> {
+        self.post("/tenants", req).await
+    }
+    pub async fn tenant_update(&self, id: u32, req: &access::TenantUpdateReq) -> Result<access::TenantInfo, ClientError> {
+        self.post(&format!("/tenants/{id}"), req).await
+    }
+    pub async fn tenant_delete(&self, id: u32) -> Result<(), ClientError> {
+        self.post(&format!("/tenants/{id}/delete"), &()).await
+    }
+    pub async fn filesystems(&self) -> Result<Vec<access::FsInfo>, ClientError> {
+        self.get("/fs").await
+    }
+    pub async fn filesystem(&self, id: u32) -> Result<access::FsInfo, ClientError> {
+        self.get(&format!("/fs/{id}")).await
+    }
+    /// A filesystem by name: `name` in the caller's tenant (the default
+    /// tenant for the cluster token), or `tenant/name`.
+    pub async fn filesystem_by_name(&self, spec: &str) -> Result<access::FsInfo, ClientError> {
+        let all = self.filesystems().await?;
+        let found = match spec.split_once('/') {
+            Some((t, n)) => all.into_iter().find(|f| f.tenant_name == t && f.fs.name == n),
+            None => {
+                let me = self.whoami().await?.tenant().unwrap_or(owfs_meta::tenancy::DEFAULT_TENANT);
+                all.into_iter().find(|f| f.fs.tenant == me && f.fs.name == spec)
+            }
+        };
+        found.ok_or(ClientError::Fs(FsError::NotFound))
+    }
+    pub async fn fs_create(&self, req: &access::FsCreateReq) -> Result<access::FsInfo, ClientError> {
+        self.post("/fs", req).await
+    }
+    pub async fn fs_update(&self, id: u32, req: &access::FsUpdateReq) -> Result<access::FsInfo, ClientError> {
+        self.post(&format!("/fs/{id}"), req).await
+    }
+    pub async fn fs_delete(&self, id: u32) -> Result<(), ClientError> {
+        self.post(&format!("/fs/{id}/delete"), &()).await
+    }
+    pub async fn fs_usage(&self, id: u32) -> Result<access::FsUsage, ClientError> {
+        self.get(&format!("/fs/{id}/usage")).await
+    }
+    pub async fn credentials(&self) -> Result<Vec<owfs_meta::tenancy::CredentialInfo>, ClientError> {
+        self.get("/creds").await
+    }
+    pub async fn cred_create(&self, req: &access::CredCreateReq) -> Result<access::NewCredential, ClientError> {
+        self.post("/creds", req).await
+    }
+    pub async fn cred_delete(&self, id: u32) -> Result<(), ClientError> {
+        self.post(&format!("/creds/{id}/delete"), &()).await
+    }
+    /// A signed data-path capability for the caller's filesystems (tenants only).
+    pub async fn capability(&self) -> Result<access::CapabilityResp, ClientError> {
+        self.post("/auth/capability", &()).await
+    }
+
+    /// A data-path token source holding a fresh capability: fetched now,
+    /// then refreshed at half its lifetime by a background task (which ends
+    /// when the source is dropped). Connections closed by a chunk server at
+    /// expiry reconnect with the current one.
+    pub async fn capability_source(&self) -> Result<owfs_wire::TokenSource, ClientError> {
+        let first = self.capability().await?;
+        let mut expires = first.capability.expires;
+        let cell = Arc::new(std::sync::RwLock::new(first.cap));
+        let weak = Arc::downgrade(&cell);
+        let meta = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                let wait = Duration::from_secs(expires.saturating_sub(now) / 2).max(Duration::from_secs(5));
+                tokio::time::sleep(wait).await;
+                let Some(cell) = weak.upgrade() else { return };
+                match meta.capability().await {
+                    Ok(c) => {
+                        expires = c.capability.expires;
+                        *cell.write().unwrap() = c.cap;
+                    }
+                    Err(e) => tracing::warn!(error = %e, "refreshing the data-path capability failed; retrying"),
+                }
+            }
+        });
+        Ok(Arc::new(move || Some(cell.read().unwrap().clone())))
+    }
+}
+
+/// Is the configured token a tenant's (not the cluster token)?
+pub fn tenant_token_configured() -> bool {
+    owfs_auth::token().is_some_and(|t| t.starts_with(owfs_auth::TENANT_TOKEN_PREFIX))
 }
 
 /// Percent-encode a path segment (file names can contain anything but '/').
