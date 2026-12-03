@@ -174,6 +174,8 @@ pub struct Violation {
     pub vol: u32,
     pub block: u64,
     pub session: u32,
+    /// The read came from the writer session (else a reader, which may lag).
+    pub writer: bool,
     pub read_invoke: Ts,
     pub read_complete: Ts,
     pub seen: Seen,
@@ -294,6 +296,7 @@ pub fn check(events: &[Event], staleness: Duration) -> Report {
                 vol: e.vol,
                 block: *block,
                 session: e.session,
+                writer: e.writer,
                 read_invoke: ri,
                 read_complete: rc,
                 seen: *seen,

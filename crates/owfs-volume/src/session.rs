@@ -609,7 +609,12 @@ impl WriteLease {
 
     async fn before_read(&mut self, cache: &mut Data) {
         if !self.holding() && !cache.read_only() && self.last_reload.elapsed() > Duration::from_secs(1) {
-            let _ = cache.reload(false).await;
+            // A reader that can't refresh keeps serving what it has: say so
+            // (durability.md 5: a reader's staleness is bounded only while
+            // its refreshes succeed).
+            if let Err(e) = cache.reload(false).await {
+                tracing::warn!(error = %e, "reader refresh failed; serving the previous view");
+            }
             self.last_reload = Instant::now();
         }
     }

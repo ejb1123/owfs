@@ -332,12 +332,13 @@ impl ChaosCluster {
             let node = meta.add_node(p).await.expect("register chunk server");
             assert_eq!(node.id as usize, i, "node ids follow registration order");
         }
+        // Failure domains need cluster level 2: raise first.
+        meta.raise_level(None).await.expect("raise cluster level");
         for (srv, css) in cfg.servers.iter().enumerate() {
             for &i in css {
                 meta.set_node_domain(i as u32, &format!("server{srv}")).await.expect("set failure domain");
             }
         }
-        meta.raise_level(None).await.expect("raise cluster level");
         c
     }
 
