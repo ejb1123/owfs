@@ -99,3 +99,46 @@ async fn pipelined_writeback_keeps_order_and_loses_nothing_on_failure() {
     // flushed state exactly (no batch committed out of order or half).
     assert_eq!(c.cache(ino, 3).await.read(0, size as u64).await.unwrap(), flushed);
 }
+
+/// Session-style partial writes: the stripes a write patches are prefetched
+/// concurrently (shared access) before the write itself, while write-back
+/// batches are in flight and stripes get rewritten. Prefetched copies must
+/// never be stale: every read and a fresh reader see exactly what was written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefetched_read_modify_write_stays_exact() {
+    let c = Cluster::start().await;
+    let meta = MetaClient::new(&c.meta_url).unwrap();
+    let ino = meta.create(ROOT, "g", 0o644).await.unwrap().inode.unwrap().ino;
+    let size = 32 * STRIPE;
+    let mut image = pattern(size, 99);
+    {
+        let mut w = c.cache(ino, 4).await;
+        w.write(0, &image).await.unwrap();
+        w.destage().await.unwrap(); // every stripe stored: partial writes need RMW
+    }
+    let mut w = c.cache(ino, 4).await;
+    for round in 0..6u64 {
+        // Several small unaligned writes: prefetch them all at once, as
+        // concurrent requests would, then apply them in order.
+        let writes: Vec<(usize, Vec<u8>)> = (0..12u64)
+            .map(|i| {
+                let k = round * 12 + i;
+                let off = ((k as usize).wrapping_mul(104_729) + 4_093) % (size - 9_000);
+                (off, pattern(1 + (k as usize * 613) % 9_000, k + 7))
+            })
+            .collect();
+        futures::future::join_all(writes.iter().map(|(off, d)| w.prefetch_for_write(*off as u64, d.len() as u64))).await;
+        for (off, d) in &writes {
+            w.write(*off as u64, d).await.unwrap();
+            image[*off..off + d.len()].copy_from_slice(d);
+        }
+        // A prefetch of stripes now dirty or in flight must not resurrect old data.
+        w.prefetch_for_write(0, size as u64).await;
+        assert_eq!(w.read(0, size as u64).await.unwrap(), image, "round {round}");
+        if round % 2 == 1 {
+            w.flush().await.unwrap();
+        }
+    }
+    w.destage().await.unwrap();
+    assert_eq!(c.cache(ino, 4).await.read(0, size as u64).await.unwrap(), image, "fresh reader");
+}

@@ -301,7 +301,16 @@ impl Session {
                     }
                     true
                 }
-                None => false,
+                None => {
+                    // Stripes: fetch what the write must patch (RMW) while
+                    // other requests can still run, not under the exclusive
+                    // lock below, so concurrent partial writes read their
+                    // stripes in parallel.
+                    if let Data::Stripes(sc) = &*c {
+                        sc.prefetch_for_write(off, data.len() as u64).await;
+                    }
+                    false
+                }
             }
         };
         if !shared {

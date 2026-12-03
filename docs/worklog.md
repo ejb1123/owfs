@@ -284,3 +284,18 @@ Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
 the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
+**Stripes round 1 (stripes agent):** stripe/NBD volumes, the default layout.
+- Stripe cache copies: the clean cache shares buffers with readers (`load`
+  returns `Arc<Vec<u8>>`: one copy fewer per stripe read from the cluster),
+  committed batches move their buffers into the clean cache instead of
+  cloning every written stripe, full-stripe writes skip the zero-fill.
+- Read-modify-write without the exclusive lock: `Session::write` on stripe
+  volumes first calls `StripeCache::prefetch_for_write` under the shared
+  lock, so concurrent partial writes fetch their stripes in parallel instead
+  of one at a time while holding the cache exclusively. Test:
+  `prefetched_read_modify_write_stays_exact`.
+- NBD: WRITEs run as concurrent tasks (64 per connection) instead of one at
+  a time in the command loop; FLUSH and TRIM/WRITE_ZEROES wait for writes in
+  flight first (a flush covers every write already replied to).
+- `scripts/bench-stripes.sh`: 8 stripe volumes on a throwaway tmpfs cluster
+  per build, ublk and/or NBD, CPU-s/GiB by process type, builds back to back.

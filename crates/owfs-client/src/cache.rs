@@ -161,8 +161,8 @@ impl CleanCache {
     fn get(&self, k: (u64, u64)) -> Option<std::sync::Arc<Vec<u8>>> {
         self.map.get(&k).cloned()
     }
-    fn insert(&mut self, k: (u64, u64), v: Vec<u8>) {
-        if self.map.insert(k, std::sync::Arc::new(v)).is_none() {
+    fn insert(&mut self, k: (u64, u64), v: std::sync::Arc<Vec<u8>>) {
+        if self.map.insert(k, v).is_none() {
             self.order.push_back(k);
         }
         while self.order.len() > CLEAN_CAPACITY {
@@ -341,7 +341,7 @@ impl StripeCache {
                 let mut buf = match (as_writer, self.dirty.get(&stripe), self.overlay.get(&stripe)) {
                     (true, Some(Slot::Data(d)), _) => d.clone(),
                     (false, _, Some(o)) => o.clone(),
-                    _ => self.load(stripe).await?,
+                    _ => self.load(stripe).await?.as_ref().clone(),
                 };
                 buf.resize(sb, 0);
                 buf[a..b].copy_from_slice(&data[src..src + (b - a)]);
@@ -405,24 +405,26 @@ impl StripeCache {
         self.data.layout().stripe_bytes() as u64
     }
 
-    /// Full-length (zero-padded) current contents of one stripe.
-    async fn load(&self, stripe: u64) -> Result<Vec<u8>, ClientError> {
+    /// Full-length (zero-padded) current contents of one stripe. Shared,
+    /// not copied: a stripe read from the cluster goes into the clean cache
+    /// and to the caller as the same buffer.
+    async fn load(&self, stripe: u64) -> Result<std::sync::Arc<Vec<u8>>, ClientError> {
         let sb = self.sb() as usize;
         match self.buffered(stripe) {
-            Some(Slot::Data(d)) => return Ok(d.clone()),
-            Some(Slot::Hole) => return Ok(vec![0; sb]),
+            Some(Slot::Data(d)) => return Ok(std::sync::Arc::new(d.clone())),
+            Some(Slot::Hole) => return Ok(std::sync::Arc::new(vec![0; sb])),
             None => {}
         }
         if let Some(o) = self.overlay.get(&stripe) {
-            return Ok(o.clone());
+            return Ok(std::sync::Arc::new(o.clone()));
         }
         let start = stripe * sb as u64;
         let cached = self.map.lock().unwrap().get(&stripe).cloned();
         let Some(loc) = cached.filter(|_| start < self.size) else {
-            return Ok(vec![0; sb]);
+            return Ok(std::sync::Arc::new(vec![0; sb]));
         };
         if let Some(hit) = self.clean.lock().unwrap().get((stripe, loc.version)) {
-            return Ok(hit.as_ref().clone());
+            return Ok(hit);
         }
         let len = (self.size - start).min(sb as u64) as usize;
         let mut v = match self.data.read_stripe(self.ino, stripe, &loc, len).await {
@@ -436,18 +438,55 @@ impl StripeCache {
                     None => self.meta.stripes(self.ino).await?,
                 };
                 let fresh = map.into_iter().find(|(s, _)| *s == stripe).map(|(_, l)| l);
-                let Some(fresh) = fresh else { return Ok(vec![0; sb]) };
+                let Some(fresh) = fresh else { return Ok(std::sync::Arc::new(vec![0; sb])) };
                 self.map.lock().unwrap().insert(stripe, fresh.clone());
                 self.data.read_stripe(self.ino, stripe, &fresh, len).await?
             }
             Err(e) => return Err(e),
         };
         v.resize(sb, 0);
+        let v = std::sync::Arc::new(v);
         let version = self.map.lock().unwrap().get(&stripe).map_or(0, |l| l.version);
         if version != 0 {
             self.clean.lock().unwrap().insert((stripe, version), v.clone());
         }
         Ok(v)
+    }
+
+    /// Read, without the exclusive lock, the stored stripes that a write of
+    /// `off..off+len` would have to patch (partly covered, not buffered),
+    /// all at once, into the clean cache. The write that follows finds them
+    /// there instead of reading them one by one while holding the cache
+    /// exclusively. Best effort: a failure here is retried by the write.
+    pub async fn prefetch_for_write(&self, off: u64, len: u64) {
+        if self.snapshot.is_some() || self.check_range(off, len).is_err() {
+            return;
+        }
+        let sb = self.sb() as usize;
+        let todo: Vec<u64> = self
+            .pieces(off, len)
+            .into_iter()
+            .filter(|&(s, a, b)| !(a == 0 && b == sb) && self.buffered(s).is_none() && self.needs_fetch(s))
+            .map(|p| p.0)
+            .collect();
+        if todo.is_empty() {
+            return;
+        }
+        let loads: FuturesUnordered<_> = todo.into_iter().map(|s| self.load(s)).collect();
+        let _ = loads.collect::<Vec<_>>().await;
+    }
+
+    /// A stripe whose contents would come from chunk servers (stored, not
+    /// in the clean cache or the log overlay).
+    fn needs_fetch(&self, stripe: u64) -> bool {
+        if self.overlay.contains_key(&stripe) || stripe * self.sb() >= self.size {
+            return false;
+        }
+        let version = match self.map.lock().unwrap().get(&stripe) {
+            Some(l) if l.version != 0 => l.version,
+            _ => return false,
+        };
+        self.clean.lock().unwrap().get((stripe, version)).is_none()
     }
 
     /// Bytes `a..b` of a stored stripe, reading only the 4 KiB blocks of the
@@ -538,7 +577,7 @@ impl StripeCache {
         }
         drop(tries);
         // Fetch every other non-dirty stripe the range touches, concurrently.
-        let mut loaded: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut loaded: HashMap<u64, std::sync::Arc<Vec<u8>>> = HashMap::new();
         let mut todo = pieces.iter().map(|p| p.0).filter(|s| self.buffered(*s).is_none() && !parts.contains_key(s));
         let mut inflight = FuturesUnordered::new();
         loop {
@@ -572,8 +611,15 @@ impl StripeCache {
         let mut src = 0;
         for (stripe, a, b) in self.pieces(off, data.len() as u64) {
             if !matches!(self.dirty.get(&stripe), Some(Slot::Data(_))) {
-                // A write covering the whole stripe doesn't need the old contents.
-                let buf = if a == 0 && b == sb { vec![0; sb] } else { self.load(stripe).await? };
+                // A write covering the whole stripe doesn't need the old
+                // contents: take the new bytes as they are.
+                if a == 0 && b == sb {
+                    self.dirty.insert(stripe, Slot::Data(data[src..src + sb].to_vec()));
+                    src += sb;
+                    continue;
+                }
+                let buf = self.load(stripe).await?;
+                let buf = std::sync::Arc::try_unwrap(buf).unwrap_or_else(|a| a.as_ref().clone());
                 self.dirty.insert(stripe, Slot::Data(buf));
             }
             if let Some(Slot::Data(d)) = self.dirty.get_mut(&stripe) {
@@ -644,7 +690,7 @@ impl StripeCache {
             // zeros. (Stripes wholly past the end are freed by the commit.)
             if new_size % sb != 0 {
                 let last = new_size / sb;
-                let mut buf = self.load(last).await?;
+                let mut buf = self.load(last).await?.as_ref().clone();
                 buf[(new_size % sb) as usize..].fill(0);
                 self.dirty.insert(last, Slot::Data(buf));
             }
@@ -864,7 +910,7 @@ impl StripeCache {
                 let req = CommitReq { ino, stripes: written.clone(), size: size_dirty.then_some(size), wal: wal_mark };
                 match self.meta.commit(req).await {
                     Ok(m) => {
-                        self.committed(&slots, size, wal_mark, retiring, written, m);
+                        self.committed(slots, size, wal_mark, retiring, written, m);
                         return Ok(());
                     }
                     Err(e) => {
@@ -902,7 +948,7 @@ impl StripeCache {
     }
 
     /// Bookkeeping after a batch's commit.
-    fn committed(&mut self, slots: &BTreeMap<u64, Slot>, size: u64, wal_mark: Option<(u64, u64)>, retiring: bool, written: Vec<StripeWrite>, m: owfs_meta::Mutated) {
+    fn committed(&mut self, slots: std::sync::Arc<BTreeMap<u64, Slot>>, size: u64, wal_mark: Option<(u64, u64)>, retiring: bool, written: Vec<StripeWrite>, m: owfs_meta::Mutated) {
         let (ino, sb) = (self.ino, self.sb());
         {
             let mut map = self.map.lock().unwrap();
@@ -918,13 +964,15 @@ impl StripeCache {
         }
 
         // Just-written stripes are the freshest copies: keep them for reads.
+        // The batch's tasks are done, so the buffers are ours to move.
         {
+            let slots = std::sync::Arc::try_unwrap(slots).unwrap_or_else(|a| clone_slots(&a));
             let map = self.map.lock().unwrap();
             let mut clean = self.clean.lock().unwrap();
-            for (stripe, slot) in slots.iter() {
+            for (stripe, slot) in slots {
                 if let Slot::Data(buf) = slot {
-                    if let Some(l) = map.get(stripe) {
-                        clean.insert((*stripe, l.version), buf.clone());
+                    if let Some(l) = map.get(&stripe) {
+                        clean.insert((stripe, l.version), std::sync::Arc::new(buf));
                     }
                 }
             }

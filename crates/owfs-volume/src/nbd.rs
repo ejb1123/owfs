@@ -282,12 +282,20 @@ async fn reply<W: AsyncWrite + Unpin>(w: &mut W, opt: u32, typ: u32, data: &[u8]
 
 /// Reads served concurrently per connection.
 const READ_CONCURRENCY: usize = 64;
+/// Writes in flight per connection (their payloads are buffered here).
+const WRITE_CONCURRENCY: usize = 64;
 
-/// Serve NBD commands. READs run concurrently (shared lock on the cache, so
-/// a 32 MiB read and many small ones overlap their network fetches); WRITE,
-/// TRIM, FLUSH and lease work are applied in arrival order under the
-/// exclusive lock. Replies go out as they complete, in any order, which NBD
-/// allows (matched by handle).
+/// Serve NBD commands. READs and WRITEs run concurrently: reads under the
+/// cache's shared lock (a 32 MiB read and many small ones overlap their
+/// network fetches), writes as their own tasks, so the connection keeps
+/// reading requests while a write waits for write-back, and the stripes
+/// partial writes patch are fetched in parallel (the session serializes
+/// the patching itself). The order of overlapping writes in flight is
+/// undefined, as on a disk. FLUSH waits for every write in flight first
+/// (it covers at least every write already replied to, as NBD requires),
+/// TRIM / WRITE_ZEROES too, so a zeroing never races a write it followed.
+/// Replies go out as they complete, in any order, which NBD allows
+/// (matched by handle).
 async fn transmission<R, W>(r: &mut R, w: &mut W, session: Arc<Session>) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
@@ -314,12 +322,15 @@ where
         let tx = tx; // dropped when this block ends, so the writer finishes
         let limit = Arc::new(tokio::sync::Semaphore::new(READ_CONCURRENCY));
         let mut reads = tokio::task::JoinSet::new();
+        let wlimit = Arc::new(tokio::sync::Semaphore::new(WRITE_CONCURRENCY));
+        let mut writes = tokio::task::JoinSet::new();
         let mut next_renew = tokio::time::Instant::now() + RENEW_EVERY;
         let reply = |res: Result<(), ClientError>, handle: u64| (res.err().map_or(0, |e| errno(&e)), handle, Vec::new());
 
         let result: io::Result<()> = async {
             loop {
                 while reads.try_join_next().is_some() {}
+                while writes.try_join_next().is_some() {}
                 // Wait for the next request without consuming it (fill_buf is
                 // cancel-safe), renewing the lease if it takes a while.
                 tokio::select! {
@@ -365,13 +376,20 @@ where
                     CMD_WRITE => {
                         let mut data = vec![0u8; len as usize];
                         r.read_exact(&mut data).await?;
-                        let res = session.write(off, &data, fua).await;
-                        let _ = tx.send(reply(res, handle)).await;
+                        let permit = wlimit.clone().acquire_owned().await.expect("semaphore open");
+                        let (session, tx) = (session.clone(), tx.clone());
+                        writes.spawn(async move {
+                            let res = session.write(off, &data, fua).await;
+                            let _ = tx.send(reply(res, handle)).await;
+                            drop(permit);
+                        });
                     }
                     CMD_FLUSH => {
+                        while writes.join_next().await.is_some() {}
                         let _ = tx.send(reply(session.flush().await, handle)).await;
                     }
                     CMD_TRIM | CMD_WRITE_ZEROES => {
+                        while writes.join_next().await.is_some() {}
                         let _ = tx.send(reply(session.zero(off, len as u64, fua).await, handle)).await;
                     }
                     CMD_DISC => return Ok(()),
@@ -384,6 +402,7 @@ where
         .await;
 
         while reads.join_next().await.is_some() {}
+        while writes.join_next().await.is_some() {}
         session.close().await;
         result
     };
