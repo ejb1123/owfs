@@ -360,3 +360,14 @@ the parent's snapshot is still the same one (creation time recorded).
 Reads go through the volume session, so backups work for both layouts and
 need no cluster level. Rejected: shipping raw chunk-server shards (ties
 the backup to the layout and node set: useless for DR into another cluster).
+
+### 2026-12-03 — Latency stages: fixed histograms, not tracing spans
+Per-request timing uses `owfs_core::lat`: a fixed enum of stages, each a
+lock-free log-linear histogram (8 sub-buckets per power of two, exact count
+and sum), switched on at run time by a file the process checks once a
+second. Tracing spans would need a subscriber in every daemon, allocate per
+span and cost far more than a 4k request's few microseconds of budget; a
+relaxed load per hook when off is free. Counters only grow, so cross-process
+breakdowns are snapshot diffs (written to /run/owfs/latency) and the shared
+cluster can be timed without restarts. Means add up along a request's path
+at qd 1; percentiles are within a bucket (≤ 12.5%).

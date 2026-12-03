@@ -162,6 +162,30 @@ profiling.
 The sixth drive (nvme0n1, model KCD61LUL7T68, fw 8001) does 3.3k IOPS / 13
 MB/s raw with 2383 error-log entries: excluded. See hardware.md.
 
+## Queue-depth-1 latency (latency branch, 2026-12-03)
+
+`scripts/bench-latency.sh` (fio, qd 1, through ublk, one 8 GiB volume per
+layout on the shared cluster, 1 GiB region written first), deployed
+phase2@3ea2680, client = installed `owfs-ublk`. Mean completion latency in
+µs (p99 in brackets):
+
+| Job | segments RDMA | segments TCP | stripes RDMA | stripes TCP |
+|---|---|---|---|---|
+| 4k random read | 172 (228) | 194 (235) | 166 (216) | 192 (218) |
+| 4k random write, no sync | 29 (58) | 30 (57) | 331 (2507) | 530 (3326) |
+| 4k write + fsync, per pair | **218** (4.6k/s) | 305 (3.3k/s) | 538 (1.9k/s) | 836 (1.2k/s) |
+| 4k O_DSYNC write (FUA) | 158 (237) | 259 (313) | 470 (5079) | 773 (9372) |
+| 64k random read | 245 (350) | 387 (457) | 240 (313) | 357 (457) |
+| 64k random write | 60 (123) | 88 (208) | 336 (2507) | 546 (3424) |
+| 4k read of never-written blocks | 27 (34) | 28 (35) | 28 (36) | 26 (33) |
+
+The last row is ublk + session alone (no network, no drive). Synced 4k
+writes on segment volumes went from 494 µs (stripes, before the segment
+log, RDMA and perf work) to 218 µs per write+fsync. Stripe volumes' unsynced
+writes have millisecond tails: write-back of a 64-stripe cache under random
+writes. Per-stage breakdown: `owfs_core::lat` (see testing.md); the live
+breakdown is in LATENCY_REPORT of the latency branch until it lands here.
+
 ## Data path, in-process cluster on the server (perf branch, 2026-12-03)
 
 **Not end-to-end numbers.** `crates/owfs-volume/examples/volbench.rs`: five
