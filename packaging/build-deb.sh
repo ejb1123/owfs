@@ -2,6 +2,8 @@
 # Build owfs_<ver>_<arch>.deb and libpve-storage-owfs-perl_<ver>_all.deb
 # from a release build. Run on Linux (Debian/Ubuntu/Proxmox):
 #   cargo build --release && packaging/build-deb.sh
+# Building needs cmake and libclang (the RDMA transport's rdma-core shim);
+# rdma-core itself is only loaded at run time.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
@@ -30,11 +32,12 @@ Maintainer: owfs developers
 Section: admin
 Priority: optional
 Depends: libc6, fuse3, nbd-client, gdisk
-Recommends: qemu-utils
+Recommends: qemu-utils, ibverbs-providers, librdmacm1t64 | librdmacm1
 Description: owfs - distributed erasure-coded storage on raw NVMe
  Chunk servers own raw block devices, the metadata service journals the
  namespace on a raw device, the manager rebuilds and rebalances, and volumes
- are exported over NBD (QEMU-native) or mounted with FUSE.
+ are exported over NBD (QEMU-native) or mounted with FUSE. The data path
+ uses RDMA (RoCE/InfiniBand) when rdma-core and a device are present.
 CTL
 echo /etc/owfs/owfs.env > $P/DEBIAN/conffiles
 cat > $P/DEBIAN/postinst <<'SH'

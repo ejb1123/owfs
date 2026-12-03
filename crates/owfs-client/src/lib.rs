@@ -218,6 +218,12 @@ impl Client {
         }
     }
 
+    /// The data-path transport to a node (connecting if needed): RDMA when
+    /// both sides can, else TCP. None if the node is unknown or unreachable.
+    pub async fn shard_transport(&self, node: u32) -> Option<owfs_wire::Transport> {
+        self.wire(node)?.transport().await.ok()
+    }
+
     pub async fn put_shard(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> bool {
         let Some(w) = self.wire(node) else { return false };
         matches!(w.put(c, data).await, Ok(owfs_wire::Status::Ok))
@@ -226,7 +232,7 @@ impl Client {
     /// A shard's bytes, or None if the node is down, lacks it, or it's corrupt.
     pub async fn get_shard(&self, node: u32, c: &ChunkId) -> Option<Vec<u8>> {
         let w = self.wire(node)?;
-        match w.get(c).await {
+        match w.get_sized(c, Some(self.layout.chunk_size())).await {
             Ok(Ok(body)) if body.len() == self.layout.chunk_size() => {
                 self.count(body.len());
                 Some(body)

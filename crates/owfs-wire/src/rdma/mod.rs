@@ -61,6 +61,9 @@ impl RdmaConfig {
         if let Some(mb) = num("OWFS_RDMA_POOL_MB") {
             c.pool_bytes = (mb.max(1) as usize) << 20;
         }
+        if let Some(kb) = num("OWFS_RDMA_POOL_KB") {
+            c.pool_bytes = (kb.max(64) as usize) << 10; // finer, for tests
+        }
         if let Some(n) = num("OWFS_RDMA_CONNS") {
             c.conns = (n as usize).clamp(1, 64);
         }
