@@ -1,5 +1,30 @@
 # Benchmarks
 
+## Real hardware: dev-server (2026-12-03)
+
+Single server, 5 × KIOXIA CD6 7.68 TB (PCIe links at Gen3 x4), 32 cores,
+247 GB RAM, Ubuntu 26.04, kernel 7.0. Installed from the `.deb` with
+`owfs-setup-single-node`, 3+2, 64 KiB chunks, chunk store v3, 3 Raft
+metadata servers. Client on the same host. `scripts/bench-raw-nvme.sh`,
+`scripts/bench-cluster.sh` (64 GiB volume, stripe layout).
+
+| Job | Raw, 1 drive | Raw, 5 drives | owfs via ublk | owfs via NBD |
+|---|---|---|---|---|
+| Sequential write 1M | 3.4 GB/s | 16.9 GB/s | 379 MiB/s | 299 MiB/s |
+| Sequential read 1M | 2.8 GB/s | 14.6 GB/s | 2.17 GB/s | 1.95 GB/s |
+| Random read 4k | 735k IOPS | 3.42M IOPS | 81k IOPS (p50 1.5 ms) | 95k IOPS |
+| Random write 4k | 724k IOPS | 3.27M IOPS | 1.2k IOPS | 1.2k IOPS |
+| 4k write + fsync, qd1 | 38k IOPS (p99 15 µs) | | 886 IOPS (p50 494 µs) | 891 IOPS |
+| Random read 64k qd16×2 | | | 966 MiB/s | 882 MiB/s |
+
+Reading: the drives are idle; owfs software is the limit everywhere. Random
+writes are the stripe read-modify-write problem (phase 2 of the 4 KiB design).
+The rest (one volume session, per-volume locks, client CPU per request) needs
+profiling.
+
+The sixth drive (nvme0n1, model KCD61LUL7T68, fw 8001) does 3.3k IOPS / 13
+MB/s raw with 2383 error-log entries: excluded. See hardware.md.
+
 **Caveat for everything below:** measured in a Lima VM on a MacBook, with
 image files as drives. Until 2026-12-03 those files sat in the VM's `/tmp`,
 which is RAM. Numbers are only useful for before/after comparison of the same

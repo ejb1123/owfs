@@ -1,5 +1,19 @@
 # Hardware and deployment plan
 
+## Actual server: dev-server (dev-server)
+
+- Ubuntu 26.04, kernel 7.0, 32 cores, 247 GB RAM.
+- Data: 6 × KIOXIA CD6 7.68 TB. **nvme0n1 (KCD61LUL7T68, fw 8001) is faulty or
+  misconfigured**: ~130× slower than the others, 2383 controller error-log
+  entries. The other five (KCD6XLUL7T68, fw 8002/8003) do ~735k random-read
+  IOPS and 2.8 GB/s each. All links negotiate PCIe Gen3 x4, not Gen4 (slot or
+  riser), which caps each drive near 3 GB/s.
+- Boot: 2 × Micron 9300 3.84 TB in md RAID1 + LVM (never used by owfs).
+- Network: ConnectX-5 ×2 (mlx5_0..3); ens3f0np0/ens3f1np1 up at 100G on
+  172.16.1.12/.20 (RoCE capable), ens2f* down. Also Broadcom 25G and 1G.
+- Deployed (2026-12-03): `owfs-setup-single-node`, 5 drives, 3+2, address
+  172.16.1.12. Select drives by model (`/dev/disk/by-id`), never by index.
+
 ## Target storage server (first deployment)
 
 - Separate boot disk.
