@@ -334,7 +334,7 @@ pub async fn mark_lost(meta: &MetaClient, lost: &owfs_meta::offline::LostData) -
         let r = if holes.is_empty() {
             Ok(())
         } else {
-            meta.commit(owfs_meta::CommitReq { ino, stripes: holes, size: None, wal: None }).await.map(|_| ())
+            meta.commit(owfs_meta::CommitReq { ino, stripes: holes, size: None, wal: None, fence: None }).await.map(|_| ())
         };
         let _ = meta.lease_release(ino, MARK_LOST_HOLDER).await;
         r?;

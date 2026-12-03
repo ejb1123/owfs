@@ -863,7 +863,7 @@ impl StripeCache {
                 e
             }
             None => {
-                let req = CommitReq { ino, stripes: written.clone(), size: size_dirty.then_some(size), wal: wal_mark };
+                let req = CommitReq { ino, stripes: written.clone(), size: size_dirty.then_some(size), wal: wal_mark, fence: None };
                 match self.meta.commit(req).await {
                     Ok(m) => {
                         self.committed(&slots, size, wal_mark, retiring, written, m);
