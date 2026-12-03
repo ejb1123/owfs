@@ -264,6 +264,39 @@ Cost: about 3 Raft commits plus the participants' prepare and commit, in
 parallel per phase. Only split filesystems pay it, and only for ops whose
 keys span groups.
 
+## Considered: WEKA's model
+
+WEKA runs thousands of "virtual metadata servers" per cluster. Each one is a
+shard that journals into the erasure-coded block layer instead of
+replicating to peers. Owners are computed from a hash ring keyed by inode
+and 8 MB file range, and a failed shard is taken over by replaying its
+journal on another node ([research notes](../../owfs-coord/research/weka/NOTES.md),
+"Metadata and coordination"). What we take from it, and what we don't:
+
+- **Many small units, few heavy ones: adopted.** Buckets (4096 per
+  filesystem) are the mobile unit. Groups are the replication unit. Moving
+  a bucket costs an export of its state, not a new Raft group, so we can
+  rebalance at fine grain without running thousands of Raft heartbeats.
+- **Computed placement with redirects: mostly adopted.** `group_of(ino)` is
+  arithmetic plus one table lookup (the table is a few KB, cached by every
+  client), and a wrong guess costs one `EWRONGGROUP` redirect. The table
+  instead of a pure hash ring lets an operator place a filesystem on purpose
+  and makes a bucket move atomic (one root log entry).
+- **Journal on EC storage, no peer replication: not now.** It saves 2 of
+  the 3 metadata copies' CPU and network, but takeover needs fencing: the
+  old owner must be provably unable to append once a new one replays. WEKA
+  never explains theirs. Raft gives us that for free (terms, majorities),
+  and the metadata rate is far from the bottleneck today. If it becomes
+  one, the place to change is the group's log backend: a group whose log is
+  a segment-log volume with an epoch-fenced writer lease (the seglog already
+  has epochs and sealing) could replace Raft per group without touching
+  routing, buckets or transactions.
+- **Sharding inside a file (8 MB ranges): later.** One huge stripe volume's
+  map lives in one bucket. Segment volumes keep their block map in the log,
+  so their metadata is tiny. If stripe volumes need it, the stripe map can be
+  split by range into sub-buckets the same way, with the inode record
+  staying put.
+
 ## Levels
 
 | placeholder | ops |
