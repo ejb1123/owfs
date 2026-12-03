@@ -31,6 +31,9 @@ enum Cmd {
     /// Versions and upgrades.
     #[command(subcommand)]
     Cluster(ClusterCmd),
+    /// Metadata servers: membership of the Raft group.
+    #[command(subcommand)]
+    Meta(MetaCmd),
     /// Data protection: how many stripes are degraded (a shard on a node
     /// that isn't Up, or not placed). The manager repairs them.
     Health,
@@ -47,6 +50,52 @@ enum ClusterCmd {
         #[arg(long)]
         level: Option<u32>,
     },
+}
+
+#[derive(Subcommand)]
+enum MetaCmd {
+    /// List metadata servers: id, voter or learner, replication progress
+    /// (of the root group, or of `--group`).
+    Members {
+        #[arg(long, default_value_t = 0)]
+        group: u32,
+    },
+    /// Metadata groups, where their buckets are, and moves in progress.
+    Map,
+    /// Create a metadata group hosted on these servers (each must be a
+    /// member of the root group, e.g. added with `meta add URL --learner`).
+    GroupCreate {
+        #[arg(required = true)]
+        servers: Vec<String>,
+    },
+    /// Add a server to a metadata group.
+    GroupAdd { group: u32, url: String },
+    /// Remove a server from a metadata group.
+    GroupRemove { group: u32, url: String },
+    /// Move buckets of a filesystem to another group ("all", or ranges
+    /// like 0-2047,4000). Clone families are moved whole.
+    Move {
+        #[arg(long, default_value_t = 0)]
+        fs: u32,
+        buckets: String,
+        to: u32,
+        /// Wait until the move has finished.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Add a metadata server (start it first with `owfs-meta --join --url URL`).
+    /// It catches up as a learner, then becomes a voter.
+    Add {
+        url: String,
+        /// Keep it a learner (a non-voting replica).
+        #[arg(long)]
+        learner: bool,
+    },
+    /// Remove a metadata server by id or URL (one at a time; the leader may
+    /// remove itself, it steps down afterwards).
+    Remove { member: String },
+    /// Hand leadership to another server (default: the most up-to-date one).
+    Transfer { id: Option<u32> },
 }
 
 #[derive(Subcommand)]
@@ -187,6 +236,90 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             }
             NodeCmd::Out { id } => meta.set_node_state(*id, NodeState::Out).await?,
             NodeCmd::In { id } => meta.set_node_state(*id, NodeState::Up).await?,
+        }
+        return Ok(());
+    }
+    if let Cmd::Meta(cmd) = &cli.cmd {
+        let info = match cmd {
+            MetaCmd::Members { group } => meta.group_members_of(*group).await?,
+            MetaCmd::Map => {
+                let map = meta.routing().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string(&map).unwrap());
+                    return Ok(());
+                }
+                println!("shard map epoch {}", map.epoch);
+                println!("  group 0 (root)");
+                for (g, i) in &map.groups {
+                    println!("  group {g}: {}", i.members.join(", "));
+                }
+                for (fs, g) in &map.homes {
+                    println!("  fs {fs}: group {g}");
+                }
+                for (fs, t) in &map.splits {
+                    let mut by: std::collections::BTreeMap<u32, std::collections::BTreeSet<u16>> = Default::default();
+                    for (b, g) in t.iter().enumerate() {
+                        by.entry(*g).or_default().insert(b as u16);
+                    }
+                    for (g, set) in by {
+                        println!("  fs {fs} buckets {}: group {g}", owfs_meta::shard::Buckets::Some(set).describe());
+                    }
+                }
+                for m in &map.moves {
+                    let state = if m.committed { "finishing" } else { "copying" };
+                    println!("  move {}: fs {} buckets {} group {} -> {} ({state})", m.id, m.fs, m.buckets.describe(), m.from, m.to);
+                }
+                return Ok(());
+            }
+            MetaCmd::GroupCreate { servers } => {
+                let g = meta.group_create(servers).await?;
+                if cli.json { println!("{g}") } else { println!("created metadata group {g}") }
+                return Ok(());
+            }
+            MetaCmd::GroupAdd { group, url } => meta.group_add(*group, url).await?,
+            MetaCmd::GroupRemove { group, url } => {
+                meta.group_remove(*group, url).await?;
+                return Ok(());
+            }
+            MetaCmd::Move { fs, buckets, to, wait } => {
+                let b = owfs_meta::shard::Buckets::parse(buckets)
+                    .ok_or_else(|| VolumeError::Invalid(format!("bad bucket list {buckets:?}")))?;
+                let ids = meta.move_buckets(*fs, b, *to).await?;
+                if !cli.json {
+                    println!("started moves {ids:?}");
+                }
+                while *wait && meta.routing().await?.moves.iter().any(|m| ids.contains(&m.id)) {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                if cli.json {
+                    println!("{}", serde_json::to_string(&ids).unwrap());
+                }
+                return Ok(());
+            }
+            MetaCmd::Add { url, learner } => meta.add_member(url, *learner).await?,
+            MetaCmd::Remove { member } => {
+                let id = match member.parse::<u32>() {
+                    Ok(id) => id,
+                    Err(_) => {
+                        let m = meta.members().await?;
+                        let url = member.trim_end_matches('/');
+                        m.members.iter().find(|x| x.url == url).map(|x| x.id).ok_or_else(|| VolumeError::NotFound(member.clone()))?
+                    }
+                };
+                meta.remove_member(id).await?
+            }
+            MetaCmd::Transfer { id } => meta.transfer_leadership(*id).await?,
+        };
+        if cli.json {
+            println!("{}", serde_json::to_string(&info).unwrap());
+        } else {
+            let pending = if info.committed { "" } else { "  (change not committed yet)" };
+            println!("term {}  commit {}{pending}", info.term, info.commit);
+            for m in &info.members {
+                let role = if info.leader == Some(m.id) { "leader" } else if m.voter { "voter" } else { "learner" };
+                let contact = m.last_contact_ms.map_or("-".to_string(), |ms| format!("{ms} ms"));
+                println!("  {:>3}  {:<7}  {:<28}  match {:>8}  contact {contact}", m.id, role, m.url, m.match_index);
+            }
         }
         return Ok(());
     }
@@ -344,7 +477,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
         Cmd::Volume(VolCmd::Export { name }) => export(&vols, &name).await?,
         Cmd::Volume(VolCmd::Import { name, size, layout }) => import(&vols, &name, size, layout).await?,
-        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) => unreachable!(),
+        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Meta(_) => unreachable!(),
         Cmd::Status => {
             let c = vols.capacity().await?;
             if cli.json {

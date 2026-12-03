@@ -3,7 +3,8 @@ use owfs_blockio::blockdev::FileDevice;
 use owfs_blockio::ioq::{Backend, IoEngine, IoOptions, PollMode};
 use owfs_meta::fs::Layout;
 use owfs_meta::raft::RaftConfig;
-use owfs_meta::{router, MetaService};
+use owfs_meta::node::{node_router, MetaNode, NodeConfig};
+use owfs_meta::MetaService;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -38,6 +39,22 @@ struct Args {
     /// This server's position in the --peer list (0-based).
     #[arg(long, default_value_t = 0)]
     id: u32,
+    /// This server's own URL, as the other metadata servers reach it
+    /// (default: its --peer entry). Needed with --join.
+    #[arg(long)]
+    url: Option<String>,
+    /// Join an existing cluster instead of bootstrapping one: start with an
+    /// empty configuration and wait to be added (`owfsctl meta add URL`).
+    /// Keep passing it on restarts; the configuration comes from the journal.
+    #[arg(long)]
+    join: bool,
+    /// Directory for the journals of the other metadata groups this server
+    /// hosts (sharded metadata, `owfsctl meta group`).
+    #[arg(long, default_value = "/var/lib/owfs/meta-groups")]
+    group_dir: PathBuf,
+    /// Size of each group journal image (sparse).
+    #[arg(long, default_value = "1G", value_parser = parse_size)]
+    group_size: u64,
     /// Snapshot the namespace and compact the journal every N applied changes.
     #[arg(long, default_value_t = 50_000)]
     compact_after: u64,
@@ -85,22 +102,45 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         return Err(format!("{} does not exist (pass --create-size)", args.device.display()).into());
     };
-    let io = IoEngine::start(dev, IoOptions { backend, poll: PollMode::Adaptive })?;
+    let io_opts = IoOptions { backend, poll: PollMode::Adaptive };
+    let io = IoEngine::start(dev, io_opts)?;
     let format = args.format || created;
     if format {
         tracing::warn!(device = %args.device.display(), "formatting metadata journal");
-        if (layout.data as usize + layout.parity as usize) > args.chunkservers.len() {
+        if !args.join && (layout.data as usize + layout.parity as usize) > args.chunkservers.len() {
             return Err(format!("layout {} needs at least {} --chunkserver", args.layout, layout.data + layout.parity).into());
         }
     }
     if !args.peers.is_empty() && args.id as usize >= args.peers.len() {
         return Err("--id must index into the --peer list".into());
     }
+    if args.join && args.url.is_none() {
+        return Err("--join needs --url (this server's URL as the others reach it)".into());
+    }
     let replicated = args.peers.len() > 1;
-    let mut raft = RaftConfig::cluster(args.id, args.peers.clone());
+    let mut raft = RaftConfig::cluster(args.id, if args.join { vec![] } else { args.peers.clone() });
     raft.compact_after = args.compact_after;
-    let svc = MetaService::start(io, layout, raft, format).await?;
-    if format && !args.chunkservers.is_empty() {
+    raft.url = args.url.clone();
+    raft.join = args.join;
+    // A joining server's journal is filled by the leader: never seed it.
+    let format_seed = format && !args.join;
+    let svc = MetaService::start(io, layout, raft.clone(), format).await?;
+    // This server's URL: what the other metadata servers call it.
+    let my_url = raft.my_url();
+    let my_url = if my_url.is_empty() { format!("http://{}", args.listen) } else { my_url };
+    let node = MetaNode::start(
+        svc.clone(),
+        NodeConfig {
+            url: my_url,
+            group_dir: args.group_dir.clone(),
+            group_size: args.group_size,
+            layout,
+            io: io_opts,
+            raft,
+            tick: std::time::Duration::from_millis(250),
+        },
+    );
+    if format_seed && !args.chunkservers.is_empty() {
         // Register the initial chunk servers once a leader exists. Every
         // formatted server tries; duplicates are refused by the state machine.
         let svc = svc.clone();
@@ -124,7 +164,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    if format {
+    if format_seed {
         // A new cluster starts with every feature this build has. Raising
         // needs a leader and every peer up, so keep trying for a while.
         let svc = svc.clone();
@@ -139,7 +179,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(listen = %args.listen, replicated, "metadata service up");
-    axum::serve(listener, owfs_auth::protect(router(svc), owfs_auth::token()))
+    axum::serve(listener, owfs_auth::protect(node_router(node), owfs_auth::token()))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

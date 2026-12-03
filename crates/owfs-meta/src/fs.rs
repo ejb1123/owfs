@@ -8,9 +8,17 @@
 //! the only place errors happen), then `apply` performs it and can't fail.
 //! Only checked ops are journaled, so replay never sees an invalid op.
 
+use crate::shard::{Buckets, Global, GroupId, Ownership};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
+
+#[path = "fs_shard.rs"]
+mod sharded;
+pub use sharded::BucketPart;
+#[path = "fs_txn.rs"]
+mod txn;
+pub use txn::{CoordTxn, Prepared, TxnId, TxnOp};
 
 pub const ROOT: u64 = 1;
 
@@ -292,6 +300,48 @@ pub enum Op {
     SegSnapshot { ino: u64, name: String, ckpt: MapCheckpoint, size: u64, now: i64 },
     /// Drop a segment-volume snapshot (its epochs become cleanable). Level 3.
     SegSnapshotDelete { ino: u64, name: String },
+    /// Raft configuration change: the group's full new member list. Takes
+    /// effect when appended (see `raft`); nothing in the namespace changes.
+    /// `LEVEL_MEMBERSHIP`.
+    ConfChange { members: Vec<crate::raft::Member> },
+    // ---- sharding (LEVEL_METASHARD, see fs_shard.rs and docs/design-metashard.md)
+    /// Non-root group: adopt the root's global state (nodes, level, map).
+    GlobalSync { global: Global },
+    /// Root: a new group on these servers (id assigned at apply if ALLOCATE_NODE).
+    GroupCreate { id: GroupId, members: Vec<String> },
+    /// Root: the servers hosting a group (a routing hint for clients).
+    GroupMembers { id: GroupId, members: Vec<String> },
+    /// Root: start moving buckets of `fs` (id assigned at apply if 0).
+    MoveBegin { id: u64, fs: u32, buckets: Buckets, from: GroupId, to: GroupId },
+    /// Root: the routing table now points the move's buckets at `to`.
+    MoveCommit { id: u64 },
+    /// Root: give up a move that hasn't committed.
+    MoveAbort { id: u64 },
+    /// Root: the move is finished on both sides.
+    MoveEnd { id: u64 },
+    /// Source: stop changing these buckets (reads still served).
+    BucketFreeze { fs: u32, buckets: Buckets },
+    BucketUnfreeze { fs: u32, buckets: Buckets },
+    /// Forget all state of these buckets (source after a move; target
+    /// before importing, to discard a half-done earlier attempt).
+    BucketDrop { fs: u32, buckets: Buckets },
+    /// Target: one part of a bucket export (not served until activated).
+    BucketImport { part: Box<BucketPart> },
+    /// Target: start serving imported buckets.
+    BucketActivate { fs: u32, buckets: Buckets },
+    // ---- cross-group transactions (LEVEL_METASHARD, fs_txn.rs)
+    /// Participant: check these sub-ops and lock their keys (or refuse).
+    TxnPrepare { id: u64, ops: Vec<TxnOp> },
+    /// Participant: apply a prepared transaction (no-op if unknown).
+    TxnCommit { id: u64, now: i64 },
+    /// Participant: forget a prepared transaction (no-op if unknown).
+    TxnAbort { id: u64 },
+    /// Root: start coordinating (id assigned at apply if 0).
+    TxnBegin { id: u64, plan: Vec<(GroupId, Vec<TxnOp>)>, now: i64 },
+    /// Root: the outcome (the first decision recorded wins).
+    TxnDecide { id: u64, commit: bool },
+    /// Root: every participant has the outcome.
+    TxnEnd { id: u64 },
 }
 
 /// Highest cluster feature level this build understands.
@@ -309,7 +359,16 @@ pub enum Op {
 /// | 2     | `SetNodeDomain` (failure domains) |
 /// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`, `SegSnapshot`, `SegSnapshotDelete` (segment-log volumes) |
 /// | 4     | `Clone` of a segment volume (linked clone: a new segment log whose unwritten blocks read from the origin snapshot) |
-pub const MAX_LEVEL: u32 = 4;
+/// | LEVEL_MEMBERSHIP | `ConfChange` (Raft membership changes) |
+/// | LEVEL_METASHARD | `GlobalSync`, `Group*`, `Move*`, `Bucket*` (sharding) |
+pub const MAX_LEVEL: u32 = 6;
+
+/// Raft membership changes (`ConfChange`). Placeholder number: the main
+/// session assigns the real one at merge (see LEVELS.md).
+pub const LEVEL_MEMBERSHIP: u32 = 5;
+
+/// Metadata sharding (groups, moves, global sync). Placeholder number.
+pub const LEVEL_METASHARD: u32 = 6;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
@@ -323,6 +382,8 @@ impl Op {
             | Op::EpochFree { .. }
             | Op::SegSnapshot { .. }
             | Op::SegSnapshotDelete { .. } => 3,
+            Op::ConfChange { .. } => LEVEL_MEMBERSHIP,
+            op if op.is_shard_op() || op.is_txn_op() => LEVEL_METASHARD,
             _ => 1,
         }
     }
@@ -360,6 +421,12 @@ pub enum FsError {
     /// Needs a higher cluster feature level (finish upgrading every server).
     #[error("EOPNOTSUPP")]
     NotSupported,
+    /// This metadata group doesn't own the key (refresh the shard map).
+    #[error("EWRONGGROUP")]
+    WrongGroup,
+    /// The op's keys live in more than one group: it needs a transaction.
+    #[error("ECROSSGROUP")]
+    CrossGroup,
 }
 
 impl FsError {
@@ -378,6 +445,8 @@ impl FsError {
             "ESTALE" => Self::Stale,
             "EBUSY" => Self::Busy,
             "EOPNOTSUPP" => Self::NotSupported,
+            "EWRONGGROUP" => Self::WrongGroup,
+            "ECROSSGROUP" => Self::CrossGroup,
             _ => return None,
         })
     }
@@ -416,6 +485,31 @@ pub struct Fs {
     nodes: BTreeMap<u32, NodeInfo>,
     next_ino: u64,
     level: u32,
+    // ---- sharding (fs_shard.rs)
+    /// Which group this state machine is (fixed for its lifetime).
+    group: GroupId,
+    /// Buckets this group serves.
+    own: Ownership,
+    /// Buckets being moved out: no changes (reads still served).
+    frozen: BTreeMap<u32, Buckets>,
+    /// Buckets imported but not yet served.
+    importing: BTreeMap<u32, Buckets>,
+    /// Kinds of inodes that local directory entries point at but that live
+    /// in another bucket (so readdir needs no remote lookups).
+    remote: HashMap<u64, Kind>,
+    /// Next per-bucket counter of filesystems this group owns partially.
+    bucket_next: BTreeMap<(u32, u16), u64>,
+    /// Sequential inode counter (local part) of filesystems other than 0
+    /// (filesystem 0 uses `next_ino`).
+    fs_next: BTreeMap<u32, u64>,
+    /// Root: authoritative global state (map, epoch); others: the copy from
+    /// the last `GlobalSync` (nodes and level live in their own fields).
+    global: Global,
+    /// Transactions prepared here, not yet committed or aborted.
+    txns: BTreeMap<u64, Prepared>,
+    /// Root: transactions it coordinates.
+    coord: BTreeMap<u64, CoordTxn>,
+    next_txn: u64,
 }
 
 /// Complete serializable state of the namespace (Raft snapshot payload).
@@ -433,6 +527,29 @@ pub struct FsSnapshot {
     /// Cluster feature level (absent in snapshots from before levels: 1).
     #[serde(default = "level_one")]
     level: u32,
+    // Sharding state, all absent in older snapshots (= a single group).
+    #[serde(default)]
+    group: GroupId,
+    #[serde(default)]
+    own: Ownership,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    frozen: Vec<(u32, Buckets)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    importing: Vec<(u32, Buckets)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remote: Vec<(u64, Kind)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bucket_next: Vec<(u32, u16, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fs_next: Vec<(u32, u64)>,
+    #[serde(default)]
+    global: Global,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    txns: Vec<Prepared>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    coord: Vec<CoordTxn>,
+    #[serde(default)]
+    next_txn: u64,
 }
 
 impl Fs {
@@ -452,7 +569,19 @@ impl Fs {
             nodes: self.nodes.values().cloned().collect(),
             next_ino: self.next_ino,
             level: self.level,
+            group: self.group,
+            own: self.own.clone(),
+            frozen: self.frozen.iter().map(|(f, b)| (*f, b.clone())).collect(),
+            importing: self.importing.iter().map(|(f, b)| (*f, b.clone())).collect(),
+            remote: self.remote.iter().map(|(i, k)| (*i, *k)).collect(),
+            bucket_next: self.bucket_next.iter().map(|(&(f, b), &n)| (f, b, n)).collect(),
+            fs_next: self.fs_next.iter().map(|(f, n)| (*f, *n)).collect(),
+            global: self.global.clone(),
+            txns: self.txns.values().cloned().collect(),
+            coord: self.coord.values().cloned().collect(),
+            next_txn: self.next_txn,
         };
+        snap.remote.sort_by_key(|r| r.0);
         // Deterministic order, so identical states give identical snapshots.
         snap.inodes.sort_by_key(|i| i.ino);
         snap.dirs.sort_by_key(|d| d.0);
@@ -480,6 +609,17 @@ impl Fs {
             nodes: s.nodes.into_iter().map(|n| (n.id, n)).collect(),
             next_ino: s.next_ino,
             level: s.level,
+            group: s.group,
+            own: s.own,
+            frozen: s.frozen.into_iter().collect(),
+            importing: s.importing.into_iter().collect(),
+            remote: s.remote.into_iter().collect(),
+            bucket_next: s.bucket_next.into_iter().map(|(f, b, n)| ((f, b), n)).collect(),
+            fs_next: s.fs_next.into_iter().collect(),
+            global: s.global,
+            txns: s.txns.into_iter().map(|t| (t.id, t)).collect(),
+            coord: s.coord.into_iter().map(|t| (t.id, t)).collect(),
+            next_txn: s.next_txn.max(1),
         }
     }
 }
@@ -490,7 +630,7 @@ impl Default for Fs {
     }
 }
 
-fn check_name(name: &str) -> FsResult<()> {
+pub(crate) fn check_name(name: &str) -> FsResult<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err(FsError::Invalid);
     }
@@ -534,7 +674,33 @@ impl Fs {
             nodes: BTreeMap::new(),
             next_ino: ROOT + 1,
             level: 1,
+            group: crate::shard::ROOT_GROUP,
+            own: Ownership::everything(),
+            frozen: BTreeMap::new(),
+            importing: BTreeMap::new(),
+            remote: HashMap::new(),
+            bucket_next: BTreeMap::new(),
+            fs_next: BTreeMap::new(),
+            global: Global::default(),
+            txns: BTreeMap::new(),
+            coord: BTreeMap::new(),
+            next_txn: 1,
         }
+    }
+
+    /// Empty state machine of a group other than the root: owns nothing
+    /// (and has no root directory) until buckets are moved to it.
+    pub fn new_group(group: GroupId) -> Self {
+        let mut fs = Self::new();
+        if group != crate::shard::ROOT_GROUP {
+            fs.group = group;
+            fs.own = Ownership::nothing();
+            // Groups only exist from this level on (and need it to sync).
+            fs.level = LEVEL_METASHARD;
+            fs.inodes.clear();
+            fs.dirs.clear();
+        }
+        fs
     }
 
     /// Current cluster feature level.
@@ -710,20 +876,23 @@ impl Fs {
         Ok(self
             .dir(ino)?
             .iter()
-            .map(|(name, &i)| DirEntry { name: name.clone(), ino: i, kind: self.inodes[&i].kind })
+            .map(|(name, &i)| DirEntry { name: name.clone(), ino: i, kind: self.kind_of(i) })
             .collect())
     }
 
-    /// Is `ino` equal to or inside directory `ancestor`?
-    fn is_within(&self, mut ino: u64, ancestor: u64) -> bool {
+    /// Is `ino` equal to or inside directory `ancestor`? Refused with
+    /// `CrossGroup` if the walk reaches an inode this group doesn't hold
+    /// (the transaction coordinator checks those renames).
+    fn is_within(&self, mut ino: u64, ancestor: u64) -> FsResult<bool> {
         loop {
             if ino == ancestor {
-                return true;
+                return Ok(true);
             }
-            if ino == ROOT {
-                return false;
+            let i = self.inodes.get(&ino).ok_or(FsError::CrossGroup)?;
+            if ino == ROOT || i.parent == ino {
+                return Ok(false); // a filesystem root
             }
-            ino = self.inodes[&ino].parent;
+            ino = i.parent;
         }
     }
 
@@ -732,13 +901,21 @@ impl Fs {
     /// replica applies the same order, so they all resolve identically.
     pub fn resolve_ids(&self, op: Op) -> Op {
         match op {
-            Op::Mkdir { parent, name, ino: ALLOCATE, mode, now } => Op::Mkdir { parent, name, ino: self.next_ino, mode, now },
+            Op::Mkdir { parent, name, ino: ALLOCATE, mode, now } => {
+                let ino = self.alloc_ino(parent, &name);
+                Op::Mkdir { parent, name, ino, mode, now }
+            }
             Op::Create { parent, name, ino: ALLOCATE, mode, now, layout } => {
-                Op::Create { parent, name, ino: self.next_ino, mode, now, layout }
+                let ino = self.alloc_ino(parent, &name);
+                Op::Create { parent, name, ino, mode, now, layout }
             }
             Op::Clone { src, snapshot, parent, name, ino: ALLOCATE, mode, now } => {
-                Op::Clone { src, snapshot, parent, name, ino: self.next_ino, mode, now }
+                // In the source's bucket: shared chunk refcounts never cross buckets.
+                let ino = self.alloc_ino_in(src);
+                Op::Clone { src, snapshot, parent, name, ino, mode, now }
             }
+            op if op.is_shard_op() => self.resolve_shard_ids(op),
+            op if op.is_txn_op() => self.resolve_txn_ids(op),
             Op::AddNode { id: ALLOCATE_NODE, url } => Op::AddNode { id: self.next_node_id(), url },
             op => op,
         }
@@ -761,8 +938,36 @@ impl Fs {
         if op.min_level() > self.level {
             return Err(FsError::NotSupported);
         }
+        if op.is_shard_op() {
+            return self.check_shard_op(op);
+        }
+        if op.is_txn_op() {
+            return self.check_txn_op(op);
+        }
+        self.check_placement_of(op)?;
+        self.check_locks(op)?;
         match op {
-            Op::Noop => {}
+            // Validated by the leader before proposing (see raft): it's
+            // already in effect by the time it's applied.
+            Op::Noop | Op::ConfChange { .. } => {}
+            Op::GlobalSync { .. }
+            | Op::GroupCreate { .. }
+            | Op::GroupMembers { .. }
+            | Op::MoveBegin { .. }
+            | Op::MoveCommit { .. }
+            | Op::MoveAbort { .. }
+            | Op::MoveEnd { .. }
+            | Op::BucketFreeze { .. }
+            | Op::BucketUnfreeze { .. }
+            | Op::BucketDrop { .. }
+            | Op::BucketImport { .. }
+            | Op::BucketActivate { .. }
+            | Op::TxnPrepare { .. }
+            | Op::TxnCommit { .. }
+            | Op::TxnAbort { .. }
+            | Op::TxnBegin { .. }
+            | Op::TxnDecide { .. }
+            | Op::TxnEnd { .. } => unreachable!("handled above"),
             // Deterministic on every replica: only monotonic. Whether servers
             // *support* the level is checked by the leader before proposing.
             Op::SetLevel { level } => {
@@ -796,7 +1001,7 @@ impl Fs {
                 check_name(new_name)?;
                 let src = self.lookup(*parent, name)?;
                 let dst_dir = self.dir(*new_parent)?;
-                if src.kind == Kind::Dir && self.is_within(*new_parent, src.ino) {
+                if src.kind == Kind::Dir && parent != new_parent && self.is_within(*new_parent, src.ino)? {
                     return Err(FsError::Invalid); // can't move a dir inside itself
                 }
                 if let Some(&dst) = dst_dir.get(new_name) {
@@ -878,22 +1083,7 @@ impl Fs {
                 self.snap(*ino, name)?;
             }
             Op::Clone { src, snapshot, parent, name, .. } => {
-                let i = self.get(*src)?;
-                if i.kind != Kind::File {
-                    return Err(FsError::IsDir);
-                }
-                match &i.seg {
-                    // Same op, new meaning for segment volumes: only once
-                    // every server can replay it (the level is replicated
-                    // state, so this is deterministic on every replica).
-                    Some(_) if self.level < SEG_CLONE_LEVEL => return Err(FsError::NotSupported),
-                    Some(seg) => {
-                        seg.snapshot(snapshot).ok_or(FsError::NotFound)?;
-                    }
-                    None => {
-                        self.snap(*src, snapshot)?;
-                    }
-                }
+                self.check_clone_source(*src, snapshot)?;
                 check_name(name)?;
                 if self.dir(*parent)?.contains_key(name) {
                     return Err(FsError::Exists);
@@ -1006,8 +1196,33 @@ impl Fs {
     /// referenced (their shards can be deleted).
     pub fn apply(&mut self, op: &Op) -> Vec<FreedStripe> {
         let mut freed = Vec::new();
+        if op.is_shard_op() {
+            return self.apply_shard_op(op);
+        }
+        if op.is_txn_op() {
+            return self.apply_txn_op(op);
+        }
+        self.note_global_change(op);
         match op.clone() {
-            Op::Noop => {}
+            Op::Noop | Op::ConfChange { .. } => {}
+            Op::GlobalSync { .. }
+            | Op::GroupCreate { .. }
+            | Op::GroupMembers { .. }
+            | Op::MoveBegin { .. }
+            | Op::MoveCommit { .. }
+            | Op::MoveAbort { .. }
+            | Op::MoveEnd { .. }
+            | Op::BucketFreeze { .. }
+            | Op::BucketUnfreeze { .. }
+            | Op::BucketDrop { .. }
+            | Op::BucketImport { .. }
+            | Op::BucketActivate { .. }
+            | Op::TxnPrepare { .. }
+            | Op::TxnCommit { .. }
+            | Op::TxnAbort { .. }
+            | Op::TxnBegin { .. }
+            | Op::TxnDecide { .. }
+            | Op::TxnEnd { .. } => unreachable!("handled above"),
             Op::SetLevel { level } => self.level = level,
             Op::Mkdir { parent, name, ino, mode, now } => {
                 self.inodes.insert(
@@ -1030,7 +1245,7 @@ impl Fs {
                 self.dirs.insert(ino, BTreeMap::new());
                 self.link(parent, name, ino, now);
                 self.inodes.get_mut(&parent).unwrap().nlink += 1;
-                self.next_ino = self.next_ino.max(ino + 1);
+                self.note_alloc(ino);
             }
             Op::Create { parent, name, ino, mode, now, layout } => {
                 self.inodes.insert(
@@ -1051,7 +1266,7 @@ impl Fs {
                     },
                 );
                 self.link(parent, name, ino, now);
-                self.next_ino = self.next_ino.max(ino + 1);
+                self.note_alloc(ino);
             }
             Op::Unlink { parent, name, now } => {
                 let ino = self.unlink_entry(parent, &name, now);
@@ -1167,56 +1382,9 @@ impl Fs {
                 i.mtime_ns = now;
                 i.ctime_ns = now;
             }
-            Op::Clone { src, snapshot, parent, name, ino, mode, now } if self.inodes[&src].seg.is_some() => {
-                // Linked clone of a segment volume: an empty segment log
-                // layered over the origin snapshot (which stays pinned:
-                // deleting it, or its volume, is refused while clones exist).
-                let size = self.inodes[&src].seg.as_ref().unwrap().snapshot(&snapshot).unwrap().size;
-                let layout = self.inodes[&src].layout;
-                self.inodes.insert(
-                    ino,
-                    Inode {
-                        ino,
-                        kind: Kind::File,
-                        mode,
-                        size,
-                        mtime_ns: now,
-                        ctime_ns: now,
-                        nlink: 1,
-                        parent: 0,
-                        layout,
-                        origin: Some(Origin { ino: src, snapshot }),
-                        wal: None,
-                        seg: Some(SegLog::default()),
-                    },
-                );
-                self.link(parent, name, ino, now);
-                self.next_ino = self.next_ino.max(ino + 1);
-            }
             Op::Clone { src, snapshot, parent, name, ino, mode, now } => {
-                let snap = self.snaps[&src][&snapshot].clone();
-                let layout = self.inodes[&src].layout;
-                self.ref_map(&snap.map);
-                self.inodes.insert(
-                    ino,
-                    Inode {
-                        ino,
-                        kind: Kind::File,
-                        mode,
-                        size: snap.size,
-                        mtime_ns: now,
-                        ctime_ns: now,
-                        nlink: 1,
-                        parent: 0,
-                        layout,
-                        origin: Some(Origin { ino: src, snapshot }),
-                        wal: None,
-            seg: None,
-                    },
-                );
-                self.maps.insert(ino, snap.map);
+                self.clone_inode(src, &snapshot, ino, mode, now);
                 self.link(parent, name, ino, now);
-                self.next_ino = self.next_ino.max(ino + 1);
             }
             Op::AddNode { id, url } => {
                 self.nodes.insert(id, NodeInfo { id, url, state: NodeState::Up, domain: String::new() });
@@ -1264,6 +1432,84 @@ impl Fs {
             }
         }
         freed
+    }
+
+    /// `src` can be cloned from its snapshot `snapshot`.
+    pub(crate) fn check_clone_source(&self, src: u64, snapshot: &str) -> FsResult<()> {
+        let i = self.get(src)?;
+        if i.kind != Kind::File {
+            return Err(FsError::IsDir);
+        }
+        match &i.seg {
+            // Same op, new meaning for segment volumes: only once
+            // every server can replay it (the level is replicated
+            // state, so this is deterministic on every replica).
+            Some(_) if self.level < SEG_CLONE_LEVEL => return Err(FsError::NotSupported),
+            Some(seg) => {
+                seg.snapshot(snapshot).ok_or(FsError::NotFound)?;
+            }
+            None => {
+                self.snap(src, snapshot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The inode half of `Clone` (no directory entry): a new file sharing
+    /// every stripe of `src`'s snapshot, or for a segment volume a linked
+    /// clone layered over it. Checked by the caller.
+    pub(crate) fn clone_inode(&mut self, src: u64, snapshot: &str, ino: u64, mode: u32, now: i64) {
+        let snapshot = snapshot.to_string();
+        if self.inodes[&src].seg.is_some() {
+                // Linked clone of a segment volume: an empty segment log
+                // layered over the origin snapshot (which stays pinned:
+                // deleting it, or its volume, is refused while clones exist).
+                let size = self.inodes[&src].seg.as_ref().unwrap().snapshot(&snapshot).unwrap().size;
+                let layout = self.inodes[&src].layout;
+                self.inodes.insert(
+                    ino,
+                    Inode {
+                        ino,
+                        kind: Kind::File,
+                        mode,
+                        size,
+                        mtime_ns: now,
+                        ctime_ns: now,
+                        nlink: 1,
+                        parent: 0,
+                        layout,
+                        origin: Some(Origin { ino: src, snapshot }),
+                        wal: None,
+                        seg: Some(SegLog::default()),
+                    },
+                );
+                self.note_alloc(ino);
+            return;
+        }
+        {
+                let snap = self.snaps[&src][&snapshot].clone();
+                let layout = self.inodes[&src].layout;
+                self.ref_map(&snap.map);
+                self.inodes.insert(
+                    ino,
+                    Inode {
+                        ino,
+                        kind: Kind::File,
+                        mode,
+                        size: snap.size,
+                        mtime_ns: now,
+                        ctime_ns: now,
+                        nlink: 1,
+                        parent: 0,
+                        layout,
+                        origin: Some(Origin { ino: src, snapshot }),
+                        wal: None,
+            seg: None,
+                    },
+                );
+                self.maps.insert(ino, snap.map);
+                self.note_alloc(ino);
+        }
     }
 
     fn link(&mut self, parent: u64, name: String, ino: u64, now: i64) {
