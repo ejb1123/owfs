@@ -137,7 +137,21 @@ leader, and reports why.
 | 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
 | 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
 
+| 5* | `LEVEL_TENANCY` (placeholder number): `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone` across filesystems |
+
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
+
+### Tenancy state (`FsSnapshot.tenancy`, `FsSnapshot.fs_next`)
+
+Both `#[serde(default)]`: a snapshot without them loads as one tenant and one
+filesystem, both "default" (id 0), holding every existing inode. Inode
+numbers carry their filesystem in the top 24 bits, so filesystem 0's inodes
+(all below 2^40) are exactly the numbers from before filesystems existed.
+`tenancy = {tenants, filesystems, credentials, next_tenant, next_fs,
+next_cred}`; credentials store only the hex SHA-256 of their secret.
+`fs_next = [(fs, next local inode)]` for filesystems other than 0. Usage
+counters are derived on load, never stored. See
+[design-tenancy.md](design-tenancy.md).
 
 ## Segment-log volumes (client → chunk servers)
 

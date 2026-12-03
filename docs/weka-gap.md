@@ -53,7 +53,10 @@ then a cluster) it's much shorter.
 - **Protocol front ends:** NFS v3/v4, SMB and S3. Plus full POSIX semantics:
   locks, xattrs, ACLs and `mmap` consistency.
 - **Multiple filesystems** with tenant isolation, quotas, and encryption at
-  rest (keys from a key server).
+  rest (keys from a key server). *In progress* ([design](design-tenancy.md)):
+  filesystems with their own namespace, layout and quota; tenants with
+  scoped tokens; every metadata route isolated. Left: chunk server
+  capabilities (data path), encryption at rest (security).
 - **TLS** between all nodes.
 - **Kubernetes CSI driver.**
 

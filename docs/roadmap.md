@@ -51,7 +51,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 14 | later | Metadata | Cross-shard rename (distributed transaction) | needed once #13 lands |
 | 15 | later | Features | S3 tiering, snapshot-to-object | cold data and backup/DR |
 | 16 | later | Clients | NFS v3/v4, SMB, S3 front ends; full POSIX (locks, xattrs, ACLs) | |
-| 17 | later | Features | Multiple filesystems, quotas, tenants, encryption at rest | |
+| 17 | wip | Features | Multiple filesystems, quotas, tenants, encryption at rest | filesystems, quotas (provisioned bytes + inodes, per fs and tenant), tenants with scoped tokens and per-route isolation: branch tenancy, [design](design-tenancy.md); data-path capabilities next; encryption at rest: security |
 | 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | |
 | 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); online drive add/remove not yet |
 | 20 | later | Testing | Offline `fsck`, fault injection, Jepsen-style tests | |

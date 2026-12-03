@@ -1,6 +1,11 @@
 //! Volume management. A volume is a fixed-size, sparse owfs file under the
-//! reserved directory `/.volumes`, so it gets erasure coding, placement and
-//! journaled metadata for free.
+//! reserved directory `.volumes` of a filesystem's root, so it gets erasure
+//! coding, placement and journaled metadata for free.
+//!
+//! Volumes live in a filesystem (docs/design-tenancy.md): `Volumes` works
+//! in one (`$OWFS_FS`, else "default"), and any volume name may be written
+//! `fs/vol` (or `tenant/fs/vol` with the cluster token) to name a volume in
+//! another filesystem.
 
 use owfs_client::meta::{data_client, MetaClient};
 use owfs_client::{Client, ClientError};
@@ -10,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const VOLUME_DIR: &str = ".volumes";
+
+/// Environment variable naming the filesystem `Volumes::connect` uses.
+pub const FS_ENV: &str = "OWFS_FS";
 
 #[derive(Debug, Error)]
 pub enum VolumeError {
@@ -21,6 +29,10 @@ pub enum VolumeError {
     Exists(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("filesystem {0:?} not found")]
+    NoFilesystem(String),
+    #[error("volume quota exceeded in filesystem or tenant (owfsctl fs usage)")]
+    Quota,
     #[error(transparent)]
     Client(#[from] ClientError),
 }
@@ -82,6 +94,8 @@ pub struct Capacity {
 pub struct Volumes {
     meta: MetaClient,
     data: Client,
+    /// Root directory of the filesystem bare volume names refer to.
+    root: u64,
 }
 
 fn check_name(name: &str) -> Result<(), VolumeError> {
@@ -100,16 +114,74 @@ fn map_err(name: &str, e: ClientError) -> VolumeError {
     match e {
         ClientError::Fs(FsError::NotFound) => VolumeError::NotFound(name.into()),
         ClientError::Fs(FsError::Exists) => VolumeError::Exists(name.into()),
+        ClientError::Fs(FsError::QuotaExceeded) => VolumeError::Quota,
+        ClientError::Fs(FsError::CrossDevice) => VolumeError::Invalid(format!("{name}: volumes can't move or clone between filesystems")),
         e => VolumeError::Client(e),
     }
 }
 
 impl Volumes {
+    /// Connect, working in filesystem `$OWFS_FS` (default: "default").
     pub async fn connect(meta_url: &str) -> Result<Self, VolumeError> {
+        let fs = std::env::var(FS_ENV).ok().filter(|f| !f.is_empty());
+        Self::connect_fs(meta_url, fs.as_deref()).await
+    }
+
+    /// Connect, working in filesystem `fs` (`name` or `tenant/name`;
+    /// None = the default filesystem).
+    pub async fn connect_fs(meta_url: &str, fs: Option<&str>) -> Result<Self, VolumeError> {
         let meta = MetaClient::new(meta_url)?;
         let cfg = meta.config().await?;
         let data = data_client(&cfg)?;
-        Ok(Self { meta, data })
+        let v = Self { meta, data, root: ROOT };
+        match fs {
+            None => Ok(v),
+            Some(f) => {
+                let root = v.fs_root(f).await?;
+                Ok(Self { root, ..v })
+            }
+        }
+    }
+
+    /// The same cluster, working in filesystem `fs`.
+    pub async fn in_fs(&self, fs: &str) -> Result<Self, VolumeError> {
+        Ok(Self { root: self.fs_root(fs).await?, ..self.clone() })
+    }
+
+    /// Root directory inode of the filesystem this works in.
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    async fn fs_root(&self, spec: &str) -> Result<u64, VolumeError> {
+        if spec == owfs_meta::tenancy::DEFAULT_NAME {
+            return Ok(ROOT);
+        }
+        match self.meta.filesystem_by_name(spec).await {
+            Ok(f) => Ok(f.root),
+            Err(ClientError::Fs(FsError::NotFound)) => Err(VolumeError::NoFilesystem(spec.into())),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Split `[tenant/]fs/vol` into the volume directory to use and the
+    /// bare volume name.
+    async fn place<'a>(&self, name: &'a str) -> Result<(u64, &'a str), VolumeError> {
+        let (root, vol) = match name.rsplit_once('/') {
+            Some((fs, vol)) => {
+                // `fs` or `tenant/fs`, each a tenancy object name: anything
+                // else (`..`, empty parts) is a bad volume name, not a lookup.
+                let ok = fs.split('/').count() <= 2 && fs.split('/').all(|p| owfs_meta::tenancy::check_object_name(p).is_ok());
+                if !ok {
+                    return Err(VolumeError::BadName(name.into()));
+                }
+                check_name(vol)?;
+                (self.fs_root(fs).await?, vol)
+            }
+            None => (self.root, name),
+        };
+        check_name(vol)?;
+        Ok((self.dir_in(root).await?, vol))
     }
 
     pub fn data(&self) -> &Client {
@@ -121,12 +193,16 @@ impl Volumes {
     }
 
     async fn dir(&self) -> Result<u64, VolumeError> {
-        match self.meta.lookup(ROOT, VOLUME_DIR).await {
+        self.dir_in(self.root).await
+    }
+
+    async fn dir_in(&self, root: u64) -> Result<u64, VolumeError> {
+        match self.meta.lookup(root, VOLUME_DIR).await {
             Ok(i) => Ok(i.ino),
-            Err(ClientError::Fs(FsError::NotFound)) => match self.meta.mkdir(ROOT, VOLUME_DIR, 0o700).await {
+            Err(ClientError::Fs(FsError::NotFound)) => match self.meta.mkdir(root, VOLUME_DIR, 0o700).await {
                 Ok(m) => Ok(m.inode.unwrap().ino),
                 // Someone else created it concurrently.
-                Err(ClientError::Fs(FsError::Exists)) => Ok(self.meta.lookup(ROOT, VOLUME_DIR).await?.ino),
+                Err(ClientError::Fs(FsError::Exists)) => Ok(self.meta.lookup(root, VOLUME_DIR).await?.ino),
                 Err(e) => Err(e.into()),
             },
             Err(e) => Err(e.into()),
@@ -134,35 +210,39 @@ impl Volumes {
     }
 
     pub async fn get(&self, name: &str) -> Result<Inode, VolumeError> {
-        check_name(name)?;
-        let dir = self.dir().await?;
-        self.meta.lookup(dir, name).await.map_err(|e| map_err(name, e))
+        let (dir, vol) = self.place(name).await?;
+        self.meta.lookup(dir, vol).await.map_err(|e| map_err(name, e))
     }
 
     pub async fn info(&self, name: &str) -> Result<VolumeInfo, VolumeError> {
         let i = self.get(name).await?;
-        let names = self.names().await?;
-        Ok(info_of(name, &i, &names))
+        let (dir, vol) = self.place(name).await?;
+        let names = self.names(dir).await?;
+        Ok(info_of(vol, &i, &names))
     }
 
-    /// ino -> volume name, for resolving clone origins.
-    async fn names(&self) -> Result<std::collections::HashMap<u64, String>, VolumeError> {
-        let dir = self.dir().await?;
+    /// ino -> volume name in volume directory `dir`, for clone origins.
+    async fn names(&self, dir: u64) -> Result<std::collections::HashMap<u64, String>, VolumeError> {
         Ok(self.meta.readdir(dir).await?.into_iter().map(|e| (e.ino, e.name)).collect())
     }
 
     /// Create a sparse volume: no space is used until blocks are written.
+    /// Its layout is the filesystem's default volume layout.
     pub async fn create(&self, name: &str, size: u64) -> Result<VolumeInfo, VolumeError> {
-        self.create_with(name, size, VolumeLayout::Stripes).await
+        let (dir, _) = self.place(name).await?;
+        let layout = match self.meta.filesystem(owfs_meta::tenancy::fs_of(dir)).await {
+            Ok(f) if f.fs.volume_layout == owfs_meta::tenancy::VolumeLayout::Segments => VolumeLayout::Segments,
+            _ => VolumeLayout::Stripes, // also: a server from before filesystems
+        };
+        self.create_with(name, size, layout).await
     }
 
     /// Create a sparse volume with the given data layout.
-    pub async fn create_with(&self, name: &str, size: u64, layout: VolumeLayout) -> Result<VolumeInfo, VolumeError> {
-        check_name(name)?;
+    pub async fn create_with(&self, full: &str, size: u64, layout: VolumeLayout) -> Result<VolumeInfo, VolumeError> {
+        let (dir, name) = self.place(full).await?;
         if size == 0 {
             return Err(VolumeError::Invalid("size must be > 0".into()));
         }
-        let dir = self.dir().await?;
         let ino = self.meta.create(dir, name, 0o600).await.map_err(|e| map_err(name, e))?.inode.unwrap().ino;
         if layout == VolumeLayout::Segments {
             if let Err(e) = self.meta.seg_init(ino).await {
@@ -175,13 +255,16 @@ impl Volumes {
                 });
             }
         }
-        self.meta.setattr(SetAttrReq { ino, size: Some(size), ..Default::default() }).await?;
+        if let Err(e) = self.meta.setattr(SetAttrReq { ino, size: Some(size), ..Default::default() }).await {
+            // Over quota (or anything else): don't leave an empty volume.
+            let _ = self.meta.unlink(dir, name).await;
+            return Err(map_err(full, e));
+        }
         Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout })
     }
 
-    pub async fn delete(&self, name: &str) -> Result<(), VolumeError> {
-        check_name(name)?;
-        let dir = self.dir().await?;
+    pub async fn delete(&self, full: &str) -> Result<(), VolumeError> {
+        let (dir, name) = self.place(full).await?;
         let m = self.meta.unlink(dir, name).await.map_err(|e| match e {
             ClientError::Fs(FsError::Busy) => {
                 VolumeError::Invalid(format!("volume {name:?} has linked clones of its snapshots; delete those first"))
@@ -282,11 +365,10 @@ impl Volumes {
         Ok(self.meta.snapshots(i.ino).await?)
     }
 
-    /// Instant linked clone of `src@snap` as volume `dst`.
-    pub async fn clone_volume(&self, src: &str, snap: &str, dst: &str) -> Result<VolumeInfo, VolumeError> {
-        check_name(dst)?;
+    /// Instant linked clone of `src@snap` as volume `dst` (same filesystem).
+    pub async fn clone_volume(&self, src: &str, snap: &str, full_dst: &str) -> Result<VolumeInfo, VolumeError> {
         let s = self.get(src).await?;
-        let dir = self.dir().await?;
+        let (dir, dst) = self.place(full_dst).await?;
         let req = CloneReq { src: s.ino, snapshot: snap.into(), parent: dir, name: dst.into(), mode: 0o600 };
         let m = self.meta.clone_file(req).await.map_err(|e| match e {
             ClientError::Fs(FsError::NotFound) => VolumeError::NotFound(format!("{src}@{snap}")),
@@ -299,14 +381,13 @@ impl Volumes {
         Ok(info_of(dst, &i, &[(s.ino, src.to_string())].into()))
     }
 
-    pub async fn rename(&self, from: &str, to: &str) -> Result<(), VolumeError> {
-        check_name(from)?;
-        check_name(to)?;
-        let dir = self.dir().await?;
-        if self.meta.lookup(dir, to).await.is_ok() {
-            return Err(VolumeError::Exists(to.into()));
+    pub async fn rename(&self, full_from: &str, full_to: &str) -> Result<(), VolumeError> {
+        let (dir, from) = self.place(full_from).await?;
+        let (to_dir, to) = self.place(full_to).await?;
+        if self.meta.lookup(to_dir, to).await.is_ok() {
+            return Err(VolumeError::Exists(full_to.into()));
         }
-        self.meta.rename(dir, from, dir, to).await.map_err(|e| map_err(from, e))?;
+        self.meta.rename(dir, from, to_dir, to).await.map_err(|e| map_err(full_from, e))?;
         Ok(())
     }
 
@@ -317,9 +398,10 @@ impl Volumes {
         if size < i.size {
             return Err(VolumeError::Invalid(format!("shrinking {name} from {} to {size} is not supported", i.size)));
         }
-        self.meta.setattr(SetAttrReq { ino: i.ino, size: Some(size), ..Default::default() }).await?;
-        let names = self.names().await?;
-        Ok(VolumeInfo { size, ..info_of(name, &i, &names) })
+        self.meta.setattr(SetAttrReq { ino: i.ino, size: Some(size), ..Default::default() }).await.map_err(|e| map_err(name, e))?;
+        let (dir, vol) = self.place(name).await?;
+        let names = self.names(dir).await?;
+        Ok(VolumeInfo { size, ..info_of(vol, &i, &names) })
     }
 
     /// Capacity across chunk servers, scaled to user bytes by the EC ratio.

@@ -1,5 +1,6 @@
 //! Client for the owfs metadata service.
 
+use owfs_meta::access;
 use crate::{ClientError, Node};
 use owfs_core::layout::StripeLayout;
 use owfs_core::NodeId;
@@ -247,6 +248,72 @@ impl MetaClient {
     /// Commit newly written stripe versions (the commit point of a write).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, ClientError> {
         self.post("/commit", &req).await
+    }
+}
+
+/// Tenants, filesystems, credentials (docs/design-tenancy.md).
+impl MetaClient {
+    pub async fn whoami(&self) -> Result<owfs_auth::Principal, ClientError> {
+        self.get("/whoami").await
+    }
+    pub async fn tenants(&self) -> Result<Vec<access::TenantInfo>, ClientError> {
+        self.get("/tenants").await
+    }
+    pub async fn tenant(&self, id: u32) -> Result<access::TenantInfo, ClientError> {
+        self.get(&format!("/tenants/{id}")).await
+    }
+    pub async fn tenant_create(&self, req: &access::TenantCreateReq) -> Result<access::TenantInfo, ClientError> {
+        self.post("/tenants", req).await
+    }
+    pub async fn tenant_update(&self, id: u32, req: &access::TenantUpdateReq) -> Result<access::TenantInfo, ClientError> {
+        self.post(&format!("/tenants/{id}"), req).await
+    }
+    pub async fn tenant_delete(&self, id: u32) -> Result<(), ClientError> {
+        self.post(&format!("/tenants/{id}/delete"), &()).await
+    }
+    pub async fn filesystems(&self) -> Result<Vec<access::FsInfo>, ClientError> {
+        self.get("/fs").await
+    }
+    pub async fn filesystem(&self, id: u32) -> Result<access::FsInfo, ClientError> {
+        self.get(&format!("/fs/{id}")).await
+    }
+    /// A filesystem by name: `name` in the caller's tenant (the default
+    /// tenant for the cluster token), or `tenant/name`.
+    pub async fn filesystem_by_name(&self, spec: &str) -> Result<access::FsInfo, ClientError> {
+        let all = self.filesystems().await?;
+        let found = match spec.split_once('/') {
+            Some((t, n)) => all.into_iter().find(|f| f.tenant_name == t && f.fs.name == n),
+            None => {
+                let me = self.whoami().await?.tenant().unwrap_or(owfs_meta::tenancy::DEFAULT_TENANT);
+                all.into_iter().find(|f| f.fs.tenant == me && f.fs.name == spec)
+            }
+        };
+        found.ok_or(ClientError::Fs(FsError::NotFound))
+    }
+    pub async fn fs_create(&self, req: &access::FsCreateReq) -> Result<access::FsInfo, ClientError> {
+        self.post("/fs", req).await
+    }
+    pub async fn fs_update(&self, id: u32, req: &access::FsUpdateReq) -> Result<access::FsInfo, ClientError> {
+        self.post(&format!("/fs/{id}"), req).await
+    }
+    pub async fn fs_delete(&self, id: u32) -> Result<(), ClientError> {
+        self.post(&format!("/fs/{id}/delete"), &()).await
+    }
+    pub async fn fs_usage(&self, id: u32) -> Result<access::FsUsage, ClientError> {
+        self.get(&format!("/fs/{id}/usage")).await
+    }
+    pub async fn credentials(&self) -> Result<Vec<owfs_meta::tenancy::CredentialInfo>, ClientError> {
+        self.get("/creds").await
+    }
+    pub async fn cred_create(&self, req: &access::CredCreateReq) -> Result<access::NewCredential, ClientError> {
+        self.post("/creds", req).await
+    }
+    pub async fn cred_delete(&self, id: u32) -> Result<(), ClientError> {
+        self.post(&format!("/creds/{id}/delete"), &()).await
+    }
+    /// A signed data-path capability for the caller's filesystems (tenants only).
+    pub async fn capability(&self) -> Result<access::CapabilityResp, ClientError> {
+        self.post("/auth/capability", &()).await
     }
 }
 

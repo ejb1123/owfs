@@ -143,3 +143,26 @@ addresses to an RDMA NIC. User copy (`UBLK_F_USER_COPY`) keeps one kernel
 copy but lets the daemon choose the destination, so the session's own
 buffer receives write data and read results go straight out: one userspace
 copy fewer each way (live seq read +16%, CPU per GiB −14%).
+
+### 2026-12-03 — Inode numbers carry their filesystem
+`ino = fs << 40 | local`. Filesystem 0 is the existing namespace, unchanged.
+Anything holding an inode or chunk id knows its filesystem (and tenant)
+without a lookup: chunk servers can check a tenant's capability per request,
+metashard routes by (fs, bucket), quota accounting needs no per-inode field.
+Cost: 16 M filesystems of 1 T inodes each, and moving data between
+filesystems is a copy (rename/clone across them is EXDEV).
+
+### 2026-12-03 — Quotas count provisioned bytes, not physical
+A volume's size counts against the filesystem and tenant quota when it's
+created or grown (EDQUOT then), not as blocks get written. The metadata state
+machine knows provisioned size exactly at allocation, so enforcement is
+deterministic on every replica, and a guest never sees a quota failure in the
+middle of a write. Physical use (stripes referenced, incl. snapshots) is
+reported. Cost: thin provisioning can't overcommit a quota.
+
+### 2026-12-03 — Tenant tokens in metadata, cluster token stays admin
+Tenant credentials are replicated state (only a SHA-256 of a full-entropy
+secret), so revocation is one committed op and every metadata server can
+verify them. The existing cluster token is the cluster-admin principal, so
+existing deployments behave as before. Foreign inodes answer ENOENT, not
+EACCES, so tenants can't probe each other's namespaces.
