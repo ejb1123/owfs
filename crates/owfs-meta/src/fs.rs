@@ -34,12 +34,85 @@ pub enum Kind {
     BlockDev,
 }
 
-/// Erasure-coding layout a file was created with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Erasure-coding layout a file was created with. It decides how every
+/// stripe or segment of the file is encoded, for its whole life (clones
+/// inherit it). See docs/design-wide-stripes.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Layout {
     pub data: u8,
     pub parity: u8,
     pub chunk_size: u32,
+}
+
+/// Data shards a layout may have (WEKA's range; `owfs_core::layout` agrees).
+pub const LAYOUT_DATA: std::ops::RangeInclusive<u8> = 3..=16;
+/// Parity shards a layout may have.
+pub const LAYOUT_PARITY: std::ops::RangeInclusive<u8> = 2..=4;
+/// Largest chunk (shard) size a layout may use.
+pub const LAYOUT_MAX_CHUNK: u32 = 1 << 20;
+
+impl Layout {
+    /// Shards per stripe (= distinct nodes a stripe needs).
+    pub fn width(&self) -> usize {
+        self.data as usize + self.parity as usize
+    }
+
+    /// Whether this layout is one owfs can store: 3..=16 data shards, 2..=4
+    /// parity shards, chunks a multiple of 4 KiB up to 1 MiB.
+    pub fn validate(&self) -> Result<(), String> {
+        if !LAYOUT_DATA.contains(&self.data) {
+            return Err(format!("data shards must be in 3..=16, got {}", self.data));
+        }
+        if !LAYOUT_PARITY.contains(&self.parity) {
+            return Err(format!("parity shards must be in 2..=4, got {}", self.parity));
+        }
+        if self.chunk_size == 0 || self.chunk_size % 4096 != 0 || self.chunk_size > LAYOUT_MAX_CHUNK {
+            return Err(format!("chunk size must be a multiple of 4 KiB up to 1 MiB, got {}", self.chunk_size));
+        }
+        Ok(())
+    }
+
+    /// Failure domains needed for every stripe to survive losing any one
+    /// domain: placement puts at most ceil(width / domains) shards in a
+    /// domain, and that must not exceed the parity.
+    pub fn domains_for_domain_loss(&self) -> usize {
+        self.width().div_ceil(self.parity as usize)
+    }
+}
+
+impl std::fmt::Display for Layout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}+{}", self.data, self.parity)
+    }
+}
+
+impl std::str::FromStr for Layout {
+    type Err = String;
+    /// `DATA+PARITY` (chunk size 0: the caller fills it in) or
+    /// `DATA+PARITY/CHUNK` with CHUNK in bytes or with a K/M suffix.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("layout {s:?} must look like 16+2 or 16+2/32K");
+        let (km, chunk) = match s.split_once('/') {
+            Some((km, c)) => (km, Some(c)),
+            None => (s, None),
+        };
+        let (d, p) = km.trim().split_once('+').ok_or_else(bad)?;
+        let data = d.trim().parse().map_err(|_| bad())?;
+        let parity = p.trim().parse().map_err(|_| bad())?;
+        let chunk_size = match chunk {
+            None => 0,
+            Some(c) => {
+                let c = c.trim();
+                let (n, mult) = match c.chars().last() {
+                    Some('K' | 'k') => (&c[..c.len() - 1], 1u32 << 10),
+                    Some('M' | 'm') => (&c[..c.len() - 1], 1 << 20),
+                    _ => (c, 1),
+                };
+                n.parse::<u32>().ok().and_then(|n| n.checked_mul(mult)).ok_or_else(bad)?
+            }
+        };
+        Ok(Layout { data, parity, chunk_size })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,7 +525,8 @@ pub enum Op {
 /// | 5     | `SetNodeDrain`, `RemoveNode`, `UpdateWalPlacement` (online drain and removal of chunk servers; `LEVEL_DRAIN`) |
 /// | 6     | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; new `Kind`s; `change` counting (`LEVEL_POSIX`) |
 /// | 7     | tenants, filesystems, credentials, quotas (`LEVEL_TENANCY`) |
-pub const MAX_LEVEL: u32 = 7;
+/// | 8     | `Create` with a non-default layout; `Create.layout` validated (`LEVEL_FILE_LAYOUT`) |
+pub const MAX_LEVEL: u32 = 8;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
@@ -461,6 +535,13 @@ pub const SEG_CLONE_LEVEL: u32 = 4;
 /// `UpdateWalPlacement`. Placeholder number; the main session assigns the
 /// real one at merge (see owfs-coord/LEVELS.md).
 pub const LEVEL_DRAIN: u32 = 5;
+/// Cluster level at which files may be created with a layout other than
+/// the metadata server's default (per-file / per-volume erasure coding,
+/// e.g. 16+2), and `Create` validates its layout. Same op, new meaning:
+/// older clients decode every file with the cluster layout, so the level is
+/// raised only once every binary understands per-file layouts.
+/// Placeholder number: assigned at merge (see LEVELS.md).
+pub const LEVEL_FILE_LAYOUT: u32 = 8;
 
 impl Op {
     /// Cluster feature level needed before this op may be committed.
@@ -1116,6 +1197,14 @@ impl Fs {
             }
             Op::Rename { new_parent, new_name, .. } => self.lookup(*new_parent, new_name).map(|i| vec![i.ino]).unwrap_or_default(),
             Op::FsCreate { id, .. } | Op::FsDelete { id } => vec![fs_root(*id)],
+            // POSIX ops (LEVEL_POSIX): every inode they create, resize,
+            // replace or free.
+            Op::MkNode { ino, .. } | Op::Link { ino, .. } | Op::SetAttrs { ino, .. } | Op::Reap { ino } => vec![*ino],
+            Op::Orphan { parent, name, .. } => self.lookup(*parent, name).map(|i| vec![i.ino]).unwrap_or_default(),
+            Op::Rename2 { parent, name, new_parent, new_name, .. } => {
+                // EXCHANGE and replace both touch two inodes.
+                [self.lookup(*parent, name).ok(), self.lookup(*new_parent, new_name).ok()].into_iter().flatten().map(|i| i.ino).collect()
+            }
             _ => vec![],
         }
     }
@@ -1148,6 +1237,12 @@ impl Fs {
                 }
                 self.check_new_ino(*parent, *ino)?;
                 self.tenancy.check_quota(fs_of(*parent), Usage { bytes: 0, inodes: 1 })?;
+                // Only from the level on: earlier entries replay unchanged.
+                if let Op::Create { layout, .. } = op {
+                    if self.level >= LEVEL_FILE_LAYOUT && layout.validate().is_err() {
+                        return Err(FsError::Invalid);
+                    }
+                }
             }
             Op::Unlink { parent, name, .. } => {
                 let i = self.lookup(*parent, name)?;
@@ -2058,6 +2153,43 @@ mod tests {
 
     /// Cloning a segment volume is a level-4 meaning of `Clone`: refused
     /// below it, and a clone pins its origin (volume and snapshot).
+    #[test]
+    fn layouts_parse_and_validate() {
+        let l: Layout = "16+2".parse().unwrap();
+        assert_eq!(l, Layout { data: 16, parity: 2, chunk_size: 0 });
+        assert_eq!("16+4/32K".parse::<Layout>().unwrap(), Layout { data: 16, parity: 4, chunk_size: 32768 });
+        assert_eq!(" 8 + 3 /4096".parse::<Layout>().unwrap(), Layout { data: 8, parity: 3, chunk_size: 4096 });
+        for bad in ["16", "16+", "+2", "a+b", "16+2/", "16+2/x", "16+2/5000000M"] {
+            assert!(bad.parse::<Layout>().is_err(), "{bad}");
+        }
+        assert_eq!(Layout { data: 16, parity: 2, chunk_size: 65536 }.to_string(), "16+2");
+        let ok = |d, p, cs| Layout { data: d, parity: p, chunk_size: cs }.validate().is_ok();
+        assert!(ok(16, 2, 65536) && ok(16, 4, 4096) && ok(3, 2, 1 << 20) && ok(4, 2, 16384));
+        assert!(!ok(2, 2, 4096) && !ok(17, 2, 4096) && !ok(16, 1, 4096) && !ok(16, 5, 4096));
+        assert!(!ok(16, 2, 0) && !ok(16, 2, 6000) && !ok(16, 2, 2 << 20));
+        let domains = |d, p| Layout { data: d, parity: p, chunk_size: 4096 }.domains_for_domain_loss();
+        assert_eq!((domains(4, 2), domains(16, 2), domains(16, 4), domains(8, 2)), (3, 9, 5, 5));
+    }
+
+    #[test]
+    fn create_validates_its_layout_from_the_file_layout_level() {
+        let mut fs = new_fs();
+        run(&mut fs, Op::SetLevel { level: LEVEL_FILE_LAYOUT - 1 }).unwrap();
+        let bad = Layout { data: 40, parity: 1, chunk_size: 3 };
+        let mk = |fs: &Fs, name: &str, layout| Op::Create { parent: ROOT, name: name.into(), ino: fs.next_ino(), mode: 0o644, now: 1, layout };
+        // Before the level an old leader could have journaled anything: it
+        // must replay exactly as before.
+        let op = mk(&fs, "old", bad);
+        run(&mut fs, op).unwrap();
+        run(&mut fs, Op::SetLevel { level: LEVEL_FILE_LAYOUT }).unwrap();
+        let op = mk(&fs, "new", bad);
+        assert_eq!(run(&mut fs, op), Err(FsError::Invalid));
+        let wide = Layout { data: 16, parity: 4, chunk_size: 16384 };
+        let op = mk(&fs, "wide", wide);
+        run(&mut fs, op).unwrap();
+        assert_eq!(fs.lookup(ROOT, "wide").unwrap().layout, Some(wide));
+    }
+
     #[test]
     fn segment_clones_need_level_4_and_pin_their_origin() {
         let mut fs = new_fs();

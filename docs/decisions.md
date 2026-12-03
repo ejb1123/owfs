@@ -216,3 +216,12 @@ secret), so revocation is one committed op and every metadata server can
 verify them. The existing cluster token is the cluster-admin principal, so
 existing deployments behave as before. Foreign inodes answer ENOENT, not
 EACCES, so tenants can't probe each other's namespaces.
+### 2026-12-03 — Erasure-coding layout per file, chosen at create time
+The inode already stored a layout; the data path ignored it. Now it is the
+source of truth for every reader, writer and repairer (`Client::for_inode`,
+cheap per-layout clones sharing node table and connections), set once at
+create and inherited by clones. Re-striping in place was rejected: a copy
+is simpler and cheaper to get right. Non-default layouts need a cluster
+feature level although metadata servers replay them fine, because older
+*clients* would decode a 16+2 file as 4+2. Limits stay WEKA's (3..=16 data,
+2..=4 parity); width beyond the nodes not out is refused at create.

@@ -40,7 +40,7 @@ then a cluster) it's much shorter.
 
 - **Failure domains** (drive, server, rack), so a stripe never puts two shards
   in the same domain. *(Done.)*
-- **Wider stripes**, configurable per filesystem: 16+2 and 16+4.
+- **Wider stripes**, configurable per filesystem: 16+2 and 16+4. *(Per volume: done, `--ec 16+2`; per filesystem comes with multiple filesystems. See [design-wide-stripes.md](design-wide-stripes.md).)*
 - **Rebuild priority.** Repair stripes that have lost two shards before those
   that have lost one.
 - **End-to-end checksums from the client.** Today: CRC per chunk, computed on

@@ -141,6 +141,7 @@ leader, and reports why.
 | `LEVEL_POSIX` (placeholder 5, see LEVELS.md) | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; `Kind` `symlink`/`fifo`/`socket`/`chardev`/`blockdev`; `Inode.posix` (`uid`, `gid`, `atime_ns`, `change`, `gen`, `rdev`, `target`, `xattrs` with base64 values; absent = all defaults); `change` counting by every op (only from this level on, so replicas agree); `Unlink`/`Rename` decrement `nlink` (files only reach `nlink > 1` through `Link`, so older entries replay the same) |
 
 | 5* | `LEVEL_TENANCY` (placeholder number): `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone` across filesystems |
+| 5 (placeholder `LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), and `Create.layout` validated (3..=16 data, 2..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -264,6 +265,10 @@ size needed. The same version range and status codes as TCP apply.
 
 JSON over HTTP. Additive fields use serde defaults (for example
 `RaftStatus.max_level` and `build`), so mixed versions read each other.
+`POST /create` takes an optional `layout: {data, parity, chunk_size}`
+(chunk 0 = the default's); older servers ignore it, so clients check the
+returned inode's layout. Requests the server can't honor as asked answer
+422 `EINVAL: <message>`.
 Errors: `{"error": "<ERRNO>", "leader"?: url}`; upgrade problems are HTTP 412
 with `EUPGRADE: <message>`. Error names added with `LEVEL_POSIX`: `EPERM`,
 `EACCES`, `ENODATA`, `ERANGE`, `ENOSPC`, `EMLINK`, `EDEADLK` (only new routes

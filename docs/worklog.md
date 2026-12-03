@@ -341,3 +341,11 @@ processes, v3 writes seen by v4.2) and `scripts/gateway/s3-client-test.sh`
 listing, pagination, copy, tagging, bad signatures, per-user permissions):
 all pass. A gateway-created S3 root is mode 1777 so any S3 user can create
 buckets.
+**Wide stripes, round 1 (widestripe):** per-file erasure coding. The inode's
+layout now drives every reader, writer and the stripe/segment open paths;
+`owfsctl volume create --ec 16+2 [--chunk-size 16K]`, gated by cluster
+level `LEVEL_FILE_LAYOUT`. `Client::read_range_degraded` rebuilds just the
+needed 4 KiB rows of a lost shard from k others (16+2, 64 KiB chunks: a
+degraded 4 KiB read moves ~68 KiB, not 1 MiB). owfsctl health judges each
+stripe by its own parity. Tests on 18-24 in-process chunk servers.
+Design: design-wide-stripes.md.

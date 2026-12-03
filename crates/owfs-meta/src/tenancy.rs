@@ -360,8 +360,11 @@ impl Tenancy {
     pub(crate) fn account(&mut self, ino: u64, before: Option<(bool, u64)>, after: Option<(bool, u64)>) {
         let bytes = |s: Option<(bool, u64)>| s.map_or(0, |(file, size)| if file { size } else { 0 });
         let u = self.usage.entry(fs_of(ino)).or_default();
-        u.inodes = u.inodes + after.is_some() as u64 - before.is_some() as u64;
-        u.bytes = u.bytes + bytes(after) - bytes(before);
+        // Saturating: this runs inside apply(), where a panic would take the
+        // metadata server down; a miscount is a quota bug, not worth a crash.
+        debug_assert!(u.inodes + after.is_some() as u64 >= before.is_some() as u64, "inode usage of fs {} below zero", fs_of(ino));
+        u.inodes = (u.inodes + after.is_some() as u64).saturating_sub(before.is_some() as u64);
+        u.bytes = (u.bytes + bytes(after)).saturating_sub(bytes(before));
     }
 
     pub(crate) fn check_tenant_create(&self, id: u32, name: &str) -> FsResult<()> {
