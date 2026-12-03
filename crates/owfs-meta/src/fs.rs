@@ -1707,4 +1707,54 @@ mod tests {
         let s = serde_json::to_string(&op).unwrap();
         assert_eq!(serde_json::from_str::<Op>(&s).unwrap(), op);
     }
+
+    fn crypt(gens: &[u8]) -> VolCrypt {
+        VolCrypt {
+            fmt: 1,
+            cipher: "aes-256-xts".into(),
+            keys: gens.iter().map(|&g| VolKey { gen: g, provider: "file".into(), kek: "k1".into(), wrapped: format!("w{g}") }).collect(),
+        }
+    }
+
+    #[test]
+    fn volume_keys_rules() {
+        let mut fs = new_fs();
+        let f = create(&mut fs, ROOT, "v").unwrap();
+        let set = |fs: &mut Fs, expect: &[u8], gens: &[u8]| run(fs, Op::SetVolumeKeys { ino: f, expect: expect.to_vec(), crypt: crypt(gens) });
+        // Needs the level.
+        assert_eq!(set(&mut fs, &[], &[1]), Err(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: LEVEL_ENCRYPTION }).unwrap();
+        // Bad key sets.
+        assert_eq!(set(&mut fs, &[], &[]), Err(FsError::Invalid));
+        assert_eq!(set(&mut fs, &[], &[0]), Err(FsError::Invalid));
+        assert_eq!(set(&mut fs, &[], &[2, 1]), Err(FsError::Invalid));
+        set(&mut fs, &[], &[1]).unwrap();
+        assert_eq!(fs.get(f).unwrap().crypt.as_ref().unwrap().gens(), vec![1]);
+        // Conditional on the generations it has now.
+        assert_eq!(set(&mut fs, &[], &[1, 2]), Err(FsError::Stale));
+        // Commits must name a live generation in the version's low byte.
+        let commit = |fs: &mut Fs, v: u64| run(fs, Op::CommitStripes { ino: f, stripes: vec![w(0, v)], size: Some(10), now: 2, wal: None });
+        assert_eq!(commit(&mut fs, 0x1200 | 2), Err(FsError::Stale));
+        commit(&mut fs, 0x1200 | 1).unwrap();
+        // Add generation 2 (rekey); gen 1 can't be dropped while used.
+        set(&mut fs, &[1], &[1, 2]).unwrap();
+        commit(&mut fs, 0x3400 | 2).unwrap(); // stripe 0 now gen 2, old version freed
+        run(&mut fs, Op::Snapshot { ino: f, name: "s".into(), now: 3 }).unwrap();
+        assert_eq!(set(&mut fs, &[1, 2], &[2]), Ok(vec![]), "gen 1 unused: may go");
+        assert_eq!(set(&mut fs, &[2], &[]), Err(FsError::Invalid));
+        set(&mut fs, &[2], &[2, 3]).unwrap();
+        commit(&mut fs, 0x5600 | 3).unwrap();
+        assert_eq!(set(&mut fs, &[2, 3], &[3]), Err(FsError::Busy), "the snapshot still uses gen 2");
+        // Clones share the origin's keys.
+        let c = fs.next_ino();
+        run(&mut fs, Op::Clone { src: f, snapshot: "s".into(), parent: ROOT, name: "c".into(), ino: c, mode: 0o600, now: 4 }).unwrap();
+        assert_eq!(fs.get(c).unwrap().crypt, fs.get(f).unwrap().crypt);
+        // A file holding plaintext can't become encrypted.
+        let p = create(&mut fs, ROOT, "plain").unwrap();
+        run(&mut fs, Op::CommitStripes { ino: p, stripes: vec![w(0, 7)], size: Some(10), now: 2, wal: None }).unwrap();
+        assert_eq!(run(&mut fs, Op::SetVolumeKeys { ino: p, expect: vec![], crypt: crypt(&[1]) }), Err(FsError::Invalid));
+        // Survives snapshot/restore (the journal).
+        let back = Fs::restore(serde_json::from_str(&serde_json::to_string(&fs.snapshot()).unwrap()).unwrap());
+        assert_eq!(back.get(f).unwrap().crypt, fs.get(f).unwrap().crypt);
+    }
 }
