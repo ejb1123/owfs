@@ -31,9 +31,19 @@ impl Fs {
 
     /// A path for `ino` from the root ("?" for unreachable parts; a file with
     /// several links shows one of them).
+    /// The root of the default filesystem or of an existing other one.
+    fn is_root(&self, ino: u64) -> bool {
+        ino == ROOT || (crate::tenancy::is_fs_root(ino) && self.tenancy.filesystems.contains_key(&fs_of(ino)))
+    }
+
+    /// `/dir/name` in the default filesystem, `fsname:/dir/name` elsewhere.
     pub fn path_of(&self, ino: u64) -> String {
-        if ino == ROOT {
-            return "/".into();
+        let fs_prefix = |root: u64| match self.tenancy.filesystems.get(&fs_of(root)) {
+            Some(f) if root != ROOT => format!("{}:", f.name),
+            _ => String::new(),
+        };
+        if self.is_root(ino) {
+            return format!("{}/", fs_prefix(ino));
         }
         let name_in = |dir: u64, child: u64| self.dirs.get(&dir).and_then(|d| d.iter().find(|(_, &c)| c == child).map(|(n, _)| n.clone()));
         let parent = |child: u64| -> Option<u64> {
@@ -45,9 +55,9 @@ impl Fs {
         let mut parts = Vec::new();
         let mut cur = ino;
         for _ in 0..4096 {
-            if cur == ROOT {
+            if self.is_root(cur) {
                 parts.reverse();
-                return format!("/{}", parts.join("/"));
+                return format!("{}/{}", fs_prefix(cur), parts.join("/"));
             }
             let Some(par) = parent(cur) else { break };
             parts.push(name_in(par, cur).unwrap_or_else(|| format!("#{cur}")));
@@ -86,7 +96,57 @@ impl Fs {
         self.check_stripes(&mut out);
         self.check_volumes(&mut out);
         self.check_registry(&mut out);
+        self.check_tenancy(&mut out);
         out
+    }
+
+    /// Tenants, filesystems, credentials and their counters (tenancy).
+    fn check_tenancy(&self, out: &mut Vec<Problem>) {
+        let t = &self.tenancy;
+        for f in t.filesystems.values() {
+            let root = fs_root(f.id);
+            match self.inodes.get(&root) {
+                Some(r) if r.kind == Kind::Dir && r.parent == root => {}
+                Some(_) => out.push(p("tenancy", format!("filesystem {} (id {}): root #{root} is not a directory of its own", f.name, f.id))),
+                None => out.push(p("tenancy", format!("filesystem {} (id {}): root #{root} missing", f.name, f.id))),
+            }
+            if !t.tenants.contains_key(&f.tenant) {
+                out.push(p("tenancy", format!("filesystem {} (id {}) belongs to tenant {}, which doesn't exist", f.name, f.id, f.tenant)));
+            }
+            if f.id >= t.next_fs && f.id != crate::tenancy::DEFAULT_FS {
+                out.push(p("ids", format!("filesystem id {} is not below the next id {}", f.id, t.next_fs)));
+            }
+        }
+        let mut unknown: BTreeMap<u32, u64> = BTreeMap::new();
+        for i in self.inodes.values().filter(|i| !t.filesystems.contains_key(&fs_of(i.ino))) {
+            *unknown.entry(fs_of(i.ino)).or_default() += 1;
+        }
+        for (fs, n) in unknown {
+            out.push(p("tenancy", format!("{n} inodes in filesystem {fs}, which doesn't exist")));
+        }
+        for x in t.tenants.values().filter(|x| x.id != crate::tenancy::DEFAULT_TENANT && x.id >= t.next_tenant) {
+            out.push(p("ids", format!("tenant id {} is not below the next id {}", x.id, t.next_tenant)));
+        }
+        for c in t.credentials.values() {
+            if !t.tenants.contains_key(&c.tenant) {
+                out.push(p("tenancy", format!("token {} (id {}) belongs to tenant {}, which doesn't exist", c.name, c.id, c.tenant)));
+            }
+            if c.id >= t.next_cred {
+                out.push(p("ids", format!("token id {} is not below the next id {}", c.id, t.next_cred)));
+            }
+        }
+        // Usage counters vs a recount from the inodes.
+        let mut recount = crate::tenancy::Tenancy::default();
+        for i in self.inodes.values() {
+            recount.account(i.ino, None, Some(acct(i)));
+        }
+        let fss: HashSet<u32> = t.usage.keys().chain(recount.usage.keys()).copied().collect();
+        for fs in fss {
+            let (have, want) = (t.fs_usage(fs), recount.fs_usage(fs));
+            if have != want {
+                out.push(p("usage", format!("filesystem {fs}: usage counters say {have:?}, the inodes add up to {want:?}")));
+            }
+        }
     }
 
     fn check_tree(&self, out: &mut Vec<Problem>) {
@@ -126,7 +186,7 @@ impl Fs {
                     if i.nlink != want {
                         out.push(p("nlink", format!("directory {} has nlink {}, expected {want}", self.path_of(i.ino), i.nlink)));
                     }
-                    if i.ino != ROOT && links.get(&i.ino).copied().unwrap_or(0) != 1 {
+                    if !self.is_root(i.ino) && links.get(&i.ino).copied().unwrap_or(0) != 1 {
                         out.push(p("tree", format!("directory #{} is linked {} times", i.ino, links.get(&i.ino).copied().unwrap_or(0))));
                     }
                 }
@@ -145,22 +205,24 @@ impl Fs {
                     }
                 }
             }
-            if i.ino >= self.next_ino {
-                out.push(p("ids", format!("inode #{} is not below the next inode number {}", i.ino, self.next_ino)));
+            // Inode numbers count per filesystem (tenancy).
+            let next = self.alloc_ino(fs_of(i.ino), 0);
+            if i.ino >= next {
+                out.push(p("ids", format!("inode #{} is not below the next inode number {next} of its filesystem", i.ino)));
             }
         }
         // Reachability (directories by parent chain).
         for i in self.inodes.values().filter(|i| i.kind == Kind::Dir) {
             let mut cur = i.ino;
             let mut steps = 0;
-            while cur != ROOT && steps < 4096 {
+            while !self.is_root(cur) && steps < 4096 {
                 match self.inodes.get(&cur) {
                     Some(d) => cur = d.parent,
                     None => break,
                 }
                 steps += 1;
             }
-            if cur != ROOT {
+            if !self.is_root(cur) {
                 out.push(p("unreachable", format!("directory #{} is not reachable from the root", i.ino)));
             }
         }

@@ -2530,4 +2530,30 @@ mod tests {
         let back = Fs::restore(fs.snapshot());
         assert_eq!(back.dump(), fs.dump());
     }
+
+    #[test]
+    fn fsck_understands_filesystems() {
+        let mut fs = tenancy_fs();
+        let t = new_tenant(&mut fs, "acme", Quota::default());
+        let a = new_filesystem(&mut fs, t, "vms", Quota::default()).unwrap();
+        let d = mk(&mut fs, fs_root(a), "dir", true).unwrap();
+        let f = mk(&mut fs, d, "disk", false).unwrap();
+        size(&mut fs, f, 4096).unwrap();
+        exec(&mut fs, Op::CredCreate { id: ALLOCATE_ID, tenant: t, name: "ci".into(), role: Role::User, hash: "0f".repeat(32), now: 1 }).unwrap();
+        assert_eq!(fs.fsck(), vec![], "a consistent namespace with filesystems");
+        assert_eq!(fs.path_of(f), "vms:/dir/disk");
+        assert_eq!(Fs::restore(fs.snapshot()).fsck(), vec![]);
+        // Damage: usage counter off, a filesystem's root gone, an inode past
+        // its filesystem's counter.
+        fs.tenancy.usage.get_mut(&a).unwrap().bytes += 1;
+        let kinds = |fs: &Fs| fs.fsck().into_iter().map(|p| p.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(&fs), ["usage"]);
+        fs.tenancy.usage.get_mut(&a).unwrap().bytes -= 1;
+        fs.fs_next.insert(a, 2);
+        assert!(kinds(&fs).contains(&"ids".to_string()));
+        fs.fs_next.insert(a, 100);
+        fs.tenancy.filesystems.remove(&a);
+        let k = kinds(&fs);
+        assert!(k.contains(&"tenancy".to_string()), "{k:?}");
+    }
 }
