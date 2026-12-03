@@ -14,7 +14,7 @@ PREFIX=${PREFIX:-/var/lib/gateway/samba}
 BACKEND=${BACKEND:-mem}      # or owfs:<meta url>
 SHARE_PATH=${SHARE_PATH:-/}  # must exist and be writable by $SMB_USER
 PORT=${PORT:-$((40000 + $(echo -n "$PWD" | cksum | cut -d' ' -f1) % 10000))}
-USER_=${SMB_USER:-${SUDO_USER:-ej}}
+USER_=${SMB_USER:-${SUDO_USER:?set SMB_USER to an existing local account}}
 PASS=owfs-smb-test-$$
 WORK=$(mktemp -d /tmp/owfs-smb-test.XXXXXX)
 chmod 755 "$WORK"
