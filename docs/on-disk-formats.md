@@ -136,7 +136,7 @@ leader, and reports why.
 | 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
 | 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
 | 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
-| 5* | `SetReduce` (`LEVEL_REDUCE`, *placeholder number): per-volume data reduction (`SegLog.reduce`); from this level writers emit segment summary v2 (integrity tags) and, with reduction, packed units, references and map checkpoint v2 |
+| 5* | `SetReduce` (`LEVEL_REDUCE`): per-volume data reduction (`SegLog.reduce`; packed units, references, map checkpoint v2). `LEVEL_BLOCK_CRC`: writers emit segment summary v2 with integrity tags for every volume. *Placeholder numbers |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -170,7 +170,7 @@ A data entry takes the next `count` data slots after the summary, in order;
 a hole entry takes none and maps its blocks to zeros. Map segments carry a
 slice of the checkpoint in their data slots.
 
-**Summary v2** (data segments, from `LEVEL_REDUCE`; see
+**Summary v2** (data segments, from `LEVEL_BLOCK_CRC` or with reduction; see
 [design-reduce.md](design-reduce.md)): version 2, `features u16 @6`
 (bit 0 = integrity tags), `tags u32 @52`; `entries` counts 16-byte words.
 

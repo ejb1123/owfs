@@ -3,7 +3,7 @@
 #   vm.raw     Ubuntu 24.04 cloud image, converted to a raw disk image
 #   db.sqlite  a pgbench-shaped database (accounts/branches/tellers/history
 #              plus an orders table with text), built with Python's sqlite3
-#   logs.txt   this machine's journal, short-iso text (stays on this host;
+#   logs.txt   this machine's journal + syslog/kern logs as text (stays on this host;
 #              only ratios are reported)
 # Then: cargo run --release -p owfs-client --example reducebench -- $DIR/*
 #
@@ -70,6 +70,7 @@ EOF
 fi
 
 if [ ! -s logs.txt ]; then
-  journalctl -o short-iso --no-pager 2>/dev/null | head -c 1073741824 > logs.txt || true
+  { journalctl -o short-iso --no-pager 2>/dev/null
+    sudo sh -c 'zcat -f /var/log/syslog* /var/log/kern.log* 2>/dev/null' ; } | head -c 1073741824 > logs.txt || true
 fi
 ls -la "$DIR"

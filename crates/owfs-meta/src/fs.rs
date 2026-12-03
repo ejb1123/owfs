@@ -371,7 +371,7 @@ pub enum Op {
 /// | 2     | `SetNodeDomain` (failure domains) |
 /// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`, `SegSnapshot`, `SegSnapshotDelete` (segment-log volumes) |
 /// | 4     | `Clone` of a segment volume (linked clone: a new segment log whose unwritten blocks read from the origin snapshot) |
-/// | 5*    | `SetReduce` (`LEVEL_REDUCE`; *placeholder, renumbered at merge) |
+/// | 5*    | `SetReduce` (`LEVEL_REDUCE`); segment summary v2 with integrity tags for every volume (`LEVEL_BLOCK_CRC`) (*placeholders, renumbered at merge) |
 pub const MAX_LEVEL: u32 = 5;
 
 /// Cluster level at which `Clone` accepts a segment volume.
@@ -381,6 +381,11 @@ pub const SEG_CLONE_LEVEL: u32 = 4;
 /// segment summaries and map checkpoints). Placeholder number; the real one
 /// is assigned at merge time (see LEVELS.md).
 pub const LEVEL_REDUCE: u32 = 5;
+
+/// Cluster level from which segment-volume writers store per-block
+/// integrity tags (segment summary v2) in every data segment. No op of its
+/// own: clients check the level. Placeholder number (LEVELS.md).
+pub const LEVEL_BLOCK_CRC: u32 = 5;
 
 impl Op {
     /// Cluster feature level needed before this op may be committed.
