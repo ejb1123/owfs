@@ -11,6 +11,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 PREFIX=${PREFIX:-/var/lib/gateway/samba}
+BACKEND=${BACKEND:-mem}      # or owfs:<meta url>
+SHARE_PATH=${SHARE_PATH:-/}  # must exist and be writable by $SMB_USER
 PORT=${PORT:-$((40000 + $(echo -n "$PWD" | cksum | cut -d' ' -f1) % 10000))}
 USER_=${SMB_USER:-${SUDO_USER:-ej}}
 PASS=owfs-smb-test-$$
@@ -52,9 +54,9 @@ cat >"$WORK/smb.conf" <<CONF
   store dos attributes = yes
 
 [data]
-  path = /
+  path = $SHARE_PATH
   vfs objects = owfs
-  owfs:backend = mem
+  owfs:backend = $BACKEND
   read only = no
   create mask = 0644
   directory mask = 0755
