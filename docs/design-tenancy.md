@@ -252,6 +252,37 @@ machine changes):
    metashard's route/MetaClient rework lands, or have the rework take an
    `Extension<Principal>` on each handler.
 
+## Round 4: data path in detail (needs perf + rdma OK)
+
+Server side (owfs-wire, `serve_conn_advertising` and the RDMA `serve`):
+
+1. **Handshake (TCP).** Today: `ok = token.is_none_or(|t| ct_eq(t, presented))`.
+   New: if that fails and `presented` starts with `cap1.`, verify it with
+   `owfs_auth::Capability::verify(presented, token, now)`. Valid ⇒ the
+   connection is *limited* to that capability. The server also records
+   `sha256("owfs-rdma-token\0" || presented) -> capability` in a small
+   per-process table (`CapTable`, pruned at expiry), so the RDMA connect that
+   follows can be matched by the digest it carries. No new message, no PROTO
+   bump: old clients send the cluster token as before.
+2. **Per request** (only on limited connections; unlimited ones take the
+   existing path untouched): `cap.allows_inode(chunk.stripe.inode)` and, for
+   PUT/DELETE, `!cap.read_only`; otherwise reply `Status::Denied`. Past
+   `expires` the server closes the connection after in-flight requests.
+   Cost: one branch on an `Option` for cluster connections.
+3. **RDMA connect.** If the digest isn't the cluster token's, look it up in
+   `CapTable`; found and unexpired ⇒ limited connection as above.
+4. **HTTP** on chunk servers stays cluster-token only (admin endpoints).
+
+Client side (owfs-client): with a tenant token (`owfs1.*`) configured, the
+data client asks the metadata service for a capability
+(`POST /auth/capability`) and uses it as the wire token; a background task
+refreshes it at half its lifetime. `WireClient` takes a token *source*
+(`Arc<dyn Fn() -> Option<String>>`) read on every (re)connect, instead of a
+fixed string, so connections closed at expiry come back with the fresh one.
+
+Dependency: owfs-wire gains `owfs-auth` (for `Capability`), which the client
+side already links.
+
 ## Rounds
 
 1. Filesystems: ino partitioning, `FsCreate/Update/Delete`, per-fs layout
