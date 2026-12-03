@@ -2,7 +2,8 @@
 # fio against a running owfs cluster (configured in /etc/owfs), through
 # ublk and through the kernel NBD client, on one fresh volume.
 #   sudo scripts/bench-cluster.sh [size, default 64G]
-# Env: RUNTIME (default 20 s per job), JOBS (fio numjobs for random I/O, 4).
+# Env: RUNTIME (default 20 s per job), JOBS (fio numjobs for random I/O, 4),
+# LAYOUT (volume layout, e.g. segments).
 set -euo pipefail
 SIZE=${1:-64G}
 RUNTIME=${RUNTIME:-20}
@@ -17,7 +18,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-owfsctl volume create $VOL --size $SIZE >/dev/null
+owfsctl volume create $VOL --size $SIZE ${LAYOUT:+--layout $LAYOUT} >/dev/null
 modprobe ublk_drv; modprobe nbd
 
 JOBS_LIST=(
