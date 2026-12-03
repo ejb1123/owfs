@@ -8,7 +8,7 @@ payloads by RDMA READ/WRITE between per-connection registered pools, one
 completion thread per device), wire v3 advertises the endpoint, chunk
 server `--rdma-listen` (default auto), transparent choice and TCP fallback
 in `WireClient`. Tests on Soft-RoCE and mlx5. Transport: ~12 GiB/s vs
-4.6–7.4 on TCP at 2–4× less CPU per GiB; full stack: +20–46% throughput,
+4.6–7.4 on TCP at 1.5–4.5× less CPU per GiB for large I/O; full stack: +20–46% throughput,
 7–35% less CPU per GiB (benchmarks.md). Found on the way:
 - A 20 µs completion spin raised client CPU per GiB ~55% at store-bound
   rates for nothing; default is now no spin. At qd 1 that makes RDMA slower
