@@ -144,7 +144,10 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::Snapshot { ino, .. }
         | Op::DeleteSnapshot { ino, .. }
         | Op::Rollback { ino, .. }
-        | Op::Clone { ino, .. } => Some(*ino),
+        | Op::Clone { ino, .. }
+        | Op::SegInit { ino }
+        | Op::EpochStart { ino, .. }
+        | Op::MapCheckpoint { ino, .. } => Some(*ino),
         Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
         Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
         | Op::SetNodeDomain { .. }
@@ -442,6 +445,28 @@ impl MetaService {
         Ok(self.fs.lock().await.wals())
     }
 
+    // ---------------------------------------------- segment-log volumes
+
+    /// Make an empty file a segment-log volume (cluster level 3).
+    pub async fn seg_init(&self, ino: u64) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::SegInit { ino }).await
+    }
+
+    /// Open the next segment epoch of a volume on `nodes`.
+    pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::EpochStart { ino, nodes }).await
+    }
+
+    /// Record a block-map checkpoint.
+    pub async fn map_checkpoint(&self, ino: u64, ckpt: fs::MapCheckpoint) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::MapCheckpoint { ino, ckpt }).await
+    }
+
+    pub async fn seglogs(&self) -> Result<Vec<(u64, fs::SegLog)>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.seglogs())
+    }
+
     // ------------------------------------------------------------ leases
 
     /// Take (or renew) the write lease. Fails with EBUSY while another live
@@ -547,6 +572,17 @@ pub struct CommitReq {
     /// (epoch, seq): the last write-ahead-log record this write-back covers.
     #[serde(default)]
     pub wal: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegInitReq {
+    pub ino: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointReq {
+    pub ino: u64,
+    pub ckpt: fs::MapCheckpoint,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -725,6 +761,13 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         )
         .route("/wal/start", post(|State(s): Svc, Json(r): Json<WalStartReq>| async move { R::Ok(Json(s.wal_start(r.ino, r.nodes).await?)) }))
         .route("/wals", get(|State(s): Svc| async move { R::Ok(Json(s.wals().await?)) }))
+        .route("/seg/init", post(|State(s): Svc, Json(r): Json<SegInitReq>| async move { R::Ok(Json(s.seg_init(r.ino).await?)) }))
+        .route("/seg/epoch", post(|State(s): Svc, Json(r): Json<WalStartReq>| async move { R::Ok(Json(s.epoch_start(r.ino, r.nodes).await?)) }))
+        .route(
+            "/seg/checkpoint",
+            post(|State(s): Svc, Json(r): Json<CheckpointReq>| async move { R::Ok(Json(s.map_checkpoint(r.ino, r.ckpt).await?)) }),
+        )
+        .route("/seglogs", get(|State(s): Svc| async move { R::Ok(Json(s.seglogs().await?)) }))
         .route("/allstripes", get(|State(s): Svc| async move { R::Ok(Json(s.all_stripes().await?)) }))
         .route(
             "/placement",

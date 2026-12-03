@@ -134,8 +134,51 @@ leader, and reports why.
 |---|---|
 | 1 | baseline: every op up to and including `SetLevel` |
 | 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
+| 3 | `SegInit`, `EpochStart`, `MapCheckpoint` (segment-log volumes); `Inode.seg` |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
+
+## Segment-log volumes (client → chunk servers)
+
+A volume with `Inode.seg` (created with `owfsctl volume create --layout
+segments`) is a log of erasure-coded segments; see `owfs-client::seglog` and
+[design-4k-placement.md](design-4k-placement.md).
+
+Metadata (`Inode.seg`): `epochs: [(epoch, nodes)]` (k data then m parity
+node ids per epoch, epochs numbered from 1 at apply time) and `checkpoint:
+{epoch, first_seg, nsegs, bytes}`.
+
+Chunks: shard `i` of segment `s` (from 1) of epoch `e` is
+`ChunkId { inode, stripe: SEG_STRIPE (1<<62) | e, version: s, index: i }`.
+Every one of the k + m shards is stored; a data shard with no blocks is a
+zero-length chunk.
+
+Segment slots are 4 KiB blocks laid out row by row: slot `j` is block
+`j / k` of shard `j % k`. Parity covers the rows used (rows = ⌈slots / k⌉);
+data shards store only their own rows. The first slots are the summary:
+
+```
+"OWSG" | version u8 (1) | kind u8 (0 data, 1 map) | ino u64 @8 | epoch @16 | segment @24 |
+slots u32 @32 | summary blocks u32 @36 | entries u32 @40 | map bytes u64 @44 |
+crc32c @60 (over the summary blocks with this field zero) |
+entries @64, 16 B each: lba u64 | count u32 | flags u32 (1 = hole)
+```
+
+A data entry takes the next `count` data slots after the summary, in order;
+a hole entry takes none and maps its blocks to zeros. Map segments carry a
+slice of the checkpoint in their data slots.
+
+Map checkpoint (concatenated data slots of the `nsegs` map segments,
+truncated to `bytes`):
+
+```
+"OWMC" | version u32 (1) | extents u64 | (lba u64 | len u64 | kind u8 + slot u32 << 8 as u64 |
+epoch u64 | segment u64) × extents | crc32c of everything before
+```
+
+Replay: checkpoint (if any), then every later segment in (epoch, segment)
+order, moving to the next epoch at the first segment with fewer than k
+shards or a summary that doesn't check out.
 
 ## Write-ahead-log records (client → chunk servers)
 

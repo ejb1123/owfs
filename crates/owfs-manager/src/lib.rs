@@ -423,8 +423,22 @@ impl Manager {
                     stripe == owfs_meta::fs::WAL_STRIPE | w.epoch && version > w.applied && w.nodes.contains(&node)
                 })
         };
+        // Segment-log volumes keep their data in segments of their epochs
+        // (there is no cleaner yet): every chunk of a live epoch is live.
+        let segs: HashMap<u64, HashSet<u64>> = self
+            .meta
+            .seglogs()
+            .await?
+            .into_iter()
+            .map(|(ino, s)| (ino, s.epochs.iter().map(|(e, _)| *e).collect()))
+            .collect();
+        let live_seg = |(ino, stripe, _, _): ShardKey| {
+            stripe & owfs_meta::fs::WAL_STRIPE == 0
+                && stripe & owfs_meta::fs::SEG_STRIPE != 0
+                && segs.get(&ino).is_some_and(|e| e.contains(&(stripe & !owfs_meta::fs::SEG_STRIPE)))
+        };
         for k in present.iter() {
-            if live_wal(k.0, k.1) {
+            if live_wal(k.0, k.1) || live_seg(k.1) {
                 referenced.insert(*k);
             }
         }
