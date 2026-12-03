@@ -24,6 +24,7 @@ clap = { version = "4", features = ["derive"] }
 thiserror.workspace = true
 
 [dev-dependencies]
+owfs-crypt = { path = "../owfs-crypt" }
 owfs-s3 = { path = "../owfs-s3", features = ["server", "https"] }
 owfs-blockio = { path = "../owfs-blockio" }
 owfs-chunkserver = { path = "../owfs-chunkserver" }

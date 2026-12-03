@@ -11,6 +11,7 @@ use owfs_meta::fs::ROOT;
 use owfs_tier::backup::{self, Sink, Source, Store};
 use owfs_tier::mover::MoverConfig;
 use owfs_tier::TierError;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -474,4 +475,50 @@ async fn reads_released_data_in_pieces() {
     }
     let n = gets() - g1;
     assert!((9..=16).contains(&n), "sequential 10 MiB: {n} GETs (pieces + prefetch)");
+}
+
+/// Encrypted stripe volumes: the mover (no volume keys) copies what is
+/// stored, ciphertext, so no plaintext reaches the bucket; a client with
+/// the volume's key reads the released stripes back decrypted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encrypted_stripes_tier_as_ciphertext() {
+    use owfs_crypt::zeroize::Zeroizing;
+    let c = Cluster::start().await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "enc", 0o600).await.unwrap().inode.unwrap().ino;
+    // A client that holds the volume's key (normally from the key provider).
+    let keyed = owfs_client::meta::data_client(&meta.config().await.unwrap()).unwrap();
+    let cipher = owfs_crypt::VolumeCipher::new(owfs_crypt::FORMAT, [(1u8, Zeroizing::new((0..64u8).map(|i| i.wrapping_mul(7) ^ 0x5a).collect::<Vec<u8>>()))]).unwrap();
+    keyed.set_cipher(ino, Some(cipher));
+    let sb = keyed.layout().stripe_bytes();
+    let plain: Vec<Vec<u8>> = (0..4u64).map(|i| vec![b'P' ^ i as u8; sb]).collect();
+    let mut writes = Vec::new();
+    for (i, d) in plain.iter().enumerate() {
+        let v = keyed.new_version_for(ino);
+        let nodes = keyed.write_stripe(ino, i as u64, v, d).await.unwrap();
+        writes.push(owfs_meta::fs::StripeWrite { stripe: i as u64, version: v, nodes });
+    }
+    meta.commit(owfs_meta::CommitReq { ino, stripes: writes, size: Some(4 * sb as u64), wal: None, fence: None }).await.unwrap();
+
+    c.policy(ino, 0, 1).await;
+    let mut m = c.mover(fast()).await;
+    m.pass().await.unwrap();
+    m.advance_clock(2);
+    assert_eq!(m.pass().await.unwrap().released_units, 4);
+    m.purge_now().await;
+
+    let objs = c.objects("c1/tier/v1/");
+    assert_eq!(objs.len(), 1);
+    let raw = c.s3srv.object("bkt", &objs[0]).unwrap();
+    assert!(!raw.windows(64).any(|w| w.iter().all(|&b| b == b'P')), "no plaintext in the bucket");
+
+    let keyed_tier = Arc::new(owfs_client::tier::TierReader::new(meta.clone()));
+    keyed_tier.add_target("s3", c.s3());
+    keyed.set_tier(keyed_tier);
+    let map = meta.stripes(ino).await.unwrap();
+    for (s, loc) in &map {
+        assert!(loc.nodes.is_empty(), "released");
+        assert_eq!(keyed.read_stripe(ino, *s, loc, sb).await.unwrap(), plain[*s as usize], "decrypted from the object");
+        assert_ne!(c.data().await.read_stripe(ino, *s, loc, sb).await.unwrap(), plain[*s as usize], "keyless: ciphertext");
+    }
 }

@@ -2262,6 +2262,7 @@ dependencies = [
  "owfs-chunkserver",
  "owfs-client",
  "owfs-core",
+ "owfs-crypt",
  "owfs-meta",
  "owfs-s3",
  "reqwest",
