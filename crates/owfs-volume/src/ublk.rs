@@ -253,8 +253,11 @@ async fn run_req(session: Arc<Session>, req: Req) {
 }
 
 fn serve(o: MapOpts) -> i32 {
+    owfs_core::cpus::init_process();
+    let workers = owfs_core::worker_threads(4); // one process per volume
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(owfs_core::worker_threads(4)) // one process per volume
+        .worker_threads(workers)
+        .on_thread_start(owfs_core::cpus::worker_hook(workers))
         .enable_all()
         .build()
         .expect("tokio runtime");
@@ -471,6 +474,7 @@ impl Spawner {
 
 /// One ublk queue: a local executor with one task per tag.
 fn queue(qid: u16, dev: &UblkDev, tx: Spawner, user_copy: bool) {
+    owfs_core::cpus::pin_thread();
     let q = Rc::new(match UblkQueue::new(qid, dev) {
         Ok(q) => q,
         Err(e) => {

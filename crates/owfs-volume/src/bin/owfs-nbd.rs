@@ -24,8 +24,11 @@ struct Args {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    owfs_core::cpus::init_process();
+    let workers = owfs_core::worker_threads(8);
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(owfs_core::worker_threads(8))
+        .worker_threads(workers)
+        .on_thread_start(owfs_core::cpus::worker_hook(workers))
         .enable_all()
         .build()?
         .block_on(run())

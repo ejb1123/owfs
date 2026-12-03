@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# Small-I/O CPU cost by thread type: a throwaway cluster of this tree's
+# binaries (1 metadata server, 5 chunk servers on tmpfs image files, 3+2,
+# 64 KiB chunks), N segment volumes through ublk over RDMA, fio 4k random
+# read and write at several queue depths (per volume). For each job: IOPS,
+# mean latency, and CPU-microseconds per I/O, exactly, from every thread's
+# utime+stime in /proc (before/after), split by process type and thread
+# name (tokio workers, ublk queue threads, I/O driver, io_uring workers...),
+# plus whole-box CPU from /proc/stat (softirq, kworkers, everything).
+#
+# CONFIGS runs the whole set once per configuration, each on a fresh
+# cluster, back to back: "name=ENV=v,ENV2=v name2=..." (name alone = no
+# extra env). The env applies to chunk servers, metadata and ublk servers.
+#   scripts/remote.sh bench 'cargo build --release -q && sudo CONFIGS="base pin=OWFS_PIN=1" scripts/bench-poll.sh 8'
+# Env: QDS (default "1 16 64"), RUNTIME (s per job, default 8), SIZE (per
+# volume, prefilled, default 2G), JOBS (default "randread randwrite"),
+# PERF=1 (top symbols by thread name, qd 64 only), THREADS=1 (per-thread
+# breakdown, not only per process type), BIN, IP; per config also CS_ARGS
+# (chunk server flags, e.g. --spin) and UBLK_ARGS (owfs-ublk map flags).
+set -euo pipefail
+N=${1:-8}
+IP=${IP:-172.16.1.12}
+SIZE=${SIZE:-2G}
+QDS=${QDS:-1 16 64}
+RUNTIME=${RUNTIME:-8}
+JOBS=${JOBS:-randread randwrite}
+BIN=${BIN:-$PWD/target/release}
+W=/dev/shm/owfs-bench-poll
+META=http://127.0.0.1:7500
+HERE=$(cd "$(dirname "$0")" && pwd)
+export LC_ALL=C.UTF-8
+export OWFS_TOKEN=$(head -c 24 /dev/urandom | base64)
+modprobe ublk_drv
+CS_PIDS=()
+DEVS=()
+ctl() { $BIN/owfsctl --meta $META "$@"; }
+unmap_all() { for d in "${DEVS[@]}"; do $BIN/owfs-ublk --meta $META unmap "$d" >/dev/null 2>&1 || true; done; DEVS=(); }
+stop_cluster() {
+  unmap_all
+  kill "${CS_PIDS[@]}" ${META_PID:-} 2>/dev/null || true
+  wait 2>/dev/null || true
+  mkdir -p /tmp/owfs-bench-poll-logs && cp $W/*.log /tmp/owfs-bench-poll-logs/ 2>/dev/null || true
+  rm -rf $W
+  CS_PIDS=(); META_PID=
+}
+trap stop_cluster EXIT
+
+start_cluster() {  # env for the daemons is already exported
+  rm -rf $W && mkdir -p $W
+  truncate -s 256M $W/meta.img
+  local cs=()
+  for i in 1 2 3 4 5; do
+    $BIN/owfs-chunkserver --listen $IP:750$i --device $W/cs$i.img --create-size 16G --max-chunk 1M ${CS_ARGS:-} >$W/cs$i.log 2>&1 &
+    CS_PIDS+=($!)
+    cs+=(--chunkserver http://$IP:750$i)
+  done
+  $BIN/owfs-meta --listen 127.0.0.1:7500 --device $W/meta.img --format "${cs[@]}" --layout 3+2 --chunk-size 64K >$W/meta.log 2>&1 &
+  META_PID=$!
+  curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null $META/config
+  sleep 1
+  for i in $(seq "$N"); do ctl volume create "poll$i" --size 8G --layout segments >/dev/null; done
+  for i in $(seq "$N"); do DEVS+=("$(OWFS_RDMA=on $BIN/owfs-ublk --meta $META map "poll$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
+}
+
+pids() { echo "$(pgrep -d' ' -f "owfs-ublk --meta $META" || true) ${CS_PIDS[*]} $META_PID"; }
+
+measure() {  # $1 label, rest: fio args
+  local label=$1; shift
+  local spec=() pf=
+  for d in "${DEVS[@]}"; do spec+=(--name="$(basename "$d")" --filename="$d"); done
+  python3 "$HERE/cpu-snap.py" snap $W/before.json $(pids)
+  if [ -n "${PERF:-}" ] && [[ "$label" == *"qd${PERF_QD:-64}" ]]; then
+    perf record -q -F ${PERF_FREQ:-999} -g -a -o $W/perf.data >/dev/null 2>&1 &
+    pf=$!
+  fi
+  fio --direct=1 --ioengine=io_uring --group_reporting "$@" "${spec[@]}" --output-format=json --output=$W/fio.json >/dev/null 2>&1 &
+  local fio_pid=$!
+  # fio's own CPU: snapshot its threads while running, then once more at the end.
+  wait $fio_pid
+  python3 "$HERE/cpu-snap.py" snap $W/after.json $(pids)
+  if [ -n "$pf" ]; then
+    kill -INT "$pf"; wait "$pf" 2>/dev/null || true
+    perf report -q -i $W/perf.data --no-children -g none --sort comm,dso,sym --percent-limit 0.7 2>/dev/null \
+      | grep -v "^$" | head -${PERF_LINES:-40} | sed "s/^/      /" || true
+  fi
+  python3 "$HERE/cpu-snap.py" report "$label" $W/before.json $W/after.json $W/fio.json ${THREADS:+--threads}
+}
+
+for cfg in ${CONFIGS:-base}; do
+  name=${cfg%%=*}
+  envs=; [ "$cfg" != "$name" ] && envs=${cfg#*=}
+  (
+    IFS=, ; for e in $envs; do export "$e"; done; unset IFS
+    trap stop_cluster EXIT
+    start_cluster
+    echo "== $name (${envs:-defaults}): $N segment volumes, RDMA, chunk servers on $IP, $(nproc) CPUs"
+    # Prefill so reads hit written blocks (never-written blocks skip network and store).
+    fio --direct=1 --ioengine=io_uring --rw=write --bs=1M --iodepth=32 --size="$SIZE" \
+      $(for d in "${DEVS[@]}"; do echo --name="$(basename "$d")" --filename="$d"; done) --output-format=terse >/dev/null
+    for qd in $QDS; do
+      for job in $JOBS; do
+        measure "$name $job 4k qd$qd" --rw=$job --bs=4k --iodepth=$qd --size="$SIZE" --time_based --runtime=$RUNTIME
+      done
+    done
+    echo "   (RDMA connections accepted: $(cat $W/cs*.log | grep -c 'RDMA connection accepted'))"
+    stop_cluster
+  )
+done

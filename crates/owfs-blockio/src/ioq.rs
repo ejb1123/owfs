@@ -427,6 +427,15 @@ impl Drop for EngineInner {
     }
 }
 
+/// Run by every I/O driver thread as it starts (the chunk server uses it for
+/// core pinning: `OWFS_PIN`). Set once, before starting engines.
+static DRIVER_START: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Register the driver-thread start hook (first call wins).
+pub fn on_driver_start(f: fn()) {
+    let _ = DRIVER_START.set(f);
+}
+
 fn stopped() -> io::Error {
     io::Error::other("io engine stopped")
 }
@@ -465,6 +474,9 @@ impl IoEngine {
         let driver = std::thread::Builder::new()
             .name("owfs-io-driver".into())
             .spawn(move || {
+                if let Some(f) = DRIVER_START.get() {
+                    f();
+                }
                 if let Err(e) = drive(queue, rx, opts.poll, &st, b.as_deref()) {
                     tracing::error!(%e, "io driver failed");
                 }
