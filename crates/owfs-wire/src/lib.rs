@@ -685,11 +685,7 @@ impl Conn {
             }
         });
 
-        let retire_at = token.and_then(limits::capability_expiry).map(|exp| {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            let left = Duration::from_secs(exp).saturating_sub(now);
-            std::time::Instant::now() + left * 3 / 4
-        });
+        let retire_at = limits::retire_at(token);
         Ok(Self { version, rdma, sink, pending, alive, token: token.map(String::from), retire_at })
     }
 }

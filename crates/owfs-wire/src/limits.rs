@@ -41,6 +41,14 @@ pub fn capability_expiry(token: &str) -> Option<u64> {
     token.strip_prefix(CAPABILITY_PREFIX)?.split('.').nth(3)?.parse().ok()
 }
 
+/// When a client connection presenting `token` should stop taking new
+/// requests: 3/4 of a capability's remaining life (None: never).
+pub fn retire_at(token: Option<&str>) -> Option<Instant> {
+    let exp = capability_expiry(token?)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    Some(Instant::now() + Duration::from_secs(exp).saturating_sub(now) * 3 / 4)
+}
+
 /// Decides whether a presented (non-cluster) token grants limited access.
 pub type Verifier = Box<dyn Fn(&str) -> Option<Grant> + Send + Sync>;
 

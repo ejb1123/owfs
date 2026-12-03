@@ -231,6 +231,32 @@ async fn expired_capabilities_reconnect_with_fresh_ones() {
     assert!(issued.load(std::sync::atomic::Ordering::Relaxed) >= 2);
 }
 
+/// Under continuous RDMA I/O a short-lived capability rolls over (client
+/// retires connections early) without a single failed request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_rollover_under_load_fails_nothing() {
+    let (ip, _g) = rdma_test!();
+    crate::limits::test_caps::install();
+    let srv = start(ip, Some("secret"), Mem::default(), 0, 0, 1 << 20).await;
+    let issued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = issued.clone();
+    let src: crate::TokenSource = Arc::new(move || {
+        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(crate::limits::test_caps::token(3, false, 2))
+    });
+    let c = WireClient::new(srv.tcp.clone(), None).with_rdma(RdmaPolicy::Require, Some(small())).with_token_source(src);
+    let end = std::time::Instant::now() + Duration::from_millis(4500);
+    let mut i = 0u64;
+    while std::time::Instant::now() < end {
+        assert_eq!(c.put(&fs_cid(3, i), vec![i as u8; 4096]).await.unwrap(), Status::Ok, "put {i}");
+        assert_eq!(c.get(&fs_cid(3, i)).await.unwrap(), Ok(vec![i as u8; 4096]), "get {i}");
+        i += 1;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(c.transport().await.unwrap(), Transport::Rdma);
+    assert!(issued.load(std::sync::atomic::Ordering::Relaxed) >= 3, "rolled over at least once");
+}
+
 /// A restarted chunk server has no recorded capabilities: the client's
 /// reconnect does a TCP handshake first, so RDMA comes back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

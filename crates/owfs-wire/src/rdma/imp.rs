@@ -1039,6 +1039,10 @@ pub struct ClientConn {
     version: u16,
     max_payload: usize,
     watcher: tokio::task::JoinHandle<()>,
+    /// Connected with a tenant capability: stop taking new requests at 3/4
+    /// of its life (like TCP connections), so a fresh connection takes over
+    /// before the server closes this one at expiry.
+    retire_at: Option<std::time::Instant>,
 }
 
 impl ClientConn {
@@ -1121,11 +1125,13 @@ impl ClientConn {
             version: accept.version,
             max_payload: accept.max_payload as usize,
             watcher,
+            retire_at: crate::limits::retire_at(token),
         })
     }
 
+    /// Usable for new requests (connected, and not retired).
     pub fn alive(&self) -> bool {
-        self.conn.alive()
+        self.conn.alive() && self.retire_at.is_none_or(|t| std::time::Instant::now() < t)
     }
     pub fn version(&self) -> u16 {
         self.version
@@ -1397,8 +1403,9 @@ async fn handle<B: Backend>(
             crate::limits::Verdict::Allow => {}
             crate::limits::Verdict::Deny => return conn.send_msg(&proto::encode_response(id, Status::Denied, 0)).await,
             crate::limits::Verdict::Expired => {
-                // The client reconnects (TCP handshake with a fresh capability).
-                conn.send_msg(&proto::encode_response(id, Status::Denied, 0)).await?;
+                // No reply: Denied would read as a real refusal. The pending
+                // request fails as an aborted connection, which the client
+                // retries (TCP, then a fresh RDMA connection).
                 conn.close();
                 return Ok(());
             }
