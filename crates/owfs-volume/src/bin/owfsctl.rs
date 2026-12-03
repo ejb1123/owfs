@@ -28,9 +28,25 @@ enum Cmd {
     Node(NodeCmd),
     /// Cluster capacity.
     Status,
+    /// Versions and upgrades.
+    #[command(subcommand)]
+    Cluster(ClusterCmd),
     /// Data protection: how many stripes are degraded (a shard on a node
     /// that isn't Up, or not placed). The manager repairs them.
     Health,
+}
+
+#[derive(Subcommand)]
+enum ClusterCmd {
+    /// Show the cluster feature level and what each metadata server supports.
+    Level,
+    /// After every metadata server runs the new release: enable its
+    /// features (raise the cluster feature level). Not reversible.
+    Upgrade {
+        /// Target level (default: the highest every server supports).
+        #[arg(long)]
+        level: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -143,6 +159,27 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
         return Ok(());
     }
+    if let Cmd::Cluster(cmd) = &cli.cmd {
+        let info = match cmd {
+            ClusterCmd::Level => meta.level().await?,
+            ClusterCmd::Upgrade { level } => meta.raise_level(*level).await?,
+        };
+        if cli.json {
+            println!("{}", serde_json::to_string(&info).unwrap());
+        } else {
+            let common = info.servers.iter().map(|s| s.max_level.unwrap_or(0)).min().unwrap_or(0);
+            println!("cluster feature level {}", info.level);
+            for s in &info.servers {
+                let sup = s.max_level.map_or("unreachable".to_string(), |m| format!("supports up to {m}"));
+                let build = s.build.as_deref().map(|b| format!(" (owfs {b})")).unwrap_or_default();
+                println!("  meta {:>2}  {:<28} {sup}{build}", s.id, s.url.as_deref().unwrap_or("standalone"));
+            }
+            if matches!(cmd, ClusterCmd::Level) && common > info.level {
+                println!("all servers support level {common}: run `owfsctl cluster upgrade` to enable it");
+            }
+        }
+        return Ok(());
+    }
     if let Cmd::Health = cli.cmd {
         use owfs_meta::fs::{NodeState, NO_NODE};
         let cfg = meta.config().await?;
@@ -211,7 +248,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             if cli.json { json(&v) } else { println!("cloned {src}@{snapshot} -> {} ({})", v.name, human(v.size)) }
         }
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
-        Cmd::Node(_) | Cmd::Health => unreachable!(),
+        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) => unreachable!(),
         Cmd::Status => {
             let c = vols.capacity().await?;
             if cli.json {

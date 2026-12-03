@@ -51,6 +51,8 @@ pub enum ClientError {
     OutOfRange { off: u64, len: u64, size: u64 },
     #[error("snapshot {0:?} is read-only")]
     ReadOnly(String),
+    #[error("{0}: written by a newer owfs; upgrade this client")]
+    TooNew(String),
 }
 
 /// How many shards of a stripe must be durably stored before a write is

@@ -42,7 +42,9 @@
 
 use owfs_blockio::blockdev::{round_up, AlignedBuf, FileDevice, BLOCK};
 use owfs_blockio::ioq::{IoEngine, IoOptions};
+use owfs_core::format::{self, Access, Features, Support};
 use owfs_core::{ChunkId, StripeId};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -52,7 +54,14 @@ use std::sync::atomic::Ordering;
 use thiserror::Error;
 
 const SB_MAGIC: &[u8; 8] = b"OWBDEV01";
-const SB_VERSION: u32 = 2; // v2: chunk ids carry a stripe version
+/// Major on-disk version. v2: chunk ids carry a stripe version.
+const SB_VERSION: u32 = 2;
+/// What this binary can open. New on-disk features add a bit to the
+/// weakest safe mask here (see `owfs_core::format`) instead of bumping
+/// `SB_VERSION`.
+pub const SUPPORT: Support = Support { what: "chunk store", oldest: 2, current: SB_VERSION, known: Features::NONE };
+/// Features this binary sets when formatting.
+const FORMAT_FEATURES: Features = Features::NONE;
 const ENTRY: usize = 64;
 const ENTRY_MAGIC: &[u8; 4] = b"OWSE";
 const ZERO_ENTRY: [u8; ENTRY] = [0; ENTRY];
@@ -69,6 +78,8 @@ pub enum StoreError {
     NoSpace,
     #[error("bad device: {0}")]
     BadDevice(String),
+    #[error("device is read-only: it uses on-disk features this owfs doesn't know (ro_compat {0:#x})")]
+    ReadOnly(u64),
     #[error("io: {0}")]
     Io(#[from] io::Error),
 }
@@ -129,12 +140,14 @@ impl Geometry {
         b[24..28].copy_from_slice(&self.slot_count.to_le_bytes());
         b[28..36].copy_from_slice(&self.table_off.to_le_bytes());
         b[36..44].copy_from_slice(&self.data_off.to_le_bytes());
+        FORMAT_FEATURES.encode(&mut b[44..68]);
+        format::put_str(&mut b[68..100], format::BUILD);
         let crc = crc32c::crc32c(&b[..BLOCK - 4]);
         b[BLOCK - 4..].copy_from_slice(&crc.to_le_bytes());
         b
     }
 
-    fn decode_superblock(b: &[u8], dev_len: u64) -> Result<Self, StoreError> {
+    fn decode_superblock(b: &[u8], dev_len: u64) -> Result<(Self, FormatInfo), StoreError> {
         let bad = |m: &str| StoreError::BadDevice(m.to_string());
         if &b[0..8] != SB_MAGIC {
             return Err(bad("no owfs superblock (format the device first)"));
@@ -145,9 +158,9 @@ impl Geometry {
         }
         let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-        if u32_at(8) != SB_VERSION {
-            return Err(bad("unsupported on-disk version"));
-        }
+        let version = u32_at(8);
+        let features = Features::decode(&b[44..68]);
+        let access = SUPPORT.check(version, features).map_err(|e| bad(&e.to_string()))?;
         if u32_at(12) as usize != BLOCK {
             return Err(bad("block size mismatch"));
         }
@@ -155,8 +168,29 @@ impl Geometry {
         if g.slot_off(g.slot_count) > dev_len {
             return Err(bad("device smaller than superblock claims"));
         }
-        Ok(g)
+        let info = FormatInfo {
+            version,
+            compat: features.compat,
+            ro_compat: features.ro_compat,
+            incompat: features.incompat,
+            created_by: format::get_str(&b[68..100]),
+            read_only: matches!(access, Access::ReadOnly { .. }),
+        };
+        Ok((g, info))
     }
+}
+
+/// On-disk format of an opened device, as reported by `/health` and `--inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FormatInfo {
+    pub version: u32,
+    pub compat: u64,
+    pub ro_compat: u64,
+    pub incompat: u64,
+    /// owfs release that formatted the device ("" before this was recorded).
+    pub created_by: String,
+    /// Opened read-only because of unknown `ro_compat` features.
+    pub read_only: bool,
 }
 
 fn encode_entry(k: Key, loc: &Loc) -> [u8; ENTRY] {
@@ -207,6 +241,7 @@ struct State {
 struct Inner {
     io: IoEngine,
     geo: Geometry,
+    info: FormatInfo,
     state: Mutex<State>,
     /// In-memory mirror of the on-device slot table.
     table: Mutex<Vec<u8>>,
@@ -252,7 +287,10 @@ impl ChunkStore {
     /// table (this is also crash recovery).
     pub async fn open(io: IoEngine) -> Result<Self, StoreError> {
         let sb = io.read(0, BLOCK).await?;
-        let geo = Geometry::decode_superblock(&sb, io.len())?;
+        let (geo, info) = Geometry::decode_superblock(&sb, io.len())?;
+        if info.read_only {
+            tracing::warn!(ro_compat = info.ro_compat, "unknown read-only-compatible features: serving reads only");
+        }
 
         let mut table = vec![0u8; geo.table_bytes()];
         const CHUNK: usize = 1 << 20;
@@ -325,6 +363,7 @@ impl ChunkStore {
             inner: Arc::new(Inner {
                 io,
                 geo,
+                info,
                 state: Mutex::new(State { map, free, next_gen: max_gen + 1 }),
                 table: Mutex::new(table),
                 block_locks: (0..BLOCK_LOCKS).map(|_| tokio::sync::Mutex::new(())).collect(),
@@ -336,6 +375,17 @@ impl ChunkStore {
     pub async fn create_image(path: impl AsRef<Path>, size: u64, slot_size: usize) -> Result<Self, StoreError> {
         let io = IoEngine::start(FileDevice::create_image(path, size)?, IoOptions::default())?;
         Self::format(io, slot_size).await
+    }
+
+    pub fn format_info(&self) -> &FormatInfo {
+        &self.inner.info
+    }
+
+    fn writable(&self) -> Result<(), StoreError> {
+        match self.inner.info.read_only {
+            true => Err(StoreError::ReadOnly(self.inner.info.ro_compat & !SUPPORT.known.ro_compat)),
+            false => Ok(()),
+        }
     }
 
     pub fn slot_size(&self) -> usize {
@@ -376,6 +426,7 @@ impl ChunkStore {
     }
 
     async fn put_inner(&self, id: &ChunkId, payload: &[u8], free_old: bool) -> Result<(), StoreError> {
+        self.writable()?;
         let max = self.slot_size();
         if payload.len() > max {
             return Err(StoreError::TooLarge { len: payload.len(), max });
@@ -442,6 +493,7 @@ impl ChunkStore {
     }
 
     pub async fn delete(&self, id: &ChunkId) -> Result<(), StoreError> {
+        self.writable()?;
         let loc = self.inner.state.lock().unwrap().map.remove(&key(id)).ok_or(StoreError::NotFound)?;
         self.write_entry(loc.slot, &ZERO_ENTRY).await?;
         self.inner.io.flush().await?; // a delete must not resurrect after a crash
@@ -520,6 +572,73 @@ mod tests {
 
     async fn reopen(p: &PathBuf, b: Backend) -> ChunkStore {
         ChunkStore::open(engine(p, b)).await.unwrap()
+    }
+
+    /// Rewrite the superblock with `edit` applied (re-checksummed), as an
+    /// older or newer owfs would have left it.
+    async fn patch_superblock(p: &PathBuf, edit: impl FnOnce(&mut [u8])) {
+        let io = engine(p, Backend::Threads);
+        let mut sb = io.read(0, BLOCK).await.unwrap();
+        edit(&mut sb[..]);
+        let c = crc32c::crc32c(&sb[..BLOCK - 4]);
+        sb[BLOCK - 4..].copy_from_slice(&c.to_le_bytes());
+        io.write(0, sb).await.unwrap();
+        io.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn format_versions_and_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, p) = fresh(&dir, 1 << 20, Backend::Threads).await;
+        let c = id(1, 1, 0);
+        s.put(&c, b"kept").await.unwrap();
+        assert_eq!(s.format_info().version, SB_VERSION);
+        assert_eq!(s.format_info().created_by, format::BUILD);
+        drop(s);
+
+        // A device formatted before feature masks existed (zeros) still opens.
+        patch_superblock(&p, |b| b[44..100].fill(0)).await;
+        let s = reopen(&p, Backend::Threads).await;
+        assert!(!s.format_info().read_only);
+        assert_eq!(s.format_info().created_by, "");
+        drop(s);
+
+        // Unknown read-only-compatible feature: reads work, writes refused.
+        patch_superblock(&p, |b| b[52..60].copy_from_slice(&(1u64 << 40).to_le_bytes())).await;
+        let s = reopen(&p, Backend::Threads).await;
+        assert!(s.format_info().read_only);
+        assert_eq!(s.get(&c).await.unwrap(), b"kept");
+        assert!(matches!(s.put(&id(1, 2, 0), b"x").await, Err(StoreError::ReadOnly(b)) if b == 1 << 40));
+        assert!(matches!(s.delete(&c).await, Err(StoreError::ReadOnly(_))));
+        drop(s);
+
+        // Unknown incompatible feature: refuse to open at all.
+        patch_superblock(&p, |b| {
+            b[52..60].fill(0);
+            b[60..68].copy_from_slice(&(1u64 << 3).to_le_bytes());
+        })
+        .await;
+        let e = ChunkStore::open(engine(&p, Backend::Threads)).await.err().expect("must refuse");
+        assert!(e.to_string().contains("features this owfs doesn't know"), "{e}");
+
+        // Newer major version: refuse, saying so.
+        patch_superblock(&p, |b| {
+            b[60..68].fill(0);
+            b[8..12].copy_from_slice(&(SB_VERSION + 1).to_le_bytes());
+        })
+        .await;
+        let e = ChunkStore::open(engine(&p, Backend::Threads)).await.err().expect("must refuse");
+        assert!(e.to_string().contains("newer than this owfs supports"), "{e}");
+
+        // Unknown compat feature: harmless.
+        patch_superblock(&p, |b| {
+            b[8..12].copy_from_slice(&SB_VERSION.to_le_bytes());
+            b[44..52].copy_from_slice(&u64::MAX.to_le_bytes());
+        })
+        .await;
+        let s = reopen(&p, Backend::Threads).await;
+        assert!(!s.format_info().read_only);
+        s.put(&id(1, 2, 0), b"ok").await.unwrap();
     }
 
     #[tokio::test]

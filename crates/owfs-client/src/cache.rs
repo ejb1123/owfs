@@ -83,8 +83,21 @@ fn wal_chunk(ino: u64, epoch: u64, seq: u64, replica: usize) -> ChunkId {
     ChunkId { stripe: StripeId { inode: ino, stripe: WAL_STRIPE | epoch }, version: seq, index: replica as u8 }
 }
 
+/// Write-ahead-log record (stored as a chunk on 3 chunk servers):
+/// `"OWWL" | version u16 | incompat flags u16 | count u32 | (offset u64 | len u32 | bytes)*`.
+/// Records written before the header existed start directly with the count;
+/// they're still read (their count can't collide with the magic).
+const WAL_MAGIC: &[u8; 4] = b"OWWL";
+const WAL_VERSION: u16 = 1;
+/// Flags this build understands; a record with others is refused (replay
+/// stops with an error rather than applying something it misreads).
+const WAL_KNOWN_FLAGS: u16 = 0;
+
 fn encode_record(entries: &[(u64, Vec<u8>)]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(4 + entries.iter().map(|e| 12 + e.1.len()).sum::<usize>());
+    let mut b = Vec::with_capacity(12 + entries.iter().map(|e| 12 + e.1.len()).sum::<usize>());
+    b.extend_from_slice(WAL_MAGIC);
+    b.extend_from_slice(&WAL_VERSION.to_le_bytes());
+    b.extend_from_slice(&0u16.to_le_bytes());
     b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (off, data) in entries {
         b.extend_from_slice(&off.to_le_bytes());
@@ -94,9 +107,36 @@ fn encode_record(entries: &[(u64, Vec<u8>)]) -> Vec<u8> {
     b
 }
 
-fn decode_record(b: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
+#[derive(Debug, PartialEq, Eq)]
+enum WalDecode {
+    Ok(Vec<(u64, Vec<u8>)>),
+    /// Truncated or garbled.
+    Bad,
+    /// Written by a newer owfs (version or flags this build doesn't know).
+    TooNew,
+}
+
+fn decode_record(b: &[u8]) -> WalDecode {
+    let body = match b.get(0..4) {
+        Some(m) if m == WAL_MAGIC => {
+            let (Some(v), Some(f)) = (b.get(4..6), b.get(6..8)) else { return WalDecode::Bad };
+            let (version, flags) = (u16::from_le_bytes([v[0], v[1]]), u16::from_le_bytes([f[0], f[1]]));
+            if version != WAL_VERSION || flags & !WAL_KNOWN_FLAGS != 0 {
+                return WalDecode::TooNew;
+            }
+            &b[8..]
+        }
+        _ => b, // legacy: no header
+    };
+    match decode_entries(body) {
+        Some(e) => WalDecode::Ok(e),
+        None => WalDecode::Bad,
+    }
+}
+
+fn decode_entries(b: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
     let n = u32::from_le_bytes(b.get(0..4)?.try_into().ok()?) as usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min(1024));
     let mut p = 4;
     for _ in 0..n {
         let off = u64::from_le_bytes(b.get(p..p + 8)?.try_into().ok()?);
@@ -252,10 +292,18 @@ impl StripeCache {
         'records: loop {
             for (replica, &node) in w.nodes.iter().enumerate() {
                 if let Some(b) = self.data.get_raw(node, &wal_chunk(self.ino, w.epoch, seq, replica)).await {
-                    if let Some(r) = decode_record(&b) {
-                        records.push(r);
-                        seq += 1;
-                        continue 'records;
+                    match decode_record(&b) {
+                        WalDecode::Ok(r) => {
+                            records.push(r);
+                            seq += 1;
+                            continue 'records;
+                        }
+                        // Never treat it as the end of the log: that would
+                        // drop acknowledged writes.
+                        WalDecode::TooNew => {
+                            return Err(ClientError::TooNew(format!("write-ahead log record {seq} of inode {}", self.ino)))
+                        }
+                        WalDecode::Bad => {}
                     }
                 }
             }
@@ -741,5 +789,29 @@ async fn write_slot(data: &Client, ino: u64, stripe: u64, slot: &Slot, size: u64
             let nodes = data.write_stripe(ino, stripe, version, &buf[..len]).await?;
             Ok(StripeWrite { stripe, version, nodes })
         }
+    }
+}
+
+#[cfg(test)]
+mod wal_format_tests {
+    use super::*;
+
+    #[test]
+    fn wal_records_are_versioned() {
+        let e = vec![(4096u64, vec![1u8, 2, 3]), (0, vec![9; 10])];
+        let b = encode_record(&e);
+        assert_eq!(&b[0..4], WAL_MAGIC);
+        assert_eq!(decode_record(&b), WalDecode::Ok(e.clone()));
+        // Headerless records from before versioning still decode.
+        assert_eq!(decode_record(&b[8..]), WalDecode::Ok(e.clone()));
+        // Newer version or unknown flag: refused, never misread.
+        let mut v2 = b.clone();
+        v2[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(decode_record(&v2), WalDecode::TooNew);
+        let mut flagged = b.clone();
+        flagged[6..8].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(decode_record(&flagged), WalDecode::TooNew);
+        // Truncated: bad (a torn record ends the log).
+        assert_eq!(decode_record(&b[..b.len() - 1]), WalDecode::Bad);
     }
 }

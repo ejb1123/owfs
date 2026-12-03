@@ -7,6 +7,7 @@
 //!   GET    /inventory                                   all chunk ids (scrub)
 //!   POST   /scrub                                       verify all checksums, drop corrupt chunks
 //!   GET    /health
+//!   GET    /format                            on-disk format of the device, supported versions
 //!   GET    /usage                             {used_bytes, total_bytes}
 //!
 //! The same port also speaks the binary data protocol (`owfs-wire`), which
@@ -34,6 +35,17 @@ pub fn router(store: ChunkStore) -> Router {
     let max_body = store.slot_size();
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route(
+            "/format",
+            get(|State(store): State<ChunkStore>| async move {
+                axum::Json(serde_json::json!({
+                    "device": store.format_info(),
+                    "supports": { "oldest": store::SUPPORT.oldest, "current": store::SUPPORT.current },
+                    "wire": { "min": owfs_wire::PROTO_MIN, "max": owfs_wire::PROTO_MAX },
+                    "build": owfs_core::format::BUILD,
+                }))
+            }),
+        )
         .route(
             "/inventory",
             get(|State(store): State<ChunkStore>| async move {
@@ -119,6 +131,7 @@ fn error_response(e: StoreError) -> Response {
             h.insert("x-owfs-error", HeaderValue::from_static("corrupt"));
             (StatusCode::INTERNAL_SERVER_ERROR, h, why).into_response()
         }
+        StoreError::ReadOnly(_) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
         StoreError::BadDevice(err) => {
             tracing::error!(%err, "device error");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -178,6 +191,7 @@ fn wire_status(e: StoreError) -> owfs_wire::Status {
         }
         StoreError::TooLarge { .. } => Status::TooLarge,
         StoreError::NoSpace => Status::NoSpace,
+        StoreError::ReadOnly(_) => Status::ReadOnly,
         StoreError::BadDevice(_) | StoreError::Io(_) => {
             tracing::error!(error = %e, "chunk I/O error");
             Status::Io

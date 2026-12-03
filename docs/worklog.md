@@ -25,4 +25,19 @@ metadata HA, binary data protocol, Raft log compaction, volume write-ahead log.
 - Journal format change (v3 → v4) broke an existing test cluster: no migration
   path existed. Started format versioning because of this.
 
-**Started:** `docs/` folder; on-disk format versioning.
+**Docs:** `docs/` folder with roadmap, gap analysis, architecture, formats,
+decisions, benchmarks, testing, hardware, research (commit `cbb14a4`).
+
+**Format versioning (done):**
+- `owfs-core::format`: version + compat/ro_compat/incompat masks, shared rules.
+- Chunk store superblock: feature masks, `created_by`; unknown ro_compat
+  serves reads only. `owfs-chunkserver --inspect`, `GET /format`.
+- Journal superblock: version field (0 = legacy v4), masks, `created_by`.
+- Metadata: cluster feature level in replicated state, `Op::SetLevel`,
+  `owfsctl cluster level` / `cluster upgrade`; raised only when every server
+  supports it.
+- WAL records: `OWWL` header with version and flags; legacy records still read.
+- `OWD1` handshake negotiates a protocol version range.
+- Bug caught by the new test: a restarted old server passed the startup
+  level check (its commit hint lagged) and would have applied the raise at
+  runtime. It now halts at that entry: no applying, serving or leading.

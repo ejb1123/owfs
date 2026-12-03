@@ -3,7 +3,7 @@
 
 use owfs_blockio::blockdev::FileDevice;
 use owfs_blockio::ioq::{IoEngine, IoOptions};
-use owfs_meta::fs::{FsError, Layout, Op, ROOT};
+use owfs_meta::fs::{FsError, Layout, Op, MAX_LEVEL, ROOT};
 use owfs_meta::raft::{AppendReq, Entry, RaftConfig, Role};
 use owfs_meta::{MetaError, MetaService};
 use std::path::PathBuf;
@@ -29,6 +29,8 @@ struct Node {
     server: Option<JoinHandle<()>>,
     listener_addr: String,
     dev: PathBuf,
+    /// Cluster feature level this node's "binary" supports.
+    max_level: u32,
 }
 
 struct Cluster {
@@ -49,7 +51,7 @@ impl Cluster {
         for (i, l) in listeners.into_iter().enumerate() {
             let dev = dir.path().join(format!("meta{i}.img"));
             drop(FileDevice::create_image(&dev, 16 << 20).unwrap());
-            let mut node = Node { svc: None, server: None, listener_addr: peers[i].clone(), dev };
+            let mut node = Node { svc: None, server: None, listener_addr: peers[i].clone(), dev, max_level: MAX_LEVEL };
             node.boot(i as u32, &peers, Some(l), true).await;
             nodes.push(node);
         }
@@ -103,8 +105,20 @@ impl Cluster {
 
 impl Node {
     async fn boot(&mut self, id: u32, peers: &[String], listener: Option<tokio::net::TcpListener>, format: bool) {
-        let io = IoEngine::start(FileDevice::open(&self.dev).unwrap(), IoOptions::default()).unwrap();
-        let svc = MetaService::start(io, L, cfg(id, peers), format).await.unwrap();
+        self.try_boot(id, peers, listener, format).await.unwrap()
+    }
+
+    async fn try_boot(
+        &mut self,
+        id: u32,
+        peers: &[String],
+        listener: Option<tokio::net::TcpListener>,
+        format: bool,
+    ) -> Result<(), MetaError> {
+        let io = IoEngine::start(FileDevice::open_with_wait(&self.dev, Duration::from_secs(5)).unwrap(), IoOptions::default()).unwrap();
+        let mut cfg = cfg(id, peers);
+        cfg.max_level = self.max_level;
+        let svc = MetaService::start(io, L, cfg, format).await?;
         let listener = match listener {
             Some(l) => l,
             None => tokio::net::TcpListener::bind(self.listener_addr.trim_start_matches("http://")).await.unwrap(),
@@ -112,6 +126,7 @@ impl Node {
         let router = owfs_meta::router(svc.clone());
         self.server = Some(tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }));
         self.svc = Some(svc);
+        Ok(())
     }
 
     async fn kill(&mut self) {
@@ -279,4 +294,78 @@ async fn lagging_follower_catches_up_from_a_snapshot() {
     c.svc(l).create(ROOT, "after", 0o644).await.unwrap();
     c.wait_converged(l).await;
     assert_eq!(c.svc(lagger).dump().await, c.svc(l).dump().await);
+}
+
+/// Rolling upgrade: the cluster feature level only goes up once every
+/// metadata server supports it, and a server too old for the level the
+/// cluster reached refuses to start instead of misreading the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feature_level_waits_for_every_server() {
+    let mut c = Cluster::start(3).await;
+    let l = c.wait_leader().await;
+    let info = c.svc(l).level_info().await.unwrap();
+    assert_eq!(info.level, 1);
+    assert!(info.servers.iter().all(|s| s.max_level == Some(MAX_LEVEL)), "{info:?}");
+
+    // "Upgrade" two servers to a build that supports level 2.
+    let new = (0..3).filter(|&i| i != l).collect::<Vec<_>>();
+    for &i in &new {
+        c.kill(i).await;
+        c.nodes[i].max_level = 2;
+        c.restart(i).await;
+    }
+    let l = c.wait_leader().await;
+    let old = (0..3).find(|&i| c.nodes[i].max_level == 1).unwrap();
+    // One server is still old: raising to 2 is refused, by default nothing changes.
+    match c.svc(l).raise_level(Some(2)).await {
+        Err(MetaError::Upgrade(m)) => assert!(m.contains("supports only 1"), "{m}"),
+        other => panic!("expected refusal, got {other:?}"),
+    }
+    assert_eq!(c.svc(l).raise_level(None).await.unwrap().level, 1);
+
+    // The old server is down: refused too (can't prove it's upgraded).
+    c.kill(old).await;
+    c.nodes[old].max_level = 2;
+    let l = c.wait_leader().await;
+    match c.svc(l).raise_level(Some(2)).await {
+        Err(MetaError::Upgrade(m)) => assert!(m.contains("unreachable"), "{m}"),
+        other => panic!("expected refusal, got {other:?}"),
+    }
+
+    // All upgraded: the level goes up and replicates.
+    c.restart(old).await;
+    let l = c.wait_leader().await;
+    assert_eq!(c.svc(l).raise_level(None).await.unwrap().level, 2);
+    c.wait_converged(l).await;
+    for i in 0..3 {
+        assert_eq!(c.svc(i).fs_level().await, 2, "server {i}");
+    }
+    // Writes still work at the new level.
+    c.svc(l).mkdir(ROOT, "after-upgrade", 0o755).await.unwrap();
+
+    // Downgrading one server's binary: it refuses to start.
+    let f = (l + 1) % 3;
+    c.kill(f).await;
+    c.nodes[f].max_level = 1;
+    let peers = c.peers.clone();
+    // Either at startup (the raise is known committed) or as soon as it
+    // reaches the raise in the log, it stops: it never applies past it.
+    match c.nodes[f].try_boot(f as u32, &peers, None, false).await {
+        Err(MetaError::Upgrade(m)) => assert!(m.contains("supports up to 1"), "{m}"),
+        Err(e) => panic!("unexpected error {e}"),
+        Ok(()) => {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while c.svc(f).halted().is_none() {
+                assert!(Instant::now() < deadline, "an old binary must not run on upgraded metadata");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(c.svc(f).halted().unwrap().contains("supports up to 1"));
+            assert_eq!(c.svc(f).fs_level().await, 1, "must not apply the raise");
+            assert!(matches!(c.svc(f).config().await, Err(MetaError::Upgrade(_))));
+            // The other two keep the cluster running.
+            let l = c.wait_leader().await;
+            assert_ne!(l, f);
+            c.svc(l).mkdir(ROOT, "still-writable", 0o755).await.unwrap();
+        }
+    }
 }

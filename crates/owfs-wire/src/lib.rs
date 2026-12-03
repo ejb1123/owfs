@@ -3,10 +3,15 @@
 //! HTTP for shard PUT/GET/DELETE; HTTP stays for admin endpoints.
 //!
 //! ```text
-//! handshake  C->S  "OWD1" | token_len u16 | token        S->C  status u8 (0 = ok)
+//! handshake  C->S  "OWD1" | token_len u16 | token | min_ver u16 | max_ver u16
+//!            S->C  status u8 (0 = ok) | version u16 (chosen; server's max if none overlap)
 //! request    C->S  op u8 | index u8 | 0u16 | len u32 | id u64 | inode u64 | stripe u64 | version u64 | payload[len]
 //! response   S->C  id u64 | status u8 | 0u8 x3 | len u32 | payload[len]
 //! ```
+//! The magic names the protocol family; the version range is negotiated, so
+//! old and new nodes can talk during a rolling upgrade as long as their
+//! ranges overlap. Version 1 is the layout above.
+//!
 //! All integers little-endian. Responses may come back in any order (matched
 //! by `id`), so a slow GET never blocks the requests behind it. The chunk
 //! server tells this protocol apart from HTTP on the same port by the magic.
@@ -26,6 +31,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 pub const MAGIC: &[u8; 4] = b"OWD1";
+/// Protocol versions this build speaks.
+pub const PROTO_MIN: u16 = 1;
+pub const PROTO_MAX: u16 = 1;
 const REQ_HDR: usize = 40;
 const RESP_HDR: usize = 16;
 
@@ -48,6 +56,10 @@ pub enum Status {
     Io = 5,
     Denied = 6,
     BadRequest = 7,
+    /// The chunk store is read-only (unknown on-disk features).
+    ReadOnly = 8,
+    /// Handshake: no protocol version in common.
+    Unsupported = 9,
 }
 
 impl Status {
@@ -60,9 +72,17 @@ impl Status {
             4 => Self::NoSpace,
             6 => Self::Denied,
             7 => Self::BadRequest,
+            8 => Self::ReadOnly,
+            9 => Self::Unsupported,
             _ => Self::Io,
         }
     }
+}
+
+/// Highest version both ranges include.
+fn negotiate(a: (u16, u16), b: (u16, u16)) -> Option<u16> {
+    let (lo, hi) = (a.0.max(b.0), a.1.min(b.1));
+    (lo <= hi).then_some(hi)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -114,10 +134,18 @@ pub async fn serve_conn<B: Backend>(stream: TcpStream, backend: B, token: Option
     let tlen = r.read_u16_le().await? as usize;
     let mut presented = vec![0u8; tlen];
     r.read_exact(&mut presented).await?;
+    let (cmin, cmax) = (r.read_u16_le().await?, r.read_u16_le().await?);
     let ok = token.as_ref().is_none_or(|t| constant_time_eq(t.as_bytes(), &presented));
-    w.write_u8(if ok { 0 } else { Status::Denied as u8 }).await?;
+    let version = negotiate((cmin, cmax), (PROTO_MIN, PROTO_MAX));
+    let status = match (ok, version) {
+        (false, _) => Status::Denied,
+        (true, None) => Status::Unsupported,
+        (true, Some(_)) => Status::Ok,
+    };
+    w.write_u8(status as u8).await?;
+    w.write_u16_le(version.unwrap_or(PROTO_MAX)).await?;
     w.flush().await?;
-    if magic != *MAGIC || !ok {
+    if magic != *MAGIC || status != Status::Ok {
         return Ok(());
     }
 
@@ -209,9 +237,25 @@ impl Conn {
         w.write_all(MAGIC).await?;
         w.write_u16_le(t.len() as u16).await?;
         w.write_all(t).await?;
+        w.write_u16_le(PROTO_MIN).await?;
+        w.write_u16_le(PROTO_MAX).await?;
         w.flush().await?;
-        if r.read_u8().await? != 0 {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "chunk server rejected the cluster token"));
+        let status = Status::from_u8(r.read_u8().await?);
+        let version = r.read_u16_le().await?;
+        match status {
+            Status::Ok => {}
+            Status::Denied => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "chunk server rejected the cluster token"))
+            }
+            Status::Unsupported => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "chunk server speaks data protocol up to v{version}, this client v{PROTO_MIN}..v{PROTO_MAX}: upgrade the older side"
+                    ),
+                ))
+            }
+            other => return Err(io::Error::other(format!("handshake failed: {other:?}"))),
         }
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
@@ -435,6 +479,34 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         let good = WireClient::new(addr, Some("secret".into()));
         assert_eq!(good.get(&cid(1)).await.unwrap(), Err(Status::NotFound));
+    }
+
+    #[test]
+    fn version_negotiation() {
+        assert_eq!(negotiate((1, 1), (1, 1)), Some(1));
+        assert_eq!(negotiate((1, 3), (2, 5)), Some(3)); // highest in common
+        assert_eq!(negotiate((1, 2), (3, 4)), None);
+    }
+
+    #[tokio::test]
+    async fn handshake_refuses_versions_with_no_overlap() {
+        let (addr, _h) = server(None).await;
+        // A client from the future that only speaks v7..v9.
+        let mut s = TcpStream::connect(&addr).await.unwrap();
+        s.write_all(MAGIC).await.unwrap();
+        s.write_u16_le(0).await.unwrap();
+        s.write_u16_le(7).await.unwrap();
+        s.write_u16_le(9).await.unwrap();
+        assert_eq!(s.read_u8().await.unwrap(), Status::Unsupported as u8);
+        assert_eq!(s.read_u16_le().await.unwrap(), PROTO_MAX); // tells it what we do speak
+        // A client whose range includes ours gets our max.
+        let mut s = TcpStream::connect(&addr).await.unwrap();
+        s.write_all(MAGIC).await.unwrap();
+        s.write_u16_le(0).await.unwrap();
+        s.write_u16_le(PROTO_MIN).await.unwrap();
+        s.write_u16_le(PROTO_MAX + 5).await.unwrap();
+        assert_eq!(s.read_u8().await.unwrap(), Status::Ok as u8);
+        assert_eq!(s.read_u16_le().await.unwrap(), PROTO_MAX);
     }
 
     #[tokio::test]

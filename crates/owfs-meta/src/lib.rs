@@ -50,6 +50,9 @@ pub enum MetaError {
     /// Ask the leader instead (its URL, if known).
     #[error("not the metadata leader (leader: {0:?})")]
     NotLeader(Option<String>),
+    /// Version/upgrade problem, with a message for the operator.
+    #[error("{0}")]
+    Upgrade(String),
 }
 
 pub struct MetaService {
@@ -71,6 +74,9 @@ pub struct MetaService {
     #[allow(clippy::type_complexity)]
     snapshot_blob: std::sync::Mutex<Option<(u64, u64, Arc<String>)>>,
     compact_lock: tokio::sync::Mutex<()>,
+    /// Set when the replicated log needs a newer build: no applying, serving
+    /// or leading from then on.
+    halted: std::sync::Mutex<Option<String>>,
 }
 
 /// What replaying a journal yields: the snapshot (if any) and the entries after it.
@@ -140,7 +146,7 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::Rollback { ino, .. }
         | Op::Clone { ino, .. } => Some(*ino),
         Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
-        Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. } | Op::Noop => None,
+        Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. } | Op::Noop | Op::SetLevel { .. } => None,
     };
     Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
 }
@@ -165,7 +171,9 @@ impl MetaService {
     /// Standalone server from an existing journal, with a custom config.
     pub async fn open_with(io: IoEngine, layout: Layout, raft: RaftConfig) -> Result<Self, MetaError> {
         let (journal, replayed) = Self::replay(io).await?;
-        Ok(Self::load(journal, layout, raft, replayed).await)
+        let svc = Self::load(journal, layout, raft, replayed).await;
+        svc.check_level().await?;
+        Ok(svc)
     }
 
     /// Start a (possibly replicated) server and its Raft background tasks.
@@ -176,6 +184,7 @@ impl MetaService {
             Self::replay(io).await?
         };
         let svc = Arc::new(Self::load(journal, layout, raft, replayed).await);
+        svc.check_level().await?;
         if svc.raft.size() > 1 {
             tokio::spawn(raft::ticker(Arc::downgrade(&svc)));
             for peer in 0..svc.raft.size() {
@@ -232,7 +241,111 @@ impl MetaService {
             http,
             snapshot_blob: std::sync::Mutex::new(blob),
             compact_lock: Default::default(),
+            halted: Default::default(),
         }
+    }
+
+    /// Refuse to run on metadata raised to a level this build doesn't know
+    /// (someone downgraded the binary after `owfsctl cluster upgrade`).
+    async fn check_level(&self) -> Result<(), MetaError> {
+        let level = self.fs.lock().await.level();
+        if level > self.raft.max_level {
+            return Err(MetaError::Upgrade(format!(
+                "metadata is at cluster level {level}, this owfs-meta supports up to {}: install a newer owfs",
+                self.raft.max_level
+            )));
+        }
+        Ok(())
+    }
+
+    /// Why this server stopped applying the log, if it did.
+    pub fn halted(&self) -> Option<String> {
+        self.halted.lock().unwrap().clone()
+    }
+
+    /// Current cluster feature level as applied locally (no leader check).
+    pub async fn fs_level(&self) -> u32 {
+        self.fs.lock().await.level()
+    }
+
+    /// Cluster feature level, and what each metadata server supports
+    /// (`None` = unreachable).
+    pub async fn level_info(&self) -> Result<LevelInfo, MetaError> {
+        self.check_read()?;
+        let level = self.fs.lock().await.level();
+        let mut servers = Vec::new();
+        if self.raft.peers.is_empty() {
+            servers.push(ServerLevel { id: 0, url: None, max_level: Some(self.raft.max_level), build: Some(owfs_core::format::BUILD.into()) });
+        }
+        let mut asks = tokio::task::JoinSet::new();
+        for (i, url) in self.raft.peers.iter().enumerate() {
+            if i as u32 == self.raft.id {
+                servers.push(ServerLevel {
+                    id: i as u32,
+                    url: Some(url.clone()),
+                    max_level: Some(self.raft.max_level),
+                    build: Some(owfs_core::format::BUILD.into()),
+                });
+                continue;
+            }
+            let (http, url) = (self.http.clone(), url.clone());
+            asks.spawn(async move {
+                let st = async {
+                    let r = http.get(format!("{url}/raft/status")).timeout(Duration::from_secs(2)).send().await.ok()?;
+                    r.json::<raft::RaftStatus>().await.ok()
+                }
+                .await;
+                ServerLevel {
+                    id: i as u32,
+                    url: Some(url),
+                    max_level: st.as_ref().map(|s| s.max_level),
+                    build: st.and_then(|s| s.build),
+                }
+            });
+        }
+        while let Some(r) = asks.join_next().await {
+            if let Ok(s) = r {
+                servers.push(s);
+            }
+        }
+        servers.sort_by_key(|s| s.id);
+        Ok(LevelInfo { level, max_level: self.raft.max_level, servers })
+    }
+
+    /// Raise the cluster feature level to `target` (default: the highest
+    /// every metadata server supports). Refused unless *all* servers are
+    /// reachable and support it, so no server is left unable to replay the
+    /// log. Idempotent.
+    pub async fn raise_level(&self, target: Option<u32>) -> Result<LevelInfo, MetaError> {
+        let info = self.level_info().await?;
+        let mut common = u32::MAX;
+        for s in &info.servers {
+            match s.max_level {
+                Some(m) => common = common.min(m),
+                None => {
+                    return Err(MetaError::Upgrade(format!(
+                        "metadata server {} ({}) is unreachable: every server must be up and upgraded first",
+                        s.id,
+                        s.url.as_deref().unwrap_or("?")
+                    )))
+                }
+            }
+        }
+        let target = target.unwrap_or(common);
+        if target > common {
+            return Err(MetaError::Upgrade(format!(
+                "level {target} requested but some metadata server supports only {common}: upgrade it first"
+            )));
+        }
+        if target <= info.level {
+            return Ok(info); // already there
+        }
+        match self.propose(Op::SetLevel { level: target }).await {
+            Ok(_) | Err(MetaError::Fs(FsError::Invalid)) => {} // Invalid: raced with another raise
+            Err(e) => return Err(e),
+        }
+        tracing::info!(from = info.level, to = target, "cluster feature level raised");
+        self.level_info().await
     }
 
     pub async fn config(&self) -> Result<ClusterConfig, MetaError> {
@@ -472,6 +585,30 @@ pub struct NodeStateReq {
     pub state: NodeState,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerLevel {
+    pub id: u32,
+    pub url: Option<String>,
+    /// Highest level its binary supports; `None` if it couldn't be asked.
+    pub max_level: Option<u32>,
+    pub build: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LevelInfo {
+    /// Current cluster feature level (replicated state).
+    pub level: u32,
+    /// Highest level the answering server supports.
+    pub max_level: u32,
+    pub servers: Vec<ServerLevel>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RaiseLevelReq {
+    #[serde(default)]
+    pub level: Option<u32>,
+}
+
 /// Error body: `{"error": "ENOENT"}`; for ENOTLEADER also the leader's URL.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ErrorBody {
@@ -490,6 +627,7 @@ impl IntoResponse for MetaError {
             MetaError::Fs(_) => StatusCode::UNPROCESSABLE_ENTITY,
             MetaError::Journal(JournalError::Full) => StatusCode::INSUFFICIENT_STORAGE,
             MetaError::NotLeader(_) => StatusCode::MISDIRECTED_REQUEST,
+            MetaError::Upgrade(_) => StatusCode::PRECONDITION_FAILED,
             MetaError::Journal(e) => {
                 tracing::error!(%e, "journal error");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -500,6 +638,7 @@ impl IntoResponse for MetaError {
             MetaError::Journal(JournalError::Full) => ("ENOSPC".into(), None),
             MetaError::Journal(_) => ("EIO".into(), None),
             MetaError::NotLeader(l) => ("ENOTLEADER".into(), l),
+            MetaError::Upgrade(m) => (format!("EUPGRADE: {m}"), None),
         };
         (status, Json(ErrorBody { error, leader })).into_response()
     }
@@ -521,6 +660,12 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             post(|State(s): Svc, Json(r): Json<raft::InstallSnapshotReq>| async move { Json(s.handle_snapshot(r).await) }),
         )
         .route("/raft/status", get(|State(s): Svc| async move { Json(s.status()) }))
+        .route(
+            "/cluster/level",
+            get(|State(s): Svc| async move { s.level_info().await.map(Json) }).post(
+                |State(s): Svc, Json(req): Json<RaiseLevelReq>| async move { s.raise_level(req.level).await.map(Json) },
+            ),
+        )
         .route("/nodes", post(|State(s): Svc, Json(r): Json<AddNodeReq>| async move { R::Ok(Json(s.add_node(&r.url).await?)) }))
         .route(
             "/nodes/state",

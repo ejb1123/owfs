@@ -173,6 +173,35 @@ pub enum Op {
     Clone { src: u64, snapshot: String, parent: u64, name: String, ino: u64, mode: u32, now: i64 },
     /// Does nothing. A new Raft leader commits one to commit earlier entries.
     Noop,
+    /// Raise the cluster feature level (never lowers it). Proposed only once
+    /// every metadata server supports `level`; see `MAX_LEVEL`.
+    SetLevel { level: u32 },
+}
+
+/// Highest cluster feature level this build understands.
+///
+/// The level is part of the replicated state. An op kind (or a change in an
+/// op's meaning) introduced later gets the next level in `Op::min_level`,
+/// and is refused until the cluster has been raised to that level, which
+/// the leader only does once every metadata server reports supporting it.
+/// So a half-upgraded cluster never writes an entry an old server can't
+/// replay.
+///
+/// | level | adds |
+/// |-------|------|
+/// | 1     | everything up to and including `SetLevel` (the baseline) |
+pub const MAX_LEVEL: u32 = 1;
+
+impl Op {
+    /// Cluster feature level needed before this op may be committed.
+    pub fn min_level(&self) -> u32 {
+        // Every op today is level 1. New ops: add an arm with the new level.
+        1
+    }
+}
+
+fn level_one() -> u32 {
+    1
 }
 
 /// Sentinel: allocate at apply time (see `Fs::resolve`).
@@ -200,6 +229,9 @@ pub enum FsError {
     Stale,
     #[error("EBUSY")]
     Busy,
+    /// Needs a higher cluster feature level (finish upgrading every server).
+    #[error("EOPNOTSUPP")]
+    NotSupported,
 }
 
 impl FsError {
@@ -217,6 +249,7 @@ impl FsError {
             "ENAMETOOLONG" => Self::NameTooLong,
             "ESTALE" => Self::Stale,
             "EBUSY" => Self::Busy,
+            "EOPNOTSUPP" => Self::NotSupported,
             _ => return None,
         })
     }
@@ -254,6 +287,7 @@ pub struct Fs {
     chunks: HashMap<ChunkKey, Chunk>,
     nodes: BTreeMap<u32, NodeInfo>,
     next_ino: u64,
+    level: u32,
 }
 
 /// Complete serializable state of the namespace (Raft snapshot payload).
@@ -268,6 +302,9 @@ pub struct FsSnapshot {
     chunks: Vec<(u64, u64, u64, Vec<u32>, u8, u32)>,
     nodes: Vec<NodeInfo>,
     next_ino: u64,
+    /// Cluster feature level (absent in snapshots from before levels: 1).
+    #[serde(default = "level_one")]
+    level: u32,
 }
 
 impl Fs {
@@ -286,6 +323,7 @@ impl Fs {
             chunks: self.chunks.iter().map(|(&(o, s, v), c)| (o, s, v, c.nodes.clone(), c.data, c.refs)).collect(),
             nodes: self.nodes.values().cloned().collect(),
             next_ino: self.next_ino,
+            level: self.level,
         };
         // Deterministic order, so identical states give identical snapshots.
         snap.inodes.sort_by_key(|i| i.ino);
@@ -313,6 +351,7 @@ impl Fs {
             chunks: s.chunks.into_iter().map(|(o, st, v, nodes, data, refs)| ((o, st, v), Chunk { nodes, data, refs })).collect(),
             nodes: s.nodes.into_iter().map(|n| (n.id, n)).collect(),
             next_ino: s.next_ino,
+            level: s.level,
         }
     }
 }
@@ -365,7 +404,13 @@ impl Fs {
             chunks: HashMap::new(),
             nodes: BTreeMap::new(),
             next_ino: ROOT + 1,
+            level: 1,
         }
+    }
+
+    /// Current cluster feature level.
+    pub fn level(&self) -> u32 {
+        self.level
     }
 
     /// The inode number the next Mkdir/Create should use.
@@ -562,8 +607,18 @@ impl Fs {
     }
 
     pub fn check(&self, op: &Op) -> FsResult<()> {
+        if op.min_level() > self.level {
+            return Err(FsError::NotSupported);
+        }
         match op {
             Op::Noop => {}
+            // Deterministic on every replica: only monotonic. Whether servers
+            // *support* the level is checked by the leader before proposing.
+            Op::SetLevel { level } => {
+                if *level <= self.level {
+                    return Err(FsError::Invalid);
+                }
+            }
             Op::Mkdir { parent, name, .. } | Op::Create { parent, name, .. } => {
                 check_name(name)?;
                 if self.dir(*parent)?.contains_key(name) {
@@ -680,6 +735,7 @@ impl Fs {
         let mut freed = Vec::new();
         match op.clone() {
             Op::Noop => {}
+            Op::SetLevel { level } => self.level = level,
             Op::Mkdir { parent, name, ino, mode, now } => {
                 self.inodes.insert(
                     ino,
@@ -1097,6 +1153,25 @@ mod tests {
         freed.sort_by_key(|f| f.version);
         assert_eq!(freed, vec![gone(f, 0, 10), gone(c, 1, 31)]);
         assert!(fs.all_stripes().is_empty(), "no leaked chunks");
+    }
+
+    #[test]
+    fn feature_level_only_goes_up() {
+        let mut fs = Fs::new();
+        assert_eq!(fs.level(), 1);
+        assert_eq!(run(&mut fs, Op::SetLevel { level: 1 }), Err(FsError::Invalid));
+        run(&mut fs, Op::SetLevel { level: 3 }).unwrap();
+        assert_eq!(fs.level(), 3);
+        assert_eq!(run(&mut fs, Op::SetLevel { level: 2 }), Err(FsError::Invalid));
+        // The level survives snapshots.
+        assert_eq!(Fs::restore(fs.snapshot()).level(), 3);
+        // Snapshots written before levels existed have no field: level 1.
+        let mut v = serde_json::to_value(Fs::new().snapshot()).unwrap();
+        v.as_object_mut().unwrap().remove("level");
+        let old: FsSnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(Fs::restore(old).level(), 1);
+        // Every op today needs only level 1.
+        assert_eq!(Op::Noop.min_level(), 1);
     }
 
     #[test]

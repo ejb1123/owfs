@@ -99,6 +99,7 @@ fn errno(e: ClientError) -> i32 {
         ClientError::Fs(FsError::NotEmpty) => libc::ENOTEMPTY,
         ClientError::Fs(FsError::Invalid) => libc::EINVAL,
         ClientError::Fs(FsError::NameTooLong) => libc::ENAMETOOLONG,
+        ClientError::Fs(FsError::NotSupported) => libc::EOPNOTSUPP,
         other => {
             tracing::error!(error = %other, "I/O error");
             libc::EIO

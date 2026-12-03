@@ -28,6 +28,10 @@ struct Args {
     /// Busy-poll a full core for completions (lowest latency, WEKA-style).
     #[arg(long)]
     spin: bool,
+    /// Print the device's on-disk format and usage as JSON, then exit
+    /// (the chunk server for that device must be stopped).
+    #[arg(long, conflicts_with = "format")]
+    inspect: bool,
 }
 
 fn parse_backend(s: &str) -> Result<Backend, String> {
@@ -60,6 +64,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let args = Args::parse();
 
+    if args.inspect && !args.device.exists() {
+        return Err(format!("{} does not exist", args.device.display()).into());
+    }
     let (dev, created) = if args.device.exists() {
         (FileDevice::open(&args.device)?, false)
     } else if let Some(size) = args.create_size {
@@ -80,6 +87,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         ChunkStore::open(io).await?
     };
+
+    if args.inspect {
+        let (used, total) = store.usage();
+        let out = serde_json::json!({
+            "device": args.device,
+            "format": store.format_info(),
+            "supports": { "oldest": owfs_chunkserver::store::SUPPORT.oldest, "current": owfs_chunkserver::store::SUPPORT.current },
+            "build": owfs_core::format::BUILD,
+            "slot_size": store.slot_size(),
+            "slots_used": used,
+            "slots_total": total,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(listen = %args.listen, device = %args.device.display(), "chunk server up");

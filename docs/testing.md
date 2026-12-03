@@ -7,13 +7,13 @@ cargo test                 # macOS or Linux (thread-pool I/O backend)
 scripts/vm.sh test         # inside the Lima VM: both backends, incl. io_uring and a raw /dev/vdb
 ```
 
-Last full run (2026-12-03): macOS 72 passed, Linux 73 passed.
+Last full run (2026-12-03, after format versioning): macOS 81 passed, Linux 82 passed, all four end-to-end suites pass.
 
 Notable integration tests:
 
 | Test | Proves |
 |---|---|
-| `owfs-meta/tests/raft.rs` | election, failover with catch-up, no writes without a majority, conflicting entries discarded, lagging follower catches up from a snapshot |
+| `owfs-meta/tests/raft.rs` | election, failover with catch-up, no writes without a majority, conflicting entries discarded, lagging follower catches up from a snapshot, feature level waits for every server and old binaries halt |
 | `owfs-volume/tests/nbd.rs` | NBD protocol, snapshots/clones over NBD, write-lease handover between two clients, WAL survives a writer crash |
 | `owfs-manager/tests/repair.rs` | rebuild, rebalance, scrub, scrub keeps live WAL records, failed WAL append retires the epoch safely |
 | `proxmox/t/plugin.t` | 39 plugin tests against stand-in PVE modules (`prove -Iproxmox -Iproxmox/t/lib proxmox/t`) |

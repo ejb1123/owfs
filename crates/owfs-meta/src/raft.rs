@@ -35,6 +35,9 @@ pub struct RaftConfig {
     pub heartbeat: Duration,
     /// Compact the log (snapshot the namespace) every this many applied entries.
     pub compact_after: u64,
+    /// Highest cluster feature level to report and accept. Always
+    /// `fs::MAX_LEVEL` in production; tests lower it to play an old binary.
+    pub max_level: u32,
 }
 
 impl RaftConfig {
@@ -49,6 +52,7 @@ impl RaftConfig {
             election_timeout: (Duration::from_millis(300), Duration::from_millis(600)),
             heartbeat: Duration::from_millis(75),
             compact_after: 50_000,
+            max_level: crate::fs::MAX_LEVEL,
         }
     }
 
@@ -211,6 +215,16 @@ pub struct RaftStatus {
     pub applied: u64,
     /// Highest index folded into the latest snapshot (log compaction).
     pub snapshot_index: u64,
+    /// Highest cluster feature level this server's binary supports.
+    #[serde(default = "one")]
+    pub max_level: u32,
+    /// owfs release of this server's binary.
+    #[serde(default)]
+    pub build: Option<String>,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +268,8 @@ impl MetaService {
             commit: c.commit,
             applied: c.applied,
             snapshot_index: c.snap_index,
+            max_level: self.raft.max_level,
+            build: Some(owfs_core::format::BUILD.into()),
         }
     }
 
@@ -277,6 +293,9 @@ impl MetaService {
     /// Linearizable reads: only a leader that has heard from a majority
     /// within the minimum election timeout (so no newer leader can exist).
     pub(crate) fn check_read(&self) -> Result<(), MetaError> {
+        if let Some(m) = self.halted() {
+            return Err(MetaError::Upgrade(m));
+        }
         let c = self.core.lock().unwrap();
         if c.role != Role::Leader {
             return Err(MetaError::NotLeader(self.leader_url(&c)));
@@ -299,6 +318,9 @@ impl MetaService {
 
     /// Leader: append `op`, replicate, wait until committed and applied.
     pub(crate) async fn propose(&self, op: Op) -> Result<crate::Mutated, MetaError> {
+        if let Some(m) = self.halted() {
+            return Err(MetaError::Upgrade(m));
+        }
         let (index, term, rx) = {
             let _append = self.append_lock.lock().await;
             let term = {
@@ -368,6 +390,19 @@ impl MetaService {
                 }
                 (c.applied + 1, c.entry(c.applied + 1).clone())
             };
+            if let Op::SetLevel { level } = entry.op {
+                if level > self.raft.max_level {
+                    // Applying anything past this point could misread ops
+                    // this build doesn't know. Stop here, loudly.
+                    let msg = format!(
+                        "metadata was raised to cluster level {level}, this owfs-meta supports up to {}: install a newer owfs",
+                        self.raft.max_level
+                    );
+                    tracing::error!(index, "{msg}; halting");
+                    *self.halted.lock().unwrap() = Some(msg);
+                    return;
+                }
+            }
             let result = crate::apply_op(&mut fs, entry.op);
             self.core.lock().unwrap().applied = index;
             if let Some((term, tx)) = self.waiters.lock().unwrap().remove(&index) {
@@ -640,7 +675,9 @@ pub(crate) async fn ticker(svc: Weak<MetaService>) {
         if lost_quorum {
             s.fail_waiters();
         }
-        if start {
+        // A halted server (binary too old for the cluster level) must not
+        // lead: it can't apply the log.
+        if start && s.halted().is_none() {
             election(&s).await;
         }
     }

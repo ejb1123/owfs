@@ -103,6 +103,14 @@ Then configure `/etc/owfs/meta.env` and one `/etc/owfs/chunkserver-<name>.env`
 per drive (examples in `/usr/share/doc/owfs/`), and enable `owfs-meta`,
 `owfs-chunkserver@<name>`, `owfs-manager`, `owfs-nbd`.
 
+## Upgrades
+
+Formats are versioned (see [docs/on-disk-formats.md](docs/on-disk-formats.md)).
+Upgrade one server at a time; mixed releases interoperate. Once every
+metadata server runs the new release, `owfsctl cluster upgrade` enables
+features that need it (not reversible). `owfs-chunkserver --device X --inspect`
+shows a drive's format.
+
 ## Security
 
 Every API requires the cluster token (`Authorization: Bearer`, from

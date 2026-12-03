@@ -60,7 +60,7 @@ then a cluster) it's much shorter.
 ### 5. Operations
 
 - **On-disk format versioning and migration.** The main blocker for real data:
-  every format change so far meant a reformat. *(In progress.)*
+  every format change so far meant a reformat. *(Done: see on-disk-formats.md.)*
 - Rolling upgrades, adding and removing drives online.
 - Metrics (Prometheus), alerts, an event log, and a web UI.
 - An offline `fsck`, plus fault-injection and Jepsen-style testing.
@@ -68,7 +68,7 @@ then a cluster) it's much shorter.
 ## Recommended order for the first deployment
 
 1. Commit to git. *(Done: `d61f3cc`.)*
-2. On-disk format versioning, so data survives upgrades. *(In progress.)*
+2. On-disk format versioning, so data survives upgrades. *(Done.)*
 3. Failure domains. On one server each drive is its own domain; this matters
    once a second server is added.
 4. Validate on the NVMe server: real numbers, plus the Proxmox plugin against real VMs.

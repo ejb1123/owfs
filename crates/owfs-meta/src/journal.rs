@@ -2,7 +2,8 @@
 //! doubles as the Raft log: record seq == Raft log index.
 //!
 //! ```text
-//! block 0         superblock: magic "OWJRNL04", journal id, crc
+//! block 0         superblock: magic "OWJRNL04" | journal id u64 | version u32 | 0u32 |
+//!                 features (compat, ro_compat, incompat: u64 each) | created_by [32] | ... | crc
 //! block 1, 2      hard state slots (A/B): Raft term, vote, commit hint, active region
 //! block 3..mid    region 0 \  records, each padded to whole blocks:
 //! mid..end        region 1 /  [magic "OWJR" | len u32 | seq u64 | journal id u64 | payload crc u32 |
@@ -32,10 +33,18 @@
 
 use owfs_blockio::blockdev::{round_up, AlignedBuf, BLOCK};
 use owfs_blockio::ioq::IoEngine;
+use owfs_core::format::{self as ondisk, Access, Features, Support};
 use std::io;
 use thiserror::Error;
 
 const SB_MAGIC: &[u8; 8] = b"OWJRNL04";
+/// Major on-disk version. Journals written before the version field existed
+/// read 0 there and are version 4 (the magic's number).
+const VERSION: u32 = 4;
+/// What this binary can open. The metadata service must write its journal,
+/// so unknown `ro_compat` features refuse too (see `open`).
+pub const SUPPORT: Support = Support { what: "metadata journal", oldest: 4, current: VERSION, known: Features::NONE };
+const FORMAT_FEATURES: Features = Features::NONE;
 const REC_MAGIC: &[u8; 4] = b"OWJR";
 const HS_MAGIC: &[u8; 4] = b"OWHS";
 const HDR: usize = 48;
@@ -50,6 +59,8 @@ pub enum JournalError {
     Full,
     #[error("bad journal device: {0}")]
     BadDevice(&'static str),
+    #[error("{0}")]
+    Format(String),
     #[error("replay failed at record {seq}: {msg}")]
     Replay { seq: u64, msg: String },
     #[error("io: {0}")]
@@ -87,9 +98,19 @@ struct Tail {
     epoch: u64,
 }
 
+/// On-disk format of an opened journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatInfo {
+    pub version: u32,
+    pub features: Features,
+    /// owfs release that formatted it ("" before this was recorded).
+    pub created_by: String,
+}
+
 pub struct Journal {
     io: IoEngine,
     id: u64,
+    info: FormatInfo,
     tail: tokio::sync::Mutex<Tail>,
     hard: tokio::sync::Mutex<(HardState, u64)>, // value, slot counter
 }
@@ -166,6 +187,9 @@ impl Journal {
         let mut sb = AlignedBuf::zeroed(BLOCK);
         sb[0..8].copy_from_slice(SB_MAGIC);
         sb[8..16].copy_from_slice(&id.to_le_bytes());
+        sb[16..20].copy_from_slice(&VERSION.to_le_bytes());
+        FORMAT_FEATURES.encode(&mut sb[24..48]);
+        ondisk::put_str(&mut sb[48..80], ondisk::BUILD);
         let c = crc(&sb[..BLOCK - 4]);
         sb[BLOCK - 4..].copy_from_slice(&c.to_le_bytes());
         io.flush().await?;
@@ -188,6 +212,22 @@ impl Journal {
             return Err(JournalError::BadDevice("superblock checksum mismatch"));
         }
         let id = u64_at(&sb, 8);
+        let info = FormatInfo {
+            version: match u32_at(&sb, 16) {
+                0 => 4,
+                v => v,
+            },
+            features: Features::decode(&sb[24..48]),
+            created_by: ondisk::get_str(&sb[48..80]),
+        };
+        match SUPPORT.check(info.version, info.features).map_err(|e| JournalError::Format(e.to_string()))? {
+            Access::ReadWrite => {}
+            Access::ReadOnly { unknown_ro_compat } => {
+                return Err(JournalError::Format(format!(
+                    "metadata journal uses features this owfs can't write (ro_compat {unknown_ro_compat:#x}); upgrade owfs"
+                )))
+            }
+        }
 
         let slots = io.read(BLOCK as u64, 2 * BLOCK).await?;
         let (hard, region, gen, counter) = [decode_hs(&slots[..BLOCK]), decode_hs(&slots[BLOCK..])]
@@ -199,6 +239,7 @@ impl Journal {
         let mut j = Self {
             io,
             id,
+            info,
             tail: tokio::sync::Mutex::new(Tail {
                 region,
                 gen,
@@ -362,6 +403,10 @@ impl Journal {
         Ok(())
     }
 
+    pub fn format_info(&self) -> &FormatInfo {
+        &self.info
+    }
+
     /// Sequence number of the last record (0 if empty).
     pub async fn last_seq(&self) -> u64 {
         self.tail.lock().await.next_seq - 1
@@ -435,6 +480,65 @@ mod tests {
         .await
         .unwrap();
         (j, got)
+    }
+
+    async fn patch_superblock(p: &Path, edit: impl FnOnce(&mut [u8])) {
+        let io = engine(p);
+        let mut sb = io.read(0, BLOCK).await.unwrap();
+        edit(&mut sb[..]);
+        let c = crc(&sb[..BLOCK - 4]);
+        sb[BLOCK - 4..].copy_from_slice(&c.to_le_bytes());
+        io.write(0, sb).await.unwrap();
+        io.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn format_versions_and_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("j");
+        drop(FileDevice::create_image(&p, 1 << 20).unwrap());
+        let j = Journal::format(engine(&p)).await.unwrap();
+        assert_eq!(j.format_info().version, VERSION);
+        assert_eq!(j.format_info().created_by, ondisk::BUILD);
+        j.write(b"kept").await.unwrap();
+        j.sync().await.unwrap();
+        drop(j);
+
+        // A journal from before the version field (zeros) is version 4 and opens.
+        patch_superblock(&p, |b| b[16..80].fill(0)).await;
+        let (j, got) = replay(&p).await;
+        assert_eq!(j.format_info().version, 4);
+        assert_eq!(got, vec![b"kept".to_vec()]);
+        drop(j);
+
+        let open_err = |p: std::path::PathBuf| async move {
+            Journal::open(engine(&p), |_, _| Ok(())).await.err().expect("must refuse").to_string()
+        };
+        // Unknown ro_compat: the metadata service must write, so refuse.
+        patch_superblock(&p, |b| b[32..40].copy_from_slice(&1u64.to_le_bytes())).await;
+        assert!(open_err(p.clone()).await.contains("can't write"));
+        // Unknown incompat: refuse.
+        patch_superblock(&p, |b| {
+            b[32..40].fill(0);
+            b[40..48].copy_from_slice(&2u64.to_le_bytes());
+        })
+        .await;
+        assert!(open_err(p.clone()).await.contains("doesn't know"));
+        // Newer major version: refuse.
+        patch_superblock(&p, |b| {
+            b[40..48].fill(0);
+            b[16..20].copy_from_slice(&(VERSION + 1).to_le_bytes());
+        })
+        .await;
+        assert!(open_err(p.clone()).await.contains("newer"));
+        // Unknown compat bit: fine.
+        patch_superblock(&p, |b| {
+            b[16..20].copy_from_slice(&VERSION.to_le_bytes());
+            b[24..32].copy_from_slice(&8u64.to_le_bytes());
+        })
+        .await;
+        let (_, got) = replay(&p).await;
+        assert_eq!(got, vec![b"kept".to_vec()]);
     }
 
     #[tokio::test]

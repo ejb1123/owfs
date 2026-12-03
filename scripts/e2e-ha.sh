@@ -60,6 +60,9 @@ L=$(leader) || fail "no leader elected"
 pass "metadata leader: server $L"
 for _ in $(seq 50); do [ "$(ctl --json health 2>/dev/null | grep -o '"nodes":6')" ] && break; sleep 0.2; done
 pass "$(ctl health)"
+[ "$(ctl cluster level | grep -c 'supports up to')" = 3 ] || { ctl cluster level; fail "cluster level"; }
+ctl cluster upgrade >/dev/null || fail "cluster upgrade (no-op at current level)"
+pass "$(ctl cluster level | head -1); all 3 servers report their supported level"
 $BIN/owfs-nbd --meta $META --socket $SOCK >$W/nbd.log 2>&1 &
 PID[nbd]=$!
 $BIN/owfs-manager --meta $META --down-out-secs 600 --interval-secs 1 >$W/manager.log 2>&1 &

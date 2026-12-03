@@ -189,6 +189,14 @@ impl MetaClient {
     pub async fn wals(&self) -> Result<Vec<(u64, Wal)>, ClientError> {
         self.get("/wals").await
     }
+    /// Cluster feature level and what every metadata server supports.
+    pub async fn level(&self) -> Result<owfs_meta::LevelInfo, ClientError> {
+        self.get("/cluster/level").await
+    }
+    /// Raise the cluster feature level (default: highest all servers support).
+    pub async fn raise_level(&self, level: Option<u32>) -> Result<owfs_meta::LevelInfo, ClientError> {
+        self.post("/cluster/level", &owfs_meta::RaiseLevelReq { level }).await
+    }
     pub async fn add_node(&self, url: &str) -> Result<NodeInfo, ClientError> {
         self.post("/nodes", &AddNodeReq { url: url.into() }).await
     }
