@@ -861,8 +861,11 @@ impl Fs {
                 if self.get(*ino)?.seg.is_none() {
                     return Err(FsError::Invalid);
                 }
-                let distinct: std::collections::HashSet<_> = nodes.iter().collect();
-                if nodes.is_empty() || distinct.len() != nodes.len() || nodes.iter().any(|n| !self.nodes.contains_key(n)) {
+                // NO_NODE marks a shard position with no node (a degraded
+                // epoch, written while too few nodes were up).
+                let real: Vec<&u32> = nodes.iter().filter(|&&n| n != NO_NODE).collect();
+                let distinct: std::collections::HashSet<_> = real.iter().collect();
+                if real.is_empty() || distinct.len() != real.len() || real.iter().any(|n| !self.nodes.contains_key(n)) {
                     return Err(FsError::Invalid);
                 }
             }
@@ -872,8 +875,9 @@ impl Fs {
                 if cur != old.as_slice() {
                     return Err(FsError::Stale);
                 }
-                let distinct: std::collections::HashSet<_> = nodes.iter().collect();
-                if nodes.len() != old.len() || distinct.len() != nodes.len() || nodes.iter().any(|n| !self.nodes.contains_key(n)) {
+                let real: Vec<&u32> = nodes.iter().filter(|&&n| n != NO_NODE).collect();
+                let distinct: std::collections::HashSet<_> = real.iter().collect();
+                if nodes.len() != old.len() || distinct.len() != real.len() || real.iter().any(|n| !self.nodes.contains_key(n)) {
                     return Err(FsError::Invalid);
                 }
             }

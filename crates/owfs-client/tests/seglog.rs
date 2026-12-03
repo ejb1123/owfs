@@ -264,3 +264,52 @@ async fn unsupported_operations_are_refused() {
     assert!(matches!(meta.wal_start(ino, vec![0, 1, 2]).await, Err(ClientError::Fs(FsError::Invalid))));
     assert!(matches!(meta.seg_init(ino).await, Err(ClientError::Fs(FsError::Exists))));
 }
+
+/// Fewer healthy nodes than k+m: writes continue in a degraded epoch (k+1
+/// shards each), and data reads back. Fewer than k+1: writes fail fast
+/// without opening epochs (no Raft-op storm), and earlier data still reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn degraded_epochs_and_no_epoch_storm() {
+    use owfs_meta::fs::NO_NODE;
+    let mut c = Cluster::start(7).await;
+    let size = 2 << 20;
+    let ino = c.volume("v", size).await;
+    let mut image = vec![0u8; size as usize];
+    let mut v = c.open(ino, true).await;
+    let first = pattern(300_000, 1);
+    v.write(0, &first).await.unwrap();
+    v.flush().await.unwrap();
+    image[..first.len()].copy_from_slice(&first);
+
+    // Two nodes die: 5 left for a 4+2 layout (width 6).
+    let used = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().1.clone();
+    c.kill(used[0] as usize).await;
+    c.kill(used[1] as usize).await;
+    let second = pattern(200_000, 2);
+    v.write(500_000, &second).await.unwrap();
+    v.flush().await.unwrap();
+    image[500_000..700_000].copy_from_slice(&second);
+    let seg = c.meta().inode(ino).await.unwrap().seg.unwrap();
+    let last = &seg.epochs.last().unwrap().1;
+    assert_eq!(last.iter().filter(|&&n| n == NO_NODE).count(), 1, "degraded epoch: {last:?}");
+    assert!(!last.contains(&used[0]) && !last.contains(&used[1]));
+    assert_eq!(v.read(0, size).await.unwrap(), image);
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image, "replay of a degraded epoch");
+
+    // A third dies: 4 left, below the k+1 = 5 write quorum. Writes fail
+    // quickly and don't spin up epochs.
+    let epochs = seg.epochs.len();
+    // The one node epoch 1 doesn't use, so no epoch loses more than m.
+    let victim = *last.iter().find(|&&n| n != NO_NODE && !used.contains(&n)).unwrap();
+    c.kill(victim as usize).await;
+    let t = std::time::Instant::now();
+    for i in 0..5u64 {
+        v.write(1_000_000 + i * 4096, &pattern(4096, 9)).await.unwrap();
+        assert!(v.flush().await.is_err(), "too few nodes to write safely");
+    }
+    assert!(t.elapsed() < std::time::Duration::from_secs(10), "failing writes must not hang: {:?}", t.elapsed());
+    let after = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.len();
+    assert!(after <= epochs + 1, "no epoch storm: {epochs} -> {after}");
+    // Acknowledged data is all still there (4 of 6 shards = k).
+    assert_eq!(c.open(ino, false).await.read(0, 700_000).await.unwrap(), &image[..700_000]);
+}

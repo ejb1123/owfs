@@ -330,8 +330,21 @@ from the design above, and why:
   has at most one segment in flight.
 - **Checkpoints are full map dumps** (as the design's v1 said), taken on
   handover/close and every 64 segments during idle write-back.
-- **Writers always open a new epoch**; a failed shard write abandons the
-  epoch and rewrites the segment in a new one (≤ 4 attempts).
+- **Writers always open a new epoch.** A segment counts as written once
+  `k + 1` shards are durable (all `k + m` when every node is up). A shard
+  failure above that quorum closes the epoch; below it, the segment is
+  retried in a new epoch that avoids the failed nodes (backoff, ≤ 4
+  attempts). With fewer than `k + m` usable nodes the writer opens a
+  **degraded epoch** (`NO_NODE` in the missing positions) and leaves it as
+  soon as a full node set is usable again; repair fills it once sealed. With
+  fewer than `k + 1` usable nodes writes fail without opening epochs.
+  (Found on real hardware: retrying failed nodes at once burned 850 epochs,
+  i.e. Raft ops, in seconds while chunk servers were starting.)
+- **Known risk: lost data reads as zeros.** Replay stops an epoch at the
+  first segment it can't decode, the same as an unacknowledged tail. If more
+  than `m` shards of an acknowledged segment are lost, its blocks therefore
+  read as zeros instead of failing. To fix: treat an undecodable segment
+  followed by a decodable one (or by shards of later segments) as data loss.
 - **Not yet for segment volumes:** snapshots, rollback, clones (refused
   with EOPNOTSUPP), shrinking (refused), cleaner (no space is reclaimed;
   overwritten blocks stay in their segments), rebalance of epochs. Scrub

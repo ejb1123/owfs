@@ -45,7 +45,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_core::layout::StripeLayout;
 use owfs_core::{ChunkId, StripeId};
 use owfs_ec::{decode_stripe, encode_stripe};
-use owfs_meta::fs::{FsError, MapCheckpoint, SegLog, SEG_STRIPE};
+use owfs_meta::fs::{FsError, MapCheckpoint, SegLog, NO_NODE, SEG_STRIPE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -64,7 +64,7 @@ const CKPT_AFTER_SEGS: u64 = 64;
 /// Attempts (each in a fresh epoch) to write one segment.
 const WRITE_ATTEMPTS: usize = 4;
 /// Nodes that failed a segment write are skipped for new epochs this long.
-const AVOID: Duration = Duration::from_secs(60);
+const AVOID: Duration = Duration::from_secs(15);
 /// Block runs read concurrently.
 const READ_PARALLELISM: usize = 32;
 
@@ -882,13 +882,27 @@ impl SegVolume {
         Ok(())
     }
 
-    /// Write a segment into the current epoch (opening one if needed),
-    /// retrying in a fresh epoch if any shard write fails.
-    /// Returns (epoch, segment, summary blocks).
+    /// Shards that must be durable before a segment counts as written: `k`
+    /// to decode it plus one more, so it still survives another failure.
+    /// (With every node up all `k + m` are written; fewer only while nodes
+    /// are failing, and repair restores the rest.)
+    fn write_quorum(&self) -> usize {
+        (self.k + 1).min(self.k + self.m)
+    }
+
+    /// Write a segment into the current epoch (opening one if needed).
+    /// Succeeds once `write_quorum` shards are durable; a shard failure also
+    /// closes the epoch so the next segment goes to healthy nodes. Below the
+    /// quorum it retries in a new epoch that avoids the failed nodes, with a
+    /// backoff, and gives up (without opening epochs) when too few usable
+    /// nodes remain. Returns (epoch, segment, summary blocks).
     async fn write_segment(&mut self, kind: u8, entries: Vec<Entry>, payload: &[u8], map_bytes: u64) -> Result<(u64, u64, usize), ClientError> {
         let sum_blocks = summary_blocks(entries.len());
         let mut last_err = None;
-        for _ in 0..WRITE_ATTEMPTS {
+        for attempt in 0..WRITE_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+            }
             let (epoch, seg, nodes) = self.next_position().await?;
             let summary = Summary {
                 kind,
@@ -903,26 +917,33 @@ impl SegVolume {
             slots.extend_from_slice(payload);
             let shards = encode_segment(self.k, self.m, &slots)?;
             let (data, ino) = (&self.data, self.ino);
-            let puts = futures::future::join_all(shards.into_iter().enumerate().map(|(i, sh)| {
+            let puts = futures::future::join_all(shards.into_iter().enumerate().filter(|(i, _)| nodes[*i] != NO_NODE).map(|(i, sh)| {
                 let c = seg_chunk(ino, epoch, seg, i);
                 let node = nodes[i];
                 async move { (node, data.put_shard(node, &c, sh).await) }
             }))
             .await;
             let failed: Vec<u32> = puts.iter().filter(|(_, ok)| !ok).map(|(n, _)| *n).collect();
-            if failed.is_empty() {
-                self.writer.as_mut().unwrap().next_seg += 1;
-                return Ok((epoch, seg, sum_blocks));
-            }
-            // Abandon this epoch: its last segment may be partial, which
-            // replay treats as the epoch's end.
-            tracing::warn!(ino = self.ino, epoch, seg, ?failed, "segment write failed; moving to a new epoch");
+            let acked = puts.len() - failed.len();
             let now = Instant::now();
             for n in &failed {
                 self.avoid.insert(*n, now);
             }
+            if acked >= self.write_quorum() {
+                self.writer.as_mut().unwrap().next_seg += 1;
+                if !failed.is_empty() {
+                    // Written, but short of shards: later segments go to a
+                    // new epoch on healthy nodes; repair fills this one in.
+                    tracing::warn!(ino = self.ino, epoch, seg, ?failed, acked, "segment written degraded; closing the epoch");
+                    self.writer = None;
+                }
+                return Ok((epoch, seg, sum_blocks));
+            }
+            // Not durable enough: abandon this epoch (replay treats a
+            // segment it can't decode as the epoch's end) and retry.
+            tracing::warn!(ino = self.ino, epoch, seg, ?failed, acked, "segment write failed; retrying in a new epoch");
             self.writer = None;
-            last_err = Some(ClientError::WriteQuorum { stripe: SEG_STRIPE | epoch, acked: self.k + self.m - failed.len(), needed: self.k + self.m });
+            last_err = Some(ClientError::WriteQuorum { stripe: SEG_STRIPE | epoch, acked, needed: self.write_quorum() });
         }
         Err(last_err.expect("at least one attempt"))
     }
@@ -930,7 +951,9 @@ impl SegVolume {
     /// Where the next segment goes: the current epoch, or a new one.
     async fn next_position(&mut self) -> Result<(u64, u64, Vec<u32>), ClientError> {
         if let Some(w) = &self.writer {
-            if w.next_seg <= SEGS_PER_EPOCH {
+            // Leave a degraded epoch as soon as a full node set is usable.
+            let degraded = w.nodes.contains(&NO_NODE) && self.usable_nodes(w.epoch + 1).len() >= self.k + self.m;
+            if w.next_seg <= SEGS_PER_EPOCH && !degraded {
                 return Ok((w.epoch, w.next_seg, w.nodes.clone()));
             }
         }
@@ -939,20 +962,32 @@ impl SegVolume {
         Ok((w.epoch, w.next_seg, w.nodes.clone()))
     }
 
+    /// Up nodes not recently failed, in placement order for `epoch`.
+    fn usable_nodes(&self, epoch: u64) -> Vec<u32> {
+        let sid = StripeId { inode: self.ino, stripe: SEG_STRIPE | epoch };
+        self.data
+            .up_candidates(sid)
+            .into_iter()
+            .filter(|n| self.avoid.get(n).is_none_or(|t| t.elapsed() >= AVOID))
+            .collect()
+    }
+
     async fn open_epoch(&mut self) -> Result<(), ClientError> {
         let width = self.k + self.m;
         self.avoid.retain(|_, t| t.elapsed() < AVOID);
         let guess = self.epochs.last().map_or(1, |e| e.0 + 1);
-        let sid = StripeId { inode: self.ino, stripe: SEG_STRIPE | guess };
-        let mut nodes: Vec<u32> = self.data.up_candidates(sid).into_iter().filter(|n| !self.avoid.contains_key(n)).collect();
-        if nodes.len() < width {
-            // Not enough unblemished nodes: allow recently failed ones again.
-            nodes = self.data.up_candidates(sid);
-        }
-        if nodes.len() < width {
-            return Err(ClientError::WriteQuorum { stripe: SEG_STRIPE, acked: nodes.len(), needed: width });
+        // Recently failed nodes stay out: re-trying them at once is what made
+        // a cluster-wide outage burn hundreds of epochs (Raft ops) a second.
+        let mut nodes = self.usable_nodes(guess);
+        if nodes.len() < self.write_quorum() {
+            return Err(ClientError::WriteQuorum { stripe: SEG_STRIPE, acked: nodes.len(), needed: self.write_quorum() });
         }
         nodes.truncate(width);
+        if nodes.len() < width {
+            // Degraded epoch: the missing (parity-end) positions get no node.
+            tracing::warn!(ino = self.ino, up = nodes.len(), width, "opening a degraded segment epoch");
+            nodes.resize(width, NO_NODE);
+        }
         let inode = self.meta.epoch_start(self.ino, nodes.clone()).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
         let seg = inode.seg.ok_or(ClientError::Fs(FsError::Invalid))?;
         let (epoch, recorded) = seg.epochs.last().cloned().ok_or(ClientError::Fs(FsError::Invalid))?;
