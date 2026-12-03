@@ -284,3 +284,12 @@ Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
 the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
+
+**Security round 1 (branch security, in progress):** docs/design-security.md;
+new crates owfs-tls (TLS 1.3 mTLS, cluster CA via `owfsctl tls`, certificates
+reloaded on change, kernel TLS) and owfs-crypt (XTS-AES-256, WAL AES-GCM,
+file and Vault-transit key providers). TLS in http_builder / meta listener /
+chunk server / wire connect (`OWFS_TLS=off|on|mixed`, `OWFS_TLS_DATA`);
+encrypted stripe volumes (`owfsctl volume create --encrypt`, `volume rekey
+[--kek]`), `Op::SetVolumeKeys` at `LEVEL_ENCRYPTION`. Untested: server
+rebooted before the first run.

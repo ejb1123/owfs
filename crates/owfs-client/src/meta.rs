@@ -53,7 +53,7 @@ impl MetaClient {
             .timeout(Duration::from_secs(20))
             .build()?;
         let bases: Vec<String> =
-            base.split(',').map(|b| b.trim().trim_end_matches('/').to_string()).filter(|b| !b.is_empty()).collect();
+            base.split(',').map(|b| owfs_auth::url(b.trim().trim_end_matches('/'))).filter(|b| !b.is_empty()).collect();
         if bases.is_empty() {
             return Err(ClientError::Meta("no metadata server URL given".into()));
         }
@@ -73,7 +73,7 @@ impl MetaClient {
             let result = build(&self.bases[i]).send().await;
             let retry = match result {
                 Ok(r) if r.status() == reqwest::StatusCode::MISDIRECTED_REQUEST => {
-                    let hint = r.json::<ErrorBody>().await.ok().and_then(|b| b.leader);
+                    let hint = r.json::<ErrorBody>().await.ok().and_then(|b| b.leader).map(|l| owfs_auth::url(&l));
                     match hint.and_then(|l| self.bases.iter().position(|b| *b == l)) {
                         Some(j) => self.current.store(j, Ordering::Relaxed),
                         None => self.rotate(i), // election in progress: try another
@@ -193,6 +193,11 @@ impl MetaClient {
         self.get("/wals").await
     }
     /// Make an empty file a segment-log volume.
+    /// Set a volume's wrapped encryption keys (conditional on `expect`, the
+    /// generations it has now).
+    pub async fn set_volume_keys(&self, ino: u64, expect: Vec<u8>, crypt: owfs_meta::fs::VolCrypt) -> Result<Mutated, ClientError> {
+        self.post("/volume/keys", &owfs_meta::VolumeKeysReq { ino, expect, crypt }).await
+    }
     pub async fn seg_init(&self, ino: u64) -> Result<Mutated, ClientError> {
         self.post("/seg/init", &owfs_meta::SegInitReq { ino }).await
     }

@@ -34,6 +34,129 @@ enum Cmd {
     /// Data protection: how many stripes are degraded (a shard on a node
     /// that isn't Up, or not placed). The manager repairs them.
     Health,
+    /// TLS certificates: cluster CA, node certificates, trust bundle.
+    #[command(subcommand)]
+    Tls(TlsCmd),
+    /// Key providers for encryption at rest.
+    #[command(subcommand)]
+    Kms(KmsCmd),
+}
+
+#[derive(Subcommand)]
+enum KmsCmd {
+    /// Create a new master key (KEK) in a file key directory and make it
+    /// current (OWFS_KMS=file:<dir>). Then `owfsctl volume rekey --kek`
+    /// re-wraps volume keys with it.
+    NewKey {
+        #[arg(long, default_value = "/etc/owfs/kek")]
+        dir: std::path::PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TlsCmd {
+    /// Create a cluster CA (ca.crt, ca.key) in --dir. Keep ca.key off the nodes.
+    InitCa {
+        #[arg(long)]
+        dir: std::path::PathBuf,
+        #[arg(long, default_value = "owfs cluster CA")]
+        name: String,
+        #[arg(long, default_value_t = 3650)]
+        days: u32,
+    },
+    /// Issue a node certificate (server + client) signed by the CA in --ca:
+    /// writes node.crt, node.key and ca.crt into --out (default /etc/owfs/tls).
+    Issue {
+        #[arg(long)]
+        ca: std::path::PathBuf,
+        #[arg(long, default_value = owfs_auth::tls::DEFAULT_DIR)]
+        out: std::path::PathBuf,
+        /// Certificate name (also a DNS SAN): usually the host name.
+        #[arg(long)]
+        name: String,
+        /// More names peers dial this node by: host names or IP addresses.
+        #[arg(long = "san")]
+        sans: Vec<String>,
+        #[arg(long, default_value_t = 397)]
+        days: u32,
+    },
+    /// Show the certificates in a TLS directory (or one PEM file).
+    Show {
+        #[arg(long, default_value = owfs_auth::tls::DEFAULT_DIR)]
+        dir: std::path::PathBuf,
+    },
+    /// Add a CA certificate to the trust bundle (CA rotation, step 1).
+    TrustAdd {
+        pem: std::path::PathBuf,
+        #[arg(long, default_value = owfs_auth::tls::DEFAULT_DIR)]
+        dir: std::path::PathBuf,
+    },
+    /// Remove a CA from the trust bundle by fingerprint prefix (CA rotation, last step).
+    TrustRemove {
+        fingerprint: String,
+        #[arg(long, default_value = owfs_auth::tls::DEFAULT_DIR)]
+        dir: std::path::PathBuf,
+    },
+}
+
+fn tls_cmd(cmd: &TlsCmd, json: bool) -> Result<(), String> {
+    use owfs_auth::tls::certs::{self, CertInfo};
+    let when = |t: i64| {
+        let days = (t - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64) / 86400;
+        if days >= 0 { format!("in {days} days") } else { format!("EXPIRED {} days ago", -days) }
+    };
+    let print = |label: &str, i: &CertInfo| {
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"file": label, "subject": i.subject, "issuer": i.issuer, "sans": i.sans,
+                    "not_before": i.not_before, "not_after": i.not_after, "ca": i.is_ca, "sha256": i.fingerprint})
+            );
+        } else {
+            println!("{label}: {}{}", i.subject, if i.is_ca { " (CA)" } else { "" });
+            println!("  issuer   {}", i.issuer);
+            if !i.sans.is_empty() {
+                println!("  names    {}", i.sans.join(", "));
+            }
+            println!("  expires  {}", when(i.not_after));
+            println!("  sha256   {}", i.fingerprint);
+        }
+    };
+    let e = |e: owfs_auth::tls::Error| e.to_string();
+    match cmd {
+        TlsCmd::InitCa { dir, name, days } => print(&dir.join("ca.crt").display().to_string(), &certs::init_ca(dir, name, *days).map_err(e)?),
+        TlsCmd::Issue { ca, out, name, sans, days } => {
+            print(&out.join("node.crt").display().to_string(), &certs::issue(ca, out, name, sans, *days).map_err(e)?)
+        }
+        TlsCmd::Show { dir } => {
+            let files = if dir.is_file() { vec![dir.clone()] } else { vec![dir.join("node.crt"), dir.join("ca.crt")] };
+            for f in files.iter().filter(|f| f.exists()) {
+                for c in certs::read_pem(f).map_err(e)? {
+                    print(&f.display().to_string(), &certs::info(&c).map_err(e)?);
+                }
+            }
+            if !dir.is_file() {
+                // Same checks a daemon does at startup (chain, key match).
+                let s = owfs_auth::tls::Settings::in_dir(owfs_auth::tls::Mode::On, dir);
+                match owfs_auth::tls::Context::new(s) {
+                    Ok(_) if !json => println!("ok: certificate, key and trust bundle load"),
+                    Ok(_) => {}
+                    Err(err) => return Err(err.to_string()),
+                }
+            }
+        }
+        TlsCmd::TrustAdd { pem, dir } => {
+            for f in certs::trust_add(&dir.join("ca.crt"), pem).map_err(e)? {
+                println!("{f}");
+            }
+        }
+        TlsCmd::TrustRemove { fingerprint, dir } => {
+            for f in certs::trust_remove(&dir.join("ca.crt"), fingerprint).map_err(e)? {
+                println!("{f}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -82,6 +205,18 @@ enum VolCmd {
         /// or shrinking yet).
         #[arg(long, default_value = "stripes")]
         layout: owfs_volume::volume::VolumeLayout,
+        /// Encrypt at rest with a new per-volume key wrapped by OWFS_KMS's
+        /// master key (data is encrypted in the client before erasure coding).
+        #[arg(long)]
+        encrypt: bool,
+    },
+    /// Rotate an encrypted volume's keys: a new key generation for new data,
+    /// or with --kek re-wrap its keys with the current master key (all
+    /// encrypted volumes when no name is given).
+    Rekey {
+        name: Option<String>,
+        #[arg(long)]
+        kek: bool,
     },
     /// Delete a volume and free its data.
     Delete { name: String },
@@ -150,6 +285,27 @@ fn human(b: u64) -> String {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let cli = Cli::parse();
+    if let Cmd::Kms(KmsCmd::NewKey { dir }) = &cli.cmd {
+        match owfs_client::crypt::new_file_kek(dir) {
+            Ok(id) => println!("{id}"),
+            Err(e) => {
+                eprintln!("owfsctl: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Cmd::Tls(t) = &cli.cmd {
+        if let Err(e) = tls_cmd(t, cli.json) {
+            eprintln!("owfsctl: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Err(e) = owfs_auth::tls::init().await {
+        eprintln!("owfsctl: {e}");
+        std::process::exit(1);
+    }
     if let Err(e) = run(cli).await {
         eprintln!("owfsctl: {e}");
         std::process::exit(match e {
@@ -242,7 +398,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         let mut transports = Vec::new();
         for n in cfg.nodes.iter().filter(|n| n.state == NodeState::Up) {
             let Some(http) = &http else { break };
-            let r = http.get(format!("{}/rdma", n.url.trim_end_matches('/'))).send().await;
+            let r = http.get(format!("{}/rdma", owfs_auth::url(n.url.trim_end_matches('/')))).send().await;
             let v = match r {
                 Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
                 _ => None,
@@ -294,9 +450,28 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
     let vols = Volumes::connect(&cli.meta).await?;
     let json = |v: &dyn erased::Json| println!("{}", v.to_json());
     match cli.cmd {
-        Cmd::Volume(VolCmd::Create { name, size, layout }) => {
-            let v = vols.create_with(&name, size, layout).await?;
-            if cli.json { json(&v) } else { println!("created {} ({})", v.name, human(v.size)) }
+        Cmd::Volume(VolCmd::Create { name, size, layout, encrypt }) => {
+            let v = vols.create_opts(&name, size, layout, encrypt).await?;
+            if cli.json {
+                json(&v)
+            } else {
+                println!("created {} ({}{})", v.name, human(v.size), if encrypt { ", encrypted" } else { "" })
+            }
+        }
+        Cmd::Volume(VolCmd::Rekey { name, kek }) => {
+            let names = match name {
+                Some(n) => vec![n],
+                None if kek => vols.list().await?.into_iter().filter(|v| !v.key_gens.is_empty()).map(|v| v.name).collect(),
+                None => return Err(VolumeError::Invalid("give a volume name (only --kek rekeys every volume)".into())),
+            };
+            for n in names {
+                let v = vols.rekey(&n, kek).await?;
+                if cli.json {
+                    json(&v)
+                } else {
+                    println!("{}: {} (key generations {:?})", v.name, if kek { "re-wrapped" } else { "new key generation" }, v.key_gens);
+                }
+            }
         }
         Cmd::Volume(VolCmd::Delete { name }) => {
             vols.delete(&name).await?;
@@ -316,7 +491,12 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
         Cmd::Volume(VolCmd::Info { name }) => {
             let v = vols.info(&name).await?;
-            if cli.json { json(&v) } else { println!("{}  {} ({} bytes)", v.name, human(v.size), v.size) }
+            if cli.json {
+                json(&v)
+            } else {
+                let enc = if v.key_gens.is_empty() { String::new() } else { format!("  encrypted (key generations {:?})", v.key_gens) };
+                println!("{}  {} ({} bytes){enc}", v.name, human(v.size), v.size)
+            }
         }
         Cmd::Volume(VolCmd::Resize { name, size }) => {
             let v = vols.resize(&name, size).await?;
@@ -344,7 +524,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
         Cmd::Volume(VolCmd::Export { name }) => export(&vols, &name).await?,
         Cmd::Volume(VolCmd::Import { name, size, layout }) => import(&vols, &name, size, layout).await?,
-        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) => unreachable!(),
+        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Tls(_) | Cmd::Kms(_) => unreachable!(),
         Cmd::Status => {
             let c = vols.capacity().await?;
             if cli.json {

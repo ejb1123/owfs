@@ -37,6 +37,9 @@ pub struct VolumeInfo {
     /// How the data is laid out.
     #[serde(default)]
     pub layout: VolumeLayout,
+    /// Encrypted at rest: its key generations (empty = not encrypted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_gens: Vec<u8>,
 }
 
 /// Data layout of a volume.
@@ -158,7 +161,16 @@ impl Volumes {
 
     /// Create a sparse volume with the given data layout.
     pub async fn create_with(&self, name: &str, size: u64, layout: VolumeLayout) -> Result<VolumeInfo, VolumeError> {
+        self.create_opts(name, size, layout, false).await
+    }
+
+    /// `create_with`, optionally encrypted at rest (a fresh volume key,
+    /// wrapped by this host's key provider, `OWFS_KMS`).
+    pub async fn create_opts(&self, name: &str, size: u64, layout: VolumeLayout, encrypt: bool) -> Result<VolumeInfo, VolumeError> {
         check_name(name)?;
+        if encrypt {
+            owfs_client::crypt::kms()?; // fail before creating anything
+        }
         if size == 0 {
             return Err(VolumeError::Invalid("size must be > 0".into()));
         }
@@ -175,8 +187,53 @@ impl Volumes {
                 });
             }
         }
+        let mut key_gens = Vec::new();
+        if encrypt {
+            // Before the size is set or anything written: an encrypted volume
+            // never holds plaintext. On failure nothing is left behind.
+            let keys = async {
+                let crypt = owfs_client::crypt::new_crypt_with(owfs_client::crypt::kms()?, ino).await?;
+                self.meta.set_volume_keys(ino, vec![], crypt).await
+            };
+            match keys.await {
+                Ok(m) => key_gens = m.inode.and_then(|i| i.crypt).map(|c| c.gens()).unwrap_or_default(),
+                Err(e) => {
+                    let _ = self.meta.unlink(dir, name).await;
+                    return Err(match e {
+                        ClientError::Fs(FsError::NotSupported) if layout == VolumeLayout::Segments => {
+                            VolumeError::Invalid("encrypted segment volumes aren't supported yet: use --layout stripes".into())
+                        }
+                        ClientError::Fs(FsError::NotSupported) => VolumeError::Invalid(
+                            "encryption needs a newer cluster feature level: upgrade every metadata server, then `owfsctl cluster upgrade`".into(),
+                        ),
+                        e => e.into(),
+                    });
+                }
+            }
+        }
         self.meta.setattr(SetAttrReq { ino, size: Some(size), ..Default::default() }).await?;
-        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout })
+        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout, key_gens })
+    }
+
+    /// Key rotation for an encrypted volume. `kek_only`: re-wrap its keys
+    /// with the key provider's current master key (nothing else changes).
+    /// Otherwise: add a key generation; writers pick it up when they next
+    /// load the volume and encrypt new data with it, while older data stays
+    /// readable with the older generations.
+    pub async fn rekey(&self, name: &str, kek_only: bool) -> Result<VolumeInfo, VolumeError> {
+        let i = self.get(name).await?;
+        let Some(c) = &i.crypt else { return Err(VolumeError::Invalid(format!("volume {name:?} is not encrypted"))) };
+        let kms = owfs_client::crypt::kms()?;
+        let new = if kek_only {
+            owfs_client::crypt::rewrap_with(kms, i.ino, c).await?
+        } else {
+            owfs_client::crypt::add_generation_with(kms, i.ino, c).await?
+        };
+        // Conditional on the generations we read: a concurrent rekey makes
+        // this fail with ESTALE instead of being overwritten.
+        let m = self.meta.set_volume_keys(i.ino, c.gens(), new).await?;
+        let names = self.names().await?;
+        Ok(info_of(name, &m.inode.unwrap_or(i), &names))
     }
 
     pub async fn delete(&self, name: &str) -> Result<(), VolumeError> {
@@ -334,7 +391,7 @@ impl Volumes {
         let members: Vec<_> = cfg.nodes.iter().filter(|n| n.state != NodeState::Out).collect();
         let (mut raw_total, mut raw_used, mut up) = (0u64, 0u64, 0usize);
         for n in &members {
-            let r = http.get(format!("{}/usage", n.url.trim_end_matches('/'))).send().await;
+            let r = http.get(format!("{}/usage", owfs_auth::url(n.url.trim_end_matches('/')))).send().await;
             if let Ok(u) = match r {
                 Ok(r) => r.json::<Usage>().await,
                 Err(e) => Err(e),
@@ -358,5 +415,6 @@ fn info_of(name: &str, i: &Inode, names: &std::collections::HashMap<u64, String>
         ino: i.ino,
         origin: i.origin.as_ref().map(|o| VolumeOrigin { volume: names.get(&o.ino).cloned(), snapshot: o.snapshot.clone() }),
         layout: if i.seg.is_some() { VolumeLayout::Segments } else { VolumeLayout::Stripes },
+        key_gens: i.crypt.as_ref().map(|c| c.gens()).unwrap_or_default(),
     }
 }

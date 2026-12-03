@@ -16,6 +16,8 @@ pub enum EcError {
     WrongShardCount { expected: usize, got: usize },
     #[error("reed-solomon: {0:?}")]
     Rs(reed_solomon_erasure::Error),
+    #[error("shard transform: {0}")]
+    Transform(String),
 }
 
 impl From<reed_solomon_erasure::Error> for EcError {
@@ -55,6 +57,22 @@ pub fn encode_parity(k: usize, m: usize, shards: &mut [Vec<u8>]) -> Result<(), E
 
 /// Encode `data` into `layout.width()` shards, each `layout.chunk_size()` long.
 pub fn encode_stripe(layout: &StripeLayout, data: &[u8]) -> Result<Vec<Vec<u8>>, EcError> {
+    encode_stripe_with(layout, data, |_, _| Ok(()))
+}
+
+/// `encode_stripe`, transforming each data shard in place after it is
+/// filled and before parity is computed (encryption at rest: parity then
+/// covers ciphertext, and no extra pass over the data is needed).
+/// `transform(i, shard)` gets data shard `i` (a whole `chunk_size`, zero
+/// padded); an error aborts the encode.
+pub fn encode_stripe_with<E>(
+    layout: &StripeLayout,
+    data: &[u8],
+    mut transform: impl FnMut(usize, &mut [u8]) -> Result<(), E>,
+) -> Result<Vec<Vec<u8>>, EcError>
+where
+    E: std::fmt::Display,
+{
     let cap = layout.stripe_bytes();
     if data.len() > cap {
         return Err(EcError::TooLarge { got: data.len(), cap });
@@ -71,6 +89,9 @@ pub fn encode_stripe(layout: &StripeLayout, data: &[u8]) -> Result<Vec<Vec<u8>>,
             s
         })
         .collect();
+    for (i, s) in shards.iter_mut().take(layout.data_shards()).enumerate() {
+        transform(i, s).map_err(|e| EcError::Transform(e.to_string()))?;
+    }
     codec(layout)?.encode(&mut shards)?;
     Ok(shards)
 }

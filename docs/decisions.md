@@ -143,3 +143,26 @@ addresses to an RDMA NIC. User copy (`UBLK_F_USER_COPY`) keeps one kernel
 copy but lets the daemon choose the destination, so the session's own
 buffer receives write data and read results go straight out: one userspace
 copy fewer each way (live seq read +16%, CPU per GiB −14%).
+
+### 2026-12-03 — Kernel TLS for the data path
+The data protocol writes frames with non-blocking vectored writes from
+whichever task has them (FrameSink); a userspace TLS stream can't be written
+that way without reworking the hot path, and adds a copy. The handshake runs
+in rustls, read one TLS record at a time so no application byte is consumed,
+then the traffic keys go to the socket (`TCP_ULP tls`) and the code keeps a
+plain `TcpStream`. Servers send no session tickets (kTLS readers can't take
+post-handshake records). kTLS can't rekey through rustls, so a TLS data
+connection is retired after 2^23 records (AES-GCM's limit is 2^24.5) or an
+hour. HTTP clients use rustls in userspace. Linux-only by design.
+
+### 2026-12-03 — Encryption at rest: XTS with a physical tweak
+Length-preserving XTS-AES-256 per 4 KiB block keeps every format (shards,
+slots, GET_RANGE, CRCs) unchanged. The tweak is where the block is stored
+(owner inode, stripe, version, block), not its logical address: repair,
+rebalance and scrub move ciphertext without keys, rewrites never reuse a
+tweak (no equality leak over time), and the cleaner, which runs in the key
+holder's session, re-encrypts what it moves, which is also how old key
+generations go away. Stripe versions carry the key generation in their low
+byte, so no per-stripe metadata is added. Integrity tags (CRC of plaintext)
+stored in plaintext metadata are masked with a per-place PRF, since a bare
+CRC would confirm guesses of block contents.

@@ -53,8 +53,11 @@ then a cluster) it's much shorter.
 - **Protocol front ends:** NFS v3/v4, SMB and S3. Plus full POSIX semantics:
   locks, xattrs, ACLs and `mmap` consistency.
 - **Multiple filesystems** with tenant isolation, quotas, and encryption at
-  rest (keys from a key server).
-- **TLS** between all nodes.
+  rest (keys from a key server). Per-volume encryption (XTS-AES-256 in the
+  client, keys wrapped by a file or Vault KEK) is in progress
+  (docs/design-security.md); filesystem keys follow with tenancy.
+- **TLS** between all nodes: in progress (rustls mTLS with a cluster CA;
+  kernel TLS on the data path; `owfsctl tls`).
 - **Kubernetes CSI driver.**
 
 ### 5. Operations

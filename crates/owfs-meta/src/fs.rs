@@ -51,6 +51,50 @@ pub struct Inode {
     /// stripes. See docs/design-4k-placement.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seg: Option<SegLog>,
+    /// Encryption at rest: the volume's wrapped keys (docs/design-security.md).
+    /// Level `LEVEL_ENCRYPTION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypt: Option<VolCrypt>,
+}
+
+/// An encrypted volume's key material, as stored in metadata: only wrapped
+/// keys (the metadata service never sees a usable key). Clones and their
+/// origin share it (they share chunks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolCrypt {
+    /// Cipher + tweak scheme (`owfs_crypt::FORMAT`); clients refuse unknown ones.
+    pub fmt: u32,
+    pub cipher: String,
+    /// Key generations, ascending; new data uses the highest.
+    pub keys: Vec<VolKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolKey {
+    /// 1..=255; stripe versions carry it in their low byte.
+    pub gen: u8,
+    /// Key provider kind (`file`, `vault`) and which KEK wrapped it.
+    pub provider: String,
+    pub kek: String,
+    /// The wrapped key, base64.
+    pub wrapped: String,
+}
+
+impl VolCrypt {
+    pub fn gens(&self) -> Vec<u8> {
+        self.keys.iter().map(|k| k.gen).collect()
+    }
+    fn has(&self, gen: u8) -> bool {
+        self.keys.iter().any(|k| k.gen == gen)
+    }
+    fn valid(&self) -> bool {
+        let gens = self.gens();
+        self.fmt != 0
+            && !gens.is_empty()
+            && gens.iter().all(|&g| g != 0)
+            && gens.windows(2).all(|w| w[0] < w[1])
+            && self.keys.iter().all(|k| !k.wrapped.is_empty() && k.provider.len() <= 32 && k.kek.len() <= 256 && k.wrapped.len() <= 4096)
+    }
 }
 
 /// Segment-log volume state kept in metadata: where each epoch's segments
@@ -292,7 +336,16 @@ pub enum Op {
     SegSnapshot { ino: u64, name: String, ckpt: MapCheckpoint, size: u64, now: i64 },
     /// Drop a segment-volume snapshot (its epochs become cleanable). Level 3.
     SegSnapshotDelete { ino: u64, name: String },
+    /// Set a volume's encryption keys (`LEVEL_ENCRYPTION`). Conditional:
+    /// `expect` must be the generations it has now (empty: not encrypted,
+    /// and then the volume must hold no data yet). Generations can be added
+    /// (rekey), rewrapped (KEK rotation) or dropped once no data uses them.
+    SetVolumeKeys { ino: u64, expect: Vec<u8>, crypt: VolCrypt },
 }
+
+/// Cluster level of encryption at rest (`SetVolumeKeys`, `Inode.crypt`).
+/// Placeholder: the main session assigns the real number at merge.
+pub const LEVEL_ENCRYPTION: u32 = 5;
 
 /// Highest cluster feature level this build understands.
 ///
@@ -309,7 +362,8 @@ pub enum Op {
 /// | 2     | `SetNodeDomain` (failure domains) |
 /// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`, `SegSnapshot`, `SegSnapshotDelete` (segment-log volumes) |
 /// | 4     | `Clone` of a segment volume (linked clone: a new segment log whose unwritten blocks read from the origin snapshot) |
-pub const MAX_LEVEL: u32 = 4;
+/// | 5     | `SetVolumeKeys`, `Inode.crypt` (encryption at rest; `LEVEL_ENCRYPTION`, placeholder number) |
+pub const MAX_LEVEL: u32 = LEVEL_ENCRYPTION;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
@@ -323,6 +377,7 @@ impl Op {
             | Op::EpochFree { .. }
             | Op::SegSnapshot { .. }
             | Op::SegSnapshotDelete { .. } => 3,
+            Op::SetVolumeKeys { .. } => LEVEL_ENCRYPTION,
             _ => 1,
         }
     }
@@ -524,6 +579,7 @@ impl Fs {
             origin: None,
             wal: None,
             seg: None,
+            crypt: None,
         };
         Self {
             inodes: HashMap::from([(ROOT, root)]),
@@ -757,6 +813,13 @@ impl Fs {
         }
     }
 
+    /// Does any data of `ino` (its map, its snapshots) use key generation
+    /// `gen`? Stripe versions of encrypted volumes carry it in the low byte.
+    fn gen_in_use(&self, ino: u64, gen: u8) -> bool {
+        let uses = |m: &BTreeMap<u64, MapEntry>| m.values().any(|&(_, v)| v != 0 && v as u8 == gen);
+        self.maps.get(&ino).is_some_and(uses) || self.snaps.get(&ino).is_some_and(|ss| ss.values().any(|s| uses(&s.map)))
+    }
+
     pub fn check(&self, op: &Op) -> FsResult<()> {
         if op.min_level() > self.level {
             return Err(FsError::NotSupported);
@@ -845,6 +908,13 @@ impl Fs {
                 }
                 let final_size = size.unwrap_or(i.size);
                 let sb = Self::stripe_bytes(i);
+                // Encrypted: each version names a live key generation in its
+                // low byte (a writer with a dropped key must not commit).
+                if let Some(c) = &i.crypt {
+                    if stripes.iter().any(|w| w.version != 0 && !c.has(w.version as u8)) {
+                        return Err(FsError::Stale);
+                    }
+                }
                 for w in stripes.iter().filter(|w| w.version != 0) {
                     if w.stripe.saturating_mul(sb) >= final_size {
                         return Err(FsError::Invalid); // stripe beyond end of file
@@ -916,6 +986,41 @@ impl Fs {
                 check_domain(domain)?;
                 if !self.nodes.contains_key(id) {
                     return Err(FsError::NotFound);
+                }
+            }
+            Op::SetVolumeKeys { ino, expect, crypt } => {
+                let i = self.get(*ino)?;
+                if i.kind != Kind::File || !crypt.valid() {
+                    return Err(FsError::Invalid);
+                }
+                // Segment volumes need per-epoch key generations (round 2).
+                if i.seg.is_some() {
+                    return Err(FsError::NotSupported);
+                }
+                match &i.crypt {
+                    None => {
+                        // Encrypting a volume that already holds plaintext
+                        // would make that data read as garbage.
+                        let has_data = self.maps.get(ino).is_some_and(|m| !m.is_empty())
+                            || self.snaps.get(ino).is_some_and(|s| !s.is_empty());
+                        if !expect.is_empty() || has_data || i.wal.is_some() || i.origin.is_some() {
+                            return Err(FsError::Invalid);
+                        }
+                    }
+                    Some(cur) => {
+                        if cur.gens() != *expect {
+                            return Err(FsError::Stale); // changed meanwhile: re-read and retry
+                        }
+                        if cur.fmt != crypt.fmt {
+                            return Err(FsError::Invalid);
+                        }
+                        // A generation may go only when nothing references it.
+                        for g in cur.gens().into_iter().filter(|&g| !crypt.has(g)) {
+                            if self.gen_in_use(*ino, g) {
+                                return Err(FsError::Busy);
+                            }
+                        }
+                    }
                 }
             }
             Op::SegInit { ino } => {
@@ -1025,6 +1130,7 @@ impl Fs {
                         origin: None,
                         wal: None,
             seg: None,
+            crypt: None,
                     },
                 );
                 self.dirs.insert(ino, BTreeMap::new());
@@ -1048,6 +1154,7 @@ impl Fs {
                         origin: None,
                         wal: None,
             seg: None,
+            crypt: None,
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -1188,6 +1295,7 @@ impl Fs {
                         origin: Some(Origin { ino: src, snapshot }),
                         wal: None,
                         seg: Some(SegLog::default()),
+                        crypt: self.inodes[&src].crypt.clone(),
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -1212,6 +1320,7 @@ impl Fs {
                         origin: Some(Origin { ino: src, snapshot }),
                         wal: None,
             seg: None,
+            crypt: self.inodes[&src].crypt.clone(),
                     },
                 );
                 self.maps.insert(ino, snap.map);
@@ -1226,6 +1335,9 @@ impl Fs {
             }
             Op::SetNodeDomain { id, domain } => {
                 self.nodes.get_mut(&id).unwrap().domain = domain;
+            }
+            Op::SetVolumeKeys { ino, crypt, .. } => {
+                self.inodes.get_mut(&ino).unwrap().crypt = Some(crypt);
             }
             Op::SegInit { ino } => {
                 self.inodes.get_mut(&ino).unwrap().seg = Some(SegLog::default());
