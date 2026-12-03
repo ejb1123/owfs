@@ -173,9 +173,20 @@ impl MetaService {
         })
     }
 
+    /// Until per-file layouts reach the data path (widestripe,
+    /// LEVEL_FILE_LAYOUT), a filesystem layout other than the server
+    /// default would make files that clients encode with the wrong layout.
+    fn check_fs_layout(&self, l: &Option<crate::fs::Layout>) -> Result<(), MetaError> {
+        match l {
+            Some(l) if *l != self.layout => Err(FsError::NotSupported.into()),
+            _ => Ok(()),
+        }
+    }
+
     pub async fn fs_create(&self, c: &Caller, r: FsCreateReq) -> Result<FsInfo, MetaError> {
         let tenant = Self::caller_tenant(c, r.tenant);
         self.allow(c, Access::TenantAdmin(tenant)).await?;
+        self.check_fs_layout(&r.layout)?;
         let op = Op::FsCreate {
             id: ALLOCATE_ID,
             tenant,
@@ -193,6 +204,7 @@ impl MetaService {
     pub async fn fs_update(&self, c: &Caller, id: u32, r: FsUpdateReq) -> Result<FsInfo, MetaError> {
         let owner = self.filesystem(c, id).await?.fs.tenant;
         self.allow(c, Access::TenantAdmin(owner)).await?;
+        self.check_fs_layout(&r.layout)?;
         let op = Op::FsUpdate {
             id,
             name: r.name,
@@ -510,6 +522,9 @@ mod tests {
         let ro_b = tok(api.ok(CLUSTER, "POST", "/creds", json!({"tenant": b, "name": "view", "role": "readonly"})).await);
 
         // Tenant admin creates its own filesystem and works in it.
+        // Layouts other than the server default wait for per-file layouts.
+        let wide = json!({"name": "wide", "layout": {"data": 8, "parity": 2, "chunk_size": 65536}});
+        assert_eq!(api.call(&admin_a, "POST", "/fs", wide).await.1["error"], "EOPNOTSUPP");
         let fs_a = api.ok(&admin_a, "POST", "/fs", json!({"name": "home", "quota": {"bytes": 1000}})).await;
         assert_eq!(fs_a["tenant"].as_u64(), Some(a));
         let root_a = fs_a["root"].as_u64().unwrap();

@@ -229,9 +229,21 @@ pub fn check_object_name(name: &str) -> FsResult<()> {
     }
 }
 
+/// Same bounds as widestripe's `Layout::validate()` (3..=16 data, 2..=4
+/// parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Merge note: call
+/// `Layout::validate()` once both branches are in phase2, and refuse
+/// `Some(layout)` below `fs::LEVEL_FILE_LAYOUT` in check (agreed with
+/// widestripe); until then the service refuses non-default layouts.
 fn check_layout(l: &Option<Layout>) -> FsResult<()> {
     match l {
-        Some(l) if l.data == 0 || l.chunk_size == 0 || l.chunk_size % 4096 != 0 => Err(FsError::Invalid),
+        Some(l)
+            if !(3..=16).contains(&l.data)
+                || !(2..=4).contains(&l.parity)
+                || !(4096..=1 << 20).contains(&l.chunk_size)
+                || l.chunk_size % 4096 != 0 =>
+        {
+            Err(FsError::Invalid)
+        }
         _ => Ok(()),
     }
 }
@@ -446,6 +458,17 @@ mod tests {
         }
         for bad in ["", "-x", ".x", "Acme", "a/b", "a b", &"x".repeat(64)] {
             assert!(check_object_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn layouts_follow_widestripe_bounds() {
+        let l = |data, parity, chunk_size| Some(Layout { data, parity, chunk_size });
+        for ok in [None, l(4, 2, 65536), l(16, 4, 1 << 20), l(3, 2, 4096)] {
+            assert_eq!(check_layout(&ok), Ok(()), "{ok:?}");
+        }
+        for bad in [l(40, 1, 65536), l(4, 0, 65536), l(2, 2, 65536), l(4, 5, 65536), l(4, 2, 1000), l(4, 2, 2 << 20)] {
+            assert_eq!(check_layout(&bad), Err(FsError::Invalid), "{bad:?}");
         }
     }
 
