@@ -20,6 +20,7 @@ members = [
     "crates/owfs-nfs",
     "crates/owfs-s3gw",
     "crates/owfs-capi",
+    "crates/owfs-csi",
 ]
 
 [workspace.package]

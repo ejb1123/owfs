@@ -134,3 +134,22 @@ with `prove`. On the server, with the build output on tmpfs:
       BIN=$CARGO_TARGET_DIR/release scripts/e2e-posix.sh'
 
 2026-12-03: all 238 files, 8798 tests pass.
+## Kubernetes CSI driver
+
+```sh
+scripts/remote.sh test -p owfs-csi            # unit + controller integration tests (in-process cluster)
+scripts/remote.sh cargo build --release -p owfs-csi -p owfs-volume -p owfs-meta -p owfs-chunkserver -p owfs-manager
+ssh $OWFS_DEV_HOST 'cd dev/open-weka-csi && scripts/csi-vm.sh all'   # VMs, owfs, image, deploy, csi-sanity, k8s e2e
+```
+
+`scripts/csi-vm.sh` keeps everything under `/var/lib/csi` on the server:
+two Ubuntu 26.04 VMs (`csi-k1` 10.78.0.11 runs the k3s server and a 6-drive
+owfs cluster on image files; `csi-k2` 10.78.0.12 is a k3s agent) on their
+own libvirt network `owfs-csi`. Subcommands: `up`, `owfs`, `image`,
+`deploy`, `sanity [csi-sanity args]`, `e2e`, `ssh k1|k2 [cmd]`, `down`.
+`sanity` runs csi-sanity (v5.3.1) against `owfs-csi --mode all` with the
+direct launcher inside csi-k1; `e2e` runs `scripts/csi-e2e.sh` there:
+filesystem volume written on one node and read on the other, online
+expansion, snapshot + restore, clone of an in-use volume, raw block, a
+segment volume on xfs, a node-plugin restart under mounted volumes, and a
+teardown that must leave no PVs, attachments, owfs volumes or ublk devices.

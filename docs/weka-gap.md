@@ -62,6 +62,9 @@ then a cluster) it's much shorter.
 - **TLS** between all nodes: in progress (rustls mTLS with a cluster CA;
   kernel TLS on the data path; `owfsctl tls`).
 - **Kubernetes CSI driver.**
+  capabilities (data path), encryption at rest (security).
+- **TLS** between all nodes.
+- **Kubernetes CSI driver.** *(In progress: `csi.owfs.io`, see design-csi.md.)*
 
 ### 5. Operations
 

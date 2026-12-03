@@ -266,3 +266,22 @@ generations go away. Stripe versions carry the key generation in their low
 byte, so no per-stripe metadata is added. Integrity tags (CRC of plaintext)
 stored in plaintext metadata are masked with a per-place PRF, since a bare
 CRC would confirm guesses of block contents.
+### 2026-12-03 — CSI bookkeeping in the namespace, no new metadata ops
+The CSI controller must remember attachments (single-node volumes stay on
+one node: owfs' write lease is handed over cooperatively, so it can't be
+the fence), a global snapshot-name index and volumes deleted while
+snapshots or clones still need them. Instead of new `Op`s (a feature level,
+a format change), these are files and directories under `/.csi`; "create
+if absent, with a payload" is a directory renamed onto the target, which
+POSIX rename makes atomic (ENOTEMPTY if already populated). Raft
+replicates it like any other namespace change, and the controller stays
+stateless.
+
+### 2026-12-03 — CSI device servers run as host systemd units
+An `owfs-ublk` server killed with the plugin's container would leave its
+ublk device without a server, which can wedge udev and `sync` on the host.
+The node plugin installs its own `owfs-ublk`/`owfs-nbd` under
+/var/lib/owfs-csi and starts each server with `systemd-run` in the host's
+namespaces (`hostPID`, `nsenter -t 1`), so plugin restarts and upgrades
+never touch mapped volumes. The image is built on Debian bookworm so the
+copied binaries run on any newer host glibc.
