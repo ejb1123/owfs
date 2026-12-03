@@ -1041,4 +1041,28 @@ mod tests {
         assert_eq!(svc.readdir(ROOT).await.unwrap().len(), 200);
         assert_eq!(svc.dump().await, before);
     }
+
+    /// At LEVEL_ENCRYPTION, clients that predate encryption (no feature
+    /// header) can't read volume metadata, but monitoring routes stay open.
+    #[tokio::test]
+    async fn old_clients_refused_at_encryption_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 4 << 20).unwrap());
+        let svc = Arc::new(MetaService::format(engine(&p), L, &seeds()).await.unwrap());
+        assert!(svc.fs_level().await >= fs::LEVEL_ENCRYPTION, "a new cluster starts at MAX_LEVEL");
+        let f = svc.create(ROOT, "v", 0o644).await.unwrap().inode.unwrap().ino;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, router(svc)).await.unwrap() });
+        let old = reqwest::Client::new();
+        let new = owfs_auth::http_builder().build().unwrap();
+        let r = old.get(format!("{base}/inode/{f}")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(r.text().await.unwrap().contains("EUPGRADE"));
+        assert_eq!(new.get(format!("{base}/inode/{f}")).send().await.unwrap().status(), StatusCode::OK);
+        for open in ["/config", "/raft/status"] {
+            assert_eq!(old.get(format!("{base}{open}")).send().await.unwrap().status(), StatusCode::OK, "{open}");
+        }
+    }
 }
