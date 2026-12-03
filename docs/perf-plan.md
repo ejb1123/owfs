@@ -1,0 +1,53 @@
+# Plan: toward line rate
+
+Scoreboard for "how close to the hardware are we", updated as work lands.
+All numbers from the dev server (docs/hardware.md), measured alone under the
+server lock (`scripts/remote.sh bench`).
+
+## Ceilings
+
+| | Value |
+|---|---|
+| One 100G port | ~11.6 GiB/s |
+| Raw drives (5 × KIOXIA CD6, PCIe Gen3) | 14.6 GB/s read, 16.9 GB/s write |
+| Usable writes at 3+2 | ~10 GB/s (data × 5/3 on the drives) |
+| Raw 4k random | 3.4M read / 3.3M write IOPS |
+| RDMA between the two 100G ports | 111 Gb/s (`ib_write_bw`) |
+
+## Where we are (2026-12-03, phase2 build, 8 segment volumes via ublk)
+
+| | Throughput | CPU-s per GiB | % of target |
+|---|---|---|---|
+| Sequential read | 4.26 GiB/s | 6.5 | 37% of one port |
+| Sequential write | 1.25 GiB/s | 11.2 | 13% of usable writes |
+| Random 4k read | 254k IOPS | — | 7% |
+| Random 4k write | 225k IOPS | 19.5 | 7% |
+
+Clients (ublk daemons) and chunk servers each burn about half the CPU. Reads
+saturate the box; writes don't (latency/serialization too).
+
+## Target
+
+≤ 2 CPU-seconds per GiB end to end (client + server), with writes not
+limited by serialization. That puts one port (~11 GiB/s) within reach of
+~24 cores, leaving the rest for the system.
+
+## Work, in order
+
+| # | Work | Owner | Expected effect |
+|---|---|---|---|
+| 1 | CPU per byte in client, segment writer, chunk server: fewer copies and allocations, SIMD EC, hardware CRC, batching (group append, pipelined segments) | `perf` agent | the biggest step; most of the 3–5× |
+| 2 | RDMA transport: no kernel TCP copies/syscalls on the data path | `rdma` agent | lower CPU on both sides; required for line rate off-box |
+| 3 | Clients off the storage server (as in production) | needs a second machine | storage CPU only does storage |
+| 4 | Dedicated polling cores (io_uring SQPOLL / spin) and core pinning | later | lower latency, steadier throughput |
+| 5 | Registered/zero-copy buffers end to end (ublk → segment → RDMA) | later | removes the remaining copies |
+| 6 | SPDK userspace NVMe | later | the last stretch on the drive side |
+
+## How to measure
+
+```sh
+scripts/remote.sh bench 'sudo scripts/bench-aggregate.sh 8 segments'   # throughput
+scripts/remote.sh bench 'sudo scripts/bench-cpu.sh 8 segments'         # CPU-s/GiB per process type
+```
+
+Deploy the build under test first: `scripts/deploy-server.sh`.
