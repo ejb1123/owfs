@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/owfs-auth",
+    "crates/owfs-tls",
+    "crates/owfs-crypt",
     "crates/owfs-blockio",
     "crates/owfs-wire",
     "crates/owfs-core",
@@ -19,6 +21,7 @@ members = [
     "crates/owfs-nfs",
     "crates/owfs-s3gw",
     "crates/owfs-capi",
+    "crates/owfs-csi",
 ]
 
 [workspace.package]

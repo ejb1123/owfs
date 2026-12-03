@@ -2,3 +2,7 @@
 *.deb
 /packaging/out/
 /.claude/
+
+# dev server address (user@host), read by scripts/remote.sh and deploy-server.sh
+/.owfs-dev-host
+/*_REPORT.md

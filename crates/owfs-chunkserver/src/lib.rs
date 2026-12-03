@@ -265,8 +265,7 @@ impl owfs_wire::Backend for WireBackend {
     }
 }
 
-/// `GET /metrics`: the process-wide registry plus `reg`. With a token, the
-/// route is protected unless `OWFS_METRICS_OPEN=1`.
+/// `GET /metrics`: the process-wide registry plus `reg`.
 pub fn metrics_route(reg: owfs_metrics::Registry) -> Router {
     Router::new().route(
         "/metrics",
@@ -311,9 +310,6 @@ pub async fn serve_with_rdma(
     token: Option<String>,
     rdma: Option<owfs_wire::rdma::Server>,
 ) -> std::io::Result<()> {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::service::TowerToHyperService;
-
     // A wildcard RDMA address means "the host clients reached over TCP".
     let endpoint = rdma.as_ref().map(|r| {
         let a = r.local_addr();
@@ -325,6 +321,7 @@ pub async fn serve_with_rdma(
     m.register(&reg, store.clone());
     owfs_wire::metrics::register();
     let router = router_with(store.clone(), endpoint.as_ref().map(|e| format!("{}:{}", e.host, e.port)));
+    // /metrics follows the token unless OWFS_METRICS_OPEN=1.
     let app = if owfs_metrics::open_metrics() {
         owfs_auth::protect(router, token.clone()).merge(metrics_route(reg))
     } else {
@@ -353,7 +350,7 @@ pub async fn serve_with_rdma(
             }
             Some(_) = conns.join_next(), if !conns.is_empty() => continue,
         };
-        let (app, wire, token, endpoint) = (app.clone(), backend(metrics::Transport::Tcp), token.clone(), endpoint.clone());
+        let (app, tcp, token, endpoint) = (app.clone(), backend(metrics::Transport::Tcp), token.clone(), endpoint.clone());
         conns.spawn(async move {
             // Peek (don't consume) the first bytes to pick the protocol.
             let mut magic = [0u8; 4];
@@ -366,17 +363,57 @@ pub async fn serve_with_rdma(
                     Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
                 }
             }
-            if &magic == owfs_wire::MAGIC {
-                if let Err(e) = owfs_wire::serve_conn_advertising(stream, wire, token, max_payload, endpoint).await {
-                    tracing::debug!(error = %e, "wire connection closed");
+            // TLS (docs/design-security.md): handshake + kernel TLS here in
+            // the per-connection task, then ALPN picks the protocol.
+            use owfs_auth::tls::Proto;
+            let tls = owfs_auth::tls::global();
+            if magic[0] == owfs_auth::tls::TLS_HANDSHAKE_BYTE {
+                match tls.accept_tls(stream).await {
+                    Ok((s, alpn)) if alpn.as_deref() == Some(owfs_auth::tls::ALPN_OWD1) => {
+                        serve_wire(s, tcp, token, max_payload, endpoint).await
+                    }
+                    Ok((s, _)) => serve_http(s, app).await,
+                    Err(e) => tracing::debug!(error = %e, "TLS accept failed"),
                 }
+                return;
+            }
+            let wire = &magic == owfs_wire::MAGIC;
+            if !tls.plaintext_ok(if wire { Proto::Data } else { Proto::Http }) {
+                let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                tracing::warn!(%peer, wire, "plaintext connection refused: this server requires TLS (OWFS_TLS=on)");
+                if wire {
+                    // Handshake reply: Denied, our max version.
+                    let mut s = stream;
+                    let v = owfs_wire::PROTO_MAX.to_le_bytes();
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut s, &[owfs_wire::Status::Denied as u8, v[0], v[1]]).await;
+                } else {
+                    owfs_auth::tls::refuse_http(stream).await;
+                }
+            } else if wire {
+                serve_wire(stream, tcp, token, max_payload, endpoint).await;
             } else {
-                let _ = stream.set_nodelay(true);
-                let svc = TowerToHyperService::new(app);
-                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
+                serve_http(stream, app).await;
             }
         });
     }
+}
+
+async fn serve_wire(
+    stream: tokio::net::TcpStream,
+    backend: WireBackend,
+    token: Option<std::sync::Arc<String>>,
+    max_payload: usize,
+    endpoint: Option<owfs_wire::RdmaEndpoint>,
+) {
+    if let Err(e) = owfs_wire::serve_conn_advertising(stream, backend, token, max_payload, endpoint).await {
+        tracing::debug!(error = %e, "wire connection closed");
+    }
+}
+
+async fn serve_http(stream: tokio::net::TcpStream, app: axum::Router) {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::service::TowerToHyperService;
+    let _ = stream.set_nodelay(true);
+    let svc = TowerToHyperService::new(app);
+    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream), svc).await;
 }
