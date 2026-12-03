@@ -55,7 +55,10 @@ pub fn errno(e: &ClientError) -> i32 {
     match e {
         ClientError::OutOfRange { .. } => 22, // EINVAL
         ClientError::ReadOnly(_) => 1,         // EPERM
-        ClientError::WriteQuorum { .. } => 28, // ENOSPC
+        // ENOSPC on purpose: QEMU's default werror=enospc pauses the VM
+        // (resumable once the cluster is back) instead of handing EIO to
+        // the guest's filesystem. Only after the write patience (60 s).
+        ClientError::WriteQuorum { .. } => 28,
         other => {
             tracing::error!(error = %other, "volume I/O error");
             5 // EIO
@@ -288,48 +291,60 @@ impl Session {
 
     /// Write; with `fua`, durable before returning.
     pub async fn write(&self, off: u64, data: &[u8], fua: bool) -> Result<(), ClientError> {
-        {
+        let shared = {
             let c = self.cache.read().await;
-            if let Some(v) = c.shared().filter(|_| self.holding.load(Ordering::Acquire)) {
-                v.write(off, data).await?;
-                if fua {
-                    v.flush().await?;
-                    self.fenced()?;
+            match c.shared().filter(|_| self.holding.load(Ordering::Acquire)) {
+                Some(v) => {
+                    v.write(off, data).await?;
+                    if fua {
+                        v.flush().await?;
+                    }
+                    true
                 }
-                return Ok(());
+                None => false,
+            }
+        };
+        if !shared {
+            let mut l = self.lease.lock().await;
+            let mut c = self.cache.write().await;
+            l.ensure(&mut c).await?;
+            c.write(off, data).await?;
+            if fua {
+                c.flush().await?;
             }
         }
-        let mut l = self.lease.lock().await;
-        let mut c = self.cache.write().await;
-        l.ensure(&mut c).await?;
-        c.write(off, data).await?;
         if fua {
-            c.flush().await?;
-            self.fenced()?;
+            self.wait_fenced().await?;
         }
         Ok(())
     }
 
     /// Zero a range (TRIM, WRITE_ZEROES, DISCARD).
     pub async fn zero(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
-        {
+        let shared = {
             let c = self.cache.read().await;
-            if let Some(v) = c.shared().filter(|_| self.holding.load(Ordering::Acquire)) {
-                v.zero(off, len).await?;
-                if fua {
-                    v.flush().await?;
-                    self.fenced()?;
+            match c.shared().filter(|_| self.holding.load(Ordering::Acquire)) {
+                Some(v) => {
+                    v.zero(off, len).await?;
+                    if fua {
+                        v.flush().await?;
+                    }
+                    true
                 }
-                return Ok(());
+                None => false,
+            }
+        };
+        if !shared {
+            let mut l = self.lease.lock().await;
+            let mut c = self.cache.write().await;
+            l.ensure(&mut c).await?;
+            c.zero(off, len).await?;
+            if fua {
+                c.flush().await?;
             }
         }
-        let mut l = self.lease.lock().await;
-        let mut c = self.cache.write().await;
-        l.ensure(&mut c).await?;
-        c.zero(off, len).await?;
         if fua {
-            c.flush().await?;
-            self.fenced()?;
+            self.wait_fenced().await?;
         }
         Ok(())
     }
@@ -345,18 +360,34 @@ impl Session {
                     return if v.dirty() { Err(lease_lost()) } else { Ok(()) };
                 }
                 v.flush().await?;
-                return self.fenced();
+            } else {
+                drop(c);
+                let mut c = self.cache.write().await;
+                if !self.holding.load(Ordering::Acquire) {
+                    return if c.dirty() { Err(lease_lost()) } else { Ok(()) };
+                }
+                c.flush().await?;
             }
         }
-        let mut c = self.cache.write().await;
-        if !self.holding.load(Ordering::Acquire) {
-            return if c.dirty() { Err(lease_lost()) } else { Ok(()) };
-        }
-        c.flush().await?;
-        self.fenced()
+        // No locks held here: the renewal tick needs them.
+        self.wait_fenced().await
     }
 
-    /// Ok if the write lease is certainly still ours (see module docs).
+    /// Acknowledge only under a valid lease. If renewal is merely late (the
+    /// metadata service is electing a leader or restarting), wait for it up
+    /// to the write patience instead of failing the I/O; if the lease was
+    /// lost to another holder, fail at once. Call without cache/lease locks.
+    async fn wait_fenced(&self) -> Result<(), ClientError> {
+        let deadline = Instant::now() + owfs_client::write_patience();
+        loop {
+            match self.fenced() {
+                Ok(()) => return Ok(()),
+                Err(e) if !self.holding.load(Ordering::Acquire) || Instant::now() >= deadline => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+
     fn fenced(&self) -> Result<(), ClientError> {
         if self.holding.load(Ordering::Acquire) && now_ms() < self.valid_until.load(Ordering::Acquire) {
             Ok(())
@@ -375,7 +406,10 @@ impl Session {
     /// write back logged data when idle.
     pub async fn tick(&self) {
         let mut l = self.lease.lock().await;
-        l.tick(&mut *self.cache.write().await).await;
+        // Renew without the cache lock: with the metadata service restarting
+        // the renewal can take a while, and I/O shouldn't stall behind it.
+        let Some(renewal) = l.renew().await else { return };
+        l.after_renewal(renewal, &mut *self.cache.write().await).await;
     }
 
     /// Write everything back and give up the lease. Buffered writes are only
@@ -471,16 +505,21 @@ impl WriteLease {
         Ok(())
     }
 
-    /// Renew; hand over if asked and nothing is buffered.
-    async fn tick(&mut self, cache: &mut Data) {
+    /// Renew (if holding).
+    async fn renew(&mut self) -> Option<Result<owfs_meta::LeaseResp, ClientError>> {
         if !self.holding() {
-            return;
+            return None;
         }
         let sent = now_ms();
         let renewal = self.meta.lease_acquire(self.ino, &self.holder, true).await;
         if renewal.is_ok() {
             self.renewed(sent);
         }
+        Some(renewal)
+    }
+
+    /// Hand over if asked and nothing is buffered; write back when idle.
+    async fn after_renewal(&mut self, renewal: Result<owfs_meta::LeaseResp, ClientError>, cache: &mut Data) {
         match renewal {
             Ok(r) if r.release_requested => {
                 // Hand over with everything in stripes (not just the log).

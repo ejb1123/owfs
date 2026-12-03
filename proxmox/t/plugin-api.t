@@ -73,10 +73,23 @@ for my $layout ('stripes', 'segments') {
     # Host block device (containers, NBD mode): map, then deleting the volume
     # disconnects the device instead of leaving it attached to nothing.
     SKIP: {
-        skip 'needs root and nbd-client', 2 if $> != 0 || !-x '/usr/sbin/nbd-client';
+        skip 'needs root and nbd-client', 5 if $> != 0 || !-x '/usr/sbin/nbd-client';
         local $scfg->{'owfs-nbd-socket'} = (($ENV{OWFS_NBD_SOCKET} // '/run/owfs/nbd.sock') =~ /^(.+)$/)[0];
         my $dev = $P->map_volume($sid, $scfg, "vm-$vmid-disk-1");
         like($dev, qr{^/dev/nbd\d+$}, "map_volume gave $dev");
+        # A container's rootfs: mounted (here in our namespace; the check
+        # doesn't depend on that). Deactivation must not yank it.
+        local $ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
+        system('mkfs.ext4', '-q', '-F', $dev) == 0 or diag 'mkfs failed';
+        my $mnt = File::Temp::tempdir(CLEANUP => 1);
+        system('mount', $dev, $mnt) == 0 or diag 'mount failed';
+        eval { $P->deactivate_volume($sid, $scfg, "vm-$vmid-disk-1") };
+        like($@, qr/in use/, 'deactivate refuses to disconnect a mounted device');
+        ok(-e "/sys/block/" . ($dev =~ /(nbd\d+)$/)[0] . "/pid", 'still connected');
+        system('umount', $mnt);
+        $P->deactivate_volume($sid, $scfg, "vm-$vmid-disk-1");
+        ok(!-e "/sys/block/" . ($dev =~ /(nbd\d+)$/)[0] . "/pid", 'deactivate_volume disconnects an unused NBD device');
+        $dev = $P->map_volume($sid, $scfg, "vm-$vmid-disk-1");
         $P->free_image($sid, $scfg, "vm-$vmid-disk-1");
         my ($n) = $dev =~ /(nbd\d+)$/;
         ok(!-e "/sys/block/$n/pid", 'free_image disconnected it');

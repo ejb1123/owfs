@@ -307,7 +307,29 @@ impl Client {
     ///
     /// A shard whose preferred node fails goes to the next candidate, so
     /// writes stay fully protected whenever enough nodes are alive.
+    ///
+    /// Below the quorum it retries with a backoff for up to
+    /// `write_patience()` (default 60 s): a chunk server restarting during a
+    /// rolling upgrade stalls writes briefly instead of failing them.
     pub async fn write_stripe(&self, inode: u64, stripe: u64, version: u64, bytes: &[u8]) -> Result<Vec<u32>, ClientError> {
+        let deadline = std::time::Instant::now() + write_patience();
+        let mut wait = Duration::from_millis(100);
+        loop {
+            match self.write_stripe_once(inode, stripe, version, bytes).await {
+                Err(e @ ClientError::WriteQuorum { .. }) => {
+                    if std::time::Instant::now() + wait > deadline {
+                        return Err(e);
+                    }
+                    tracing::warn!(inode, stripe, error = %e, "stripe write below quorum; retrying");
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(2));
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn write_stripe_once(&self, inode: u64, stripe: u64, version: u64, bytes: &[u8]) -> Result<Vec<u32>, ClientError> {
         assert_ne!(version, 0, "version 0 means hole");
         let sid = StripeId { inode, stripe };
         let width = self.layout.width();
@@ -493,3 +515,26 @@ mod tests {
         assert!(WriteQuorum::DataPlus(2).validate(&l).is_ok());
     }
 }
+
+/// How long writes ride out unavailable nodes (a chunk server or metadata
+/// server restarting during a rolling upgrade, a brief network blip) before
+/// the error reaches the guest, like a SAN path timeout.
+/// `OWFS_WRITE_PATIENCE` (seconds) overrides the default of 60.
+pub fn write_patience() -> Duration {
+    use std::sync::atomic::Ordering;
+    let ms = PATIENCE_MS.load(Ordering::Relaxed);
+    if ms != u64::MAX {
+        return Duration::from_millis(ms);
+    }
+    let d = std::env::var("OWFS_WRITE_PATIENCE").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(Duration::from_secs(60));
+    PATIENCE_MS.store(d.as_millis() as u64, Ordering::Relaxed);
+    d
+}
+
+/// Change the write patience for this process (tests that want failures
+/// fast; daemons use `OWFS_WRITE_PATIENCE`).
+pub fn set_write_patience(d: Duration) {
+    PATIENCE_MS.store(d.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+static PATIENCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);

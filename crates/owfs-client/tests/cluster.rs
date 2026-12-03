@@ -24,7 +24,10 @@ impl TestCluster {
     async fn start(n: usize) -> Self {
         let mut nodes = Vec::new();
         for _ in 0..n {
-            let dir = tempfile::tempdir().unwrap();
+            // These tests want write failures promptly, not after the default
+        // 60 s of riding out unavailable nodes.
+        owfs_client::set_write_patience(std::time::Duration::from_secs(1));
+        let dir = tempfile::tempdir().unwrap();
             // Each node owns a raw "device" (an image file, opened with direct I/O).
             let store = ChunkStore::create_image(dir.path().join("dev.img"), 8 << 20, 4096).await.unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

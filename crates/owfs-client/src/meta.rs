@@ -40,8 +40,11 @@ pub struct MetaClient {
     http: reqwest::Client,
 }
 
-/// How long a request keeps retrying through leader elections / restarts.
-const FAILOVER_WAIT: Duration = Duration::from_secs(20);
+/// How long a request keeps retrying through leader elections / restarts:
+/// the same patience as data writes (default 60 s).
+fn failover_wait() -> Duration {
+    crate::write_patience()
+}
 
 impl MetaClient {
     pub fn new(base: &str) -> Result<Self, ClientError> {
@@ -63,7 +66,7 @@ impl MetaClient {
 
     /// Send to the leader, retrying through redirects and failovers.
     async fn send(&self, build: impl Fn(&str) -> reqwest::RequestBuilder) -> Result<reqwest::Response, ClientError> {
-        let deadline = std::time::Instant::now() + FAILOVER_WAIT;
+        let deadline = std::time::Instant::now() + failover_wait();
         let mut backoff = Duration::from_millis(25);
         loop {
             let i = self.current.load(Ordering::Relaxed) % self.bases.len();
