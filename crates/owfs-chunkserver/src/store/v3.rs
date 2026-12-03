@@ -588,7 +588,7 @@ impl ExtentStore {
 
     /// Append `batch` to the log in order (one device write), answering
     /// each record's waiter.
-    async fn write_batch(&self, t: &mut Tail, batch: Vec<PendingRec>) {
+    async fn write_batch(&self, t: &mut Tail, mut batch: Vec<PendingRec>) {
         let geo = &self.inner.geo;
         if t.pos + batch.len() as u64 > (geo.region_records() as f64 * COMPACT_AT) as u64 {
             if let Err(e) = self.compact(t).await {
@@ -605,6 +605,20 @@ impl ExtentStore {
                 }
                 return;
             }
+        }
+        // Never past the region's end (a big batch right after compacting a
+        // small region): what doesn't fit goes back to the front of the
+        // queue, and the caller's next round compacts again first.
+        let fit = geo.region_records().saturating_sub(t.pos) as usize;
+        if fit == 0 {
+            for r in batch {
+                let _ = r.done.send(Err(StoreError::NoSpace)); // live index fills the region
+            }
+            return;
+        }
+        if batch.len() > fit {
+            let rest = batch.split_off(fit);
+            self.inner.queued.lock().unwrap().splice(0..0, rest);
         }
         // Encode into a copy of the tail block plus as many blocks as needed;
         // the tail state only advances once the write succeeded.
@@ -658,6 +672,7 @@ impl ExtentStore {
             t.image.copy_from_slice(&buf[o..o + BLOCK]);
         }
         t.pos = pos;
+        debug_assert!(t.pos <= geo.region_records(), "index log ran past its region");
         t.next_seq = seq;
         t.chain = chain;
         for (r, loc, seq) in accepted {
@@ -939,6 +954,40 @@ mod tests {
 
     fn pattern(n: usize, seed: u8) -> Vec<u8> {
         (0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    /// Group append on the smallest index region (1024 records): thousands
+    /// of concurrent puts make batches bigger than the room left after a
+    /// compaction. They must be split, never written past the region.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn big_batches_on_a_tiny_index_region() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, p) = fresh(&dir, 8 << 20, Backend::Threads).await;
+        assert_eq!(s.inner.geo.region_records(), 1024);
+        let mut set = tokio::task::JoinSet::new();
+        // Empty chunks (one header block each), so 1500 at once fit the
+        // device while their index records overflow the region.
+        for round in 0..3 {
+            for i in 0..1500u64 {
+                let s = s.clone();
+                set.spawn(async move { s.put(&id(1, i % 60, round), &[]).await.unwrap() });
+            }
+            while let Some(r) = set.join_next().await {
+                r.unwrap();
+            }
+        }
+        for k in 0..60u64 {
+            s.put(&id(1, k, 0), &pattern(100, k as u8)).await.unwrap();
+            for round in 1..3 {
+                s.delete(&id(1, k, round)).await.unwrap();
+            }
+        }
+        drop(s);
+        let s = reopen(&p, Backend::Threads).await;
+        assert_eq!(s.chunks(), 60);
+        for k in 0..60u64 {
+            assert_eq!(s.get(&id(1, k, 0)).await.unwrap(), pattern(100, k as u8), "chunk {k}");
+        }
     }
 
     #[tokio::test]
