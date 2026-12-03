@@ -13,6 +13,13 @@ scripts/remote.sh test -p owfs-client --test seglog
 scripts/remote.sh run 'OWFS_SEED=7 cargo test -p owfs-client --test seglog randomized'
 ```
 
+**One lock, no skewed numbers.** Everything that runs on the server through
+these scripts takes `/tmp/owfs-dev.lock`: builds and tests share it;
+`remote.sh bench '...'`, `remote.sh e2e` and `deploy-server.sh` hold it
+exclusively. A benchmark therefore waits for running builds and tests, and
+nothing else starts until it's done. Run every benchmark through
+`remote.sh bench`.
+
 These tests use in-process clusters on temp files and never touch the
 server's running owfs services or its drives.
 

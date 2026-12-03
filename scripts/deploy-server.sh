@@ -15,6 +15,9 @@ rsync -az --delete --exclude target --exclude .git --exclude .claude "$ROOT/" "$
 ssh -o BatchMode=yes "$HOST" UPGRADE="$UPGRADE" 'bash -s' <<'EOF'
 set -euo pipefail
 export LC_ALL=C.UTF-8
+# Exclusive: no benchmarks or tests while the cluster restarts.
+exec 9>/tmp/owfs-dev.lock
+flock -n -x 9 || { echo "[deploy] waiting for the server lock" >&2; flock -x 9; }
 cd ~/owfs && source ~/.cargo/env
 cargo build --release -q
 packaging/build-deb.sh >/dev/null
