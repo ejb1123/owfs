@@ -138,7 +138,31 @@ leader, and reports why.
 | 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
 | 5 (`LEVEL_DRAIN`, placeholder until merge) | `SetNodeDrain`, `RemoveNode`, `UpdateWalPlacement` (online drain and removal of chunk servers); `NodeInfo.draining` and `FsSnapshot.node_floor`, both omitted when unset so snapshots without them encode exactly as before |
 
+| `LEVEL_POSIX` (placeholder 5, see LEVELS.md) | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; `Kind` `symlink`/`fifo`/`socket`/`chardev`/`blockdev`; `Inode.posix` (`uid`, `gid`, `atime_ns`, `change`, `gen`, `rdev`, `target`, `xattrs` with base64 values; absent = all defaults); `change` counting by every op (only from this level on, so replicas agree); `Unlink`/`Rename` decrement `nlink` (files only reach `nlink > 1` through `Link`, so older entries replay the same) |
+
+| 5* | `LEVEL_TENANCY` (placeholder number): `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone` across filesystems |
+| 5 (placeholder `LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), and `Create.layout` validated (3..=16 data, 2..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
+| 5* | `SetReduce` (`LEVEL_REDUCE`, *placeholder number): per-volume data reduction (`SegLog.reduce`); from this level writers emit segment summary v2 (integrity tags) and, with reduction, packed units, references and map checkpoint v2 |
+
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
+
+ACL xattrs (`system.posix_acl_access` / `_default`) use Linux's xattr
+encoding (version 2, `tag u16 | perm u16 | id u32` LE), stored in canonical
+(sorted) form; an access ACL equivalent to the mode is not stored.
+Orphans (open files whose last name was removed) are inodes with `nlink 0`
+until `Reap`; fsck must treat them as live. Locks, sessions and open
+references are leader soft state (not journaled).
+### Tenancy state (`FsSnapshot.tenancy`, `FsSnapshot.fs_next`)
+
+Both `#[serde(default)]`: a snapshot without them loads as one tenant and one
+filesystem, both "default" (id 0), holding every existing inode. Inode
+numbers carry their filesystem in the top 24 bits, so filesystem 0's inodes
+(all below 2^40) are exactly the numbers from before filesystems existed.
+`tenancy = {tenants, filesystems, credentials, next_tenant, next_fs,
+next_cred}`; credentials store only the hex SHA-256 of their secret.
+`fs_next = [(fs, next local inode)]` for filesystems other than 0. Usage
+counters are derived on load, never stored. See
+[design-tenancy.md](design-tenancy.md).
 
 ## Segment-log volumes (client → chunk servers)
 
@@ -170,6 +194,24 @@ A data entry takes the next `count` data slots after the summary, in order;
 a hole entry takes none and maps its blocks to zeros. Map segments carry a
 slice of the checkpoint in their data slots.
 
+**Summary v2** (data segments, from `LEVEL_REDUCE`; see
+[design-reduce.md](design-reduce.md)): version 2, `features u16 @6`
+(bit 0 = integrity tags), `tags u32 @52`; `entries` counts 16-byte words.
+
+```
+word 0: lba u64 | count u32 | flags u32
+flags:  bit 0 hole | bit 1 packed | bit 2 ref (one more word) | bits 4..7 algorithm (1 lz4, 2 zstd) |
+        bits 8..11 unit blocks - 1, bits 12..15 first block (ref to a packed unit) | bits 16..31 compressed length
+word 1 (ref): epoch u64 | segment u32 | slot or byte position u32
+then:   tags × CRC32C of each stored block's logical 4 KiB (plain slots in order, then packed units' blocks)
+slots:  [summary][plain data slots][packed area: compressed units back to back, padded to a slot]
+```
+
+A packed entry is one compressed unit of `count` (1..16) blocks: the next
+`clen` bytes of the packed area. A ref maps `count` blocks to blocks stored
+in an earlier segment (or earlier in this one). Unknown versions, flags or
+feature bits make the summary undecodable (never guessed at).
+
 Map checkpoint (concatenated data slots of the `nsegs` map segments,
 truncated to `bytes`):
 
@@ -177,6 +219,12 @@ truncated to `bytes`):
 "OWMC" | version u32 (1) | extents u64 | (lba u64 | len u64 | kind u8 + slot u32 << 8 as u64 |
 epoch u64 | segment u64) × extents | crc32c of everything before
 ```
+
+Version 2 (only when some extent is in a compressed unit): 48-byte records,
+the v1 fields plus `aux u64`; kind 2 = packed, `slot` field = byte position,
+`aux = clen | alg << 16 | ulen << 24 | idx << 32`. After the records,
+`ntags u64 | ntags × u32` (integrity tags of live blocks; currently 0),
+then the CRC.
 
 Replay: checkpoint (if any), then every later segment in (epoch, segment)
 order, moving to the next epoch at the first segment with fewer than k
@@ -242,8 +290,20 @@ size needed. The same version range and status codes as TCP apply.
 
 JSON over HTTP. Additive fields use serde defaults (for example
 `RaftStatus.max_level` and `build`), so mixed versions read each other.
+`POST /create` takes an optional `layout: {data, parity, chunk_size}`
+(chunk 0 = the default's); older servers ignore it, so clients check the
+returned inode's layout. Requests the server can't honor as asked answer
+422 `EINVAL: <message>`.
 Errors: `{"error": "<ERRNO>", "leader"?: url}`; upgrade problems are HTTP 412
-with `EUPGRADE: <message>`.
+with `EUPGRADE: <message>`. Error names added with `LEVEL_POSIX`: `EPERM`,
+`EACCES`, `ENODATA`, `ERANGE`, `ENOSPC`, `EMLINK`, `EDEADLK` (only new routes
+return them).
+
+POSIX routes (design-posixfs.md): `POST /posix` (`PosixReq`, tagged by
+`req`: `mk_node`, `link`, `set_attrs`, `set_xattr`, `remove_xattr`, `rename`,
+`unlink`), `GET /posix/readdir/{ino}?after=&limit=` (entries with cookies and
+inodes), `POST /session` (`{id}`; 0 opens), `/session/close`, `/open`,
+`/close` (open references), `/lock`, `/lock/test`, `/unlock`.
 
 ## Upgrade procedure
 

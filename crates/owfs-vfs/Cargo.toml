@@ -1,0 +1,12 @@
+[package]
+name = "owfs-vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Protocol-neutral filesystem trait for owfs gateways (NFS, SMB, S3), plus an in-memory implementation"
+
+# Deliberately dependency-free: protocol crates and the filesystem both depend on it.
+[dependencies]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

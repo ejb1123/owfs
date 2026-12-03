@@ -121,6 +121,15 @@ URLs).
   with known nodes and right width, the checkpoint and every snapshot
   checkpoint name an existing epoch, sealed epochs exist; WAL replica sets
   name known nodes; cluster level covers what's in use.
+  POSIX (posixfs): special files carry no file data, symlinks have a
+  target, only symlinks do; an unnamed nlink-0 inode is an orphan waiting
+  for `Reap` (a note, with the bytes it holds). Tenancy: every inode is in
+  an existing filesystem and below that filesystem's inode counter, every
+  filesystem has its root and an existing tenant, credentials name
+  existing tenants, id counters are ahead of the ids, no directory entry
+  crosses filesystems, and the incrementally kept quota usage equals a
+  recount from the inodes. Paths print as `fsname:/dir/file` outside the
+  default filesystem.
 
 ### Chunk-store phase
 
