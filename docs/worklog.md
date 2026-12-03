@@ -130,3 +130,32 @@ cluster). All 51 plugin checks pass against the live server cluster.
 epochs' shards for failure domains and load; scrub keeps segment chunks only
 on their placement node. Test: epochs written on 6 nodes spread over 9 nodes
 in 3 domains, a planted stale copy is collected, a whole server can die.
+
+**Data-path performance (perf branch).** Measured with a new in-process
+benchmark (`volbench`, run on the NVMe server under the exclusive lock,
+CPU-seconds per GiB by thread group); numbers in benchmarks.md.
+- Segment log writer pipelined: 16 segments in flight, positions handed out
+  in cut order, applied to the map in order (flush still means every
+  earlier segment is durable); a failed segment is rewritten with everything
+  after it in a new epoch, and the epoch is sealed at its last durable
+  segment (the writer drains in-flight segments before switching epochs).
+  Session writes on segment volumes run concurrently (shared lock).
+- Crash/replay test found two takeover holes the pipeline widened: a dead
+  writer's in-flight shards landing after the next writer's replay (fixed:
+  takeover seals the old epoch right away), and tail segments left with
+  only k shards (fixed: the new writer rewrites their blocks).
+- Stripe cache: background, pipelined write-back (2 batches in flight,
+  commits in order; flush waits; a failure restores everything to dirty).
+- Chunk store v3: group append of index records. Review then found a batch
+  could run past a tiny index region after compaction: fixed + test.
+- SIMD Reed-Solomon (7x per core), codecs cached, encode in place.
+- I/O driver blocks in io_uring with an eventfd doorbell instead of
+  spinning; copies/zero-fills cut on the write path and range reads.
+- Daemons: OWFS_THREADS, defaults 4 (chunk server, metadata, ublk per
+  volume), 8 (nbd), 2 (manager), instead of one worker per core.
+- Review fixes: lease fencing (no flush/FUA ack after the lease could have
+  passed to another writer), log-writer panic fails flushes cleanly and
+  recovers.
+- Not fixed yet: random 4k reads still cost ~85 CPU-µs per I/O (per-message
+  syscalls and wakeups; see PERF_REPORT notes); `owfs-ublk map` defaults to
+  one queue.
