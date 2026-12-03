@@ -2053,7 +2053,15 @@ impl Shared {
                 return Some(d);
             }
         }
-        // Released to (or also copied to) an object store.
+        // Released to (or also copied to) an object store. Only an epoch
+        // that can be tiered: released (no nodes), sealed, or one the tier
+        // reader knows. The tail of an open epoch fails to decode all the
+        // time (replay stops there) and must not cost a metadata lookup.
+        let sealed = self.st.lock().unwrap().sealed.iter().any(|(e, _)| *e == epoch);
+        let known = self.data.tier().is_some_and(|t| t.knows_epoch(self.ino, epoch));
+        if !(nodes.is_empty() || sealed || known) {
+            return None;
+        }
         self.tiered_segment(epoch, seg).await
     }
 

@@ -480,6 +480,11 @@ impl TierReader {
         m.get(&(ino, epoch)).cloned()
     }
 
+    /// Is (ino, epoch) known to be tiered (no metadata lookup)?
+    pub fn knows_epoch(&self, ino: u64, epoch: u64) -> bool {
+        self.epoch_refs.lock().unwrap().contains_key(&(ino, epoch))
+    }
+
     /// Remember epoch refs (from a replayed `SegLog`).
     pub fn learn_epochs(&self, ino: u64, tiered: &[(u64, TierRef)]) {
         let mut m = self.epoch_refs.lock().unwrap();
