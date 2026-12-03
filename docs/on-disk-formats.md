@@ -141,9 +141,12 @@ leader, and reports why.
 | `LEVEL_POSIX` (placeholder 5, see LEVELS.md) | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; `Kind` `symlink`/`fifo`/`socket`/`chardev`/`blockdev`; `Inode.posix` (`uid`, `gid`, `atime_ns`, `change`, `gen`, `rdev`, `target`, `xattrs` with base64 values; absent = all defaults); `change` counting by every op (only from this level on, so replicas agree); `Unlink`/`Rename` decrement `nlink` (files only reach `nlink > 1` through `Link`, so older entries replay the same) |
 
 | 5* | `LEVEL_TENANCY` (placeholder number): `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone` across filesystems |
+| 8 (`LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), filesystem default layouts, and `Create.layout` validated (1..=16 data, 1..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
 | 5 (placeholder `LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), and `Create.layout` validated (3..=16 data, 2..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
 | 5* | `SetReduce` (`LEVEL_REDUCE`, *placeholder number): per-volume data reduction (`SegLog.reduce`); from this level writers emit segment summary v2 (integrity tags) and, with reduction, packed units, references and map checkpoint v2 |
 | 10 (`LEVEL_ENCRYPTION`) | `SetVolumeKeys`; `Inode.crypt` (encrypted volumes); `CommitStripes` on an encrypted inode requires each version's low byte to be a live key generation. At this level the metadata service refuses requests without `x-owfs-features: crypt1` (412 `EUPGRADE`), except `/health`, `/config`, `/raft/*`, `/cluster/*` |
+| 7 (`LEVEL_TENANCY`) | `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone`/`Link`/`Rename2` across filesystems |
+| 14* (`LEVEL_FS_KEYS`, placeholder) | `FsSetKeys`; `Filesystem.crypt` = `{fmt: 1, keys: [{gen, provider, kek, wrapped (base64), retired}], encrypt_new}` (per-filesystem keys wrapped by the KMS, W9; omitted when unset) |
 | 12 (`LEVEL_TIERING`) | `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate`, `SetRemoteBase` (`SegLog.remote`: a mounted backup); `Inode.tier`, `SegLog.tiered`, `StripeLoc.tier`, `FsSnapshot.tier_targets` and `.tiered` (all serde-default, absent until used). A unit with a tier ref and an **empty node list** is released: its data is only in the object store |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
@@ -362,7 +365,8 @@ POSIX routes (design-posixfs.md): `POST /posix` (`PosixReq`, tagged by
 `req`: `mk_node`, `link`, `set_attrs`, `set_xattr`, `remove_xattr`, `rename`,
 `unlink`), `GET /posix/readdir/{ino}?after=&limit=` (entries with cookies and
 inodes), `POST /session` (`{id}`; 0 opens), `/session/close`, `/open`,
-`/close` (open references), `/lock`, `/lock/test`, `/unlock`.
+`/close` (open references), `/lock`, `/lock/test`, `/unlock`, `/grant`,
+`/grant/release` (cache grants), `/session/events` (long poll for revokes).
 
 ## Upgrade procedure
 

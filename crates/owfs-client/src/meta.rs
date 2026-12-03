@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A failpoint fired (fault-injection tests only).
+fn fault(f: owfs_fault::Fault) -> ClientError {
+    ClientError::Meta(f.to_string())
+}
+
 /// Default metadata service URL(s): `$OWFS_META`, else `OWFS_META=` from
 /// `/etc/owfs/owfs.env` (written by packaging/setup), else localhost.
 pub fn default_meta_url() -> String {
@@ -185,6 +190,17 @@ impl MetaClient {
     pub async fn unlock(&self, req: &owfs_meta::lock_api::UnlockReq) -> Result<(), ClientError> {
         self.post("/unlock", req).await
     }
+    /// Ask for a cache grant (W7); waits a few seconds server-side for holders.
+    pub async fn grant(&self, req: &owfs_meta::lock_api::GrantReq) -> Result<owfs_meta::lock_api::GrantResp, ClientError> {
+        self.post("/grant", req).await
+    }
+    pub async fn grant_release(&self, req: &owfs_meta::lock_api::GrantReq) -> Result<(), ClientError> {
+        self.post("/grant/release", req).await
+    }
+    /// Long poll for revokes (also renews the session).
+    pub async fn session_events(&self, id: u64) -> Result<owfs_meta::lock_api::EventsResp, ClientError> {
+        self.post("/session/events", &owfs_meta::lock_api::SessionReq { id }).await
+    }
     /// This client has `ino` open (keeps it alive as an orphan if unlinked).
     pub async fn open_ref(&self, session: u64, ino: u64) -> Result<(), ClientError> {
         self.post("/open", &owfs_meta::lock_api::OpenReq { session, ino }).await
@@ -230,6 +246,7 @@ impl MetaClient {
     /// Take or renew the exclusive write lease (`FsError::Busy` if another
     /// live holder has it; that holder is then asked to hand over).
     pub async fn lease_acquire(&self, ino: u64, holder: &str, renewal: bool) -> Result<LeaseResp, ClientError> {
+        owfs_fault::point("meta.lease").map_err(fault)?;
         self.post("/lease/acquire", &LeaseReq { ino, holder: holder.into(), renewal }).await
     }
     pub async fn lease_release(&self, ino: u64, holder: &str) -> Result<(), ClientError> {
@@ -269,12 +286,14 @@ impl MetaClient {
         seal: Option<(u64, u64)>,
         fence: Option<u64>,
     ) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.epoch_start").map_err(fault)?;
         self.post("/seg/epoch", &owfs_meta::EpochStartReq { ino, nodes, seal, fence }).await
     }
     pub async fn map_checkpoint(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint) -> Result<Mutated, ClientError> {
         self.map_checkpoint_fenced(ino, ckpt, None).await
     }
     pub async fn map_checkpoint_fenced(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint, fence: Option<u64>) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.checkpoint").map_err(fault)?;
         self.post("/seg/checkpoint", &owfs_meta::CheckpointReq { ino, ckpt, fence }).await
     }
     /// Every segment-log volume (scrub).
@@ -388,6 +407,7 @@ impl MetaClient {
     }
     /// Commit newly written stripe versions (the commit point of a write).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.commit").map_err(fault)?;
         self.post("/commit", &req).await
     }
 }
@@ -439,6 +459,10 @@ impl MetaClient {
     }
     pub async fn fs_delete(&self, id: u32) -> Result<(), ClientError> {
         self.post(&format!("/fs/{id}/delete"), &()).await
+    }
+    /// Replace a filesystem's keys (W9), conditional on `expect_gens`.
+    pub async fn fs_set_keys(&self, id: u32, req: &access::FsKeysReq) -> Result<access::FsInfo, ClientError> {
+        self.post(&format!("/fs/{id}/keys"), req).await
     }
     pub async fn fs_usage(&self, id: u32) -> Result<access::FsUsage, ClientError> {
         self.get(&format!("/fs/{id}/usage")).await

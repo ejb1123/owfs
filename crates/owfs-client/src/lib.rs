@@ -533,6 +533,12 @@ impl Client {
 
     /// Fetch shards of a stripe version, stopping once `want` have arrived.
     async fn fetch_shards(&self, sid: StripeId, loc: &StripeLoc, want: usize) -> Vec<Option<Vec<u8>>> {
+        // A placement of another width belongs to a file with another
+        // layout: this client can't decode it (callers see too few shards).
+        if loc.nodes.len() != self.layout.width() {
+            tracing::warn!(ino = sid.inode, stripe = sid.stripe, shards = loc.nodes.len(), layout_width = self.layout.width(), "stripe read with a client of another layout");
+            return vec![None; self.layout.width()];
+        }
         let mut gets: FuturesUnordered<_> = loc
             .nodes
             .iter()

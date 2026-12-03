@@ -17,7 +17,7 @@ mod check;
 pub use check::{Problem, StripeUsers};
 mod posix;
 pub use posix::*;
-use crate::tenancy::{self, fs_of, fs_root, Quota, Role, Tenancy, TenancyState, Usage, VolumeLayout, LEVEL_TENANCY};
+use crate::tenancy::{self, fs_of, fs_root, FsCrypt, Quota, Role, Tenancy, TenancyState, Usage, VolumeLayout, LEVEL_FS_KEYS, LEVEL_TENANCY};
 
 pub const ROOT: u64 = 1;
 
@@ -44,10 +44,11 @@ pub struct Layout {
     pub chunk_size: u32,
 }
 
-/// Data shards a layout may have (WEKA's range; `owfs_core::layout` agrees).
-pub const LAYOUT_DATA: std::ops::RangeInclusive<u8> = 3..=16;
+/// Data shards a layout may have (`owfs_core::layout` agrees). WEKA allows
+/// 3..=16; 1 and 2 are for two-server clusters (1+1 mirroring, 2+2).
+pub const LAYOUT_DATA: std::ops::RangeInclusive<u8> = 1..=16;
 /// Parity shards a layout may have.
-pub const LAYOUT_PARITY: std::ops::RangeInclusive<u8> = 2..=4;
+pub const LAYOUT_PARITY: std::ops::RangeInclusive<u8> = 1..=4;
 /// Largest chunk (shard) size a layout may use.
 pub const LAYOUT_MAX_CHUNK: u32 = 1 << 20;
 
@@ -57,14 +58,14 @@ impl Layout {
         self.data as usize + self.parity as usize
     }
 
-    /// Whether this layout is one owfs can store: 3..=16 data shards, 2..=4
+    /// Whether this layout is one owfs can store: 1..=16 data shards, 1..=4
     /// parity shards, chunks a multiple of 4 KiB up to 1 MiB.
     pub fn validate(&self) -> Result<(), String> {
         if !LAYOUT_DATA.contains(&self.data) {
-            return Err(format!("data shards must be in 3..=16, got {}", self.data));
+            return Err(format!("data shards must be in 1..=16, got {}", self.data));
         }
         if !LAYOUT_PARITY.contains(&self.parity) {
-            return Err(format!("parity shards must be in 2..=4, got {}", self.parity));
+            return Err(format!("parity shards must be in 1..=4, got {}", self.parity));
         }
         if self.chunk_size == 0 || self.chunk_size % 4096 != 0 || self.chunk_size > LAYOUT_MAX_CHUNK {
             return Err(format!("chunk size must be a multiple of 4 KiB up to 1 MiB, got {}", self.chunk_size));
@@ -771,6 +772,10 @@ pub enum Op {
     /// and then the volume must hold no data yet). Generations can be added
     /// (rekey), rewrapped (KEK rotation) or dropped once no data uses them.
     SetVolumeKeys { ino: u64, expect: Vec<u8>, crypt: VolCrypt },
+    /// Replace a filesystem's keys (`None`: none). Conditional: ESTALE
+    /// unless its current key generations are `expect_gens` (in order).
+    /// `LEVEL_FS_KEYS`.
+    FsSetKeys { id: u32, expect_gens: Vec<u8>, crypt: Option<FsCrypt> },
     /// Add, replace (Some) or remove (None) a tier target. Level 12.
     TierTargetSet { name: String, target: Option<TierTarget> },
     /// Set or clear a volume's tiering policy. Level 12.
@@ -823,7 +828,8 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 11    | reserved: observe (assigned, merged separately) |
 /// | 12    | tiering: `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate` (`LEVEL_TIERING`) |
 /// | 13    | `LeaseFence`, `fence` on writer ops (write-lease fencing; `LEVEL_FENCING`) |
-pub const MAX_LEVEL: u32 = 13;
+/// | 14*   | `FsSetKeys`, `Filesystem.crypt` (per-filesystem keys; `LEVEL_FS_KEYS`, placeholder) |
+pub const MAX_LEVEL: u32 = LEVEL_FS_KEYS;
 
 /// Cluster level of the tiering ops (docs/design-tiering.md).
 pub const LEVEL_TIERING: u32 = 12;
@@ -908,6 +914,7 @@ impl Op {
             // every server checks fences.
             op if op.fence().is_some() => LEVEL_FENCING,
             Op::SetVolumeKeys { .. } => LEVEL_ENCRYPTION,
+            Op::FsSetKeys { .. } => LEVEL_FS_KEYS,
             Op::TierTargetSet { .. }
             | Op::TierPolicySet { .. }
             | Op::TierCopied { .. }
@@ -1916,6 +1923,16 @@ impl Fs {
             Op::CredDelete { id } => {
                 self.tenancy.credential(*id).ok_or(FsError::NotFound)?;
             }
+            Op::FsSetKeys { id, expect_gens, crypt } => {
+                let f = self.tenancy.filesystem(*id)?;
+                let have: Vec<u8> = f.crypt.iter().flat_map(|c| c.keys.iter().map(|k| k.gen)).collect();
+                if &have != expect_gens {
+                    return Err(FsError::Stale);
+                }
+                if let Some(c) = crypt {
+                    tenancy::check_crypt(c)?;
+                }
+            }
             Op::AddNode { id, url } => {
                 if url.is_empty() {
                     return Err(FsError::Invalid);
@@ -2604,7 +2621,7 @@ impl Fs {
                 self.note_ino(root);
                 self.tenancy
                     .filesystems
-                    .insert(id, tenancy::Filesystem { id, name, tenant, layout, volume_layout, quota, created: now });
+                    .insert(id, tenancy::Filesystem { id, name, tenant, layout, volume_layout, quota, created: now, crypt: None });
                 self.tenancy.next_fs = self.tenancy.next_fs.max(id + 1);
             }
             Op::FsUpdate { id, name, layout, clear_layout, volume_layout, quota } => {
@@ -2639,6 +2656,9 @@ impl Fs {
             }
             Op::CredDelete { id } => {
                 self.tenancy.credentials.remove(&id);
+            }
+            Op::FsSetKeys { id, crypt, .. } => {
+                self.tenancy.filesystems.get_mut(&id).unwrap().crypt = crypt;
             }
         }
         freed
@@ -2891,7 +2911,8 @@ mod tests {
         assert_eq!(Layout { data: 16, parity: 2, chunk_size: 65536 }.to_string(), "16+2");
         let ok = |d, p, cs| Layout { data: d, parity: p, chunk_size: cs }.validate().is_ok();
         assert!(ok(16, 2, 65536) && ok(16, 4, 4096) && ok(3, 2, 1 << 20) && ok(4, 2, 16384));
-        assert!(!ok(2, 2, 4096) && !ok(17, 2, 4096) && !ok(16, 1, 4096) && !ok(16, 5, 4096));
+        assert!(ok(1, 1, 4096) && ok(2, 2, 4096) && ok(16, 1, 4096), "small-cluster layouts");
+        assert!(!ok(0, 2, 4096) && !ok(17, 2, 4096) && !ok(4, 0, 4096) && !ok(16, 5, 4096));
         assert!(!ok(16, 2, 0) && !ok(16, 2, 6000) && !ok(16, 2, 2 << 20));
         let domains = |d, p| Layout { data: d, parity: p, chunk_size: 4096 }.domains_for_domain_loss();
         assert_eq!((domains(4, 2), domains(16, 2), domains(16, 4), domains(8, 2)), (3, 9, 5, 5));
@@ -2901,7 +2922,7 @@ mod tests {
     fn create_validates_its_layout_from_the_file_layout_level() {
         let mut fs = new_fs();
         run(&mut fs, Op::SetLevel { level: LEVEL_FILE_LAYOUT - 1 }).unwrap();
-        let bad = Layout { data: 40, parity: 1, chunk_size: 3 };
+        let bad = Layout { data: 40, parity: 0, chunk_size: 3 };
         let mk = |fs: &Fs, name: &str, layout| Op::Create { parent: ROOT, name: name.into(), ino: fs.next_ino(), mode: 0o644, now: 1, layout };
         // Before the level an old leader could have journaled anything: it
         // must replay exactly as before.
@@ -3660,5 +3681,66 @@ mod tests {
         // Same usage after snapshot/restore.
         let back = Fs::restore(fs.snapshot());
         assert_eq!(back.dump(), fs.dump());
+    }
+
+    #[test]
+    fn fsck_understands_filesystems() {
+        let mut fs = tenancy_fs();
+        let t = new_tenant(&mut fs, "acme", Quota::default());
+        let a = new_filesystem(&mut fs, t, "vms", Quota::default()).unwrap();
+        let d = mk(&mut fs, fs_root(a), "dir", true).unwrap();
+        let f = mk(&mut fs, d, "disk", false).unwrap();
+        size(&mut fs, f, 4096).unwrap();
+        exec(&mut fs, Op::CredCreate { id: ALLOCATE_ID, tenant: t, name: "ci".into(), role: Role::User, hash: "0f".repeat(32), now: 1 }).unwrap();
+        assert_eq!(fs.fsck(), vec![], "a consistent namespace with filesystems");
+        assert_eq!(fs.path_of(f), "vms:/dir/disk");
+        assert_eq!(Fs::restore(fs.snapshot()).fsck(), vec![]);
+        // Damage: usage counter off, a filesystem's root gone, an inode past
+        // its filesystem's counter.
+        fs.tenancy.usage.get_mut(&a).unwrap().bytes += 1;
+        let kinds = |fs: &Fs| fs.fsck().into_iter().map(|p| p.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(&fs), ["usage"]);
+        fs.tenancy.usage.get_mut(&a).unwrap().bytes -= 1;
+        fs.fs_next.insert(a, 2);
+        assert!(kinds(&fs).contains(&"ids".to_string()));
+        fs.fs_next.insert(a, 100);
+        fs.tenancy.filesystems.remove(&a);
+        let k = kinds(&fs);
+        assert!(k.contains(&"tenancy".to_string()), "{k:?}");
+    }
+
+    fn fs_key(gen: u8, retired: bool) -> tenancy::FsKey {
+        tenancy::FsKey { gen, provider: "file".into(), kek: format!("master-{gen}"), wrapped: "c2VjcmV0LXdyYXBwZWQ=".into(), retired }
+    }
+
+    #[test]
+    fn filesystem_keys_are_replaced_conditionally() {
+        let mut fs = tenancy_fs();
+        let a = new_filesystem(&mut fs, tenancy::DEFAULT_TENANT, "enc", Quota::default()).unwrap();
+        let crypt = |keys| Some(FsCrypt { fmt: tenancy::FS_CRYPT_FMT, keys, encrypt_new: true });
+        let set = |expect_gens: Vec<u8>, crypt| Op::FsSetKeys { id: a, expect_gens, crypt };
+        // Needs its own level, above tenancy's.
+        assert_eq!(exec(&mut fs, set(vec![], crypt(vec![fs_key(1, false)]))), Err(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: LEVEL_FS_KEYS }).unwrap();
+        exec(&mut fs, set(vec![], crypt(vec![fs_key(1, false)]))).unwrap();
+        // Conditional: a second writer that didn't see gen 1 loses.
+        assert_eq!(exec(&mut fs, set(vec![], crypt(vec![fs_key(2, false)]))), Err(FsError::Stale));
+        exec(&mut fs, set(vec![1], crypt(vec![fs_key(1, true), fs_key(2, false)]))).unwrap();
+        assert_eq!(fs.tenancy().filesystem(a).unwrap().crypt.as_ref().unwrap().keys.len(), 2);
+        // Malformed key sets are refused.
+        for bad in [
+            crypt(vec![]),
+            crypt(vec![fs_key(1, true)]),
+            crypt(vec![fs_key(3, false), fs_key(3, false)]),
+            crypt(vec![tenancy::FsKey { wrapped: "not base64!".into(), ..fs_key(3, false) }]),
+            Some(FsCrypt { fmt: 9, keys: vec![fs_key(3, false)], encrypt_new: false }),
+        ] {
+            assert_eq!(exec(&mut fs, set(vec![1, 2], bad.clone())), Err(FsError::Invalid), "{bad:?}");
+        }
+        let back = Fs::restore(fs.snapshot());
+        assert_eq!(back.dump(), fs.dump(), "keys survive snapshots");
+        // Deleting the filesystem drops its keys (crypto-erase of all it wrapped).
+        exec(&mut fs, Op::FsDelete { id: a }).unwrap();
+        assert!(fs.tenancy().filesystem(a).is_err());
     }
 }

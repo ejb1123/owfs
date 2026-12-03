@@ -244,6 +244,14 @@ apart from the data, to catch lost and misdirected writes (WEKA research
 notes). Written from `LEVEL_REDUCE` on for all segment volumes; verified by
 the read path (readpath).
 
+### 2026-12-03 — Reader caching with grants revoked on first write (W7)
+Clients keep file data cached (also after close, like NFS delegations)
+while they hold a grant from the leader; the first write elsewhere revokes
+it through a long poll. Chosen over shorter TTLs or always-revalidate
+because repeated reads then cost nothing, and correctness doesn't depend on
+clocks. Cost: a writer waits for every reader's revoke, up to one lease TTL
+(10 s) if a reader is unreachable; write grants wait out the grace period
+after a leader change.
 ### 2026-12-03 — Kernel TLS for the data path
 The data protocol writes frames with non-blocking vectored writes from
 whichever task has them (FrameSink); a userspace TLS stream can't be written
@@ -294,6 +302,14 @@ parallelism); a background-only rebalancer (fills full nodes first, then
 moves data, doubling the writes). Quantizing free space keeps placement
 identical to plain rendezvous on an even cluster.
 
+### 2026-12-03 — Layout limits widened to 1..=16 data, 1..=4 parity
+For two-server clusters (resil's small-cluster task) no server may hold
+more than `parity` shards of a stripe, so k <= m: 1+1 (mirroring) and 2+2
+are the natural layouts and WEKA's 3+2 minimum excludes them. Reed-Solomon
+handles k, m >= 1. This changes what `Create` accepts at LEVEL_FILE_LAYOUT
+(8), done before any cluster was raised to 8. A parity of 1 has no
+redundancy left after one failure; owfsctl documents the range, the
+choice stays the operator's.
 ### 2026-12-03 — Tiering: copy, then release, by immutable unit
 Cold data moves to S3 in units that never change once written: sealed
 segment epochs, and groups of 256 stripes' versions (copy-on-write, so

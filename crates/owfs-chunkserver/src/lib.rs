@@ -178,6 +178,22 @@ fn error_response(e: StoreError) -> Response {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn capabilities_from_the_metadata_service_are_accepted() {
+        // owfs-wire checks the prefix before calling the verifier.
+        assert_eq!(owfs_wire::limits::CAPABILITY_PREFIX, owfs_auth::CAPABILITY_PREFIX);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let cap = owfs_auth::Capability { tenant: 2, filesystems: vec![5, 6], read_only: true, expires: now + 100 };
+        let s = cap.sign("cluster");
+        assert_eq!(owfs_wire::limits::capability_expiry(&s), Some(now + 100), "client reads the same expiry");
+        let g = capability_grant("cluster", &s).expect("genuine");
+        assert_eq!((g.filesystems, g.read_only), (vec![5, 6], true));
+        assert!(g.ttl.as_secs() > 90 && g.ttl.as_secs() <= 100);
+        assert!(capability_grant("other-cluster", &s).is_none());
+        let old = owfs_auth::Capability { expires: now - 1, ..cap };
+        assert!(capability_grant("cluster", &old.sign("cluster")).is_none());
+    }
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -262,15 +278,19 @@ impl owfs_wire::Backend for WireBackend {
 /// Without a cluster token nothing is authenticated anyway.
 pub fn accept_capabilities(cluster_token: Option<String>) {
     let Some(key) = cluster_token else { return };
-    owfs_wire::limits::set_verifier(Box::new(move |presented: &str| {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-        let cap = owfs_auth::Capability::verify(presented, &key, now)?;
-        Some(owfs_wire::limits::Grant {
-            filesystems: cap.filesystems,
-            read_only: cap.read_only,
-            ttl: std::time::Duration::from_secs(cap.expires - now),
-        })
-    }));
+    owfs_wire::limits::set_verifier(Box::new(move |presented: &str| capability_grant(&key, presented)));
+}
+
+/// What a presented capability allows, if it's genuine (signed with this
+/// cluster's token) and unexpired.
+pub fn capability_grant(cluster_token: &str, presented: &str) -> Option<owfs_wire::limits::Grant> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let cap = owfs_auth::Capability::verify(presented, cluster_token, now)?;
+    Some(owfs_wire::limits::Grant {
+        filesystems: cap.filesystems,
+        read_only: cap.read_only,
+        ttl: std::time::Duration::from_secs(cap.expires - now),
+    })
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, store: ChunkStore, token: Option<String>) -> std::io::Result<()> {

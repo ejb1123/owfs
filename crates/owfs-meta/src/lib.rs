@@ -199,6 +199,7 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::FsDelete { .. }
         | Op::CredCreate { .. }
         | Op::CredDelete { .. }
+        | Op::FsSetKeys { .. } => None,
         | Op::TierTargetSet { .. }
         | Op::TierCopied { .. }
         | Op::TierRelease { .. }

@@ -435,8 +435,8 @@ enum VolCmd {
 /// Erasure coding of a new volume.
 #[derive(clap::Args, Clone, Copy)]
 struct EcArgs {
-    /// Erasure coding DATA+PARITY of its own, e.g. 16+2 or 16+4 (3..=16
-    /// data, 2..=4 parity shards; needs at least DATA+PARITY chunk
+    /// Erasure coding DATA+PARITY of its own, e.g. 16+2 or 16+4 (1..=16
+    /// data, 1..=4 parity shards; needs at least DATA+PARITY chunk
     /// servers). Default: the cluster's layout.
     #[arg(long)]
     ec: Option<owfs_meta::fs::Layout>,
