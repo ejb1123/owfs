@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>owfs cluster</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --ink: #16181d; --muted: #646b78; --line: #e3e6eb;
+  --ok: #1f8a4c; --warn: #b7791f; --crit: #c53030; --accent: #2b6cb0; --accent2: #805ad5;
+  --bar: #e9edf2; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115; --panel: #171a21; --ink: #e6e8ec; --muted: #9aa3b2; --line: #272c36;
+    --ok: #48bb78; --warn: #ecc94b; --crit: #fc8181; --accent: #63b3ed; --accent2: #b794f4; --bar: #232833;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; align-items: center; gap: 14px; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+header h1 { font-size: 16px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+header .sub { color: var(--muted); font-size: 12px; }
+header .right { margin-left: auto; color: var(--muted); font-size: 12px; }
+.badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
+.b-ok { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+.b-degraded, .b-warning { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.b-critical { background: color-mix(in srgb, var(--crit) 16%, transparent); color: var(--crit); }
+.b-unknown, .b-info { background: var(--bar); color: var(--muted); }
+main { max-width: 1280px; margin: 0 auto; padding: 18px 16px 40px; display: grid; gap: 16px; }
+.reasons { color: var(--muted); font-size: 13px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+.tile .k { color: var(--muted); font-size: 12px; }
+.tile .v { font-size: 22px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.tile .s { color: var(--muted); font-size: 12px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+section h2 { font-size: 13px; margin: 0; padding: 10px 14px; border-bottom: 1px solid var(--line); font-weight: 650; display: flex; gap: 8px; align-items: baseline; }
+section h2 .n { color: var(--muted); font-weight: 400; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 7px 14px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; font-size: 12px; }
+tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.meter { width: 120px; height: 8px; background: var(--bar); border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 8px; }
+.meter > i { display: block; height: 100%; background: var(--accent); }
+.meter.hi > i { background: var(--warn); } .meter.full > i { background: var(--crit); }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+.d-up { background: var(--ok); } .d-down { background: var(--warn); } .d-out { background: var(--crit); } .d-x { background: var(--muted); }
+.cols { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+@media (max-width: 900px) { .cols { grid-template-columns: 1fr; } }
+.chart { padding: 10px 14px 6px; }
+.chart canvas { width: 100%; height: 140px; display: block; }
+.legend { display: flex; gap: 14px; color: var(--muted); font-size: 12px; padding: 0 14px 10px; }
+.legend i { display: inline-block; width: 10px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+.events { max-height: 420px; overflow-y: auto; }
+.ev { display: grid; grid-template-columns: auto auto 1fr; gap: 4px 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); align-items: baseline; }
+.ev:last-child { border-bottom: 0; }
+.ev .t { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.ev .m { grid-column: 1 / -1; color: var(--ink); }
+.ev .kind { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.empty { color: var(--muted); padding: 14px; }
+#login { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.45); align-items: center; justify-content: center; z-index: 5; }
+#login form { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; width: min(420px, calc(100% - 32px)); display: grid; gap: 10px; }
+#login input { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--ink); font-family: var(--mono); }
+#login button { padding: 8px 10px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+#err { color: var(--crit); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>owfs</h1>
+  <span id="health" class="badge b-unknown">…</span>
+  <span class="sub" id="layout"></span>
+  <span class="right" id="updated">connecting…</span>
+</header>
+<main>
+  <div class="reasons" id="reasons"></div>
+  <div id="err"></div>
+  <div class="tiles">
+    <div class="tile"><div class="k">Capacity used</div><div class="v" id="t-cap">–</div><div class="s" id="t-cap-s"></div></div>
+    <div class="tile"><div class="k">Read</div><div class="v" id="t-rd">–</div><div class="s" id="t-rd-s"></div></div>
+    <div class="tile"><div class="k">Write</div><div class="v" id="t-wr">–</div><div class="s" id="t-wr-s"></div></div>
+    <div class="tile"><div class="k">Chunk servers</div><div class="v" id="t-nodes">–</div><div class="s" id="t-nodes-s"></div></div>
+    <div class="tile"><div class="k">Data protection</div><div class="v" id="t-prot">–</div><div class="s" id="t-prot-s"></div></div>
+    <div class="tile"><div class="k">Metadata</div><div class="v" id="t-meta">–</div><div class="s" id="t-meta-s"></div></div>
+  </div>
+  <div class="cols">
+    <section>
+      <h2>Throughput <span class="n">shard I/O on chunk servers, last 10 minutes</span></h2>
+      <div class="chart"><canvas id="chart"></canvas></div>
+      <div class="legend"><span><i style="background:var(--accent)"></i>read</span><span><i style="background:var(--accent2)"></i>write</span><span id="peak"></span></div>
+    </section>
+    <section>
+      <h2>Metadata servers</h2>
+      <div class="scroll"><table><thead><tr><th>Server</th><th>Role</th><th class="num">Term</th><th class="num">Applied</th></tr></thead><tbody id="meta"></tbody></table></div>
+    </section>
+  </div>
+  <section>
+    <h2>Chunk servers <span class="n" id="nodes-n"></span></h2>
+    <div class="scroll"><table>
+      <thead><tr><th>Node</th><th>State</th><th>Domain</th><th>Capacity</th><th class="num">Read</th><th class="num">Write</th><th class="num">IOPS r/w</th><th class="num">Errors</th><th>Transport</th></tr></thead>
+      <tbody id="nodes"></tbody>
+    </table></div>
+  </section>
+  <div class="cols">
+    <section>
+      <h2>Volumes <span class="n" id="vols-n"></span></h2>
+      <div class="scroll"><table><thead><tr><th>Name</th><th class="num">Size</th><th>Layout</th><th>Protection</th><th>Clone of</th></tr></thead><tbody id="vols"></tbody></table></div>
+    </section>
+    <section>
+      <h2>Events <span class="n" id="ev-n"></span></h2>
+      <div class="events" id="events"></div>
+    </section>
+  </div>
+</main>
+<div id="login"><form id="loginf">
+  <b>Cluster token</b>
+  <span class="reasons">This manager requires the cluster token (<span class="mono">/etc/owfs/token</span>). It is kept in this tab only.</span>
+  <input id="tok" type="password" autocomplete="off" placeholder="token">
+  <button>Connect</button>
+</form></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+function bytes(n) { if (!n) return "0 B"; const u = ["B","KiB","MiB","GiB","TiB","PiB"]; let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (n >= 100 || i === 0 ? n.toFixed(0) : n.toFixed(1)) + " " + u[i]; }
+const rate = n => bytes(n) + "/s";
+const num = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? (n / 1e3).toFixed(1) + "k" : Math.round(n).toString();
+let token = null;
+try { token = sessionStorage.getItem("owfs-token"); } catch (e) {}
+async function api(path) {
+  const h = token ? { Authorization: "Bearer " + token } : {};
+  const r = await fetch(path, { headers: h, cache: "no-store" });
+  if (r.status === 401) { $("login").style.display = "flex"; throw new Error("token required"); }
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch (e) {} throw new Error(path + ": " + m); }
+  return r.json();
+}
+$("loginf").addEventListener("submit", ev => {
+  ev.preventDefault(); token = $("tok").value.trim();
+  try { sessionStorage.setItem("owfs-token", token); } catch (e) {}
+  $("login").style.display = "none"; tick(); slow();
+});
+
+const hist = [];
+function draw() {
+  const c = $("chart"), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
+  const css = getComputedStyle(document.documentElement);
+  const max = Math.max(1, ...hist.map(p => Math.max(p.r, p.w)));
+  g.strokeStyle = css.getPropertyValue("--line"); g.lineWidth = 1;
+  for (let i = 1; i <= 3; i++) { const y = Math.round(h - h * i / 4) + .5; g.beginPath(); g.moveTo(0, y); g.lineTo(w, y); g.stroke(); }
+  const N = 120, x = i => w - (hist.length - 1 - i) * (w / (N - 1));
+  for (const [key, color] of [["r", "--accent"], ["w", "--accent2"]]) {
+    g.strokeStyle = css.getPropertyValue(color); g.lineWidth = 1.8; g.beginPath();
+    hist.forEach((p, i) => { const y = h - 4 - (h - 8) * p[key] / max; i ? g.lineTo(x(i), y) : g.moveTo(x(i), y); });
+    g.stroke();
+  }
+  $("peak").textContent = "scale " + rate(max);
+}
+
+function render(s) {
+  const hb = $("health"); hb.textContent = s.health; hb.className = "badge b-" + s.health;
+  $("reasons").textContent = s.reasons.length ? s.reasons.join(" · ") : "All data fully protected.";
+  $("layout").textContent = s.layout ? "EC " + s.layout + " · level " + s.level : "";
+  $("updated").textContent = s.time ? "updated " + new Date(s.time * 1000).toLocaleTimeString() : "no sample yet";
+  const pct = s.total_bytes ? 100 * s.used_bytes / s.total_bytes : 0;
+  $("t-cap").textContent = pct.toFixed(1) + "%"; $("t-cap-s").textContent = bytes(s.used_bytes) + " of " + bytes(s.total_bytes);
+  $("t-rd").textContent = rate(s.read_bps); $("t-rd-s").textContent = num(s.read_iops) + " shard ops/s";
+  $("t-wr").textContent = rate(s.write_bps); $("t-wr-s").textContent = num(s.write_iops) + " shard ops/s";
+  const up = s.nodes.filter(n => n.state === "up").length;
+  $("t-nodes").textContent = up + " / " + s.nodes.length + " up";
+  $("t-nodes-s").textContent = ["down", "out"].map(st => s.nodes.filter(n => n.state === st).length + " " + st).join(", ");
+  const deg = s.degraded_stripes + s.degraded_epochs;
+  $("t-prot").textContent = deg ? num(deg) + " degraded" : "healthy";
+  $("t-prot-s").textContent = num(s.stripes) + " stripes" + (s.unavailable_stripes ? ", " + num(s.unavailable_stripes) + " unavailable" : "");
+  const leader = s.meta.find(m => m.role === "leader");
+  $("t-meta").textContent = leader ? "leader ok" : (s.meta.length ? "no leader" : "–");
+  $("t-meta-s").textContent = s.meta.filter(m => m.reachable).length + " of " + s.meta.length + " reachable";
+  $("meta").innerHTML = s.meta.map(m => `<tr><td class="mono">${esc(m.url)}</td><td><span class="dot ${m.reachable ? (m.role === "leader" ? "d-up" : "d-x") : "d-out"}"></span>${esc(m.reachable ? m.role : "unreachable")}</td><td class="num">${m.term}</td><td class="num">${m.applied}</td></tr>`).join("");
+  $("nodes-n").textContent = s.nodes.length;
+  $("nodes").innerHTML = s.nodes.map(n => {
+    const p = n.total_bytes ? 100 * n.used_bytes / n.total_bytes : 0;
+    const cls = p > 90 ? "meter full" : p > 80 ? "meter hi" : "meter";
+    const st = n.state === "up" && !n.reachable ? "x" : n.state;
+    return `<tr><td><b>${n.id}</b> <span class="mono">${esc(n.url)}</span></td>
+      <td><span class="dot d-${st}"></span>${esc(n.state)}${n.state === "up" && !n.reachable ? " (no metrics)" : ""}</td>
+      <td>${esc(n.domain || "–")}</td>
+      <td><span class="${cls}"><i style="width:${p.toFixed(1)}%"></i></span>${bytes(n.used_bytes)} / ${bytes(n.total_bytes)}</td>
+      <td class="num">${rate(n.read_bps)}</td><td class="num">${rate(n.write_bps)}</td>
+      <td class="num">${num(n.read_iops)} / ${num(n.write_iops)}</td><td class="num">${n.errors_total}</td>
+      <td>${n.reachable ? (n.rdma ? "RDMA" : "TCP") : "–"}</td></tr>`;
+  }).join("") || `<tr><td colspan="9" class="empty">No chunk servers registered.</td></tr>`;
+  hist.push({ r: s.read_bps, w: s.write_bps }); while (hist.length > 120) hist.shift();
+  draw();
+}
+
+function renderEvents(p) {
+  $("ev-n").textContent = p.enabled ? (p.last_seq ? "newest " + p.last_seq : "") : "disabled (cluster level)";
+  const evs = p.events.slice().reverse();
+  $("events").innerHTML = evs.map(e => {
+    const sub = (e.node != null ? " · node " + e.node : "") + (e.ino != null ? " · inode " + e.ino : "");
+    return `<div class="ev"><span class="badge b-${esc(e.severity)}">${esc(e.severity)}</span><span class="kind">${esc(e.kind)}${esc(sub)}</span>
+      <span class="t">${new Date(e.time * 1000).toLocaleString()} · ${esc(e.source)}</span><div class="m">${esc(e.message)}</div></div>`;
+  }).join("") || `<div class="empty">${p.enabled ? "No events yet." : "Run <span class=mono>owfsctl cluster upgrade</span> to enable the event log."}</div>`;
+}
+
+function renderVolumes(v) {
+  $("vols-n").textContent = v.length;
+  $("vols").innerHTML = v.map(x => `<tr><td><b>${esc(x.name)}</b></td><td class="num">${bytes(x.size)}</td><td>${esc(x.layout)}</td><td>${esc(x.protection)}</td><td>${esc(x.clone_of || "–")}</td></tr>`).join("")
+    || `<tr><td colspan="5" class="empty">No volumes.</td></tr>`;
+}
+
+async function tick() {
+  try { render(await api("api/overview")); $("err").textContent = ""; }
+  catch (e) { $("err").textContent = e.message; }
+}
+async function slow() {
+  try { renderEvents(await api("api/events?limit=200")); } catch (e) { $("events").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  try { renderVolumes(await api("api/volumes")); } catch (e) { $("vols").innerHTML = `<tr><td colspan="5" class="empty">${esc(e.message)}</td></tr>`; }
+}
+tick(); slow();
+setInterval(tick, 5000); setInterval(slow, 15000);
+window.addEventListener("resize", draw);
+</script>
+</body>
+</html>
