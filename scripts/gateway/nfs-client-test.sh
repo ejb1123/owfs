@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 BIN=${BIN:-target/release/owfs-nfsd}
 PORT=${PORT:-$((20000 + $(echo -n "$PWD" | cksum | cut -d' ' -f1) % 10000))}
-WORK=$(mktemp -d /tmp/owfs-nfs-test.XXXXXX)
+WORK=$(mktemp -d /tmp/owfs-nfs-test.XXXXXX); chmod 755 "$WORK"
 MNT=$WORK/mnt
 LOG=$WORK/nfsd.log
 PID=
