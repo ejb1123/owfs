@@ -21,12 +21,13 @@ Run them on the dev server: `scripts/remote.sh test -p owfs-chaos`
 
 The lease (10 s TTL, held in the metadata leader's memory) is the only thing
 that stops two writers. A writer acknowledges only while its own clock says
-the lease is valid, with a 1 s margin. Nothing downstream (metadata commits,
-chunk servers) checks who is writing.
+the lease is valid, with a 1 s margin. Since `LEVEL_FENCING`, metadata also
+refuses commits, WAL starts, epochs, checkpoints and snapshots carrying an
+older lease generation (design-fencing.md); chunk servers need no check.
 
 | Assumption | Test | Status |
 |---|---|---|
-| 2b. A writer frozen (SIGSTOP, frozen VM) right before its stripe write-back commit, resumed after another writer took over and flushed: the old commit must not replace the new writer's data | `lease::stripes_stale_commit_after_takeover` (ignored until fixed) | **violated**: the stale `CommitStripes` is applied and the new writer's flushed block reads back as the old one. Cause: metadata never checks who commits. Fix: lease fencing ([design-fencing.md](design-fencing.md)) → metashard (lease state, op checks), stripes (commit path) |
+| 2b. A writer frozen (SIGSTOP, frozen VM) right before its stripe write-back commit, resumed after another writer took over and flushed: the old commit must not replace the new writer's data | `lease::stripes_stale_commit_after_takeover` | **fixed**: was violated (the stale `CommitStripes` was applied; the new writer's flushed block read back as the old one). Lease fencing ([design-fencing.md](design-fencing.md), `LEVEL_FENCING`): metashard's `Inode.lease_gen` + ESTALE check, chaos's client side (stripe commits and WAL starts, segment epochs/checkpoints/snapshots carry the generation; ESTALE drops the lease) |
 | Same for a segment volume's map checkpoint | `lease::segments_stale_checkpoint_after_takeover` | holds (the takeover seals the old epoch; the stale checkpoint is refused) |
 | 2c. A writer frozen right before a lease renewal: after takeover, its renewal is refused, it acknowledges nothing, and its buffered writes never land | `lease::renewal_after_takeover_is_refused` | **fixed** (chaos): the flush was correctly refused, but `Session::close()` then wrote the stale cache back over the new writer's FUA-acknowledged data. `close()` now writes back only under a valid (or freshly renewed) lease |
 | Clock-rate skew between client and metadata leader within the 1 s margin (10%) is safe; beyond it, documented as unsafe | | untested |

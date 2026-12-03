@@ -969,6 +969,15 @@ struct Shared {
     writer_dead: std::sync::atomic::AtomicBool,
     /// How long writes ride out unavailable nodes (milliseconds).
     patience_ms: std::sync::atomic::AtomicU64,
+    /// Write-lease generation + 1 (0: none), sent with epoch starts,
+    /// checkpoints and snapshots (design-fencing.md).
+    fence: std::sync::atomic::AtomicU64,
+}
+
+impl Shared {
+    fn fence(&self) -> Option<u64> {
+        self.fence.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+    }
 }
 
 /// A segment-log volume: open as a reader (replayed map, refreshed from the
@@ -1058,6 +1067,7 @@ impl SegVolume {
         };
         let sh = Shared {
             patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
+            fence: Default::default(),
             meta,
             ino,
             k: l.data_shards(),
@@ -1137,6 +1147,11 @@ impl SegVolume {
         Ok(v)
     }
 
+    /// The write-lease generation this writer holds (from the lease grant).
+    pub fn set_fence(&self, gen: Option<u64>) {
+        self.sh.fence.store(gen.map_or(0, |g| g + 1), std::sync::atomic::Ordering::Release);
+    }
+
     pub fn read_only(&self) -> bool {
         self.st().snapshot.is_some()
     }
@@ -1165,7 +1180,7 @@ impl SegVolume {
             let st = self.st();
             (st.checkpoint.expect("just checkpointed"), st.size)
         };
-        self.sh.meta.seg_snapshot(self.sh.ino, name, ckpt, size).await
+        self.sh.meta.seg_snapshot_fenced(self.sh.ino, name, ckpt, size, self.sh.fence()).await
     }
 
     /// Make the volume's contents those of snapshot `name` again (writer
@@ -1753,7 +1768,7 @@ impl SegVolume {
             }
             let (epoch, first_seg) = first.expect("at least one map segment");
             let ckpt = MapCheckpoint { epoch, first_seg, nsegs, bytes: bytes.len() as u64 };
-            sh.meta.map_checkpoint(sh.ino, ckpt).await?;
+            sh.meta.map_checkpoint_fenced(sh.ino, ckpt, sh.fence()).await?;
             let mut st = sh.st.lock().unwrap();
             st.checkpoint = Some(ckpt);
             st.segs_since_ckpt = 0;
@@ -2374,7 +2389,7 @@ impl Shared {
             tracing::warn!(ino = self.ino, up = nodes.len(), width, "opening a degraded segment epoch");
             nodes.resize(width, NO_NODE);
         }
-        let inode = self.meta.epoch_start(self.ino, nodes.clone(), to_seal).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
+        let inode = self.meta.epoch_start_fenced(self.ino, nodes.clone(), to_seal, self.fence()).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
         let seg = inode.seg.ok_or(ClientError::Fs(FsError::Invalid))?;
         let (epoch, recorded) = seg.epochs.last().cloned().ok_or(ClientError::Fs(FsError::Invalid))?;
         if recorded != nodes {

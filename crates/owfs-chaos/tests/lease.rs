@@ -115,10 +115,8 @@ async fn stale_writer_after_takeover(layout: VolumeLayout, point: &'static str) 
     drop(a);
 }
 
-// VIOLATED (durability.md 2b): CommitStripes isn't fenced, so the stale
-// commit lands. Enabled once lease fencing (design-fencing.md) is in.
+// Was violated before lease fencing (durability.md 2b, design-fencing.md).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "known bug: unfenced CommitStripes (durability.md 2b)"]
 async fn stripes_stale_commit_after_takeover() {
     stale_writer_after_takeover(VolumeLayout::Stripes, "meta.commit").await;
 }
