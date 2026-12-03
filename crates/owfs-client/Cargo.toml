@@ -31,3 +31,4 @@ owfs-chunkserver = { path = "../owfs-chunkserver" }
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 tempfile = "3"
+libc = "0.2"

@@ -14,6 +14,24 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
+/// Every test runs its own in-process cluster (6-8 chunk servers and their
+/// connections), all in one process: a 1024 soft limit on open files made
+/// them fail at random with EMFILE. Lift it to the hard limit, once.
+fn raise_nofile() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
+            // macOS refuses RLIM_INFINITY here: cap it.
+            let want = r.rlim_max.min(65536);
+            if r.rlim_cur < want {
+                r.rlim_cur = want;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+            }
+        }
+    });
+}
+
 /// Small shards (16 KiB = 4 blocks) so tests produce many segments and epochs.
 const CS: usize = 16 * 1024;
 
@@ -26,6 +44,7 @@ struct Cluster {
 
 impl Cluster {
     async fn start(n: usize) -> Self {
+        raise_nofile();
         let dir = tempfile::tempdir().unwrap();
         let (mut urls, mut servers, mut addrs) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..n {
@@ -154,6 +173,7 @@ async fn node_failure_moves_to_a_new_epoch_and_data_survives() {
     }
     v.flush().await.unwrap();
     let epochs_before = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.len();
+    check_small_reads(&v, &image).await;
 
     // Kill two nodes the current epoch uses: the next segment write fails
     // there, the epoch is abandoned, and the write goes to a new epoch.
@@ -176,6 +196,20 @@ async fn node_failure_moves_to_a_new_epoch_and_data_survives() {
     // in this writer and after a fresh replay.
     assert_eq!(v.read(0, size).await.unwrap(), image);
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image);
+    check_small_reads(&v, &image).await;
+}
+
+/// Every block on its own (one run in one shard: the read returns the
+/// range read's buffer, or falls back to decoding the segment), plus
+/// unaligned and multi-shard ranges.
+async fn check_small_reads(v: &SegVolume, image: &[u8]) {
+    for b in 0..image.len() / BLOCK {
+        let o = b * BLOCK;
+        assert_eq!(v.read(o as u64, BLOCK as u64).await.unwrap(), &image[o..o + BLOCK], "block {b}");
+    }
+    for (off, len) in [(12_345usize, 100usize), (8192, 3 * BLOCK), (5 * BLOCK + 1, 9 * BLOCK), (BLOCK - 1, 2), (100_000, 70_000)] {
+        assert_eq!(v.read(off as u64, len as u64).await.unwrap(), &image[off..off + len], "{off}+{len}");
+    }
 }
 
 /// Reference model: after a crash, every block holds either its last
@@ -544,6 +578,32 @@ async fn writes_ride_out_chunk_servers_restarting() {
     assert_eq!(r.read(1_000_000, 300_000).await.unwrap(), b);
 }
 
+/// A slow node (not a dead one): reads of its shards are hedged by
+/// rebuilding the same rows from the other shards, so they return the
+/// right data in milliseconds instead of waiting for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_node_reads_are_hedged() {
+    let c = Cluster::start(6).await;
+    let size = 1 << 20;
+    let ino = c.volume("hedge", size).await;
+    let v = c.open(ino, true).await;
+    let mut image = vec![0u8; size as usize];
+    // Full segments and short (trimmed) ones.
+    for (i, (off, len)) in [(0usize, 300_000usize), (500_000, 9000), (700_000, 4096), (800_000, 200_000)].into_iter().enumerate() {
+        let d = pattern(len, i as u64);
+        v.write(off as u64, &d).await.unwrap();
+        image[off..off + len].copy_from_slice(&d);
+        v.flush().await.unwrap();
+    }
+    let nodes = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().1.clone();
+    v.slow_node_for_test(nodes[0], std::time::Duration::from_secs(3));
+    let t = std::time::Instant::now();
+    check_small_reads(&v, &image).await;
+    assert_eq!(v.read(0, size).await.unwrap(), image);
+    // ~130 single-block reads hit the slow shard: unhedged that's minutes.
+    assert!(t.elapsed() < std::time::Duration::from_secs(15), "hedged reads took {:?}", t.elapsed());
+}
+
 /// Linked clones of a segment volume: the clone reads its origin snapshot
 /// wherever it hasn't written or zeroed itself, its writes never touch the
 /// origin, it replays, it can itself be snapshotted and cloned, and the
@@ -585,7 +645,9 @@ async fn linked_clones_layer_over_the_origin_snapshot() {
     v.zero(100 * 4096, 10 * 4096).await.unwrap();
     image[100 * 4096..110 * 4096].fill(0);
     assert_eq!(v.read(0, size).await.unwrap(), image, "live");
+    check_small_reads(&v, &image).await; // pending blocks over base reads
     v.flush().await.unwrap();
+    check_small_reads(&v, &image).await; // durable runs, gaps and holes
     drop(v);
     assert_eq!(c.open(cl, false).await.read(0, size).await.unwrap(), image, "after replay");
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), base_now, "the origin is untouched");
@@ -596,6 +658,7 @@ async fn linked_clones_layer_over_the_origin_snapshot() {
     v.adopt_size(2 * size);
     image.resize(2 * size as usize, 0);
     assert_eq!(v.read(0, 2 * size).await.unwrap(), image, "grown clone");
+    check_small_reads(&v, &image).await;
 
     // A clone of the clone sees both layers.
     v.snapshot("c1").await.unwrap();
@@ -603,6 +666,7 @@ async fn linked_clones_layer_over_the_origin_snapshot() {
     let cc = clone(cl, "c1", "clone2").await.unwrap();
     let v2 = c.open(cc, true).await;
     assert_eq!(v2.read(0, 2 * size).await.unwrap(), image, "clone of a clone");
+    check_small_reads(&v2, &image).await;
     v2.write(0, &[9u8; 4096]).await.unwrap();
     v2.flush().await.unwrap();
     drop(v2);

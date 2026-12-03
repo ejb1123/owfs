@@ -395,6 +395,21 @@ impl Client {
         }
     }
 
+    /// `get_shard_range` that tells why it failed: `Err(Some(status))` is
+    /// the server's answer (`BadRequest`: the range runs past the chunk's
+    /// end, e.g. a short segment's trimmed data shard), `Err(None)` means
+    /// unknown/unreachable node or a broken connection.
+    pub async fn get_shard_range_status(&self, node: u32, c: &ChunkId, first: u32, count: u32) -> Result<owfs_wire::RangeData, Option<owfs_wire::Status>> {
+        match self.wire(node).ok_or(None)?.get_range(c, first, count).await {
+            Ok(Ok(body)) => {
+                self.count(body.len());
+                Ok(body)
+            }
+            Ok(Err(s)) => Err(Some(s)),
+            Err(_) => Err(None),
+        }
+    }
+
     /// A chunk's bytes regardless of size (write-ahead-log records).
     pub async fn get_raw(&self, node: u32, c: &ChunkId) -> Option<Vec<u8>> {
         match self.wire(node)?.get(c).await {

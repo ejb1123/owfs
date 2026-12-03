@@ -84,6 +84,20 @@ const RETRY_AFTER: Duration = Duration::from_secs(2);
 const AVOID: Duration = Duration::from_secs(15);
 /// Block runs read concurrently.
 const READ_PARALLELISM: usize = 32;
+/// A shard read slower than max(this, 4 × the recent mean) is hedged:
+/// the same rows are reconstructed from the other shards and whichever
+/// answers first wins (WEKA does this routinely for tail latency).
+/// `OWFS_READ_HEDGE_MS` overrides it; 0 turns hedging off.
+const HEDGE_MIN: Duration = Duration::from_millis(2);
+
+fn hedge_min() -> Option<Duration> {
+    static V: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("OWFS_READ_HEDGE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => Some(HEDGE_MIN),
+    })
+}
 
 fn seg_chunk(ino: u64, epoch: u64, seg: u64, shard: usize) -> ChunkId {
     ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: seg, index: shard as u8 }
@@ -1018,6 +1032,11 @@ struct Shared {
     writer_dead: std::sync::atomic::AtomicBool,
     /// How long writes ride out unavailable nodes (milliseconds).
     patience_ms: std::sync::atomic::AtomicU64,
+    /// Recent mean shard-read latency (ns, moving average): sets when a
+    /// read gets hedged.
+    read_lat_ns: std::sync::atomic::AtomicU64,
+    /// Test hook: reads from this node (+1; 0 = none) take this long (ms).
+    slow_node_for_test: std::sync::atomic::AtomicU64,
     /// Write-lease generation + 1 (0: none), sent with epoch starts,
     /// checkpoints and snapshots (design-fencing.md).
     fence: std::sync::atomic::AtomicU64,
@@ -1116,6 +1135,8 @@ impl SegVolume {
         };
         let sh = Shared {
             patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
+            read_lat_ns: Default::default(),
+            slow_node_for_test: Default::default(),
             fence: Default::default(),
             meta,
             ino,
@@ -1551,6 +1572,22 @@ impl SegVolume {
                 st.pend_holes.runs(lba, n).into_iter().filter(|r| r.2.is_some()).map(|(s, l, _)| (s, l)).collect();
             (runs, cuts, pend, holes, gaps)
         };
+        if cuts.is_empty() && pend.is_empty() && holes.is_empty() {
+            match (runs.as_slice(), gaps.as_slice(), &self.base) {
+                // A clone that hasn't touched this range: all from its base.
+                ([], [(s, len)], Some(base)) if *s == lba && *len == n && end <= base.size().div_ceil(BLOCK as u64) => {
+                    return Box::pin(base.read_blocks(lba, n)).await;
+                }
+                // Never written (and nothing to fall through to): zeros
+                // without I/O (calloc'd, no fill).
+                ([], [], _) => return Ok(vec![0u8; n as usize * BLOCK]),
+                // One durable run covering the whole range (every random
+                // 4 KiB read; reads of sequentially written data inside one
+                // segment): the range read's buffer is the result.
+                ([(s, len, t, nodes)], [], _) if *s == lba && *len == n => return self.sh.read_run_owned(*t, *len, nodes).await,
+                _ => {}
+            }
+        }
         let mut out = vec![0u8; n as usize * BLOCK];
         if let Some(base) = &self.base {
             // Past the base's end reads as zeros (the clone was grown).
@@ -1582,7 +1619,7 @@ impl SegVolume {
             loop {
                 while inflight.len() < READ_PARALLELISM {
                     let Some((dst, t, len, nodes)) = todo.next() else { break };
-                    inflight.push(self.sh.read_run(t, len, nodes, dst));
+                    inflight.push(async move { self.sh.read_run(t, len, &nodes, dst).await });
                 }
                 match inflight.next().await {
                     Some(r) => r?,
@@ -1760,6 +1797,12 @@ impl SegVolume {
 
     #[doc(hidden)]
     /// Test hook: make the next segment put panic (log-writer failure).
+    /// Test hook: every shard read from `node` first waits `delay`.
+    pub fn slow_node_for_test(&self, node: u32, delay: Duration) {
+        let v = (node as u64 + 1) << 32 | delay.as_millis().min(u32::MAX as u128) as u64;
+        self.sh.slow_node_for_test.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn panic_next_put_for_test(&self) {
         self.sh.panic_next_put.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -2043,10 +2086,89 @@ impl Shared {
         }
     }
 
+    /// When a shard read that has been running this long gets hedged.
+    fn hedge_after(&self) -> Option<Duration> {
+        let min = hedge_min()?;
+        let mean = Duration::from_nanos(self.read_lat_ns.load(std::sync::atomic::Ordering::Relaxed));
+        Some(min.max(mean * 4))
+    }
+
+    fn note_read_latency(&self, d: Duration) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (old, new) = (self.read_lat_ns.load(Relaxed), d.as_nanos().min(u64::MAX as u128) as u64);
+        // Racy on purpose: a lost update only nudges a moving average.
+        self.read_lat_ns.store(if old == 0 { new } else { old - old / 8 + new / 8 }, Relaxed);
+    }
+
+    /// One shard's rows `[row, row + rows)` (range read), recording its
+    /// latency.
+    async fn shard_rows(&self, node: u32, c: ChunkId, row: usize, rows: usize) -> Option<owfs_wire::RangeData> {
+        let slow = self.slow_node_for_test.load(std::sync::atomic::Ordering::Relaxed);
+        if slow != 0 && (slow >> 32) as u32 == node.wrapping_add(1) {
+            tokio::time::sleep(Duration::from_millis(slow & 0xffff_ffff)).await;
+        }
+        let t = Instant::now();
+        let d = self.data.get_shard_range(node, &c, row as u32, rows as u32).await?;
+        self.note_read_latency(t.elapsed());
+        (d.len() == rows * BLOCK).then_some(d)
+    }
+
+    /// `len` consecutive slots of one segment as a new buffer. When they
+    /// all sit in one shard (a single block, or k = 1) that is one range
+    /// read whose reply buffer is returned as is: no zero-fill, no copy.
+    async fn read_run_owned(&self, t: Target, len: u64, nodes: &[u32]) -> Result<Vec<u8>, ClientError> {
+        if let Target::At { epoch, seg, slot } = t {
+            let (k, s0, n) = (self.k, slot as usize, len as usize);
+            if (n == 1 || k == 1) && nodes.len() == k + self.m {
+                let i = s0 % k;
+                let primary = self.shard_rows(nodes[i], seg_chunk(self.ino, epoch, seg, i), s0 / k, n);
+                tokio::pin!(primary);
+                let first = match self.hedge_after() {
+                    Some(after) => tokio::time::timeout(after, &mut primary).await.ok(),
+                    None => Some(primary.as_mut().await),
+                };
+                let failed = match first {
+                    Some(Some(d)) => return Ok(d.into_vec()),
+                    Some(None) => true,
+                    None => false, // still running: slow
+                };
+                let mut out = vec![0u8; n * BLOCK];
+                let avoid = [i];
+                match failed {
+                    // Failed: reconstruct without that shard.
+                    true => self.read_degraded(epoch, seg, s0, n, nodes, &avoid, &mut out).await?,
+                    // Slow: hedge, first answer wins.
+                    false => {
+                        let hedge = self.read_degraded(epoch, seg, s0, n, nodes, &avoid, &mut out);
+                        tokio::pin!(hedge);
+                        tokio::select! {
+                            d = &mut primary => match d {
+                                Some(d) => return Ok(d.into_vec()),
+                                None => hedge.await?,
+                            },
+                            r = &mut hedge => {
+                                if r.is_err() {
+                                    drop(hedge);
+                                    if let Some(d) = primary.await {
+                                        return Ok(d.into_vec());
+                                    }
+                                    r?;
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        let mut out = vec![0u8; len as usize * BLOCK];
+        self.read_run(t, len, nodes, &mut out).await?;
+        Ok(out)
+    }
+
     /// `len` consecutive slots of one segment: range reads of just those
-    /// blocks from each shard involved; the whole segment (reconstructed)
-    /// if any shard can't answer.
-    async fn read_run(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
+    /// blocks from each shard involved (decompressing a packed unit).
+    async fn read_run(&self, t: Target, len: u64, nodes: &[u32], out: &mut [u8]) -> Result<(), ClientError> {
         match t {
             Target::Packed { .. } => self.read_packed(t, len, nodes, out).await,
             _ => self.read_slots(t, len, nodes, out).await,
@@ -2056,7 +2178,7 @@ impl Shared {
     /// `len` blocks of one compressed unit: read the slots holding its
     /// bytes (range reads, degraded like any other slots), decompress,
     /// copy out the blocks wanted.
-    async fn read_packed(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
+    async fn read_packed(&self, t: Target, len: u64, nodes: &[u32], out: &mut [u8]) -> Result<(), ClientError> {
         let Target::Packed { epoch, seg, pos, clen, alg, ulen, idx } = t else { unreachable!() };
         let (pos, clen) = (pos as usize, clen as usize);
         let first = pos / BLOCK;
@@ -2077,60 +2199,121 @@ impl Shared {
         Ok(())
     }
 
-    /// `len` consecutive slots of one segment from slot `t` (`Target::At`).
-    async fn read_slots(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
+    /// `len` consecutive slots of one segment from slot `t` (`Target::At`):
+    /// range reads of just those blocks from each shard involved. Shards
+    /// that fail, or are still out after the hedge delay, are rebuilt from
+    /// the others (the slow ones keep running; first complete answer wins).
+    async fn read_slots(&self, t: Target, len: u64, nodes: &[u32], out: &mut [u8]) -> Result<(), ClientError> {
         let Target::At { epoch, seg, slot } = t else {
             out.fill(0);
             return Ok(());
         };
-        let unreadable = || ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k };
+        let (s0, n) = (slot as usize, len as usize);
         if nodes.len() != self.k + self.m {
-            // No shards (a released epoch): the whole segment from its object.
-            let d = self.fetch_segment_on(epoch, seg, &[]).await.ok_or_else(unreadable)?;
-            let (s0, n) = (slot as usize, len as usize);
-            if s0 + n > d.summary.slots as usize {
-                return Err(unreadable());
+            // No usable placement (e.g. a released epoch): only the
+            // degraded path (whole segment, tier object) can answer.
+            return self.read_degraded(epoch, seg, s0, n, nodes, &[], out).await;
+        }
+        let k = self.k;
+        // Shard i holds slots s0+j with (s0+j) % k == i: rows from
+        // (s0+j) / k, one per k slots. Entry j (shards in slot order from
+        // s0's) handles slots s0+j, s0+j+k, ...
+        let shards = n.min(k);
+        let mut pending: FuturesUnordered<_> = (0..shards)
+            .map(|j| {
+                let i = (s0 + j) % k;
+                let c = seg_chunk(self.ino, epoch, seg, i);
+                async move { (j, self.shard_rows(nodes[i], c, (s0 + j) / k, (n - 1 - j) / k + 1).await) }
+            })
+            .collect();
+        let mut got: Vec<Option<owfs_wire::RangeData>> = (0..shards).map(|_| None).collect();
+        let mut failed = false;
+        let deadline = self.hedge_after().map(|d| tokio::time::Instant::now() + d);
+        loop {
+            let next = match deadline {
+                Some(d) => match tokio::time::timeout_at(d, pending.next()).await {
+                    Ok(x) => x,
+                    Err(_) => break, // slow shard(s): hedge below
+                },
+                None => pending.next().await,
+            };
+            match next {
+                Some((j, Some(d))) => got[j] = Some(d),
+                Some((_, None)) => {
+                    failed = true;
+                    break;
+                }
+                None => break,
             }
-            for s in s0..s0 + n {
-                out[(s - s0) * BLOCK..(s - s0 + 1) * BLOCK].copy_from_slice(d.slot(s));
+        }
+        let place = |j: usize, d: &[u8], out: &mut [u8]| {
+            for (r, b) in d.chunks_exact(BLOCK).enumerate() {
+                let o = (j + r * k) * BLOCK;
+                out[o..o + BLOCK].copy_from_slice(b);
+            }
+        };
+        if got.iter().all(Option::is_some) {
+            for (j, d) in got.iter().enumerate() {
+                place(j, d.as_deref().unwrap(), out);
             }
             return Ok(());
         }
-        let k = self.k;
-        let (s0, n) = (slot as usize, len as usize);
-        // Per shard: first row and row count covering slots s0..s0+n.
-        let mut per_shard: Vec<(usize, usize, usize)> = Vec::new(); // (shard, first row, rows)
-        for i in 0..k {
-            let first_slot = (s0..s0 + n).find(|s| s % k == i);
-            if let Some(fs) = first_slot {
-                let last_slot = (s0..s0 + n).rev().find(|s| s % k == i).unwrap();
-                per_shard.push((i, fs / k, last_slot / k - fs / k + 1));
-            }
+        let missing: Vec<usize> = (0..shards).filter(|&j| got[j].is_none()).map(|j| (s0 + j) % k).collect();
+        if failed || missing.len() > self.m {
+            drop(pending);
+            return self.read_degraded(epoch, seg, s0, n, nodes, &missing, out).await;
         }
-        let got = futures::future::join_all(per_shard.iter().map(|&(i, row, rows)| {
-            let c = seg_chunk(self.ino, epoch, seg, i);
-            let node = nodes[i];
-            async move { self.data.get_shard_range(node, &c, row as u32, rows as u32).await }
-        }))
-        .await;
-        if got.iter().all(|g| g.as_ref().is_some_and(|d| d.len() % BLOCK == 0)) {
-            let by_shard: HashMap<usize, (usize, &[u8])> =
-                per_shard.iter().zip(got.iter()).map(|(&(i, row, _), g)| (i, (row, &**g.as_ref().unwrap()))).collect();
-            let mut ok = true;
-            for s in s0..s0 + n {
-                let (row0, d) = by_shard[&(s % k)];
-                let o = (s / k - row0) * BLOCK;
-                match d.get(o..o + BLOCK) {
-                    Some(b) => out[(s - s0) * BLOCK..(s - s0 + 1) * BLOCK].copy_from_slice(b),
-                    None => ok = false,
+        // Hedge: rebuild the run without the slow shards while they finish.
+        let mut rebuilt = vec![0u8; n * BLOCK];
+        let won = {
+            let rebuild = self.read_degraded(epoch, seg, s0, n, nodes, &missing, &mut rebuilt);
+            let rest = async move {
+                let mut got = got;
+                while let Some((j, d)) = pending.next().await {
+                    got[j] = Some(d?);
+                }
+                Some(got)
+            };
+            tokio::pin!(rebuild, rest);
+            tokio::select! {
+                r = &mut rest => match r {
+                    Some(g) => Ok(Some(g)),
+                    None => rebuild.await.map(|()| None),
+                },
+                r = &mut rebuild => match r {
+                    Ok(()) => Ok(None),
+                    Err(e) => rest.await.map(Some).ok_or(e),
+                },
+            }
+        };
+        match won? {
+            Some(got) => {
+                for (j, d) in got.iter().enumerate() {
+                    place(j, d.as_deref().unwrap(), out);
                 }
             }
-            if ok {
-                return Ok(());
-            }
+            None => out.copy_from_slice(&rebuilt),
         }
-        // Degraded: rebuild the segment from any k shards.
-        let d = self.fetch_segment_on(epoch, seg, &nodes).await.ok_or_else(unreadable)?;
+        Ok(())
+    }
+
+    /// Slots `s0..s0 + n` of a segment without reading shards `avoid`
+    /// (failed or slow): range reads of just those rows from the other
+    /// shards, decoding only those rows; if that can't be done, the whole
+    /// segment from any k shards.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_degraded(&self, epoch: u64, seg: u64, s0: usize, n: usize, nodes: &[u32], avoid: &[usize], out: &mut [u8]) -> Result<(), ClientError> {
+        let k = self.k;
+        let (r0, rows) = (s0 / k, (s0 + n - 1) / k - s0 / k + 1);
+        if let Some(d) = self.read_rows(epoch, seg, r0, rows, nodes, avoid).await {
+            for s in s0..s0 + n {
+                let o = ((s % k) * rows + s / k - r0) * BLOCK;
+                out[(s - s0) * BLOCK..(s - s0 + 1) * BLOCK].copy_from_slice(&d[o..o + BLOCK]);
+            }
+            return Ok(());
+        }
+        let unreadable = || ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k };
+        let d = self.fetch_segment_on(epoch, seg, nodes).await.ok_or_else(unreadable)?;
         if s0 + n > d.summary.slots as usize {
             return Err(unreadable());
         }
@@ -2138,6 +2321,56 @@ impl Shared {
             out[(s - s0) * BLOCK..(s - s0 + 1) * BLOCK].copy_from_slice(d.slot(s));
         }
         Ok(())
+    }
+
+    /// Rows `[r0, r0 + rows)` of every data shard of a segment (shard-major:
+    /// shard i's rows at `i * rows * BLOCK`), from the first k shards (other
+    /// than `avoid`) that answer a range read of those rows. A data shard
+    /// that ends before them (a short segment's trimmed shard, answered
+    /// with BadRequest) is read whole (it's short) and zero-padded, as the
+    /// writer encoded it. None if fewer than k shards answer.
+    async fn read_rows(&self, epoch: u64, seg: u64, r0: usize, rows: usize, nodes: &[u32], avoid: &[usize]) -> Option<Vec<u8>> {
+        let (k, m) = (self.k, self.m);
+        if nodes.len() != k + m {
+            return None;
+        }
+        let want = rows * BLOCK;
+        let mut pending: FuturesUnordered<_> = (0..k + m)
+            .filter(|i| !avoid.contains(i) && nodes[*i] != NO_NODE)
+            .map(|i| async move {
+                let c = seg_chunk(self.ino, epoch, seg, i);
+                let d = match self.data.get_shard_range_status(nodes[i], &c, r0 as u32, rows as u32).await {
+                    Ok(d) if d.len() == want => Some(d.into_vec()),
+                    Err(Some(owfs_wire::Status::BadRequest)) if i < k => {
+                        // Trimmed: the shard ends inside (or before) these rows.
+                        let Some(mut v) = self.data.get_raw(nodes[i], &c).await else { return (i, None) };
+                        if v.len() % BLOCK != 0 || v.len() >= (r0 + rows) * BLOCK {
+                            return (i, None);
+                        }
+                        v.resize((r0 + rows) * BLOCK, 0);
+                        v.drain(..r0 * BLOCK);
+                        Some(v)
+                    }
+                    _ => None,
+                };
+                (i, d)
+            })
+            .collect();
+        let mut shards: Vec<Option<Vec<u8>>> = vec![None; k + m];
+        let mut have = 0;
+        while have < k {
+            let (i, d) = pending.next().await?;
+            if d.is_some() {
+                shards[i] = d;
+                have += 1;
+            }
+        }
+        drop(pending);
+        if shards[..k].iter().all(Option::is_some) {
+            return Some(shards.into_iter().take(k).flatten().flatten().collect());
+        }
+        let layout = StripeLayout::new(k as u8, m as u8, want).ok()?;
+        decode_stripe(&layout, shards, k * want).ok()
     }
 
     /// Take one segment's worth of pending holes and blocks (holes first:
