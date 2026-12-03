@@ -161,6 +161,15 @@ stripe volumes `--chunk-size 16K` with 16+2 keeps 256 KiB stripes and the
 same read-modify-write size. Segment volumes are unaffected: a segment is
 `k × chunk_size` of new blocks, trimmed to the rows used.
 
+## Known limits
+
+- The physical stripe table (`all_stripes`) names a stripe's *owner* inode,
+  not its layout. If the owner is deleted while linked clones still share
+  its stripes, the manager infers the layout from the placement's width
+  among the layouts it has seen, and skips the stripe (warning) if that is
+  ambiguous. Storing the layout in the stripe record removes this; it is a
+  metadata format change, left for later.
+
 ## Not in scope
 
 - Changing a file's layout in place (copy it: export/import or a clone
