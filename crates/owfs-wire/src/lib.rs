@@ -27,6 +27,7 @@
 //! The framing is transport-agnostic: the RDMA transport carries the same
 //! headers with the payload moved by the NIC.
 
+pub mod limits;
 pub mod rdma;
 
 use owfs_core::{ChunkId, StripeId};
@@ -460,7 +461,10 @@ pub async fn serve_conn_advertising<B: Backend>(
     let mut presented = vec![0u8; tlen];
     r.read_exact(&mut presented).await?;
     let (cmin, cmax) = (r.read_u16_le().await?, r.read_u16_le().await?);
-    let ok = token.as_ref().is_none_or(|t| constant_time_eq(t.as_bytes(), &presented));
+    let mut ok = token.as_ref().is_none_or(|t| constant_time_eq(t.as_bytes(), &presented));
+    // Not the cluster token: maybe a tenant capability (limited connection).
+    let limit = if ok { None } else { limits::verify(&presented) };
+    ok |= limit.is_some();
     let version = negotiate((cmin, cmax), (PROTO_MIN, PROTO_MAX));
     let status = match (ok, version) {
         (false, _) => Status::Denied,
@@ -483,6 +487,7 @@ pub async fn serve_conn_advertising<B: Backend>(
     let sink = FrameSink::start(w.into_inner(), Box::new(|| {}));
     let tx = sink.clone();
 
+    let rights = limit;
     let reader = async move {
         let limit = Arc::new(Semaphore::new(SERVER_CONCURRENCY));
         let mut tasks = tokio::task::JoinSet::new();
@@ -500,6 +505,19 @@ pub async fn serve_conn_advertising<B: Backend>(
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("payload of {len} bytes exceeds {max_payload}")));
             }
             let payload = read_body(&mut r, len).await?;
+            if let Some(l) = &rights {
+                match l.check(h[0], chunk.stripe.inode) {
+                    limits::Verdict::Allow => {}
+                    limits::Verdict::Deny => {
+                        let mut rh = [0u8; RESP_HDR];
+                        rh[0..8].copy_from_slice(&id.to_le_bytes());
+                        rh[8] = Status::Denied as u8;
+                        let _ = tx.send(Frame::new(&rh, vec![], vec![]));
+                        continue;
+                    }
+                    limits::Verdict::Expired => break, // client reconnects with a fresh capability
+                }
+            }
             let permit = limit.clone().acquire_owned().await.expect("semaphore open");
             let (backend, tx) = (backend.clone(), tx.clone());
             let op = h[0];
@@ -557,6 +575,69 @@ struct Conn {
     sink: Arc<FrameSink>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
     alive: Arc<AtomicBool>,
+    /// Under TLS: how much this connection's keys have encrypted.
+    budget: Option<TlsBudget>,
+    /// The handshake token (the RDMA connect must present the same one).
+    token: Option<String>,
+    /// A capability connection takes no new requests from here on (3/4 of
+    /// the capability's remaining life at connect), so it's replaced well
+    /// before the server closes it at expiry; in-flight requests finish.
+    retire_at: Option<std::time::Instant>,
+}
+
+/// TLS 1.3 with AES-GCM must not encrypt more than 2^24.5 records under
+/// one key (RFC 8446 §5.5), and kernel TLS can't rekey through rustls, so a
+/// TLS connection is retired (no new requests; in-flight ones finish) well
+/// before that, and after an hour (so rotated certificates take over).
+/// Records are over-counted: every frame may be split across two writes
+/// (two records) plus one record per 16 KiB.
+struct TlsBudget {
+    tx: AtomicU64,
+    rx: AtomicU64,
+    born: std::time::Instant,
+}
+
+/// Records per direction before a TLS connection is retired.
+pub const TLS_RECORD_BUDGET: u64 = 1 << 23;
+static RECORD_BUDGET: AtomicU64 = AtomicU64::new(TLS_RECORD_BUDGET);
+
+/// Lower the record budget (tests: exercise connection retirement).
+#[doc(hidden)]
+pub fn set_tls_record_budget(records: u64) {
+    RECORD_BUDGET.store(records, Ordering::Relaxed);
+}
+/// Longest a TLS data connection takes new requests.
+pub const TLS_MAX_AGE: Duration = Duration::from_secs(3600);
+
+impl TlsBudget {
+    fn records(bytes: usize) -> u64 {
+        2 + (bytes / 16384) as u64
+    }
+    fn spent(&self) -> bool {
+        let max = RECORD_BUDGET.load(Ordering::Relaxed);
+        self.tx.load(Ordering::Relaxed) >= max || self.rx.load(Ordering::Relaxed) >= max
+            || self.born.elapsed() >= TLS_MAX_AGE
+    }
+}
+
+impl Conn {
+    /// Takes new requests: alive, under TLS within its key budget, and
+    /// with a tenant capability before its retirement time.
+    fn usable(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+            && !self.budget.as_ref().is_some_and(|b| b.spent())
+            && self.retire_at.is_none_or(|t| std::time::Instant::now() < t)
+    }
+    fn charge_tx(&self, bytes: usize) {
+        if let Some(b) = &self.budget {
+            b.tx.fetch_add(TlsBudget::records(bytes), Ordering::Relaxed);
+        }
+    }
+    fn charge_rx(&self, bytes: usize) {
+        if let Some(b) = &self.budget {
+            b.rx.fetch_add(TlsBudget::records(bytes), Ordering::Relaxed);
+        }
+    }
 }
 
 impl Drop for FrameSink {
@@ -577,10 +658,16 @@ fn broken(msg: &str) -> io::Error {
 
 impl Conn {
     async fn connect(addr: &str, token: Option<&str>) -> io::Result<Self> {
-        let stream = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
-        stream.set_nodelay(true)?;
+        // TLS below OWD1 when configured (kernel TLS: still a TcpStream),
+        // inside the same connect timeout.
+        let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+        let stream = tokio::time::timeout(Duration::from_secs(2), async {
+            let s = TcpStream::connect(addr).await?;
+            s.set_nodelay(true)?;
+            owfs_tls::global().connect_data(s, host).await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
         let (r, w) = stream.into_split();
         let mut r = BufReader::with_capacity(256 * 1024, r);
         let mut w = BufWriter::with_capacity(4096, w);
@@ -654,7 +741,13 @@ impl Conn {
             }
         });
 
-        Ok(Self { version, rdma, sink, pending, alive })
+        let budget = owfs_tls::global().data_tls().then(|| TlsBudget {
+            tx: AtomicU64::new(0),
+            rx: AtomicU64::new(0),
+            born: std::time::Instant::now(),
+        });
+        let retire_at = limits::retire_at(token);
+        Ok(Self { version, rdma, sink, pending, alive, budget, token: token.map(String::from), retire_at })
     }
 }
 
@@ -692,10 +785,14 @@ enum RdmaState {
     On { target: std::net::SocketAddr, conns: Vec<Option<Arc<rdma::ClientConn>>> },
 }
 
+/// Where a client gets its handshake token, read on every (re)connect:
+/// the cluster token, or a tenant capability that gets refreshed.
+pub type TokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// Pooled, multiplexed client for one chunk server.
 pub struct WireClient {
     addr: String,
-    token: Option<String>,
+    token: TokenSource,
     /// Live connections; requests only read-lock this.
     conns: std::sync::RwLock<Vec<Option<Arc<Conn>>>>,
     /// Held while (re)connecting, so concurrent requests don't all dial.
@@ -720,13 +817,14 @@ impl WireClient {
     pub fn new(addr: impl Into<String>, token: Option<String>) -> Self {
         Self {
             addr: addr.into(),
-            token,
+            token: Arc::new(move || token.clone()),
             conns: std::sync::RwLock::new((0..POOL).map(|_| None).collect()),
             connecting: tokio::sync::Mutex::new(()),
             next: AtomicUsize::new(0),
             ids: AtomicU64::new(1),
             timeout: Duration::from_secs(10),
-            policy: if rdma::client_enabled() { RdmaPolicy::Auto } else { RdmaPolicy::Off },
+            // RDMA isn't covered by TLS: with data TLS on, only if OWFS_TLS_RDMA=allow.
+            policy: if rdma::client_enabled() && owfs_tls::global().rdma_ok() { RdmaPolicy::Auto } else { RdmaPolicy::Off },
             rdma_cfg: rdma::RdmaConfig::from_env(),
             rdma: Mutex::new(RdmaState::Idle(None)),
             rdma_connecting: tokio::sync::Mutex::new(()),
@@ -738,6 +836,13 @@ impl WireClient {
     pub fn from_url(url: &str, token: Option<String>) -> Self {
         let hostport = url.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
         Self::new(hostport, token)
+    }
+
+    /// Take the handshake token from `source` on every (re)connect (a
+    /// tenant's capability, refreshed before it expires).
+    pub fn with_token_source(mut self, source: TokenSource) -> Self {
+        self.token = source;
+        self
     }
 
     /// Override the RDMA policy (and optionally its configuration).
@@ -759,7 +864,9 @@ impl WireClient {
 
     async fn conn(&self) -> io::Result<Arc<Conn>> {
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % POOL;
-        let live = |conns: &Vec<Option<Arc<Conn>>>| conns[slot].as_ref().filter(|c| c.alive.load(Ordering::Relaxed)).cloned();
+        // A retired connection (TLS budget, capability age) counts as dead here: new requests dial a
+        // fresh one while the old one's in-flight requests finish.
+        let live = |conns: &Vec<Option<Arc<Conn>>>| conns[slot].as_ref().filter(|c| c.usable()).cloned();
         if let Some(c) = live(&self.conns.read().unwrap()) {
             return Ok(c);
         }
@@ -767,7 +874,8 @@ impl WireClient {
         if let Some(c) = live(&self.conns.read().unwrap()) {
             return Ok(c); // someone else just connected it
         }
-        let c = Arc::new(Conn::connect(&self.addr, self.token.as_deref()).await?);
+        let token = (self.token)();
+        let c = Arc::new(Conn::connect(&self.addr, token.as_deref()).await?);
         self.conns.write().unwrap()[slot] = Some(c.clone());
         Ok(c)
     }
@@ -809,10 +917,13 @@ impl WireClient {
                 RdmaState::Idle(_) => None,
             }
         };
+        // A TCP handshake first, every time: a restarted chunk server learns
+        // a capability (by digest) only from one, and the RDMA connect must
+        // present the very token that handshake used.
+        let tcp = self.conn().await?;
         let target = match target {
             Some(t) => t,
             None => {
-                let tcp = self.conn().await?;
                 let resolved = match &tcp.rdma {
                     None => Err(io::Error::new(io::ErrorKind::Unsupported, "chunk server offers no RDMA endpoint")),
                     Some(ep) => ep.resolve(&self.addr).await,
@@ -826,7 +937,8 @@ impl WireClient {
                 }
             }
         };
-        match rdma::ClientConn::connect(target, self.token.as_deref(), &self.rdma_cfg).await {
+        let token = tcp.token.clone();
+        match rdma::ClientConn::connect(target, token.as_deref(), &self.rdma_cfg).await {
             Ok(c) => {
                 let c = Arc::new(c);
                 let mut st = self.rdma.lock().unwrap();
@@ -918,12 +1030,18 @@ impl WireClient {
         let (tx, rx) = oneshot::channel();
         conn.pending.lock().unwrap().insert(id, tx);
         let h = encode_req(op, chunk, id, payload.len() as u32);
+        conn.charge_tx(REQ_HDR + payload.len());
         if conn.sink.send(Frame::new(&h, payload, Vec::new())).is_err() {
             conn.pending.lock().unwrap().remove(&id);
             return Err(broken("connection closed"));
         }
         match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(r)) => r,
+            Ok(Ok(r)) => {
+                if let Ok((_, body)) = &r {
+                    conn.charge_rx(RESP_HDR + body.len());
+                }
+                r
+            }
             Ok(Err(_)) => Err(broken("connection lost")),
             Err(_) => {
                 conn.pending.lock().unwrap().remove(&id);
@@ -1070,6 +1188,18 @@ mod tests {
         }
     }
 
+    /// Accept like a chunk server: TLS when the process is configured for
+    /// it (OWFS_TLS=on runs this whole suite over kernel TLS).
+    async fn tls_accept(s: TcpStream) -> TcpStream {
+        match owfs_tls::global().accept(s).await.expect("TLS accept") {
+            owfs_tls::Incoming::Tls { stream, .. } | owfs_tls::Incoming::Plain(stream) | owfs_tls::Incoming::PlainRefused(stream) => stream,
+        }
+    }
+
+    async fn serve_tls<B: Backend>(s: TcpStream, b: B, token: Option<Arc<String>>, max: usize) -> io::Result<()> {
+        serve_conn(tls_accept(s).await, b, token, max).await
+    }
+
     async fn server(token: Option<&str>) -> (String, tokio::task::JoinHandle<()>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
@@ -1079,7 +1209,7 @@ mod tests {
             let mut conns = tokio::task::JoinSet::new();
             loop {
                 let (s, _) = l.accept().await.unwrap();
-                conns.spawn(serve_conn(s, mem.clone(), token.clone(), 1 << 20));
+                conns.spawn(serve_tls(s, mem.clone(), token.clone(), 1 << 20));
             }
         });
         (addr, h)
@@ -1087,6 +1217,95 @@ mod tests {
 
     fn cid(i: u64) -> ChunkId {
         ChunkId { stripe: StripeId { inode: 7, stripe: i }, version: 3, index: (i % 6) as u8 }
+    }
+
+    /// A chunk of filesystem `fs` (inode numbers carry it in the top 24 bits).
+    fn fs_cid(fs: u64, i: u64) -> ChunkId {
+        ChunkId { stripe: StripeId { inode: (fs << 40) | 7, stripe: i }, version: 3, index: 1 }
+    }
+
+    #[tokio::test]
+    async fn capability_connections_are_confined() {
+        crate::limits::test_caps::install();
+        let (addr, _h) = server(Some("secret")).await;
+        let rw = WireClient::new(addr.clone(), Some(crate::limits::test_caps::token(3, false, 60)));
+        assert_eq!(rw.put(&fs_cid(3, 1), vec![7; 100]).await.unwrap(), Status::Ok);
+        assert_eq!(rw.get(&fs_cid(3, 1)).await.unwrap(), Ok(vec![7; 100]));
+        assert_eq!(rw.get(&cid(1)).await.unwrap(), Err(Status::Denied), "filesystem 0");
+        assert_eq!(rw.put(&fs_cid(4, 1), vec![1]).await.unwrap(), Status::Denied, "another filesystem");
+        assert_eq!(rw.delete(&fs_cid(4, 1)).await.unwrap(), Status::Denied);
+        let ro = WireClient::new(addr.clone(), Some(crate::limits::test_caps::token(3, true, 60)));
+        assert_eq!(ro.get(&fs_cid(3, 1)).await.unwrap(), Ok(vec![7; 100]));
+        assert_eq!(ro.put(&fs_cid(3, 2), vec![1]).await.unwrap(), Status::Denied, "read-only");
+        assert_eq!(ro.delete(&fs_cid(3, 1)).await.unwrap(), Status::Denied, "read-only");
+        // Expired, or not a capability at all: refused at the handshake.
+        let old = format!("{}1.3.0.{}.x", crate::limits::CAPABILITY_PREFIX, 1);
+        assert!(WireClient::new(addr.clone(), Some(old)).get(&fs_cid(3, 1)).await.is_err());
+        assert!(WireClient::new(addr.clone(), Some("bogus".into())).get(&fs_cid(3, 1)).await.is_err());
+        // The cluster token is unlimited, as before.
+        assert_eq!(WireClient::new(addr, Some("secret".into())).get(&cid(1)).await.unwrap(), Err(Status::NotFound));
+    }
+
+    /// The client replaces a capability connection (fresh token from its
+    /// source) before the server would close it: no request ever fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn capability_connections_retire_before_expiry() {
+        crate::limits::test_caps::install();
+        let (addr, _h) = server(Some("secret")).await;
+        let issued = Arc::new(AtomicUsize::new(0));
+        let n = issued.clone();
+        let src: TokenSource = Arc::new(move || {
+            n.fetch_add(1, Ordering::Relaxed);
+            Some(crate::limits::test_caps::token(3, false, 2))
+        });
+        let c = WireClient::new(addr, None).with_token_source(src);
+        let end = std::time::Instant::now() + Duration::from_millis(4500);
+        let mut i = 0u64;
+        while std::time::Instant::now() < end {
+            assert_eq!(c.put(&fs_cid(3, i), vec![i as u8; 64]).await.unwrap(), Status::Ok, "put {i}");
+            assert_eq!(c.get(&fs_cid(3, i)).await.unwrap(), Ok(vec![i as u8; 64]), "get {i}");
+            i += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(issued.load(Ordering::Relaxed) >= 2 * POOL, "connections were replaced: {} tokens", issued.load(Ordering::Relaxed));
+    }
+
+    /// Server side: requests in flight when the capability expires finish;
+    /// the next one ends the connection; the token gets no new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_capability_connections_finish_in_flight_then_close() {
+        #[derive(Clone)]
+        struct Slow;
+        impl Backend for Slow {
+            async fn put(&self, _: ChunkId, _: Vec<u8>) -> Status {
+                Status::Ok
+            }
+            async fn get(&self, _: ChunkId) -> Result<Vec<u8>, Status> {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                Ok(vec![5; 10])
+            }
+            async fn delete(&self, _: ChunkId) -> Status {
+                Status::Ok
+            }
+        }
+        crate::limits::test_caps::install();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(serve_conn(s, Slow, Some(Arc::new("secret".into())), 1 << 20));
+            }
+        });
+        let token = crate::limits::test_caps::token(3, false, 2);
+        let w = WireClient::new(addr.clone(), None);
+        let conn = Conn::connect(&addr, Some(&token)).await.unwrap();
+        let chunk = fs_cid(3, 1);
+        let slow = w.call_on(&conn, Op::Get, &chunk, vec![]);
+        let (got, _) = tokio::join!(slow, tokio::time::sleep(Duration::from_millis(2200)));
+        assert_eq!(got.unwrap(), (Status::Ok, vec![5; 10]), "in flight at expiry: completed");
+        assert!(w.call_on(&conn, Op::Put, &fs_cid(3, 2), vec![1]).await.is_err(), "past expiry: connection ended");
+        assert!(Conn::connect(&addr, Some(&token)).await.is_err(), "expired token: no new connection");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1098,7 +1317,7 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let (s, _) = l.accept().await.unwrap();
-                tokio::spawn(serve_conn(s, mem.clone(), None, 1 << 20));
+                tokio::spawn(serve_tls(s, mem.clone(), None, 1 << 20));
             }
         });
         let c = Arc::new(WireClient::new(addr, None));
@@ -1219,7 +1438,7 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let (s, _) = l.accept().await.unwrap();
-                tokio::spawn(serve_conn(s, Mem::default(), None, 1 << 20));
+                tokio::spawn(serve_tls(s, Mem::default(), None, 1 << 20));
             }
         });
         let mut ok = false;
@@ -1227,5 +1446,41 @@ mod tests {
             ok |= matches!(c.get(&cid(1)).await, Ok(Err(Status::NotFound)));
         }
         assert!(ok, "client should reconnect to the restarted server");
+    }
+
+    /// Under TLS, a connection past its record budget takes no new requests
+    /// (a fresh one is dialed) and its in-flight requests still complete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tls_connections_retire_without_failing_requests() {
+        if !owfs_tls::global().data_tls() {
+            return; // only meaningful with OWFS_TLS=on
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (mem, n) = (Mem::default(), accepted.clone());
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                n.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(serve_tls(s, mem.clone(), None, 1 << 20));
+            }
+        });
+        set_tls_record_budget(40);
+        let c = Arc::new(WireClient::new(addr, None));
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..400u64 {
+            let c = c.clone();
+            set.spawn(async move {
+                let data: Vec<u8> = (0..20000).map(|j: usize| (j as u64 + i) as u8).collect();
+                assert_eq!(c.put(&cid(i), data.clone()).await.unwrap(), Status::Ok);
+                assert_eq!(c.get(&cid(i)).await.unwrap().unwrap(), data);
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+        set_tls_record_budget(TLS_RECORD_BUDGET);
+        assert!(accepted.load(Ordering::Relaxed) > 2 * POOL, "connections were retired and replaced");
     }
 }

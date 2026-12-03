@@ -10,6 +10,7 @@ owfs-auth = { path = "../owfs-auth" }
 owfs-wire = { path = "../owfs-wire" }
 owfs-client = { path = "../owfs-client" }
 owfs-meta = { path = "../owfs-meta" }
+owfs-tier = { path = "../owfs-tier" }
 thiserror.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "io-std", "signal", "sync", "fs", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }

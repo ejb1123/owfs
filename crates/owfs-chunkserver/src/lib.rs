@@ -10,6 +10,7 @@
 //!   GET    /format                            on-disk format of the device, supported versions
 //!   GET    /usage                             {used_bytes, total_bytes}
 //!   GET    /rdma                              RDMA endpoint and this process's RDMA counters
+//!   GET    /heat[?drain=1]                    tiering units read recently (see `heat`)
 //!
 //! The same port also speaks the binary data protocol (`owfs-wire`), which
 //! clients use for shard I/O; `serve` tells the two apart by the first bytes
@@ -21,6 +22,7 @@
 //! client can treat it as a lost shard and rebuild it from parity.
 
 pub use owfs_blockio::{blockdev, ioq};
+pub mod heat;
 pub mod store;
 
 use axum::{
@@ -71,6 +73,13 @@ pub fn router_with(store: ChunkStore, rdma: Option<String>) -> Router {
                     }
                     axum::Json(serde_json::Value::Object(m))
                 }
+            }),
+        )
+        .route(
+            "/heat",
+            get(|axum::extract::RawQuery(q): axum::extract::RawQuery| async move {
+                let (overflow, keys) = if q.as_deref().is_some_and(|q| q.contains("drain=1")) { heat::drain() } else { heat::peek() };
+                axum::Json(serde_json::json!({ "overflow": overflow, "keys": keys }))
             }),
         )
         .route(
@@ -169,6 +178,22 @@ fn error_response(e: StoreError) -> Response {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn capabilities_from_the_metadata_service_are_accepted() {
+        // owfs-wire checks the prefix before calling the verifier.
+        assert_eq!(owfs_wire::limits::CAPABILITY_PREFIX, owfs_auth::CAPABILITY_PREFIX);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let cap = owfs_auth::Capability { tenant: 2, filesystems: vec![5, 6], read_only: true, expires: now + 100 };
+        let s = cap.sign("cluster");
+        assert_eq!(owfs_wire::limits::capability_expiry(&s), Some(now + 100), "client reads the same expiry");
+        let g = capability_grant("cluster", &s).expect("genuine");
+        assert_eq!((g.filesystems, g.read_only), (vec![5, 6], true));
+        assert!(g.ttl.as_secs() > 90 && g.ttl.as_secs() <= 100);
+        assert!(capability_grant("other-cluster", &s).is_none());
+        let old = owfs_auth::Capability { expires: now - 1, ..cap };
+        assert!(capability_grant("cluster", &old.sign("cluster")).is_none());
+    }
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
@@ -232,12 +257,14 @@ impl owfs_wire::Backend for WireBackend {
         self.0.put(&id, data).await.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
     async fn get(&self, id: ChunkId) -> Result<Vec<u8>, owfs_wire::Status> {
+        heat::touch(&id);
         self.0.get(&id).await.map_err(wire_status)
     }
     async fn delete(&self, id: ChunkId) -> owfs_wire::Status {
         self.0.delete(&id).await.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
     async fn get_range(&self, id: ChunkId, first: u32, count: u32) -> Result<(Vec<u8>, Vec<u32>), owfs_wire::Status> {
+        heat::touch(&id);
         self.0.get_range(&id, first, count).await.map(|r| (r.data, r.crcs)).map_err(wire_status)
     }
 }
@@ -245,6 +272,27 @@ impl owfs_wire::Backend for WireBackend {
 /// Serve a chunk server on `listener`: the binary data protocol and the
 /// HTTP API on the same port. Every connection is owned by this future, so
 /// dropping/aborting it stops the node completely.
+/// Accept tenant capabilities (signed by the metadata service with the
+/// cluster token) on the data path, as limited connections: chunks of the
+/// capability's filesystems only. Process-wide; call once at startup.
+/// Without a cluster token nothing is authenticated anyway.
+pub fn accept_capabilities(cluster_token: Option<String>) {
+    let Some(key) = cluster_token else { return };
+    owfs_wire::limits::set_verifier(Box::new(move |presented: &str| capability_grant(&key, presented)));
+}
+
+/// What a presented capability allows, if it's genuine (signed with this
+/// cluster's token) and unexpired.
+pub fn capability_grant(cluster_token: &str, presented: &str) -> Option<owfs_wire::limits::Grant> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let cap = owfs_auth::Capability::verify(presented, cluster_token, now)?;
+    Some(owfs_wire::limits::Grant {
+        filesystems: cap.filesystems,
+        read_only: cap.read_only,
+        ttl: std::time::Duration::from_secs(cap.expires - now),
+    })
+}
+
 pub async fn serve(listener: tokio::net::TcpListener, store: ChunkStore, token: Option<String>) -> std::io::Result<()> {
     serve_with_rdma(listener, store, token, None).await
 }
@@ -257,9 +305,6 @@ pub async fn serve_with_rdma(
     token: Option<String>,
     rdma: Option<owfs_wire::rdma::Server>,
 ) -> std::io::Result<()> {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::service::TowerToHyperService;
-
     // A wildcard RDMA address means "the host clients reached over TCP".
     let endpoint = rdma.as_ref().map(|r| {
         let a = r.local_addr();
@@ -305,17 +350,57 @@ pub async fn serve_with_rdma(
                     Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
                 }
             }
-            if &magic == owfs_wire::MAGIC {
-                if let Err(e) = owfs_wire::serve_conn_advertising(stream, WireBackend(store), token, max_payload, endpoint).await {
-                    tracing::debug!(error = %e, "wire connection closed");
+            // TLS (docs/design-security.md): handshake + kernel TLS here in
+            // the per-connection task, then ALPN picks the protocol.
+            use owfs_auth::tls::Proto;
+            let tls = owfs_auth::tls::global();
+            if magic[0] == owfs_auth::tls::TLS_HANDSHAKE_BYTE {
+                match tls.accept_tls(stream).await {
+                    Ok((s, alpn)) if alpn.as_deref() == Some(owfs_auth::tls::ALPN_OWD1) => {
+                        serve_wire(s, store, token, max_payload, endpoint).await
+                    }
+                    Ok((s, _)) => serve_http(s, app).await,
+                    Err(e) => tracing::debug!(error = %e, "TLS accept failed"),
                 }
+                return;
+            }
+            let wire = &magic == owfs_wire::MAGIC;
+            if !tls.plaintext_ok(if wire { Proto::Data } else { Proto::Http }) {
+                let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+                tracing::warn!(%peer, wire, "plaintext connection refused: this server requires TLS (OWFS_TLS=on)");
+                if wire {
+                    // Handshake reply: Denied, our max version.
+                    let mut s = stream;
+                    let v = owfs_wire::PROTO_MAX.to_le_bytes();
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut s, &[owfs_wire::Status::Denied as u8, v[0], v[1]]).await;
+                } else {
+                    owfs_auth::tls::refuse_http(stream).await;
+                }
+            } else if wire {
+                serve_wire(stream, store, token, max_payload, endpoint).await;
             } else {
-                let _ = stream.set_nodelay(true);
-                let svc = TowerToHyperService::new(app);
-                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
+                serve_http(stream, app).await;
             }
         });
     }
+}
+
+async fn serve_wire(
+    stream: tokio::net::TcpStream,
+    store: ChunkStore,
+    token: Option<std::sync::Arc<String>>,
+    max_payload: usize,
+    endpoint: Option<owfs_wire::RdmaEndpoint>,
+) {
+    if let Err(e) = owfs_wire::serve_conn_advertising(stream, WireBackend(store), token, max_payload, endpoint).await {
+        tracing::debug!(error = %e, "wire connection closed");
+    }
+}
+
+async fn serve_http(stream: tokio::net::TcpStream, app: axum::Router) {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::service::TowerToHyperService;
+    let _ = stream.set_nodelay(true);
+    let svc = TowerToHyperService::new(app);
+    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream), svc).await;
 }
