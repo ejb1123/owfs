@@ -24,8 +24,33 @@ impl From<reed_solomon_erasure::Error> for EcError {
     }
 }
 
-fn codec(layout: &StripeLayout) -> Result<ReedSolomon, EcError> {
-    Ok(ReedSolomon::new(layout.data_shards(), layout.parity_shards())?)
+/// The codec for a k+m layout. Building one inverts matrices, so each
+/// thread keeps the ones it has used.
+fn codec(layout: &StripeLayout) -> Result<std::rc::Rc<ReedSolomon>, EcError> {
+    codec_km(layout.data_shards(), layout.parity_shards())
+}
+
+fn codec_km(k: usize, m: usize) -> Result<std::rc::Rc<ReedSolomon>, EcError> {
+    thread_local! {
+        static CODECS: std::cell::RefCell<Vec<((usize, usize), std::rc::Rc<ReedSolomon>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(c) = CODECS.with(|c| c.borrow().iter().find(|(km, _)| *km == (k, m)).map(|(_, r)| r.clone())) {
+        return Ok(c);
+    }
+    let r = std::rc::Rc::new(ReedSolomon::new(k, m)?);
+    CODECS.with(|c| c.borrow_mut().push(((k, m), r.clone())));
+    Ok(r)
+}
+
+/// Compute the `m` parity shards of `shards` (`k` data shards then `m`
+/// parity shards, all the same length) in place. For callers that lay out
+/// the data shards themselves (no copy through `encode_stripe`).
+pub fn encode_parity(k: usize, m: usize, shards: &mut [Vec<u8>]) -> Result<(), EcError> {
+    if shards.len() != k + m {
+        return Err(EcError::WrongShardCount { expected: k + m, got: shards.len() });
+    }
+    codec_km(k, m)?.encode(shards)?;
+    Ok(())
 }
 
 /// Encode `data` into `layout.width()` shards, each `layout.chunk_size()` long.

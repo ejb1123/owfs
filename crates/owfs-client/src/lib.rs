@@ -237,7 +237,7 @@ impl Client {
 
     /// `count` 4 KiB blocks of a shard from block `first`, each verified
     /// end to end against the CRC stored with it. None if unavailable.
-    pub async fn get_shard_range(&self, node: u32, c: &ChunkId, first: u32, count: u32) -> Option<Vec<u8>> {
+    pub async fn get_shard_range(&self, node: u32, c: &ChunkId, first: u32, count: u32) -> Option<owfs_wire::RangeData> {
         match self.wire(node)?.get_range(c, first, count).await {
             Ok(Ok(body)) => {
                 self.count(body.len());
@@ -298,11 +298,12 @@ impl Client {
         let cands = self.candidates(sid);
         let mut placement = vec![NO_NODE; width];
 
-        // First round, in parallel: shard i -> i-th candidate.
+        // First round, in parallel: shard i -> i-th candidate (each shard
+        // moves into its put; a fallback re-encodes, which is rare).
         let mut puts: FuturesUnordered<_> = shards
-            .iter()
+            .into_iter()
             .enumerate()
-            .filter_map(|(i, shard)| cands.get(i).map(|&n| (i, n, shard.clone())))
+            .filter_map(|(i, shard)| cands.get(i).map(|&n| (i, n, shard)))
             .map(|(i, node, shard)| async move {
                 let c = ChunkId { stripe: sid, version, index: i as u8 };
                 (i, node, self.put_shard(node, &c, shard).await)
@@ -322,6 +323,7 @@ impl Client {
 
         // Fallbacks: retry each failed shard on the remaining candidates.
         let mut next = width.min(cands.len());
+        let shards = if failed.is_empty() { Vec::new() } else { encode_stripe(&self.layout, bytes)? };
         for i in failed {
             while next < cands.len() {
                 let node = cands[next];

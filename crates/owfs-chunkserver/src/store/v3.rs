@@ -746,8 +746,7 @@ impl ExtentStore {
         let nblocks = blocks_for(len);
         let start = self.inner.state.lock().unwrap().alloc.alloc(1 + nblocks).ok_or(StoreError::NoSpace)?;
 
-        let mut buf = AlignedBuf::zeroed((1 + nblocks as usize) * BLOCK);
-        buf[BLOCK..BLOCK + payload.len()].copy_from_slice(payload);
+        let mut buf = AlignedBuf::with_data((1 + nblocks as usize) * BLOCK, BLOCK, payload);
         let hcrc = encode_header(&k, len, &block_crcs(payload), &mut buf);
         let loc = Loc { start, len, hcrc, seq: 0 };
 
@@ -809,22 +808,27 @@ impl ExtentStore {
             }
             let io = &self.inner.io;
             let base = loc.start * BLOCK as u64;
-            let (hdr, data) = if first == 0 {
-                let b = io.read(base, (1 + count as usize) * BLOCK).await?;
-                (b[..BLOCK].to_vec(), b[BLOCK..].to_vec())
+            // Header and data in one read when they're adjacent, else two;
+            // verified in place, the data copied out once.
+            let (one, two) = if first == 0 {
+                (io.read(base, (1 + count as usize) * BLOCK).await?, None)
             } else {
                 let (h, d) = tokio::join!(
                     io.read(base, BLOCK),
                     io.read(base + (1 + first as u64) * BLOCK as u64, count as usize * BLOCK)
                 );
-                (h?[..].to_vec(), d?[..].to_vec())
+                (h?, Some(d?))
             };
-            let checked = check_header(&hdr, &k, &loc).and_then(|crcs| {
+            let (hdr, data): (&[u8], &[u8]) = match &two {
+                None => (&one[..BLOCK], &one[BLOCK..]),
+                Some(d) => (&one[..], &d[..]),
+            };
+            let checked = check_header(hdr, &k, &loc).and_then(|crcs| {
                 let start = first as usize * BLOCK;
                 let end = (start + count as usize * BLOCK).min(loc.len as usize);
                 let data = &data[..end - start];
                 let mine = &crcs[first as usize..(first + count) as usize];
-                if block_crcs(data) != mine {
+                if data.chunks(BLOCK).map(crc32c::crc32c).ne(mine.iter().copied()) {
                     return Err(StoreError::Corrupt("block checksum mismatch"));
                 }
                 Ok(Range { data: data.to_vec(), crcs: mine.to_vec() })

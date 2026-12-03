@@ -27,6 +27,43 @@
 //! servers + metadata runtime), `io` (chunk store I/O threads), as CPU-seconds
 //! per GiB moved and CPU-microseconds per I/O.
 
+#[global_allocator]
+static ALLOC: Alloc = Alloc;
+
+/// The system allocator, or mimalloc with `MIMALLOC=1` (decided at startup).
+struct Alloc;
+static USE_MI: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0 unknown, 1 system, 2 mimalloc
+fn use_mi() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match USE_MI.load(Relaxed) {
+        0 => {
+            // getenv without allocating.
+            let on = unsafe { !libc_getenv(c"MIMALLOC".as_ptr()).is_null() };
+            USE_MI.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+        v => v == 2,
+    }
+}
+extern "C" {
+    #[link_name = "getenv"]
+    fn libc_getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char;
+}
+unsafe impl std::alloc::GlobalAlloc for Alloc {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        if use_mi() { mimalloc::MiMalloc.alloc(l) } else { std::alloc::System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if use_mi() { mimalloc::MiMalloc.dealloc(p, l) } else { std::alloc::System.dealloc(p, l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if use_mi() { mimalloc::MiMalloc.alloc_zeroed(l) } else { std::alloc::System.alloc_zeroed(l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
+        if use_mi() { mimalloc::MiMalloc.realloc(p, l, n) } else { std::alloc::System.realloc(p, l, n) }
+    }
+}
+
 use owfs_blockio::blockdev::FileDevice;
 use owfs_blockio::ioq::{IoEngine, IoOptions};
 use owfs_chunkserver::store::ChunkStore;

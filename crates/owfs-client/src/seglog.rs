@@ -44,7 +44,7 @@ use crate::{Client, ClientError};
 use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_core::layout::StripeLayout;
 use owfs_core::{ChunkId, StripeId};
-use owfs_ec::{decode_stripe, encode_stripe};
+use owfs_ec::decode_stripe;
 use owfs_meta::fs::{FsError, MapCheckpoint, SegLog, NO_NODE, SEG_STRIPE};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -347,18 +347,27 @@ impl Decoded {
 /// Lay out `slots` blocks row by row over `k` shards and erasure-code them.
 /// Returns all `k + m` shards, data shards trimmed to the rows they use.
 fn encode_segment(k: usize, m: usize, slots: &[u8]) -> Result<Vec<Vec<u8>>, ClientError> {
-    let n = slots.len() / BLOCK;
+    encode_segment_parts(k, m, &[slots])
+}
+
+/// `encode_segment` of the concatenation of `parts` (each whole blocks),
+/// written straight into the shards: no concatenated copy, no staging.
+fn encode_segment_parts(k: usize, m: usize, parts: &[&[u8]]) -> Result<Vec<Vec<u8>>, ClientError> {
+    let n: usize = parts.iter().map(|p| p.len() / BLOCK).sum();
     let rows = n.div_ceil(k).max(1);
-    let mut data = vec![0u8; k * rows * BLOCK];
-    for s in 0..n {
-        let o = ((s % k) * rows + s / k) * BLOCK;
-        data[o..o + BLOCK].copy_from_slice(&slots[s * BLOCK..(s + 1) * BLOCK]);
+    let mut shards: Vec<Vec<u8>> = (0..k + m).map(|_| Vec::with_capacity(rows * BLOCK)).collect();
+    // Slot s goes to shard s % k, row s / k: walking slots in order fills
+    // every data shard front to back.
+    for (s, block) in parts.iter().flat_map(|p| p.chunks_exact(BLOCK)).enumerate() {
+        shards[s % k].extend_from_slice(block);
     }
-    let layout = StripeLayout::new(k as u8, m as u8, rows * BLOCK).map_err(|e| ClientError::Meta(e.to_string()))?;
-    let mut shards = encode_stripe(&layout, &data)?;
-    for (i, sh) in shards.iter_mut().enumerate().take(k) {
-        let used = if n > i { (n - i).div_ceil(k) } else { 0 };
-        sh.truncate(used * BLOCK);
+    let used: Vec<usize> = shards[..k].iter().map(|sh| sh.len()).collect();
+    for sh in shards.iter_mut() {
+        sh.resize(rows * BLOCK, 0); // pad data shards; parity starts zeroed
+    }
+    owfs_ec::encode_parity(k, m, &mut shards)?;
+    for (sh, u) in shards.iter_mut().zip(used) {
+        sh.truncate(u);
     }
     Ok(shards)
 }
@@ -1082,8 +1091,13 @@ impl SegVolume {
             for b in first..=last {
                 let bs = b * BLOCK as u64;
                 let (a, e) = ((off.max(bs) - bs) as usize, (end.min(bs + BLOCK as u64) - bs) as usize);
-                let mut block = edges.remove(&b).unwrap_or_else(|| vec![0u8; BLOCK]);
-                block[a..e].copy_from_slice(&data[src..src + (e - a)]);
+                let block = match edges.remove(&b) {
+                    Some(mut block) => {
+                        block[a..e].copy_from_slice(&data[src..src + (e - a)]);
+                        block
+                    }
+                    None => data[src..src + BLOCK].to_vec(), // a whole block
+                };
                 src += e - a;
                 st.pend_holes.remove(b, 1);
                 st.pend.insert(b, block);
@@ -1440,8 +1454,8 @@ impl Shared {
         .await;
         let mut out = vec![0u8; n * BLOCK];
         if got.iter().all(|g| g.as_ref().is_some_and(|d| d.len() % BLOCK == 0)) {
-            let by_shard: HashMap<usize, (usize, &Vec<u8>)> =
-                per_shard.iter().zip(got.iter()).map(|(&(i, row, _), g)| (i, (row, g.as_ref().unwrap()))).collect();
+            let by_shard: HashMap<usize, (usize, &[u8])> =
+                per_shard.iter().zip(got.iter()).map(|(&(i, row, _), g)| (i, (row, &**g.as_ref().unwrap()))).collect();
             let mut ok = true;
             for s in s0..s0 + n {
                 let (row0, d) = by_shard[&(s % k)];
@@ -1620,9 +1634,8 @@ impl Shared {
             map_bytes,
             entries: entries.to_vec(),
         };
-        let mut slots = encode_summary(self.ino, &summary);
-        slots.extend_from_slice(payload);
-        let Ok(shards) = encode_segment(self.k, self.m, &slots) else {
+        let sum = encode_summary(self.ino, &summary);
+        let Ok(shards) = encode_segment_parts(self.k, self.m, &[&sum, payload]) else {
             return (0, nodes.iter().copied().filter(|&n| n != NO_NODE).collect());
         };
         let puts = futures::future::join_all(shards.into_iter().enumerate().filter(|(i, _)| nodes[*i] != NO_NODE).map(|(i, sh)| {

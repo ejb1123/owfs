@@ -54,7 +54,7 @@ fn pattern(n: usize, seed: u64) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipelined_writeback_keeps_order_and_loses_nothing_on_failure() {
-    let mut c = Cluster::start().await;
+    let c = Cluster::start().await;
     let meta = MetaClient::new(&c.meta_url).unwrap();
     let ino = meta.create(ROOT, "f", 0o644).await.unwrap().inode.unwrap().ino;
     let size = 48 * STRIPE;
