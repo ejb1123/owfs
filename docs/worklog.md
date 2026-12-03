@@ -2,6 +2,15 @@
 
 ## 2026-12-03
 
+**posixfs W7 (reader caching, revoke on first write):** cache grants in
+the leader (read shared, write exclusive), revokes delivered by long poll,
+FUSE keep_cache while granted + inval_inode on revoke, cached after close
+up to 4096 files, write grants wait out a new leader's grace. First FUSE
+run caught a real bug: the grant was given back at close, so a later write
+revoked nobody and the next open reused stale kernel pages; grants now
+outlive the open. pjdfstest still 8798/8798, two-mount checks pass, 254
+workspace tests green.
+
 **Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
 servers can be drained (`owfsctl node drain ID --wait --remove`): new data
 avoids them at once, the manager's drain pass copies stripe shards and
@@ -388,3 +397,14 @@ spreading unchanged; identical to before on an even cluster). Test: 12
 nodes, 4 of them 75% full, take well under half the shards each of the
 empty ones. Also: filesystem default layouts follow the per-file layout
 rules (finishing widestripe x tenancy).
+
+
+**Chaos testing (chaos).** New crates: `owfs-fault` (failpoints, compiled
+out of release builds) and `owfs-chaos` (fault proxies, an in-process
+cluster whose nodes can be killed, restarted and partitioned, client
+"processes" that can be frozen or crashed, a history checker, a nemesis,
+and dm-log-writes power-loss tools). docs/durability.md lists every "when is
+a write done" assumption with its test. First findings: a writer frozen
+past its lease TTL could still commit an old stripe write-back over the
+new writer's flushed data (open; fencing proposal in design-fencing.md), and
+`Session::close()` wrote a stale cache back after the lease was lost (fixed).

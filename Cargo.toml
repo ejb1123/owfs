@@ -22,6 +22,8 @@ members = [
     "crates/owfs-s3gw",
     "crates/owfs-capi",
     "crates/owfs-csi",
+    "crates/owfs-fault",
+    "crates/owfs-chaos",
 ]
 
 [workspace.package]

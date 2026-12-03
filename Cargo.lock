@@ -1983,6 +1983,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "owfs-chaos"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "crc32c",
+ "owfs-blockio",
+ "owfs-chunkserver",
+ "owfs-client",
+ "owfs-core",
+ "owfs-fault",
+ "owfs-manager",
+ "owfs-meta",
+ "owfs-volume",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "owfs-chunkserver"
 version = "0.1.0"
 dependencies = [
@@ -2024,6 +2047,7 @@ dependencies = [
  "owfs-core",
  "owfs-crypt",
  "owfs-ec",
+ "owfs-fault",
  "owfs-meta",
  "owfs-metrics",
  "owfs-wire",
@@ -2103,6 +2127,13 @@ dependencies = [
  "owfs-core",
  "reed-solomon-erasure",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "owfs-fault"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
