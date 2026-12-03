@@ -39,6 +39,11 @@ pub struct MoverConfig {
     pub state_path: Option<PathBuf>,
     /// Poll chunk servers for read heat.
     pub heat: bool,
+    /// Policies are hints: above this fraction of chunk-server capacity
+    /// used, cold units of volumes with a policy are copied and released
+    /// early (coldest first) until usage is back under `evict_to`. 1.0 = off.
+    pub evict_above: f64,
+    pub evict_to: f64,
 }
 
 impl Default for MoverConfig {
@@ -52,6 +57,8 @@ impl Default for MoverConfig {
             compact_below: 0.5,
             state_path: None,
             heat: true,
+            evict_above: 0.85,
+            evict_to: 0.75,
         }
     }
 }
@@ -66,6 +73,8 @@ pub struct PassReport {
     pub compacted_objects: usize,
     pub objects_deleted: usize,
     pub chunks_deleted: usize,
+    /// Units released early because the SSDs were filling up.
+    pub evicted_units: usize,
     pub errors: Vec<String>,
 }
 
@@ -106,7 +115,8 @@ pub struct Mover {
     http: reqwest::Client,
     units: HashMap<UnitKey, UnitState>,
     /// Chunks of released units, deleted once their grace has passed.
-    doomed: Vec<(Instant, Vec<(u32, ChunkId)>)>,
+    /// (released at, chunks, bytes they take on the chunk servers).
+    doomed: Vec<(Instant, Vec<(u32, ChunkId)>, u64)>,
     /// Unreferenced objects and when they were first seen so.
     unreferenced: HashMap<(String, String), Instant>,
     clients: HashMap<String, S3>,
@@ -283,6 +293,9 @@ impl Mover {
                 rep.errors.push(format!("volume {}: {e}", v.ino));
             }
         }
+        if let Err(e) = self.evict_if_full(&mut rep).await {
+            rep.errors.push(format!("evict: {e}"));
+        }
         // Forget units that no longer exist (or lost their policy).
         self.units.retain(|k, _| seen.contains(k));
         // GC needs every reference, including the objects this pass wrote.
@@ -296,6 +309,159 @@ impl Mover {
             tracing::info!(?rep, "tier pass");
         }
         Ok(rep)
+    }
+
+    /// Chunk-server bytes (used, total) over Up nodes, minus what released
+    /// units still occupy until their grace ends (already accounted for).
+    async fn usage(&self) -> Result<(u64, u64), TierError> {
+        let cfg = self.meta.config().await?;
+        let (mut used, mut total) = (0u64, 0u64);
+        for n in cfg.nodes.iter().filter(|n| n.state == owfs_meta::fs::NodeState::Up) {
+            let Ok(r) = self.http.get(format!("{}/usage", n.url.trim_end_matches('/'))).send().await else { continue };
+            let Ok(v) = r.json::<serde_json::Value>().await else { continue };
+            used += v["used_bytes"].as_u64().unwrap_or(0);
+            total += v["total_bytes"].as_u64().unwrap_or(0);
+        }
+        let pending: u64 = self.doomed.iter().map(|d| d.2).sum();
+        Ok((used.saturating_sub(pending), total))
+    }
+
+    /// Policies are hints (WEKA): when the SSDs fill past `evict_above`,
+    /// release cold units of volumes with a policy early, coldest first,
+    /// copying them first if needed, until usage would be under `evict_to`.
+    async fn evict_if_full(&mut self, rep: &mut PassReport) -> Result<(), TierError> {
+        if self.cfg.evict_above >= 1.0 {
+            return Ok(());
+        }
+        let (used, total) = self.usage().await?;
+        if total == 0 || (used as f64) < self.cfg.evict_above * total as f64 {
+            return Ok(());
+        }
+        let mut need = used.saturating_sub((self.cfg.evict_to * total as f64) as u64);
+        tracing::warn!(used, total, need, "chunk servers filling up: releasing cold data early");
+        let view = self.meta.tier_view().await?;
+        // Candidates: (coldness, unit). Epochs: sealed, not newest/checkpoint.
+        // Stripe groups: their unreleased versions.
+        enum Cand {
+            Epoch { ino: u64, epoch: u64, nodes: Vec<u32>, last: u64, tiered: bool, target: String, width: u64, data: u64 },
+            Group { ino: u64, g: u64, members: Vec<(u64, StripeLoc)>, target: String, width: u64, data: u64 },
+        }
+        let mut cands: Vec<(u64, Cand)> = Vec::new();
+        for v in &view.volumes {
+            let Some(p) = &v.policy else { continue };
+            let (width, data) = v.layout.map_or((6, 4), |l| (l.data as u64 + l.parity as u64, l.data as u64));
+            match &v.seg {
+                Some(seg) => {
+                    let newest = seg.epochs.last().map(|e| e.0);
+                    let ckpt = seg.checkpoint.map(|c| c.epoch);
+                    for (epoch, nodes) in &seg.epochs {
+                        let Some(last) = seg.sealed(*epoch) else { continue };
+                        if Some(*epoch) == newest || Some(*epoch) == ckpt || last == 0 || nodes.is_empty() {
+                            continue;
+                        }
+                        let cold = self.cold_for((v.ino, 'e', *epoch), 0);
+                        let c = Cand::Epoch { ino: v.ino, epoch: *epoch, nodes: nodes.clone(), last, tiered: seg.tier(*epoch).is_some(), target: p.target.clone(), width, data };
+                        cands.push((cold, c));
+                    }
+                }
+                None => {
+                    let mut groups: BTreeMap<u64, Vec<(u64, StripeLoc)>> = BTreeMap::new();
+                    for (_, stripe, loc) in view.stripes.iter().filter(|(o, _, l)| *o == v.ino && !l.nodes.is_empty()) {
+                        groups.entry(stripe / TIER_GROUP_STRIPES).or_default().push((*stripe, loc.clone()));
+                    }
+                    for (g, members) in groups {
+                        let fp = members.iter().fold(0u64, |a, (s, l)| owfs_core::mix64(a ^ owfs_core::mix64(s ^ l.version.rotate_left(17))));
+                        let cold = self.cold_for((v.ino, 'g', g), fp);
+                        cands.push((cold, Cand::Group { ino: v.ino, g, members, target: p.target.clone(), width, data }));
+                    }
+                }
+            }
+        }
+        cands.sort_by(|a, b| b.0.cmp(&a.0)); // coldest first
+        for (_, c) in cands {
+            if need == 0 {
+                break;
+            }
+            match c {
+                Cand::Epoch { ino, epoch, nodes, last, tiered, target, width, data } => {
+                    let bytes = if tiered {
+                        let seg = self.meta.inode(ino).await?.seg.unwrap_or_default();
+                        seg.tier(epoch).map_or(0, |r| r.len)
+                    } else {
+                        match self.copy_epoch(&view, ino, epoch, &nodes, last, &target).await {
+                            Ok(b) => {
+                                rep.copied_units += 1;
+                                rep.objects_written += 1;
+                                rep.copied_bytes += b;
+                                b
+                            }
+                            Err(e) => {
+                                rep.errors.push(format!("evict volume {ino} epoch {epoch}: {e}"));
+                                continue;
+                            }
+                        }
+                    };
+                    match self.meta.tier_release(vec![(TierUnit::Epoch { ino, epoch }, nodes.clone())]).await {
+                        Ok(()) => {
+                            let freed = bytes * width / data.max(1);
+                            let chunks = (1..=last)
+                                .flat_map(|s| {
+                                    nodes.iter().enumerate().filter(|(_, &n)| n != NO_NODE).map(move |(i, &n)| {
+                                        (n, ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: s, index: i as u8 })
+                                    })
+                                })
+                                .collect();
+                            self.doomed.push((Instant::now(), chunks, freed));
+                            rep.released_units += 1;
+                            rep.evicted_units += 1;
+                            need = need.saturating_sub(freed);
+                        }
+                        Err(ClientError::Fs(FsError::Stale | FsError::Busy)) => {}
+                        Err(e) => rep.errors.push(format!("evict release volume {ino} epoch {epoch}: {e}")),
+                    }
+                }
+                Cand::Group { ino, g, members, target, width, data } => {
+                    let todo: Vec<(u64, StripeLoc)> = members.iter().filter(|(_, l)| l.tier.is_none()).cloned().collect();
+                    if !todo.is_empty() {
+                        match self.copy_group(&view, ino, g, &todo, &target, None).await {
+                            Ok(b) => {
+                                rep.copied_units += todo.len();
+                                rep.objects_written += 1;
+                                rep.copied_bytes += b;
+                            }
+                            Err(e) => {
+                                rep.errors.push(format!("evict volume {ino} group {g}: {e}"));
+                                continue;
+                            }
+                        }
+                    }
+                    let sb = self.client_for(ino).await?.layout().stripe_bytes() as u64;
+                    let rel: Vec<(TierUnit, Vec<u32>)> =
+                        members.iter().map(|(s, l)| (TierUnit::Stripe { ino, stripe: *s, version: l.version }, l.nodes.clone())).collect();
+                    match self.meta.tier_release(rel.clone()).await {
+                        Ok(()) => {
+                            let freed = rel.len() as u64 * sb * width / data.max(1);
+                            let chunks = rel
+                                .iter()
+                                .flat_map(|(u, nodes)| {
+                                    let TierUnit::Stripe { ino, stripe, version } = *u else { unreachable!() };
+                                    nodes.iter().enumerate().filter(|(_, &n)| n != NO_NODE).map(move |(i, &n)| {
+                                        (n, ChunkId { stripe: StripeId { inode: ino, stripe }, version, index: i as u8 })
+                                    })
+                                })
+                                .collect();
+                            self.doomed.push((Instant::now(), chunks, freed));
+                            rep.released_units += rel.len();
+                            rep.evicted_units += rel.len();
+                            need = need.saturating_sub(freed);
+                        }
+                        Err(ClientError::Fs(FsError::Stale | FsError::Busy)) => {}
+                        Err(e) => rep.errors.push(format!("evict release volume {ino} group {g}: {e}")),
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -343,7 +509,7 @@ impl Mover {
                                     })
                                 })
                                 .collect();
-                            self.doomed.push((Instant::now(), chunks));
+                            self.doomed.push((Instant::now(), chunks, 0));
                         }
                         Err(ClientError::Fs(FsError::Stale | FsError::Busy)) => {} // changed meanwhile: next pass
                         Err(e) => rep.errors.push(format!("release volume {ino} epoch {epoch}: {e}")),
@@ -464,7 +630,7 @@ impl Mover {
                                 })
                             })
                             .collect();
-                        self.doomed.push((Instant::now(), chunks));
+                        self.doomed.push((Instant::now(), chunks, 0));
                     }
                     Err(ClientError::Fs(FsError::Stale | FsError::Busy)) => {}
                     Err(e) => rep.errors.push(format!("release volume {ino} group {g}: {e}")),
@@ -590,7 +756,7 @@ impl Mover {
         let grace = self.cfg.release_grace;
         let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.doomed).into_iter().partition(|d| force || d.0.elapsed() >= grace);
         self.doomed = keep;
-        for (_, chunks) in due {
+        for (_, chunks, _) in due {
             let mut dels = FuturesUnordered::new();
             for (n, c) in chunks {
                 let data = &self.data;

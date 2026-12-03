@@ -35,6 +35,13 @@ struct Args {
     /// Don't poll chunk servers for read heat (write age only).
     #[arg(long)]
     no_heat: bool,
+    /// Policies are hints: above this fraction of chunk-server capacity
+    /// used, release cold data of volumes with a policy early (1 = never).
+    #[arg(long, default_value_t = 0.85)]
+    evict_above: f64,
+    /// ... until usage is under this fraction.
+    #[arg(long, default_value_t = 0.75)]
+    evict_to: f64,
 }
 
 fn parse_bytes(s: &str) -> u64 {
@@ -71,6 +78,8 @@ async fn main() {
         max_bytes_per_pass: parse_bytes(&a.max_bytes),
         state_path: Some(a.state.clone()),
         heat: !a.no_heat,
+        evict_above: a.evict_above,
+        evict_to: a.evict_to,
         ..Default::default()
     };
     let mut mover = Mover::new(meta, data, cfg);

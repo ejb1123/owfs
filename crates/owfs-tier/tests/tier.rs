@@ -395,3 +395,45 @@ async fn backup_stripe_volume_incremental() {
     sink.0.flush().await.unwrap();
     assert_eq!(c.open_seg(r, false).await.read(0, size).await.unwrap(), image);
 }
+
+/// Policies are hints: when the chunk servers fill past the mark, cold
+/// units are copied and released early (here a policy that alone would
+/// copy only after an hour and never release), until usage is back down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evicts_early_when_ssds_fill() {
+    let c = Cluster::start().await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "s", 0o600).await.unwrap().inode.unwrap().ino;
+    let size = 600 * STRIPE; // ~37 MiB: 3 groups
+    let mut image = vec![0u8; size];
+    let mut w = c.stripes(ino).await;
+    for i in 0..600usize {
+        let d = pattern(STRIPE, i as u64);
+        w.write((i * STRIPE) as u64, &d).await.unwrap();
+        image[i * STRIPE..(i + 1) * STRIPE].copy_from_slice(&d);
+    }
+    w.flush().await.unwrap();
+    c.policy(ino, 3600, 0).await;
+    // Off: nothing moves.
+    let mut m = c.mover(MoverConfig { evict_above: 1.0, ..fast() }).await;
+    assert_eq!(m.pass().await.unwrap().copied_units, 0);
+    // A low mark the test data exceeds: eviction kicks in.
+    let used_before = usage(&c).await;
+    let mut m = c.mover(MoverConfig { evict_above: 0.01, evict_to: 0.0, ..fast() }).await;
+    let r = m.pass().await.unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.evicted_units, 600, "{r:?}");
+    m.purge_now().await;
+    assert!(usage(&c).await < used_before / 4, "chunks freed");
+    assert_eq!(c.stripes(ino).await.read(0, size as u64).await.unwrap(), image);
+}
+
+async fn usage(c: &Cluster) -> u64 {
+    let cfg = c.meta().config().await.unwrap();
+    let mut used = 0;
+    for n in cfg.nodes {
+        let v: serde_json::Value = reqwest::get(format!("{}/usage", n.url)).await.unwrap().json().await.unwrap();
+        used += v["used_bytes"].as_u64().unwrap();
+    }
+    used
+}

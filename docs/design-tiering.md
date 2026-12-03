@@ -180,6 +180,12 @@ delays tiering). Every pass (default 10 min):
 4. **Release** copied units older than `release_after`: `TierRelease`
    (conditional on the node list), then delete the chunks after a grace
    period (default 5 min, readers refresh before that).
+4b. **Evict early** (policies are hints, as in WEKA): when the chunk
+   servers' used capacity (`/usage`, minus releases still in their grace)
+   passes `--evict-above` (default 85 %), units of volumes with a policy
+   are copied if needed and released coldest first, ignoring
+   `copy_after`/`release_after`, until usage would be under `--evict-to`
+   (75 %). Volumes without a policy are never touched.
 5. **Compact** stripe-group objects whose live fraction is below 50 %: copy
    the live versions into a new object, `TierCopied { old: Some(key) }`.
    Epoch objects aren't compacted: the segment cleaner relocates live blocks
