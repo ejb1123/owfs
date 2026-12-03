@@ -9,8 +9,11 @@
 # plus whole-box CPU from /proc/stat (softirq, kworkers, everything).
 #
 # CONFIGS runs the whole set once per configuration, each on a fresh
-# cluster, back to back: "name=ENV=v,ENV2=v name2=..." (name alone = no
+# cluster, back to back: "name=ENV=v+ENV2=v name2=..." (name alone = no
 # extra env). The env applies to chunk servers, metadata and ublk servers.
+# Per-instance CPU sets: CS_CPUS, UBLK_CPUS, META_CPUS are '/'-separated
+# cpulists, instance i gets entry i (cycling), as its OWFS_CPUS; e.g.
+# UBLK_CPUS=8-9,24-25/10-11,26-27 (two CCDs alternating).
 #   scripts/remote.sh bench 'cargo build --release -q && sudo CONFIGS="base pin=OWFS_PIN=1" scripts/bench-poll.sh 8'
 # Env: QDS (default "1 16 64"), RUNTIME (s per job, default 8), SIZE (per
 # volume, prefilled, default 2G), JOBS (default "randread randwrite"),
@@ -45,21 +48,25 @@ stop_cluster() {
 }
 trap stop_cluster EXIT
 
+pick() {  # $1 'a/b/c', $2 1-based instance: its entry, cycling ("" if none)
+  [ -z "$1" ] && return 0
+  local IFS=/; local a=($1); echo "${a[$(( ($2 - 1) % ${#a[@]} ))]}"
+}
 start_cluster() {  # env for the daemons is already exported
   rm -rf $W && mkdir -p $W
   truncate -s 256M $W/meta.img
   local cs=()
   for i in 1 2 3 4 5; do
-    $BIN/owfs-chunkserver --listen $IP:750$i --device $W/cs$i.img --create-size 16G --max-chunk 1M ${CS_ARGS:-} >$W/cs$i.log 2>&1 &
+    OWFS_CPUS=$(pick "${CS_CPUS:-}" $i) $BIN/owfs-chunkserver --listen $IP:750$i --device $W/cs$i.img --create-size 16G --max-chunk 1M ${CS_ARGS:-} >$W/cs$i.log 2>&1 &
     CS_PIDS+=($!)
     cs+=(--chunkserver http://$IP:750$i)
   done
-  $BIN/owfs-meta --listen 127.0.0.1:7500 --device $W/meta.img --format "${cs[@]}" --layout 3+2 --chunk-size 64K >$W/meta.log 2>&1 &
+  OWFS_CPUS=$(pick "${META_CPUS:-}" 1) $BIN/owfs-meta --listen 127.0.0.1:7500 --device $W/meta.img --format "${cs[@]}" --layout 3+2 --chunk-size 64K >$W/meta.log 2>&1 &
   META_PID=$!
   curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null $META/config
   sleep 1
   for i in $(seq "$N"); do ctl volume create "poll$i" --size 8G --layout segments >/dev/null; done
-  for i in $(seq "$N"); do DEVS+=("$(OWFS_RDMA=on $BIN/owfs-ublk --meta $META map "poll$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
+  for i in $(seq "$N"); do DEVS+=("$(OWFS_CPUS=$(pick "${UBLK_CPUS:-}" $i) OWFS_RDMA=on $BIN/owfs-ublk --meta $META map "poll$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
 }
 
 pids() { echo "$(pgrep -d' ' -f "owfs-ublk --meta $META" || true) ${CS_PIDS[*]} $META_PID"; }
@@ -73,7 +80,7 @@ measure() {  # $1 label, rest: fio args
     perf record -q -F ${PERF_FREQ:-999} -g -a -o $W/perf.data >/dev/null 2>&1 &
     pf=$!
   fi
-  fio --direct=1 --ioengine=io_uring --group_reporting "$@" "${spec[@]}" --output-format=json --output=$W/fio.json >/dev/null 2>&1 &
+  ${FIO_CPUS:+taskset -c $FIO_CPUS} fio --direct=1 --ioengine=io_uring --group_reporting "$@" "${spec[@]}" --output-format=json --output=$W/fio.json >/dev/null 2>&1 &
   local fio_pid=$!
   # fio's own CPU: snapshot its threads while running, then once more at the end.
   wait $fio_pid
@@ -90,7 +97,7 @@ for cfg in ${CONFIGS:-base}; do
   name=${cfg%%=*}
   envs=; [ "$cfg" != "$name" ] && envs=${cfg#*=}
   (
-    IFS=, ; for e in $envs; do export "$e"; done; unset IFS
+    IFS=+ ; for e in $envs; do export "$e"; done; unset IFS
     trap stop_cluster EXIT
     start_cluster
     echo "== $name (${envs:-defaults}): $N segment volumes, RDMA, chunk servers on $IP, $(nproc) CPUs"

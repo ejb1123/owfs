@@ -29,6 +29,12 @@ struct Args {
     /// Busy-poll a full core for completions (lowest latency, WEKA-style).
     #[arg(long)]
     spin: bool,
+    /// Spin up to this many microseconds for requests and completions after
+    /// the last I/O before sleeping (0 = never spin, the default; env
+    /// OWFS_IO_SPIN_US). A CPU budget per idle period instead of --spin's
+    /// full core.
+    #[arg(long)]
+    spin_us: Option<u64>,
     /// RDMA (RoCE/InfiniBand) listen address for the data protocol: `auto`
     /// (the TCP address's IP, port + 1000, if an RDMA device serves it;
     /// never on loopback), `off`, or `ip:port`. Clients use it when they can
@@ -61,6 +67,16 @@ fn parse_size(s: &str) -> Result<u64, String> {
         _ => (s, 1),
     };
     num.parse::<u64>().map(|n| n * mult).map_err(|e| format!("bad size {s:?}: {e}"))
+}
+
+/// --spin wins; else a spin budget from --spin-us or OWFS_IO_SPIN_US.
+fn poll_mode(spin: bool, spin_us: Option<u64>) -> PollMode {
+    let us = spin_us.or_else(|| std::env::var("OWFS_IO_SPIN_US").ok().and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+    match (spin, us) {
+        (true, _) => PollMode::Spin,
+        (false, 0) => PollMode::Adaptive,
+        (false, us) => PollMode::Budget(std::time::Duration::from_micros(us)),
+    }
 }
 
 fn rdma_listener(spec: &str, tcp: std::net::SocketAddr) -> Result<Option<owfs_wire::rdma::Server>, String> {
@@ -118,9 +134,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("{} does not exist (pass --create-size to create an image)", args.device.display()).into());
     };
 
+    owfs_chunkserver::ioq::on_driver_start(|| {
+        owfs_core::cpus::pin_thread();
+    });
     let io = IoEngine::start(
         dev,
-        IoOptions { backend: args.io_backend, poll: if args.spin { PollMode::Spin } else { PollMode::Adaptive } },
+        IoOptions { backend: args.io_backend, poll: poll_mode(args.spin, args.spin_us) },
     )?;
 
     // Never format implicitly unless we just created the image ourselves.

@@ -187,12 +187,22 @@ mod uring {
         bell_buf: Box<[u8; 8]>,
     }
 
+    /// `OWFS_IO_SQPOLL=<idle ms>`: use SQPOLL rings (off by default).
+    fn sqpoll_idle() -> Option<u32> {
+        std::env::var("OWFS_IO_SQPOLL").ok().and_then(|v| v.trim().parse().ok()).filter(|&ms: &u32| ms > 0)
+    }
+
     impl UringQueue {
         /// Fails with ENOSYS/EPERM where io_uring is unavailable or blocked
         /// (old kernels, some container seccomp profiles).
         pub fn new(dev: Arc<FileDevice>, depth: u32) -> io::Result<Self> {
             // One extra entry for the doorbell read.
-            let ring = IoUring::new(depth + 1)?;
+            let ring = match sqpoll_idle() {
+                // Kernel-side submission polling: a kernel thread picks up
+                // SQEs, so submitting needs no syscall while it's awake.
+                Some(ms) => IoUring::builder().setup_sqpoll(ms).build(depth + 1)?,
+                None => IoUring::new(depth + 1)?,
+            };
             let fd = dev.as_raw_fd();
             let n = depth as usize;
             Ok(Self {
@@ -255,8 +265,11 @@ mod uring {
             let mut got = 0;
             loop {
                 let want = min.saturating_sub(got);
+                // Nothing to submit and no need to wait: just read the CQ
+                // (no syscall; what makes spinning cheap).
+                let idle = want == 0 && self.ring.submission().is_empty();
                 // One syscall both submits pending SQEs and (optionally) waits.
-                match self.ring.submit_and_wait(want) {
+                match if idle { Ok(0) } else { self.ring.submit_and_wait(want) } {
                     Ok(_) => {}
                     Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
                     Err(e) => return Err(e),
@@ -337,6 +350,11 @@ pub enum PollMode {
     /// Never sleep: the driver thread burns a full core polling, like WEKA's
     /// and SPDK's dedicated cores. Lowest latency.
     Spin,
+    /// Spin for new requests and completions for up to this long after the
+    /// last activity, then sleep like `Adaptive` (on io_uring: in the ring,
+    /// woken by the doorbell). Senders skip the doorbell while it spins.
+    /// The CPU budget per idle period is the duration.
+    Budget(Duration),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -469,7 +487,7 @@ impl IoEngine {
         let st = stats.clone();
         // Adaptive mode on io_uring blocks in the ring instead of spinning;
         // new requests ring an eventfd the ring is also waiting on.
-        let bell = if opts.poll == PollMode::Adaptive && backend == "io_uring" { Bell::new() } else { None };
+        let bell = if opts.poll != PollMode::Spin && backend == "io_uring" { Bell::new() } else { None };
         let b = bell.clone();
         let driver = std::thread::Builder::new()
             .name("owfs-io-driver".into())
@@ -551,12 +569,21 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
     let mut done = Vec::new();
     let mut idle_since: Option<Instant> = None;
     let mut closed = false;
+    let budget = match mode {
+        PollMode::Budget(d) if bell.is_some() => Some(d),
+        _ => None,
+    };
 
     loop {
         // 1. Intake everything that's waiting, without blocking.
         loop {
             match rx.try_recv() {
-                Ok(r) => backlog.push_back(r),
+                Ok(r) => {
+                    backlog.push_back(r);
+                    if budget.is_some() {
+                        idle_since = None;
+                    }
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     closed = true;
@@ -602,10 +629,17 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
             if closed {
                 return Ok(());
             }
+            if let Some(d) = budget {
+                if idle_since.get_or_insert_with(Instant::now).elapsed() < d {
+                    std::hint::spin_loop();
+                    continue;
+                }
+            }
             match rx.recv() {
                 Ok(r) => backlog.push_back(r),
                 Err(_) => closed = true,
             }
+            idle_since = None;
             continue;
         }
 
@@ -617,6 +651,12 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
             // could, so a backlog here means the queue is full.
             q.poll(&mut done, 0)?;
             if done.is_empty() {
+                if let Some(d) = budget {
+                    if idle_since.get_or_insert_with(Instant::now).elapsed() < d {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                }
                 if !backlog.is_empty() || (!flush_next.is_empty() && !flush_inflight) {
                     q.poll(&mut done, 1)?;
                 } else {
@@ -634,10 +674,14 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
                     b.sleeping.store(false, Ordering::SeqCst);
                 }
             }
+            if !done.is_empty() && budget.is_some() {
+                idle_since = None;
+            }
         } else {
             // Spin, or after the spin budget block in the kernel.
             let min = match (mode, idle_since) {
                 (PollMode::Adaptive, Some(t)) if t.elapsed() > SPIN_BUDGET => 1,
+                (PollMode::Budget(d), Some(t)) if t.elapsed() > d => 1,
                 _ => 0,
             };
             q.poll(&mut done, min)?;
@@ -685,7 +729,7 @@ mod tests {
     #[tokio::test]
     async fn engine_roundtrip_every_backend() {
         for b in backends() {
-            for poll in [PollMode::Adaptive, PollMode::Spin] {
+            for poll in [PollMode::Adaptive, PollMode::Spin, PollMode::Budget(Duration::from_micros(20))] {
                 let dir = tempfile::tempdir().unwrap();
                 let dev = FileDevice::create_image(dir.path().join("img"), 1 << 20).unwrap();
                 let io = IoEngine::start(dev, IoOptions { backend: b, poll }).unwrap();
