@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A failpoint fired (fault-injection tests only).
+fn fault(f: owfs_fault::Fault) -> ClientError {
+    ClientError::Meta(f.to_string())
+}
+
 /// Default metadata service URL(s): `$OWFS_META`, else `OWFS_META=` from
 /// `/etc/owfs/owfs.env` (written by packaging/setup), else localhost.
 pub fn default_meta_url() -> String {
@@ -230,6 +235,7 @@ impl MetaClient {
     /// Take or renew the exclusive write lease (`FsError::Busy` if another
     /// live holder has it; that holder is then asked to hand over).
     pub async fn lease_acquire(&self, ino: u64, holder: &str, renewal: bool) -> Result<LeaseResp, ClientError> {
+        owfs_fault::point("meta.lease").map_err(fault)?;
         self.post("/lease/acquire", &LeaseReq { ino, holder: holder.into(), renewal }).await
     }
     pub async fn lease_release(&self, ino: u64, holder: &str) -> Result<(), ClientError> {
@@ -269,12 +275,14 @@ impl MetaClient {
         seal: Option<(u64, u64)>,
         fence: Option<u64>,
     ) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.epoch_start").map_err(fault)?;
         self.post("/seg/epoch", &owfs_meta::EpochStartReq { ino, nodes, seal, fence }).await
     }
     pub async fn map_checkpoint(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint) -> Result<Mutated, ClientError> {
         self.map_checkpoint_fenced(ino, ckpt, None).await
     }
     pub async fn map_checkpoint_fenced(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint, fence: Option<u64>) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.checkpoint").map_err(fault)?;
         self.post("/seg/checkpoint", &owfs_meta::CheckpointReq { ino, ckpt, fence }).await
     }
     /// Every segment-log volume (scrub).
@@ -351,6 +359,7 @@ impl MetaClient {
     }
     /// Commit newly written stripe versions (the commit point of a write).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.commit").map_err(fault)?;
         self.post("/commit", &req).await
     }
 }
