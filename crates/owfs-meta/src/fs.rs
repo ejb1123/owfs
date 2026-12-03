@@ -17,6 +17,7 @@ mod check;
 pub use check::{Problem, StripeUsers};
 mod posix;
 pub use posix::*;
+use crate::tenancy::{self, fs_of, fs_root, Quota, Role, Tenancy, TenancyState, Usage, VolumeLayout, LEVEL_TENANCY};
 
 pub const ROOT: u64 = 1;
 
@@ -33,12 +34,85 @@ pub enum Kind {
     BlockDev,
 }
 
-/// Erasure-coding layout a file was created with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Erasure-coding layout a file was created with. It decides how every
+/// stripe or segment of the file is encoded, for its whole life (clones
+/// inherit it). See docs/design-wide-stripes.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Layout {
     pub data: u8,
     pub parity: u8,
     pub chunk_size: u32,
+}
+
+/// Data shards a layout may have (WEKA's range; `owfs_core::layout` agrees).
+pub const LAYOUT_DATA: std::ops::RangeInclusive<u8> = 3..=16;
+/// Parity shards a layout may have.
+pub const LAYOUT_PARITY: std::ops::RangeInclusive<u8> = 2..=4;
+/// Largest chunk (shard) size a layout may use.
+pub const LAYOUT_MAX_CHUNK: u32 = 1 << 20;
+
+impl Layout {
+    /// Shards per stripe (= distinct nodes a stripe needs).
+    pub fn width(&self) -> usize {
+        self.data as usize + self.parity as usize
+    }
+
+    /// Whether this layout is one owfs can store: 3..=16 data shards, 2..=4
+    /// parity shards, chunks a multiple of 4 KiB up to 1 MiB.
+    pub fn validate(&self) -> Result<(), String> {
+        if !LAYOUT_DATA.contains(&self.data) {
+            return Err(format!("data shards must be in 3..=16, got {}", self.data));
+        }
+        if !LAYOUT_PARITY.contains(&self.parity) {
+            return Err(format!("parity shards must be in 2..=4, got {}", self.parity));
+        }
+        if self.chunk_size == 0 || self.chunk_size % 4096 != 0 || self.chunk_size > LAYOUT_MAX_CHUNK {
+            return Err(format!("chunk size must be a multiple of 4 KiB up to 1 MiB, got {}", self.chunk_size));
+        }
+        Ok(())
+    }
+
+    /// Failure domains needed for every stripe to survive losing any one
+    /// domain: placement puts at most ceil(width / domains) shards in a
+    /// domain, and that must not exceed the parity.
+    pub fn domains_for_domain_loss(&self) -> usize {
+        self.width().div_ceil(self.parity as usize)
+    }
+}
+
+impl std::fmt::Display for Layout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}+{}", self.data, self.parity)
+    }
+}
+
+impl std::str::FromStr for Layout {
+    type Err = String;
+    /// `DATA+PARITY` (chunk size 0: the caller fills it in) or
+    /// `DATA+PARITY/CHUNK` with CHUNK in bytes or with a K/M suffix.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("layout {s:?} must look like 16+2 or 16+2/32K");
+        let (km, chunk) = match s.split_once('/') {
+            Some((km, c)) => (km, Some(c)),
+            None => (s, None),
+        };
+        let (d, p) = km.trim().split_once('+').ok_or_else(bad)?;
+        let data = d.trim().parse().map_err(|_| bad())?;
+        let parity = p.trim().parse().map_err(|_| bad())?;
+        let chunk_size = match chunk {
+            None => 0,
+            Some(c) => {
+                let c = c.trim();
+                let (n, mult) = match c.chars().last() {
+                    Some('K' | 'k') => (&c[..c.len() - 1], 1u32 << 10),
+                    Some('M' | 'm') => (&c[..c.len() - 1], 1 << 20),
+                    _ => (c, 1),
+                };
+                n.parse::<u32>().ok().and_then(|n| n.checked_mul(mult)).ok_or_else(bad)?
+            }
+        };
+        Ok(Layout { data, parity, chunk_size })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +160,65 @@ pub struct SegLog {
     /// points into, which the cleaner then leaves alone).
     #[serde(default)]
     pub snapshots: Vec<SegSnap>,
+    /// Data reduction for new writes (docs/design-reduce.md). Absent = off.
+    #[serde(default, skip_serializing_if = "Reduce::is_off")]
+    pub reduce: Reduce,
+}
+
+/// Compression algorithm of a segment volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "alg", rename_all = "snake_case")]
+pub enum Compress {
+    #[default]
+    None,
+    Lz4,
+    /// zstd at `level` (1..=19).
+    Zstd { level: i32 },
+}
+
+/// A segment volume's data-reduction setting (`Op::SetReduce`). It applies
+/// to blocks written from then on (and to blocks the cleaner moves); every
+/// segment records how its own blocks are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reduce {
+    #[serde(default)]
+    pub compress: Compress,
+    /// Blocks (4 KiB) per compression unit, 1..=16. Bigger compresses
+    /// better; smaller reads less for a random 4 KiB read.
+    #[serde(default = "default_unit")]
+    pub unit: u8,
+    /// All-zero blocks are stored as holes.
+    #[serde(default)]
+    pub zeros: bool,
+    /// Blocks identical to one already stored reference it.
+    #[serde(default)]
+    pub dedup: bool,
+}
+
+fn default_unit() -> u8 {
+    8
+}
+
+impl Default for Reduce {
+    fn default() -> Self {
+        Self { compress: Compress::None, unit: default_unit(), zeros: false, dedup: false }
+    }
+}
+
+impl Reduce {
+    pub fn is_off(&self) -> bool {
+        self.compress == Compress::None && !self.zeros && !self.dedup
+    }
+    pub fn validate(&self) -> FsResult<()> {
+        let level_ok = match self.compress {
+            Compress::Zstd { level } => (1..=19).contains(&level),
+            _ => true,
+        };
+        if !(1..=16).contains(&self.unit) || !level_ok {
+            return Err(FsError::Invalid);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +550,44 @@ pub enum Op {
     Orphan { parent: u64, name: String, now: i64 },
     /// Free an orphan nobody has open any more. `LEVEL_POSIX`.
     Reap { ino: u64 },
+    /// New tenant (`id` = ALLOCATE_ID: next free). LEVEL_TENANCY.
+    TenantCreate { id: u32, name: String, quota: Quota, now: i64 },
+    /// Rename a tenant and/or change its quota. LEVEL_TENANCY.
+    TenantUpdate { id: u32, name: Option<String>, quota: Option<Quota> },
+    /// Delete a tenant without filesystems (and its credentials). LEVEL_TENANCY.
+    TenantDelete { id: u32 },
+    /// New filesystem with an empty root directory `fs_root(id)`. LEVEL_TENANCY.
+    FsCreate {
+        id: u32,
+        tenant: u32,
+        name: String,
+        layout: Option<Layout>,
+        #[serde(default)]
+        volume_layout: VolumeLayout,
+        #[serde(default)]
+        quota: Quota,
+        now: i64,
+    },
+    /// Change a filesystem's name, default layouts or quota (`clear_layout`:
+    /// back to the cluster default). LEVEL_TENANCY.
+    FsUpdate {
+        id: u32,
+        name: Option<String>,
+        layout: Option<Layout>,
+        #[serde(default)]
+        clear_layout: bool,
+        volume_layout: Option<VolumeLayout>,
+        quota: Option<Quota>,
+    },
+    /// Delete a filesystem whose root directory is empty. LEVEL_TENANCY.
+    FsDelete { id: u32 },
+    /// New tenant credential; `hash` = hex SHA-256 of the secret. LEVEL_TENANCY.
+    CredCreate { id: u32, tenant: u32, name: String, role: Role, hash: String, now: i64 },
+    /// Revoke a credential. LEVEL_TENANCY.
+    CredDelete { id: u32 },
+    /// Set a segment volume's data reduction (compression, zero blocks,
+    /// dedup) for new writes. `LEVEL_REDUCE`.
+    SetReduce { ino: u64, reduce: Reduce },
 }
 
 /// Highest cluster feature level this build understands.
@@ -436,8 +607,11 @@ pub enum Op {
 /// | 4     | `Clone` of a segment volume (linked clone: a new segment log whose unwritten blocks read from the origin snapshot) |
 /// | 5     | `SetNodeDrain`, `RemoveNode`, `UpdateWalPlacement` (online drain and removal of chunk servers; `LEVEL_DRAIN`) |
 /// | 6     | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; new `Kind`s; `change` counting (`LEVEL_POSIX`) |
-/// | 7*    | `Event` (cluster event log; *placeholder, `events::LEVEL_EVENTS`) |
-pub const MAX_LEVEL: u32 = 7;
+/// | 7     | tenants, filesystems, credentials, quotas (`LEVEL_TENANCY`) |
+/// | 8     | `Create` with a non-default layout; `Create.layout` validated (`LEVEL_FILE_LAYOUT`) |
+/// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries and map checkpoints (`LEVEL_REDUCE`) |
+/// | 11    | `Event`: cluster event log (`events::LEVEL_EVENTS`) |
+pub const MAX_LEVEL: u32 = 11;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
@@ -446,6 +620,17 @@ pub const SEG_CLONE_LEVEL: u32 = 4;
 /// `UpdateWalPlacement`. Placeholder number; the main session assigns the
 /// real one at merge (see owfs-coord/LEVELS.md).
 pub const LEVEL_DRAIN: u32 = 5;
+/// Cluster level at which files may be created with a layout other than
+/// the metadata server's default (per-file / per-volume erasure coding,
+/// e.g. 16+2), and `Create` validates its layout. Same op, new meaning:
+/// older clients decode every file with the cluster layout, so the level is
+/// raised only once every binary understands per-file layouts.
+/// Placeholder number: assigned at merge (see LEVELS.md).
+pub const LEVEL_FILE_LAYOUT: u32 = 8;
+/// Cluster level of `SetReduce` (data reduction on segment volumes: v2
+/// segment summaries and map checkpoints). Placeholder number; the real one
+/// is assigned at merge time (see LEVELS.md).
+pub const LEVEL_REDUCE: u32 = 9;
 
 impl Op {
     /// Cluster feature level needed before this op may be committed.
@@ -466,6 +651,15 @@ impl Op {
             | Op::Rename2 { .. }
             | Op::Orphan { .. }
             | Op::Reap { .. } => LEVEL_POSIX,
+            Op::TenantCreate { .. }
+            | Op::TenantUpdate { .. }
+            | Op::TenantDelete { .. }
+            | Op::FsCreate { .. }
+            | Op::FsUpdate { .. }
+            | Op::FsDelete { .. }
+            | Op::CredCreate { .. }
+            | Op::CredDelete { .. } => LEVEL_TENANCY,
+            Op::SetReduce { .. } => LEVEL_REDUCE,
             _ => 1,
         }
     }
@@ -499,6 +693,15 @@ impl Op {
             Op::SegSnapshot { .. } => "seg_snapshot",
             Op::SegSnapshotDelete { .. } => "seg_snapshot_delete",
             Op::Event { .. } => "event",
+            Op::TenantCreate { .. } => "tenant_create",
+            Op::TenantUpdate { .. } => "tenant_update",
+            Op::TenantDelete { .. } => "tenant_delete",
+            Op::FsCreate { .. } => "fs_create",
+            Op::FsUpdate { .. } => "fs_update",
+            Op::FsDelete { .. } => "fs_delete",
+            Op::CredCreate { .. } => "cred_create",
+            Op::CredDelete { .. } => "cred_delete",
+            Op::SetReduce { .. } => "set_reduce",
             Op::SetNodeDrain { .. } => "set_node_drain",
             Op::RemoveNode { .. } => "remove_node",
             Op::UpdateWalPlacement { .. } => "update_wal_placement",
@@ -521,6 +724,8 @@ fn level_one() -> u32 {
 /// Sentinel: allocate at apply time (see `Fs::resolve`).
 pub const ALLOCATE: u64 = 0;
 pub const ALLOCATE_NODE: u32 = u32::MAX;
+/// Sentinel for tenant, filesystem and credential ids: allocate at apply time.
+pub const ALLOCATE_ID: u32 = u32::MAX;
 
 /// POSIX-style errors; the names travel over the wire and map to errno.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
@@ -561,6 +766,12 @@ pub enum FsError {
     TooManyLinks,
     #[error("EDEADLK")]
     Deadlock,
+    /// Rename or clone between filesystems.
+    #[error("EXDEV")]
+    CrossDevice,
+    /// A filesystem or tenant quota would be exceeded.
+    #[error("EDQUOT")]
+    QuotaExceeded,
 }
 
 impl FsError {
@@ -586,6 +797,8 @@ impl FsError {
             "ENOSPC" => Self::NoSpace,
             "EMLINK" => Self::TooManyLinks,
             "EDEADLK" => Self::Deadlock,
+            "EXDEV" => Self::CrossDevice,
+            "EDQUOT" => Self::QuotaExceeded,
             _ => return None,
         })
     }
@@ -631,6 +844,11 @@ pub struct Fs {
     /// Node ids below this were handed out before (some since removed):
     /// never reuse them.
     node_floor: u32,
+    /// Tenants, filesystems, credentials, quotas (+ derived usage).
+    tenancy: Tenancy,
+    /// Next local inode number per filesystem other than 0 (filesystem 0
+    /// uses `next_ino`). See `alloc_ino`.
+    fs_next: BTreeMap<u32, u64>,
 }
 
 /// Complete serializable state of the namespace (Raft snapshot payload).
@@ -656,6 +874,11 @@ pub struct FsSnapshot {
     /// Lowest node id never handed out (only set once a node was removed).
     #[serde(default, skip_serializing_if = "is_zero")]
     node_floor: u32,
+    /// Absent in snapshots from before filesystems: only the defaults.
+    #[serde(default)]
+    tenancy: TenancyState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fs_next: Vec<(u32, u64)>,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -682,6 +905,8 @@ impl Fs {
             events: self.events.iter().cloned().collect(),
             event_seq: self.event_seq,
             node_floor: self.node_floor,
+            tenancy: self.tenancy.state(),
+            fs_next: self.fs_next.iter().map(|(&f, &n)| (f, n)).collect(),
         };
         // Deterministic order, so identical states give identical snapshots.
         snap.inodes.sort_by_key(|i| i.ino);
@@ -713,8 +938,25 @@ impl Fs {
             events: s.events.into(),
             event_seq: s.event_seq,
             node_floor: s.node_floor,
+            tenancy: Tenancy::restore(s.tenancy),
+            fs_next: s.fs_next.into_iter().collect(),
         }
+        .with_usage()
     }
+
+    /// Rebuild the derived usage counters from the inodes.
+    fn with_usage(mut self) -> Self {
+        self.tenancy.usage.clear();
+        for i in self.inodes.values() {
+            self.tenancy.account(i.ino, None, Some(acct(i)));
+        }
+        self
+    }
+}
+
+/// What an inode counts for in quotas: (is a file, size).
+fn acct(i: &Inode) -> (bool, u64) {
+    (i.kind == Kind::File, i.size)
 }
 
 impl Default for Fs {
@@ -771,6 +1013,51 @@ impl Fs {
             events: Default::default(),
             event_seq: 0,
             node_floor: 0,
+            tenancy: Tenancy::default(),
+            fs_next: BTreeMap::new(),
+        }
+        .with_usage()
+    }
+
+    pub fn tenancy(&self) -> &Tenancy {
+        &self.tenancy
+    }
+
+    /// Logical bytes (data shards × chunk size) of every stripe version
+    /// owned by filesystem `fs`'s inodes: live, snapshot-only and shared
+    /// with clones, each counted once. `default` gives the chunk size when
+    /// the owner inode is gone (its clones keep the stripes alive).
+    pub fn fs_stripe_bytes(&self, fs: u32, default: Layout) -> u64 {
+        self.chunks
+            .iter()
+            .filter(|((owner, _, _), _)| fs_of(*owner) == fs)
+            .map(|((owner, _, _), c)| {
+                let cs = self.inodes.get(owner).and_then(|i| i.layout).unwrap_or(default).chunk_size;
+                c.data as u64 * cs as u64
+            })
+            .sum()
+    }
+
+    /// Inode number for a new inode in directory `parent` of filesystem
+    /// `fs`: the next unused one of that filesystem. (metashard: becomes
+    /// per (fs, bucket) once filesystems can be split.)
+    pub fn alloc_ino(&self, fs: u32, _parent: u64) -> u64 {
+        if fs == tenancy::DEFAULT_FS {
+            self.next_ino
+        } else {
+            ((fs as u64) << tenancy::FS_SHIFT) | self.fs_next.get(&fs).copied().unwrap_or(2)
+        }
+    }
+
+    /// Record that inode `ino` is used (allocation counters only grow).
+    fn note_ino(&mut self, ino: u64) {
+        let fs = fs_of(ino);
+        if fs == tenancy::DEFAULT_FS {
+            self.next_ino = self.next_ino.max(ino + 1);
+        } else {
+            let local = ino & ((1u64 << tenancy::FS_SHIFT) - 1);
+            let n = self.fs_next.entry(fs).or_insert(2);
+            *n = (*n).max(local + 1);
         }
     }
 
@@ -1013,10 +1300,11 @@ impl Fs {
             if ino == ancestor {
                 return true;
             }
-            if ino == ROOT {
-                return false;
+            let parent = self.inodes[&ino].parent;
+            if parent == ino {
+                return false; // a filesystem root
             }
-            ino = self.inodes[&ino].parent;
+            ino = parent;
         }
     }
 
@@ -1025,12 +1313,21 @@ impl Fs {
     /// replica applies the same order, so they all resolve identically.
     pub fn resolve_ids(&self, op: Op) -> Op {
         match op {
-            Op::Mkdir { parent, name, ino: ALLOCATE, mode, now } => Op::Mkdir { parent, name, ino: self.next_ino, mode, now },
+            Op::Mkdir { parent, name, ino: ALLOCATE, mode, now } => {
+                Op::Mkdir { ino: self.alloc_ino(fs_of(parent), parent), parent, name, mode, now }
+            }
             Op::Create { parent, name, ino: ALLOCATE, mode, now, layout } => {
-                Op::Create { parent, name, ino: self.next_ino, mode, now, layout }
+                Op::Create { ino: self.alloc_ino(fs_of(parent), parent), parent, name, mode, now, layout }
             }
             Op::Clone { src, snapshot, parent, name, ino: ALLOCATE, mode, now } => {
-                Op::Clone { src, snapshot, parent, name, ino: self.next_ino, mode, now }
+                Op::Clone { ino: self.alloc_ino(fs_of(parent), parent), src, snapshot, parent, name, mode, now }
+            }
+            Op::TenantCreate { id: ALLOCATE_ID, name, quota, now } => Op::TenantCreate { id: self.tenancy.next_tenant, name, quota, now },
+            Op::FsCreate { id: ALLOCATE_ID, tenant, name, layout, volume_layout, quota, now } => {
+                Op::FsCreate { id: self.tenancy.next_fs, tenant, name, layout, volume_layout, quota, now }
+            }
+            Op::CredCreate { id: ALLOCATE_ID, tenant, name, role, hash, now } => {
+                Op::CredCreate { id: self.tenancy.next_cred, tenant, name, role, hash, now }
             }
             Op::MkNode { parent, name, ino: ALLOCATE, kind, mode, umask, uid, gid, rdev, target, now, layout } => {
                 Op::MkNode { parent, name, ino: self.next_ino, kind, mode, umask, uid, gid, rdev, target, now, layout }
@@ -1050,6 +1347,50 @@ impl Fs {
             Err(FsError::Busy)
         } else {
             Ok(())
+        }
+    }
+
+    /// A new inode must be numbered in its parent directory's filesystem.
+    fn check_new_ino(&self, parent: u64, ino: u64) -> FsResult<()> {
+        if fs_of(ino) != fs_of(parent) || self.inodes.contains_key(&ino) {
+            return Err(FsError::Invalid);
+        }
+        Ok(())
+    }
+
+    /// Quota check for setting file `i`'s size to `size` (growing only).
+    fn check_grow(&self, i: &Inode, size: Option<u64>) -> FsResult<()> {
+        match size {
+            Some(s) if i.kind == Kind::File && s > i.size => {
+                self.tenancy.check_quota(fs_of(i.ino), Usage { bytes: s - i.size, inodes: 0 })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Inodes whose quota accounting `op` may change (computed before apply).
+    fn usage_keys(&self, op: &Op) -> Vec<u64> {
+        match op {
+            Op::Mkdir { ino, .. }
+            | Op::Create { ino, .. }
+            | Op::Clone { ino, .. }
+            | Op::SetAttr { ino, .. }
+            | Op::CommitStripes { ino, .. }
+            | Op::Rollback { ino, .. } => vec![*ino],
+            Op::Unlink { parent, name, .. } | Op::Rmdir { parent, name, .. } => {
+                self.lookup(*parent, name).map(|i| vec![i.ino]).unwrap_or_default()
+            }
+            Op::Rename { new_parent, new_name, .. } => self.lookup(*new_parent, new_name).map(|i| vec![i.ino]).unwrap_or_default(),
+            Op::FsCreate { id, .. } | Op::FsDelete { id } => vec![fs_root(*id)],
+            // POSIX ops (LEVEL_POSIX): every inode they create, resize,
+            // replace or free.
+            Op::MkNode { ino, .. } | Op::Link { ino, .. } | Op::SetAttrs { ino, .. } | Op::Reap { ino } => vec![*ino],
+            Op::Orphan { parent, name, .. } => self.lookup(*parent, name).map(|i| vec![i.ino]).unwrap_or_default(),
+            Op::Rename2 { parent, name, new_parent, new_name, .. } => {
+                // EXCHANGE and replace both touch two inodes.
+                [self.lookup(*parent, name).ok(), self.lookup(*new_parent, new_name).ok()].into_iter().flatten().map(|i| i.ino).collect()
+            }
+            _ => vec![],
         }
     }
 
@@ -1079,10 +1420,18 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
             }
-            Op::Mkdir { parent, name, .. } | Op::Create { parent, name, .. } => {
+            Op::Mkdir { parent, name, ino, .. } | Op::Create { parent, name, ino, .. } => {
                 check_name(name)?;
                 if self.dir(*parent)?.contains_key(name) {
                     return Err(FsError::Exists);
+                }
+                self.check_new_ino(*parent, *ino)?;
+                self.tenancy.check_quota(fs_of(*parent), Usage { bytes: 0, inodes: 1 })?;
+                // Only from the level on: earlier entries replay unchanged.
+                if let Op::Create { layout, .. } = op {
+                    if self.level >= LEVEL_FILE_LAYOUT && layout.validate().is_err() {
+                        return Err(FsError::Invalid);
+                    }
                 }
             }
             Op::Unlink { parent, name, .. } => {
@@ -1103,6 +1452,11 @@ impl Fs {
             }
             Op::Rename { parent, name, new_parent, new_name, .. } => {
                 check_name(new_name)?;
+                if fs_of(*parent) != fs_of(*new_parent) {
+                    self.get(*parent)?;
+                    self.get(*new_parent)?;
+                    return Err(FsError::CrossDevice);
+                }
                 let src = self.lookup(*parent, name)?;
                 let dst_dir = self.dir(*new_parent)?;
                 if src.kind == Kind::Dir && self.is_within(*new_parent, src.ino) {
@@ -1132,6 +1486,7 @@ impl Fs {
                 if i.seg.is_some() && size.is_some_and(|s| s < i.size) {
                     return Err(FsError::NotSupported);
                 }
+                self.check_grow(i, *size)?;
             }
             Op::WalStart { ino, nodes } => {
                 let i = self.get(*ino)?;
@@ -1161,6 +1516,7 @@ impl Fs {
                     }
                     self.check_placement(*ino, &w.nodes)?;
                 }
+                self.check_grow(i, *size)?;
             }
             Op::UpdatePlacement { ino, stripe, version, nodes } => {
                 // Refused once no map (file, snapshot or clone) references
@@ -1182,12 +1538,16 @@ impl Fs {
                 }
             }
             Op::DeleteSnapshot { ino, name } | Op::Rollback { ino, name, .. } => {
-                if self.get(*ino)?.seg.is_some() {
+                let i = self.get(*ino)?;
+                if i.seg.is_some() {
                     return Err(FsError::NotSupported);
                 }
-                self.snap(*ino, name)?;
+                let s = self.snap(*ino, name)?;
+                if matches!(op, Op::Rollback { .. }) {
+                    self.check_grow(i, Some(s.size))?;
+                }
             }
-            Op::Clone { src, snapshot, parent, name, .. } => {
+            Op::Clone { src, snapshot, parent, name, ino, .. } => {
                 let i = self.get(*src)?;
                 if i.kind != Kind::File {
                     return Err(FsError::IsDir);
@@ -1208,6 +1568,38 @@ impl Fs {
                 if self.dir(*parent)?.contains_key(name) {
                     return Err(FsError::Exists);
                 }
+                if fs_of(*src) != fs_of(*parent) {
+                    return Err(FsError::CrossDevice);
+                }
+                self.check_new_ino(*parent, *ino)?;
+                let size = match &i.seg {
+                    Some(seg) => seg.snapshot(snapshot).map_or(0, |s| s.size),
+                    None => self.snap(*src, snapshot)?.size,
+                };
+                self.tenancy.check_quota(fs_of(*parent), Usage { bytes: size, inodes: 1 })?;
+            }
+            Op::TenantCreate { id, name, .. } => self.tenancy.check_tenant_create(*id, name)?,
+            Op::TenantUpdate { id, name, .. } => self.tenancy.check_tenant_update(*id, name)?,
+            Op::TenantDelete { id } => self.tenancy.check_tenant_delete(*id)?,
+            Op::FsCreate { id, tenant, name, layout, .. } => {
+                self.tenancy.check_fs_create(*id, *tenant, name, layout)?;
+                if self.inodes.contains_key(&fs_root(*id)) {
+                    return Err(FsError::Exists);
+                }
+            }
+            Op::FsUpdate { id, name, layout, .. } => self.tenancy.check_fs_update(*id, name, layout)?,
+            Op::FsDelete { id } => {
+                self.tenancy.filesystem(*id)?;
+                if *id == tenancy::DEFAULT_FS {
+                    return Err(FsError::Invalid);
+                }
+                if self.dirs.get(&fs_root(*id)).is_some_and(|d| !d.is_empty()) {
+                    return Err(FsError::NotEmpty);
+                }
+            }
+            Op::CredCreate { id, tenant, name, hash, .. } => self.tenancy.check_cred_create(*id, *tenant, name, hash)?,
+            Op::CredDelete { id } => {
+                self.tenancy.credential(*id).ok_or(FsError::NotFound)?;
             }
             Op::AddNode { id, url } => {
                 if url.is_empty() {
@@ -1314,6 +1706,10 @@ impl Fs {
                 seg.snapshot(name).ok_or(FsError::NotFound)?;
                 self.check_not_seg_base(*ino, Some(name))?;
             }
+            Op::SetReduce { ino, reduce } => {
+                self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                reduce.validate()?;
+            }
             Op::UpdateEpochPlacement { ino, epoch, old, nodes } => {
                 let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
                 let cur = seg.nodes(*epoch).ok_or(FsError::NotFound)?;
@@ -1346,8 +1742,14 @@ impl Fs {
     /// referenced (their shards can be deleted).
     pub fn apply(&mut self, op: &Op) -> Vec<FreedStripe> {
         let touched = self.touched(op);
+        let keys = self.usage_keys(op);
+        let before: Vec<_> = keys.iter().map(|i| self.inodes.get(i).map(acct)).collect();
         let freed = self.apply_inner(op);
         self.bump_change(&touched);
+        for (ino, b) in keys.into_iter().zip(before) {
+            let after = self.inodes.get(&ino).map(acct);
+            self.tenancy.account(ino, b, after);
+        }
         freed
     }
 
@@ -1393,7 +1795,7 @@ impl Fs {
                 self.dirs.insert(ino, BTreeMap::new());
                 self.link(parent, name, ino, now);
                 self.inodes.get_mut(&parent).unwrap().nlink += 1;
-                self.next_ino = self.next_ino.max(ino + 1);
+                self.note_ino(ino);
             }
             Op::Create { parent, name, ino, mode, now, layout } => {
                 self.inodes.insert(
@@ -1415,7 +1817,7 @@ impl Fs {
                     },
                 );
                 self.link(parent, name, ino, now);
-                self.next_ino = self.next_ino.max(ino + 1);
+                self.note_ino(ino);
             }
             Op::Unlink { parent, name, now } => {
                 let ino = self.unlink_entry(parent, &name, now);
@@ -1554,7 +1956,7 @@ impl Fs {
                     },
                 );
                 self.link(parent, name, ino, now);
-                self.next_ino = self.next_ino.max(ino + 1);
+                self.note_ino(ino);
             }
             Op::Clone { src, snapshot, parent, name, ino, mode, now } => {
                 let snap = self.snaps[&src][&snapshot].clone();
@@ -1580,7 +1982,7 @@ impl Fs {
                 );
                 self.maps.insert(ino, snap.map);
                 self.link(parent, name, ino, now);
-                self.next_ino = self.next_ino.max(ino + 1);
+                self.note_ino(ino);
             }
             Op::AddNode { id, url } => {
                 self.nodes.insert(id, NodeInfo { id, url, state: NodeState::Up, domain: String::new(), draining: false });
@@ -1625,6 +2027,9 @@ impl Fs {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
                 seg.snapshots.retain(|s| s.name != name);
             }
+            Op::SetReduce { ino, reduce } => {
+                self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().reduce = reduce;
+            }
             Op::EpochFree { ino, epoch } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
                 seg.epochs.retain(|(e, _)| *e != epoch);
@@ -1635,6 +2040,83 @@ impl Fs {
                 if let Some(e) = seg.epochs.iter_mut().find(|(e, _)| *e == epoch) {
                     e.1 = nodes;
                 }
+            }
+            Op::TenantCreate { id, name, quota, now } => {
+                self.tenancy.tenants.insert(id, tenancy::Tenant { id, name, quota, created: now });
+                self.tenancy.next_tenant = self.tenancy.next_tenant.max(id + 1);
+            }
+            Op::TenantUpdate { id, name, quota } => {
+                let t = self.tenancy.tenants.get_mut(&id).unwrap();
+                if let Some(n) = name {
+                    t.name = n;
+                }
+                if let Some(q) = quota {
+                    t.quota = q;
+                }
+            }
+            Op::TenantDelete { id } => {
+                self.tenancy.tenants.remove(&id);
+                self.tenancy.credentials.retain(|_, c| c.tenant != id);
+            }
+            Op::FsCreate { id, tenant, name, layout, volume_layout, quota, now } => {
+                let root = fs_root(id);
+                self.inodes.insert(
+                    root,
+                    Inode {
+                        ino: root,
+                        kind: Kind::Dir,
+                        mode: 0o755,
+                        size: 0,
+                        mtime_ns: now,
+                        ctime_ns: now,
+                        nlink: 2,
+                        parent: root,
+                        layout: None,
+                        origin: None,
+                        wal: None,
+                        seg: None,
+                        posix: Posix::default(),
+                    },
+                );
+                self.dirs.insert(root, BTreeMap::new());
+                self.note_ino(root);
+                self.tenancy
+                    .filesystems
+                    .insert(id, tenancy::Filesystem { id, name, tenant, layout, volume_layout, quota, created: now });
+                self.tenancy.next_fs = self.tenancy.next_fs.max(id + 1);
+            }
+            Op::FsUpdate { id, name, layout, clear_layout, volume_layout, quota } => {
+                let f = self.tenancy.filesystems.get_mut(&id).unwrap();
+                if let Some(n) = name {
+                    f.name = n;
+                }
+                if clear_layout {
+                    f.layout = None;
+                }
+                if layout.is_some() {
+                    f.layout = layout;
+                }
+                if let Some(v) = volume_layout {
+                    f.volume_layout = v;
+                }
+                if let Some(q) = quota {
+                    f.quota = q;
+                }
+            }
+            Op::FsDelete { id } => {
+                let root = fs_root(id);
+                self.inodes.remove(&root);
+                self.dirs.remove(&root);
+                self.tenancy.filesystems.remove(&id);
+                // Its inode counter stays: numbers are never reused, and
+                // the filesystem id isn't either.
+            }
+            Op::CredCreate { id, tenant, name, role, hash, now } => {
+                self.tenancy.credentials.insert(id, tenancy::Credential { id, tenant, name, role, hash, created: now });
+                self.tenancy.next_cred = self.tenancy.next_cred.max(id + 1);
+            }
+            Op::CredDelete { id } => {
+                self.tenancy.credentials.remove(&id);
             }
         }
         freed
@@ -1678,6 +2160,10 @@ impl Fs {
         let mut chunks: Vec<_> = self.chunks.iter().map(|(k, c)| (*k, c.refs, c.nodes.clone())).collect();
         chunks.sort();
         out += &format!("chunks {chunks:?}\nnodes {:?}\n", self.nodes);
+        out += &format!("tenancy {:?}\nfs_next {:?}\n", self.tenancy.state(), self.fs_next);
+        let mut usage: Vec<_> = self.tenancy.usage.iter().filter(|(_, u)| **u != Usage::default()).collect();
+        usage.sort_by_key(|(f, _)| **f);
+        out += &format!("usage {usage:?}\n");
         out
     }
 }
@@ -1921,6 +2407,43 @@ mod tests {
     /// Cloning a segment volume is a level-4 meaning of `Clone`: refused
     /// below it, and a clone pins its origin (volume and snapshot).
     #[test]
+    fn layouts_parse_and_validate() {
+        let l: Layout = "16+2".parse().unwrap();
+        assert_eq!(l, Layout { data: 16, parity: 2, chunk_size: 0 });
+        assert_eq!("16+4/32K".parse::<Layout>().unwrap(), Layout { data: 16, parity: 4, chunk_size: 32768 });
+        assert_eq!(" 8 + 3 /4096".parse::<Layout>().unwrap(), Layout { data: 8, parity: 3, chunk_size: 4096 });
+        for bad in ["16", "16+", "+2", "a+b", "16+2/", "16+2/x", "16+2/5000000M"] {
+            assert!(bad.parse::<Layout>().is_err(), "{bad}");
+        }
+        assert_eq!(Layout { data: 16, parity: 2, chunk_size: 65536 }.to_string(), "16+2");
+        let ok = |d, p, cs| Layout { data: d, parity: p, chunk_size: cs }.validate().is_ok();
+        assert!(ok(16, 2, 65536) && ok(16, 4, 4096) && ok(3, 2, 1 << 20) && ok(4, 2, 16384));
+        assert!(!ok(2, 2, 4096) && !ok(17, 2, 4096) && !ok(16, 1, 4096) && !ok(16, 5, 4096));
+        assert!(!ok(16, 2, 0) && !ok(16, 2, 6000) && !ok(16, 2, 2 << 20));
+        let domains = |d, p| Layout { data: d, parity: p, chunk_size: 4096 }.domains_for_domain_loss();
+        assert_eq!((domains(4, 2), domains(16, 2), domains(16, 4), domains(8, 2)), (3, 9, 5, 5));
+    }
+
+    #[test]
+    fn create_validates_its_layout_from_the_file_layout_level() {
+        let mut fs = new_fs();
+        run(&mut fs, Op::SetLevel { level: LEVEL_FILE_LAYOUT - 1 }).unwrap();
+        let bad = Layout { data: 40, parity: 1, chunk_size: 3 };
+        let mk = |fs: &Fs, name: &str, layout| Op::Create { parent: ROOT, name: name.into(), ino: fs.next_ino(), mode: 0o644, now: 1, layout };
+        // Before the level an old leader could have journaled anything: it
+        // must replay exactly as before.
+        let op = mk(&fs, "old", bad);
+        run(&mut fs, op).unwrap();
+        run(&mut fs, Op::SetLevel { level: LEVEL_FILE_LAYOUT }).unwrap();
+        let op = mk(&fs, "new", bad);
+        assert_eq!(run(&mut fs, op), Err(FsError::Invalid));
+        let wide = Layout { data: 16, parity: 4, chunk_size: 16384 };
+        let op = mk(&fs, "wide", wide);
+        run(&mut fs, op).unwrap();
+        assert_eq!(fs.lookup(ROOT, "wide").unwrap().layout, Some(wide));
+    }
+
+    #[test]
     fn segment_clones_need_level_4_and_pin_their_origin() {
         let mut fs = new_fs();
         run(&mut fs, Op::SetLevel { level: 3 }).unwrap();
@@ -2103,5 +2626,210 @@ mod tests {
         for k in ["refcount", "dangling-entry", "placement"] {
             assert!(kinds.iter().any(|x| x == k), "{k} not found in {kinds:?}");
         }
+    }
+    // ------------------------------------------------------- tenancy
+
+    /// Apply like the service does: resolve ALLOCATE ids, check, apply.
+    fn exec(fs: &mut Fs, op: Op) -> FsResult<Op> {
+        let op = fs.resolve_ids(op);
+        fs.check(&op)?;
+        fs.apply(&op);
+        Ok(op)
+    }
+    fn tenancy_fs() -> Fs {
+        let mut fs = new_fs();
+        run(&mut fs, Op::SetLevel { level: LEVEL_TENANCY }).unwrap();
+        fs
+    }
+    fn new_tenant(fs: &mut Fs, name: &str, quota: Quota) -> u32 {
+        match exec(fs, Op::TenantCreate { id: ALLOCATE_ID, name: name.into(), quota, now: 1 }).unwrap() {
+            Op::TenantCreate { id, .. } => id,
+            _ => unreachable!(),
+        }
+    }
+    fn new_filesystem(fs: &mut Fs, tenant: u32, name: &str, quota: Quota) -> FsResult<u32> {
+        let op = Op::FsCreate { id: ALLOCATE_ID, tenant, name: name.into(), layout: None, volume_layout: VolumeLayout::Stripes, quota, now: 1 };
+        match exec(fs, op)? {
+            Op::FsCreate { id, .. } => Ok(id),
+            _ => unreachable!(),
+        }
+    }
+    fn mk(fs: &mut Fs, parent: u64, name: &str, dir: bool) -> FsResult<u64> {
+        let op = if dir {
+            Op::Mkdir { parent, name: name.into(), ino: ALLOCATE, mode: 0o755, now: 1 }
+        } else {
+            Op::Create { parent, name: name.into(), ino: ALLOCATE, mode: 0o644, now: 1, layout: L }
+        };
+        match exec(fs, op)? {
+            Op::Mkdir { ino, .. } | Op::Create { ino, .. } => Ok(ino),
+            _ => unreachable!(),
+        }
+    }
+    fn size(fs: &mut Fs, ino: u64, size: u64) -> FsResult<Op> {
+        exec(fs, Op::SetAttr { ino, size: Some(size), mode: None, mtime_ns: None, now: 2 })
+    }
+
+    #[test]
+    fn tenancy_ops_need_the_level() {
+        let mut fs = new_fs();
+        let op = Op::TenantCreate { id: ALLOCATE_ID, name: "acme".into(), quota: Quota::default(), now: 1 };
+        assert_eq!(exec(&mut fs, op.clone()), Err(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: LEVEL_TENANCY }).unwrap();
+        assert!(exec(&mut fs, op).is_ok());
+    }
+
+    #[test]
+    fn filesystems_have_separate_namespaces() {
+        let mut fs = tenancy_fs();
+        let t = new_tenant(&mut fs, "acme", Quota::default());
+        let a = new_filesystem(&mut fs, t, "vms", Quota::default()).unwrap();
+        assert_eq!(a, 1);
+        assert_eq!(new_filesystem(&mut fs, t, "vms", Quota::default()), Err(FsError::Exists));
+        let b = new_filesystem(&mut fs, tenancy::DEFAULT_TENANT, "vms", Quota::default()).unwrap();
+        let (ra, rb) = (fs_root(a), fs_root(b));
+        assert_eq!(fs.get(ra).unwrap().kind, Kind::Dir);
+        // Inodes are numbered inside their filesystem.
+        let d = mk(&mut fs, ra, "dir", true).unwrap();
+        let f = mk(&mut fs, d, "f", false).unwrap();
+        assert_eq!((fs_of(d), fs_of(f)), (a, a));
+        assert_eq!(f, ra + 2);
+        let g = mk(&mut fs, rb, "f", false).unwrap();
+        assert_eq!(g, rb + 1);
+        let h = mk(&mut fs, ROOT, "f", false).unwrap();
+        assert_eq!(fs_of(h), 0);
+        assert!(h < 1 << 40);
+        // Same name in each root, different files; roots aren't in any dir.
+        assert!(fs.readdir(ROOT).unwrap().iter().all(|e| e.name == "f"));
+        // Nothing crosses filesystems.
+        assert_eq!(rename(&mut fs, rb, "f", ra, "g"), Err(FsError::CrossDevice));
+        assert_eq!(rename(&mut fs, ROOT, "f", d, "g"), Err(FsError::CrossDevice));
+        run(&mut fs, Op::Snapshot { ino: f, name: "s".into(), now: 3 }).unwrap();
+        let clone = |parent| Op::Clone { src: f, snapshot: "s".into(), parent, name: "c".into(), ino: ALLOCATE, mode: 0o600, now: 4 };
+        assert_eq!(exec(&mut fs, clone(rb)), Err(FsError::CrossDevice));
+        assert!(exec(&mut fs, clone(ra)).is_ok());
+        // A forged inode number from another filesystem is refused.
+        let forged = Op::Create { parent: ra, name: "x".into(), ino: rb + 50, mode: 0o644, now: 1, layout: L };
+        assert_eq!(run(&mut fs, forged), Err(FsError::Invalid));
+        // Renames inside a non-default filesystem still detect cycles.
+        let sub = mk(&mut fs, d, "sub", true).unwrap();
+        assert_eq!(rename(&mut fs, ra, "dir", sub, "x"), Err(FsError::Invalid));
+        rename(&mut fs, d, "f", ra, "f2").unwrap();
+        // Deleting needs an empty root; ids aren't reused.
+        assert_eq!(exec(&mut fs, Op::FsDelete { id: b }), Err(FsError::NotEmpty));
+        run(&mut fs, Op::Unlink { parent: rb, name: "f".into(), now: 5 }).unwrap();
+        exec(&mut fs, Op::FsDelete { id: b }).unwrap();
+        assert_eq!(fs.get(rb), Err(FsError::NotFound));
+        assert_eq!(exec(&mut fs, Op::FsDelete { id: 0 }), Err(FsError::Invalid));
+        let c = new_filesystem(&mut fs, t, "next", Quota::default()).unwrap();
+        assert!(c > b);
+        // Tenant with filesystems can't go; without, it takes its credentials.
+        assert_eq!(exec(&mut fs, Op::TenantDelete { id: t }), Err(FsError::NotEmpty));
+        let hash = "ab".repeat(32);
+        exec(&mut fs, Op::CredCreate { id: ALLOCATE_ID, tenant: t, name: "ci".into(), role: Role::User, hash, now: 1 }).unwrap();
+        assert_eq!(fs.tenancy().credentials().len(), 1);
+        for (id, root) in [(a, ra), (c, fs_root(c))] {
+            for e in fs.readdir(root).unwrap() {
+                if e.kind == Kind::Dir {
+                    for e2 in fs.readdir(e.ino).unwrap() {
+                        let k = if e2.kind == Kind::Dir { "rmdir" } else { "unlink" };
+                        let op = if k == "rmdir" { Op::Rmdir { parent: e.ino, name: e2.name, now: 6 } } else { Op::Unlink { parent: e.ino, name: e2.name, now: 6 } };
+                        run(&mut fs, op).unwrap();
+                    }
+                    run(&mut fs, Op::Rmdir { parent: root, name: e.name, now: 6 }).unwrap();
+                } else {
+                    run(&mut fs, Op::Unlink { parent: root, name: e.name, now: 6 }).unwrap();
+                }
+            }
+            exec(&mut fs, Op::FsDelete { id }).unwrap();
+        }
+        exec(&mut fs, Op::TenantDelete { id: t }).unwrap();
+        assert!(fs.tenancy().credentials().is_empty());
+        assert_eq!(fs.tenancy().fs_usage(a), Usage::default());
+    }
+
+    #[test]
+    fn quotas_are_enforced_on_allocation() {
+        let mut fs = tenancy_fs();
+        let t = new_tenant(&mut fs, "acme", Quota { bytes: Some(1000), inodes: None });
+        let a = new_filesystem(&mut fs, t, "a", Quota { bytes: None, inodes: Some(3) }).unwrap();
+        let b = new_filesystem(&mut fs, t, "b", Quota::default()).unwrap();
+        let (ra, rb) = (fs_root(a), fs_root(b));
+        // Root counts as an inode: two more fit in a.
+        let f = mk(&mut fs, ra, "f", false).unwrap();
+        mk(&mut fs, ra, "d", true).unwrap();
+        assert_eq!(mk(&mut fs, ra, "g", false), Err(FsError::QuotaExceeded));
+        assert_eq!(fs.tenancy().fs_usage(a), Usage { bytes: 0, inodes: 3 });
+        // Bytes: the tenant's 1000 are shared by both filesystems.
+        size(&mut fs, f, 600).unwrap();
+        let g = mk(&mut fs, rb, "g", false).unwrap();
+        assert_eq!(size(&mut fs, g, 401), Err(FsError::QuotaExceeded));
+        size(&mut fs, g, 400).unwrap();
+        assert_eq!(fs.tenancy().tenant_usage(t), Usage { bytes: 1000, inodes: 5 });
+        // Writes that grow the file are refused too; shrinking always works.
+        let grow = Op::CommitStripes { ino: g, stripes: vec![], size: Some(500), now: 3, wal: None };
+        assert_eq!(run(&mut fs, grow), Err(FsError::QuotaExceeded));
+        size(&mut fs, f, 100).unwrap();
+        size(&mut fs, g, 900).unwrap();
+        // Lowering a quota below usage blocks growth, not existing data.
+        exec(&mut fs, Op::TenantUpdate { id: t, name: None, quota: Some(Quota { bytes: Some(10), inodes: None }) }).unwrap();
+        assert_eq!(size(&mut fs, g, 901), Err(FsError::QuotaExceeded));
+        size(&mut fs, g, 800).unwrap();
+        // Snapshots don't count, rollback growing a file does.
+        run(&mut fs, Op::Snapshot { ino: g, name: "s".into(), now: 4 }).unwrap();
+        size(&mut fs, g, 5).unwrap();
+        assert_eq!(run(&mut fs, Op::Rollback { ino: g, name: "s".into(), now: 5 }), Err(FsError::QuotaExceeded));
+        exec(&mut fs, Op::TenantUpdate { id: t, name: None, quota: Some(Quota::default()) }).unwrap();
+        run(&mut fs, Op::Rollback { ino: g, name: "s".into(), now: 5 }).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(b), Usage { bytes: 800, inodes: 2 });
+        // A clone counts its full size.
+        exec(&mut fs, Op::FsUpdate { id: b, name: None, layout: None, clear_layout: false, volume_layout: None, quota: Some(Quota { bytes: Some(1500), inodes: None }) }).unwrap();
+        let clone = Op::Clone { src: g, snapshot: "s".into(), parent: rb, name: "c".into(), ino: ALLOCATE, mode: 0o600, now: 6 };
+        assert_eq!(exec(&mut fs, clone), Err(FsError::QuotaExceeded));
+        // Deleting frees quota (also replacing by rename).
+        run(&mut fs, Op::Unlink { parent: ra, name: "f".into(), now: 7 }).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(a), Usage { bytes: 0, inodes: 2 });
+        let h = mk(&mut fs, rb, "h", false).unwrap();
+        size(&mut fs, h, 10).unwrap();
+        rename(&mut fs, rb, "h", rb, "g").unwrap();
+        assert_eq!(fs.tenancy().fs_usage(b), Usage { bytes: 10, inodes: 2 });
+        // Default filesystem: unlimited, counted.
+        let x = mk(&mut fs, ROOT, "x", false).unwrap();
+        size(&mut fs, x, 1 << 50).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(0).bytes, 1 << 50);
+    }
+
+    #[test]
+    fn tenancy_survives_snapshot_restore_with_identical_usage() {
+        let mut fs = tenancy_fs();
+        let t = new_tenant(&mut fs, "acme", Quota { bytes: Some(1 << 30), inodes: Some(100) });
+        let a = new_filesystem(&mut fs, t, "a", Quota::default()).unwrap();
+        let f = mk(&mut fs, fs_root(a), "f", false).unwrap();
+        size(&mut fs, f, 4096).unwrap();
+        mk(&mut fs, ROOT, "plain", true).unwrap();
+        exec(&mut fs, Op::CredCreate { id: ALLOCATE_ID, tenant: t, name: "ops".into(), role: Role::Admin, hash: "0f".repeat(32), now: 1 }).unwrap();
+        let snap = fs.snapshot();
+        let json = serde_json::to_string(&snap).unwrap();
+        let mut back = Fs::restore(serde_json::from_str(&json).unwrap());
+        assert_eq!(back.dump(), fs.dump());
+        assert_eq!(back.tenancy().tenant_usage(t), Usage { bytes: 4096, inodes: 2 });
+        // Allocation continues where it left off in every filesystem.
+        assert_eq!(mk(&mut back, fs_root(a), "g", false).unwrap(), f + 1);
+        assert_eq!(mk(&mut fs, fs_root(a), "g", false).unwrap(), f + 1);
+        assert_eq!(back.dump(), fs.dump());
+    }
+
+    #[test]
+    fn old_snapshots_load_into_the_default_filesystem() {
+        let mut fs = new_fs();
+        let f = create(&mut fs, ROOT, "v").unwrap();
+        run(&mut fs, Op::SetAttr { ino: f, size: Some(777), mode: None, mtime_ns: None, now: 2 }).unwrap();
+        let mut v = serde_json::to_value(fs.snapshot()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("tenancy");
+        o.remove("fs_next");
+        let back = Fs::restore(serde_json::from_value(v).unwrap());
+        assert_eq!(back.dump(), fs.dump());
+        assert_eq!(back.tenancy().fs_usage(0), Usage { bytes: 777, inodes: 2 });
+        assert_eq!(back.tenancy().filesystem(0).unwrap().name, "default");
     }
 }

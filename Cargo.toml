@@ -15,6 +15,10 @@ members = [
     "crates/owfs-manager",
     "crates/owfs-metrics",
     "crates/owfs-fsck",
+    "crates/owfs-vfs",
+    "crates/owfs-nfs",
+    "crates/owfs-s3gw",
+    "crates/owfs-capi",
 ]
 
 [workspace.package]

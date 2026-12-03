@@ -231,6 +231,7 @@ impl StripeCache {
         max_dirty: usize,
     ) -> Result<Self, ClientError> {
         let inode = meta.inode(ino).await?;
+        let data = data.for_inode(&inode)?; // the file's own layout
         let map = std::sync::Mutex::new(meta.stripes(ino).await?.into_iter().collect());
         let mut cache = Self {
             meta,
@@ -263,6 +264,7 @@ impl StripeCache {
 
     /// Read-only view of snapshot `name` of a file or volume.
     pub async fn open_snapshot(meta: MetaClient, data: Client, ino: u64, name: &str) -> Result<Self, ClientError> {
+        let data = data.for_inode(&meta.inode(ino).await?)?; // the file's own layout
         let snap = meta.snapshot_map(ino, name).await?;
         Ok(Self {
             meta,

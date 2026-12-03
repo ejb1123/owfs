@@ -1,0 +1,22 @@
+[package]
+name = "owfs-nfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NFS v3 (+MOUNT, NLM) and v4.1/4.2 server for owfs, over owfs-vfs"
+
+[dependencies]
+owfs-vfs = { path = "../owfs-vfs" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"
+hex = "0.4"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+
+[[bin]]
+name = "owfs-nfsd"
+path = "src/main.rs"

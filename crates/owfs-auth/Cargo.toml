@@ -8,6 +8,8 @@ license.workspace = true
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false }
 tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

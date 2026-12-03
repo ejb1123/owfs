@@ -29,6 +29,14 @@ it: requests run concurrently (was one at a time on the FUSE thread), FUSE
 ABI 7.31 (was 7.8), every op incl. locks. Tests: 48 owfs-meta unit tests,
 7 multi-client integration tests. Found: the server's root fs at 100% made
 unrelated tests fail with ENOSPC (cleaned incremental dirs).
+**Tenancy, rounds 1–3 (roadmap #17):** filesystems as first-class objects
+(own root, inode range `fs<<40`, default EC and volume layout, quota),
+quotas on provisioned bytes and inodes per filesystem and tenant (EDQUOT in
+`check`), tenants with tokens `owfs1.<id>.<secret>` (admin/user/readonly),
+every metadata route authorized (foreign inodes ENOENT, cluster routes
+EACCES), volumes in a filesystem (`fs/vol`, `$OWFS_FS`), `owfsctl
+fs|tenant|token|whoami`. One new level (LEVEL_TENANCY). Design agreed with
+metashard ([design-tenancy.md](design-tenancy.md)).
 
 **RDMA, round 3 (ublk + metrics):** `owfs-ublk` uses ublk user copy
 (pread/pwrite on the char device into the session's own buffers; tag-buffer
@@ -323,3 +331,44 @@ bytes, latency, errors by op and transport; RDMA counters), the manager
 metadata (`Op::Event`, level `LEVEL_EVENTS`, newest 10 000; `owfsctl
 events`). 21 Prometheus alert rules in packaging/prometheus. Web UI on
 `owfs-manager --http` (default 127.0.0.1:7300). Docs: monitoring.md.
+**Protocol gateways, round 1 (agent gateway):** design in
+[design-gateways.md](design-gateways.md). New crates: `owfs-vfs`
+(protocol-neutral inode API + in-memory `MemFs` with POSIX permissions,
+sticky/setgid rules, links, xattrs, byte-range locks, open-unlinked files),
+`owfs-nfs` (`owfs-nfsd`: own ONC RPC/XDR; MOUNT v3; all NFSv3 procedures;
+NFSv4.1/4.2 with sessions and an exactly-once reply cache, open/lock state,
+share reservations, a pseudo filesystem over the exports, grace period with
+`--state-dir`), `owfs-s3gw` (`owfs-s3d` on the `s3s` crate: buckets =
+directories, objects = files, metadata in `user.s3.*` xattrs, multipart
+uploads in a hidden directory, listing that walks directories in key
+order), `owfs-capi` (`libowfs_gw.so`, C ABI) and `samba/vfs_owfs.c`.
+Real clients on the dev server, in-memory backend:
+`scripts/gateway/nfs-client-test.sh` (Linux kernel client, NFS v3, v4.1,
+v4.2: random I/O vs a reference file, links, symlinks, fifos, 600-entry
+readdir, unprivileged/sticky permission checks, fcntl locks between
+processes, v3 writes seen by v4.2) and `scripts/gateway/s3-client-test.sh`
+(boto3: SigV4, 40 MiB multipart + parallel ranged download, delimiter
+listing, pagination, copy, tagging, bad signatures, per-user permissions):
+all pass. A gateway-created S3 root is mode 1777 so any S3 user can create
+buckets.
+**Wide stripes, round 1 (widestripe):** per-file erasure coding. The inode's
+layout now drives every reader, writer and the stripe/segment open paths;
+`owfsctl volume create --ec 16+2 [--chunk-size 16K]`, gated by cluster
+level `LEVEL_FILE_LAYOUT`. `Client::read_range_degraded` rebuilds just the
+needed 4 KiB rows of a lost shard from k others (16+2, 64 KiB chunks: a
+degraded 4 KiB read moves ~68 KiB, not 1 MiB). owfsctl health judges each
+stripe by its own parity. Tests on 18-24 in-process chunk servers.
+Design: design-wide-stripes.md.
+## 2026-12-03 — Data reduction for segment volumes (reduce)
+Per-volume compression (lz4/zstd on aligned units of 1–16 blocks, kept when
+they save ≥ 1/8, byte-packed after the plain slots), zero blocks as holes,
+and dedup (BLAKE3-128, a bounded per-volume index checked against the map;
+references are ordinary map entries, so no reference counts). Built in the
+log writer's per-segment task off the async workers. Segment summary v2
+(packed units, references, per-block integrity tags from the WEKA notes)
+and map checkpoint v2, both versioned; `Op::SetReduce` at `LEVEL_REDUCE`.
+`owfsctl volume create ... --compress lz4 --dedup`, `volume reduce`.
+Design: design-reduce.md. Tests: tests/reduce.rs (6 settings, degraded
+reads, randomized model with cleaner/snapshots/clone). Found on the way:
+after the server reboot the 1024 fd limit makes the in-process cluster
+tests flaky (EMFILE), on phase2 too.
