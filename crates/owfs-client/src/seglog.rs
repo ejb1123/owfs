@@ -45,7 +45,8 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_core::layout::StripeLayout;
 use owfs_core::{ChunkId, StripeId};
 use owfs_ec::decode_stripe;
-use owfs_meta::fs::{FsError, MapCheckpoint, SegLog, NO_NODE, SEG_STRIPE};
+use crate::reduce::{self, DedupIndex, Hash, Seen};
+use owfs_meta::fs::{Compress, FsError, MapCheckpoint, Reduce, SegLog, LEVEL_REDUCE, NO_NODE, SEG_STRIPE};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -59,6 +60,12 @@ const ENTRY: usize = 16;
 const KIND_DATA: u8 = 0;
 const KIND_MAP: u8 = 1;
 const FLAG_HOLE: u32 = 1;
+/// v2: a compressed unit (and, with `FLAG_REF`, a reference into one).
+const FLAG_PACKED: u32 = 2;
+/// v2: a reference to blocks stored elsewhere (one more 16-byte word).
+const FLAG_REF: u32 = 4;
+/// v2 summary features (`u16 @6`): per-block integrity tags follow the entries.
+const FEAT_TAGS: u16 = 1;
 /// Segments per epoch before a new one (and a new node set) starts.
 pub const SEGS_PER_EPOCH: u64 = 256;
 /// Background write-back checkpoints the map after this many segments.
@@ -85,12 +92,15 @@ fn seg_chunk(ino: u64, epoch: u64, seg: u64, shard: usize) -> ChunkId {
 // ------------------------------------------------------------------ map
 
 /// Where a block lives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
     /// Reads as zeros.
     Hole,
     /// Slot `slot` of segment `seg` in `epoch` (for a run: the first block's).
     At { epoch: u64, seg: u64, slot: u32 },
+    /// Block `idx` of a compressed unit of `ulen` blocks: `clen` bytes at
+    /// byte `pos` of the segment's slots, algorithm `alg` (`reduce::ALG_*`).
+    Packed { epoch: u64, seg: u64, pos: u32, clen: u16, alg: u8, ulen: u8, idx: u8 },
 }
 
 impl Target {
@@ -98,7 +108,22 @@ impl Target {
         match self {
             Target::Hole => Target::Hole,
             Target::At { epoch, seg, slot } => Target::At { epoch, seg, slot: slot + n as u32 },
+            Target::Packed { epoch, seg, pos, clen, alg, ulen, idx } => {
+                Target::Packed { epoch, seg, pos, clen, alg, ulen, idx: idx + n as u8 }
+            }
         }
+    }
+
+    /// The segment holding the block's data (None for a hole).
+    pub fn segment(&self) -> Option<(u64, u64)> {
+        match *self {
+            Target::Hole => None,
+            Target::At { epoch, seg, .. } | Target::Packed { epoch, seg, .. } => Some((epoch, seg)),
+        }
+    }
+
+    pub fn epoch(&self) -> Option<u64> {
+        self.segment().map(|s| s.0)
     }
 }
 
@@ -202,22 +227,39 @@ impl ExtentMap {
         self.m.iter().map(|(&s, &(l, t))| (s, l, t))
     }
 
-    /// Serialize (for checkpoints).
+    /// Serialize (for checkpoints). Version 1 (40-byte records) unless a
+    /// block is in a compressed unit; then version 2: 48-byte records (an
+    /// `aux` word), then `ntags u64` and that many u32 integrity tags (none
+    /// yet; see docs/design-reduce.md).
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(16 + self.m.len() * 40);
+        let v2 = self.m.values().any(|(_, t)| matches!(t, Target::Packed { .. }));
+        let rec = if v2 { 48 } else { 40 };
+        let mut b = Vec::with_capacity(28 + self.m.len() * rec);
         b.extend_from_slice(MAP_MAGIC);
-        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&(if v2 { 2u32 } else { 1 }).to_le_bytes());
         b.extend_from_slice(&(self.m.len() as u64).to_le_bytes());
         for (s, l, t) in self.iter() {
             b.extend_from_slice(&s.to_le_bytes());
             b.extend_from_slice(&l.to_le_bytes());
-            let (kind, e, sg, sl) = match t {
-                Target::Hole => (0u64, 0, 0, 0u32),
-                Target::At { epoch, seg, slot } => (1, epoch, seg, slot),
+            let (word, e, sg, aux) = match t {
+                Target::Hole => (0u64, 0, 0, 0u64),
+                Target::At { epoch, seg, slot } => (1 | (slot as u64) << 8, epoch, seg, 0),
+                Target::Packed { epoch, seg, pos, clen, alg, ulen, idx } => (
+                    2 | (pos as u64) << 8,
+                    epoch,
+                    seg,
+                    clen as u64 | (alg as u64) << 16 | (ulen as u64) << 24 | (idx as u64) << 32,
+                ),
             };
-            b.extend_from_slice(&(kind | (sl as u64) << 8).to_le_bytes());
+            b.extend_from_slice(&word.to_le_bytes());
             b.extend_from_slice(&e.to_le_bytes());
             b.extend_from_slice(&sg.to_le_bytes());
+            if v2 {
+                b.extend_from_slice(&aux.to_le_bytes());
+            }
+        }
+        if v2 {
+            b.extend_from_slice(&0u64.to_le_bytes()); // ntags
         }
         let c = crc32c::crc32c(&b);
         b.extend_from_slice(&c.to_le_bytes());
@@ -225,25 +267,57 @@ impl ExtentMap {
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() < 20 || &b[0..4] != MAP_MAGIC || u32::from_le_bytes(b[4..8].try_into().ok()?) != 1 {
+        if b.len() < 20 || &b[0..4] != MAP_MAGIC {
             return None;
         }
+        let version = u32::from_le_bytes(b[4..8].try_into().ok()?);
+        let rec = match version {
+            1 => 40,
+            2 => 48,
+            _ => return None,
+        };
         let body = &b[..b.len() - 4];
         if crc32c::crc32c(body) != u32::from_le_bytes(b[b.len() - 4..].try_into().ok()?) {
             return None;
         }
         let n = u64::from_le_bytes(b[8..16].try_into().ok()?) as usize;
-        if body.len() != 16 + n * 40 {
+        let recs_end = n.checked_mul(rec)?.checked_add(16)?;
+        let ok_len = match version {
+            1 => body.len() == recs_end,
+            _ => {
+                let nt = u64::from_le_bytes(body.get(recs_end..recs_end + 8)?.try_into().ok()?) as usize;
+                body.len() == recs_end + 8 + nt.checked_mul(4)?
+            }
+        };
+        if !ok_len {
             return None;
         }
         let at = |o: usize| u64::from_le_bytes(body[o..o + 8].try_into().unwrap());
         let mut m = BTreeMap::new();
         for i in 0..n {
-            let o = 16 + i * 40;
-            let (s, l, ks) = (at(o), at(o + 8), at(o + 16));
-            let t = match ks & 0xff {
+            let o = 16 + i * rec;
+            let (s, l, word) = (at(o), at(o + 8), at(o + 16));
+            let t = match word & 0xff {
                 0 => Target::Hole,
-                _ => Target::At { epoch: at(o + 24), seg: at(o + 32), slot: (ks >> 8) as u32 },
+                1 => Target::At { epoch: at(o + 24), seg: at(o + 32), slot: (word >> 8) as u32 },
+                2 if version >= 2 => {
+                    let aux = at(o + 40);
+                    let t = Target::Packed {
+                        epoch: at(o + 24),
+                        seg: at(o + 32),
+                        pos: (word >> 8) as u32,
+                        clen: aux as u16,
+                        alg: (aux >> 16) as u8,
+                        ulen: (aux >> 24) as u8,
+                        idx: (aux >> 32) as u8,
+                    };
+                    let Target::Packed { ulen, idx, clen, .. } = t else { unreachable!() };
+                    if ulen == 0 || ulen as usize > crate::reduce::MAX_UNIT || idx as u64 + l > ulen as u64 || clen == 0 {
+                        return None;
+                    }
+                    t
+                }
+                _ => return None,
             };
             m.insert(s, (l, t));
         }
@@ -253,11 +327,51 @@ impl ExtentMap {
 
 // -------------------------------------------------------------- segments
 
+/// What a summary entry maps its `count` blocks (from `lba`) to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// The next `count` plain data slots.
+    Data,
+    /// Zeros, no slots.
+    Hole,
+    /// One compressed unit of `count` blocks: the next `clen` bytes of the
+    /// packed area (v2).
+    Packed { alg: u8, clen: u16 },
+    /// Blocks stored elsewhere, `count` consecutive from this target (v2,
+    /// dedup). Never a hole.
+    Ref(Target),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Entry {
     lba: u64,
     count: u32,
-    hole: bool,
+    kind: Kind,
+}
+
+impl Entry {
+    fn data(lba: u64, count: u32) -> Self {
+        Self { lba, count, kind: Kind::Data }
+    }
+    fn hole(lba: u64, count: u32) -> Self {
+        Self { lba, count, kind: Kind::Hole }
+    }
+    /// 16-byte words this entry takes in a summary.
+    fn words(&self) -> usize {
+        if matches!(self.kind, Kind::Ref(_)) {
+            2
+        } else {
+            1
+        }
+    }
+    /// Needs summary version 2.
+    fn is_v2(&self) -> bool {
+        matches!(self.kind, Kind::Packed { .. } | Kind::Ref(_))
+    }
+}
+
+fn words(entries: &[Entry]) -> usize {
+    entries.iter().map(Entry::words).sum()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,46 +383,148 @@ struct Summary {
     sum_blocks: u32,
     map_bytes: u64,
     entries: Vec<Entry>,
+    /// Integrity tags (v2 `FEAT_TAGS`): CRC32C of the logical 4 KiB of every
+    /// block stored here, plain slots in order, then each packed unit's
+    /// blocks in entry order. `None`: the segment has none.
+    tags: Option<Vec<u32>>,
 }
 
-fn summary_blocks(entries: usize) -> usize {
-    (SUM_HDR + entries * ENTRY).div_ceil(BLOCK)
+impl Summary {
+    /// Plain data slots (they follow the summary).
+    fn plain_slots(&self) -> u32 {
+        self.entries.iter().filter(|e| e.kind == Kind::Data).map(|e| e.count).sum()
+    }
+
+    /// Index into `tags` of the block at `t` (a target in this segment).
+    #[allow(dead_code)] // the read-side verification (readpath) uses it
+    fn tag_index(&self, t: Target) -> Option<usize> {
+        let plain = self.plain_slots() as usize;
+        match t {
+            Target::At { epoch, seg, slot } if (epoch, seg) == (self.epoch, self.seg) => {
+                let i = (slot as usize).checked_sub(self.sum_blocks as usize)?;
+                (i < plain).then_some(i)
+            }
+            Target::Packed { epoch, seg, pos, idx, .. } if (epoch, seg) == (self.epoch, self.seg) => {
+                let mut at = (self.sum_blocks as usize + plain) * BLOCK;
+                let mut n = plain;
+                for e in &self.entries {
+                    if let Kind::Packed { clen, .. } = e.kind {
+                        if at == pos as usize {
+                            return Some(n + idx as usize);
+                        }
+                        at += clen as usize;
+                        n += e.count as usize;
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Summary blocks for `words` entry words and `tags` integrity tags.
+fn summary_blocks(words: usize, tags: usize) -> usize {
+    (SUM_HDR + words * ENTRY + tags * 4).div_ceil(BLOCK)
 }
 
 fn encode_summary(ino: u64, s: &Summary) -> Vec<u8> {
+    let v2 = s.tags.is_some() || s.entries.iter().any(Entry::is_v2);
+    let ntags = s.tags.as_ref().map_or(0, |t| t.len());
+    let nwords = words(&s.entries);
     let mut b = vec![0u8; s.sum_blocks as usize * BLOCK];
     b[0..4].copy_from_slice(SUM_MAGIC);
-    b[4] = 1;
+    b[4] = if v2 { 2 } else { 1 };
     b[5] = s.kind;
+    if s.tags.is_some() {
+        b[6..8].copy_from_slice(&FEAT_TAGS.to_le_bytes());
+    }
     b[8..16].copy_from_slice(&ino.to_le_bytes());
     b[16..24].copy_from_slice(&s.epoch.to_le_bytes());
     b[24..32].copy_from_slice(&s.seg.to_le_bytes());
     b[32..36].copy_from_slice(&s.slots.to_le_bytes());
     b[36..40].copy_from_slice(&s.sum_blocks.to_le_bytes());
-    b[40..44].copy_from_slice(&(s.entries.len() as u32).to_le_bytes());
+    b[40..44].copy_from_slice(&(nwords as u32).to_le_bytes());
     b[44..52].copy_from_slice(&s.map_bytes.to_le_bytes());
-    for (i, e) in s.entries.iter().enumerate() {
-        let o = SUM_HDR + i * ENTRY;
+    b[52..56].copy_from_slice(&(ntags as u32).to_le_bytes());
+    let mut o = SUM_HDR;
+    for e in &s.entries {
+        let flags: u32 = match e.kind {
+            Kind::Data => 0,
+            Kind::Hole => FLAG_HOLE,
+            Kind::Packed { alg, clen } => FLAG_PACKED | (alg as u32) << 4 | (clen as u32) << 16,
+            Kind::Ref(Target::At { .. }) => FLAG_REF,
+            Kind::Ref(Target::Packed { clen, alg, ulen, idx, .. }) => {
+                FLAG_REF | FLAG_PACKED | (alg as u32) << 4 | (ulen as u32 - 1) << 8 | (idx as u32) << 12 | (clen as u32) << 16
+            }
+            Kind::Ref(Target::Hole) => unreachable!("a reference is never a hole"),
+        };
         b[o..o + 8].copy_from_slice(&e.lba.to_le_bytes());
         b[o + 8..o + 12].copy_from_slice(&e.count.to_le_bytes());
-        b[o + 12..o + 16].copy_from_slice(&(if e.hole { FLAG_HOLE } else { 0 }).to_le_bytes());
+        b[o + 12..o + 16].copy_from_slice(&flags.to_le_bytes());
+        o += ENTRY;
+        if let Kind::Ref(t) = e.kind {
+            let (epoch, seg, loc) = match t {
+                Target::At { epoch, seg, slot } => (epoch, seg, slot),
+                Target::Packed { epoch, seg, pos, .. } => (epoch, seg, pos),
+                Target::Hole => unreachable!(),
+            };
+            b[o..o + 8].copy_from_slice(&epoch.to_le_bytes());
+            b[o + 8..o + 12].copy_from_slice(&(seg as u32).to_le_bytes());
+            b[o + 12..o + 16].copy_from_slice(&loc.to_le_bytes());
+            o += ENTRY;
+        }
+    }
+    for t in s.tags.iter().flatten() {
+        b[o..o + 4].copy_from_slice(&t.to_le_bytes());
+        o += 4;
     }
     let c = crc32c::crc32c(&b);
     b[60..64].copy_from_slice(&c.to_le_bytes());
     b
 }
 
+/// How many summary blocks a segment whose first slot is `first` has
+/// (from its header), or None if it isn't a summary we understand.
+fn summary_len(first: &[u8]) -> Option<usize> {
+    if first.len() < SUM_HDR || &first[0..4] != SUM_MAGIC {
+        return None;
+    }
+    let nwords = u32::from_le_bytes(first[40..44].try_into().ok()?) as usize;
+    let ntags = match first[4] {
+        1 => 0,
+        2 => u32::from_le_bytes(first[52..56].try_into().ok()?) as usize,
+        _ => return None,
+    };
+    Some(summary_blocks(nwords, ntags))
+}
+
 /// Parse a summary from the start of a segment's slots, checking it names
-/// this segment. `blocks` must hold at least the summary blocks.
+/// this segment. `blocks` must hold at least the summary blocks. Versions
+/// 1 and 2; anything it doesn't understand (newer version, unknown flags or
+/// features) is refused, never guessed at.
 fn decode_summary(ino: u64, epoch: u64, seg: u64, blocks: &[u8]) -> Option<Summary> {
+    let u16_at = |o: usize| u16::from_le_bytes(blocks[o..o + 2].try_into().unwrap());
     let u32_at = |o: usize| u32::from_le_bytes(blocks[o..o + 4].try_into().unwrap());
     let u64_at = |o: usize| u64::from_le_bytes(blocks[o..o + 8].try_into().unwrap());
-    if blocks.len() < BLOCK || &blocks[0..4] != SUM_MAGIC || blocks[4] != 1 {
+    if blocks.len() < BLOCK || &blocks[0..4] != SUM_MAGIC {
+        return None;
+    }
+    let version = blocks[4];
+    if !(1..=2).contains(&version) {
+        return None;
+    }
+    let features = if version >= 2 { u16_at(6) } else { 0 };
+    if features & !FEAT_TAGS != 0 {
         return None;
     }
     let sum_blocks = u32_at(36) as usize;
-    let n = u32_at(40) as usize;
-    if sum_blocks == 0 || sum_blocks != summary_blocks(n) || blocks.len() < sum_blocks * BLOCK {
+    let nwords = u32_at(40) as usize;
+    let ntags = if version >= 2 { u32_at(52) as usize } else { 0 };
+    if features & FEAT_TAGS == 0 && ntags != 0 {
+        return None;
+    }
+    if sum_blocks == 0 || sum_blocks != summary_blocks(nwords, ntags) || blocks.len() < sum_blocks * BLOCK {
         return None;
     }
     let mut b = blocks[..sum_blocks * BLOCK].to_vec();
@@ -317,13 +533,62 @@ fn decode_summary(ino: u64, epoch: u64, seg: u64, blocks: &[u8]) -> Option<Summa
     if crc32c::crc32c(&b) != stored || u64_at(8) != ino || u64_at(16) != epoch || u64_at(24) != seg {
         return None;
     }
-    let entries = (0..n)
-        .map(|i| {
-            let o = SUM_HDR + i * ENTRY;
-            Entry { lba: u64_at(o), count: u32_at(o + 8), hole: u32_at(o + 12) & FLAG_HOLE != 0 }
-        })
-        .collect();
-    Some(Summary {
+    let mut entries = Vec::new();
+    let mut w = 0;
+    while w < nwords {
+        let o = SUM_HDR + w * ENTRY;
+        let (lba, count, flags) = (u64_at(o), u32_at(o + 8), u32_at(o + 12));
+        w += 1;
+        let kind = if version == 1 {
+            if flags & FLAG_HOLE != 0 {
+                Kind::Hole
+            } else {
+                Kind::Data
+            }
+        } else {
+            let (alg, ulen, idx, clen) = ((flags >> 4 & 0xf) as u8, (flags >> 8 & 0xf) as u8 + 1, (flags >> 12 & 0xf) as u8, (flags >> 16) as u16);
+            match flags & 0xf {
+                0 | FLAG_HOLE if flags & !0xf != 0 => return None,
+                0 => Kind::Data,
+                FLAG_HOLE => Kind::Hole,
+                FLAG_PACKED => {
+                    if count == 0 || count as usize > crate::reduce::MAX_UNIT || clen == 0 || flags & 0xff00 != 0 {
+                        return None;
+                    }
+                    Kind::Packed { alg, clen }
+                }
+                r if r & !(FLAG_PACKED) == FLAG_REF => {
+                    if w >= nwords || count == 0 {
+                        return None;
+                    }
+                    let o2 = SUM_HDR + w * ENTRY;
+                    w += 1;
+                    let (e, s, loc) = (u64_at(o2), u32_at(o2 + 8) as u64, u32_at(o2 + 12));
+                    if r & FLAG_PACKED != 0 {
+                        if clen == 0 || idx as u32 + count > ulen as u32 {
+                            return None;
+                        }
+                        Kind::Ref(Target::Packed { epoch: e, seg: s, pos: loc, clen, alg, ulen, idx })
+                    } else {
+                        if flags & !0xf != 0 {
+                            return None;
+                        }
+                        Kind::Ref(Target::At { epoch: e, seg: s, slot: loc })
+                    }
+                }
+                _ => return None,
+            }
+        };
+        entries.push(Entry { lba, count, kind });
+    }
+    if w != nwords {
+        return None;
+    }
+    let tags = (features & FEAT_TAGS != 0).then(|| {
+        let o = SUM_HDR + nwords * ENTRY;
+        (0..ntags).map(|i| u32_at(o + i * 4)).collect::<Vec<u32>>()
+    });
+    let s = Summary {
         kind: blocks[5],
         epoch,
         seg,
@@ -331,7 +596,16 @@ fn decode_summary(ino: u64, epoch: u64, seg: u64, blocks: &[u8]) -> Option<Summa
         sum_blocks: sum_blocks as u32,
         map_bytes: u64_at(44),
         entries,
-    })
+        tags,
+    };
+    // Tags cover exactly the blocks stored here.
+    if let Some(t) = &s.tags {
+        let packed: u32 = s.entries.iter().filter(|e| matches!(e.kind, Kind::Packed { .. })).map(|e| e.count).sum();
+        if t.len() != (s.plain_slots() + packed) as usize {
+            return None;
+        }
+    }
+    Some(s)
 }
 
 /// A whole segment, decoded: its summary and every slot.
@@ -397,6 +671,16 @@ async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u6
         }),
     )
     .await;
+    decode_fetched(ino, k, m, epoch, seg, fetched)
+}
+
+/// Decode a segment from the shards that could be read (`None` = missing):
+/// any `k` suffice. Checks the summary names this segment. Pure (no I/O):
+/// shared by the read path and offline tools.
+fn decode_fetched(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, fetched: Vec<Option<Vec<u8>>>) -> Option<Decoded> {
+    if fetched.len() != k + m {
+        return None;
+    }
     let present = fetched.iter().filter(|s| s.is_some()).count();
     if present < k {
         return None;
@@ -420,15 +704,39 @@ async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u6
         let layout = StripeLayout::new(k as u8, m as u8, rows * BLOCK).ok()?;
         decode_stripe(&layout, padded, k * rows * BLOCK).ok()?
     };
-    let mut d = Decoded { summary: Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![] }, present, k, rows, data };
-    let first: Vec<u8> = d.slot(0).to_vec();
-    let need = {
-        let n = u32::from_le_bytes(first[40..44].try_into().ok()?) as usize;
-        if &first[0..4] != SUM_MAGIC {
-            return None;
-        }
-        summary_blocks(n)
-    };
+    with_summary(
+        ino,
+        Decoded {
+            summary: Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![], tags: None },
+            present,
+            k,
+            rows,
+            data,
+        },
+    )
+}
+
+/// A segment from its slots in log order (summary first), as a tiered
+/// epoch's object stores them: laid out like decoded shards.
+fn decoded_from_slots(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, slots: &[u8]) -> Option<Decoded> {
+    let n = slots.len() / BLOCK;
+    if n == 0 || slots.len() % BLOCK != 0 {
+        return None;
+    }
+    let rows = n.div_ceil(k);
+    let mut data = vec![0u8; k * rows * BLOCK];
+    for s in 0..n {
+        let o = ((s % k) * rows + s / k) * BLOCK;
+        data[o..o + BLOCK].copy_from_slice(&slots[s * BLOCK..(s + 1) * BLOCK]);
+    }
+    let summary = Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![], tags: None };
+    with_summary(ino, Decoded { summary, present: k + m, k, rows, data })
+}
+
+/// Parse and check the summary of decoded segment data.
+fn with_summary(ino: u64, mut d: Decoded) -> Option<Decoded> {
+    let (k, rows, epoch, seg) = (d.k, d.rows, d.summary.epoch, d.summary.seg);
+    let need = summary_len(d.slot(0))?;
     if need > k * rows {
         return None;
     }
@@ -441,6 +749,30 @@ async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u6
     Some(d)
 }
 
+
+/// Tiering: the slots (summary first, then data, as the writer laid them
+/// out) of segment `seg` of epoch `epoch` stored on `nodes`, decoded from
+/// any `k` shards. None if the segment doesn't decode (past the end).
+pub async fn read_segment_slots(data: &Client, ino: u64, epoch: u64, seg: u64, nodes: &[u32]) -> Option<Vec<u8>> {
+    let l = *data.layout();
+    let d = fetch_segment_on(data, ino, l.data_shards(), l.parity_shards(), epoch, seg, nodes, None).await?;
+    Some((0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect())
+}
+
+/// Tiering (rehydrate): the `k + m` shards of a segment from its slots,
+/// byte-identical to what the writer stored, and their chunk ids.
+pub fn segment_shards(data: &Client, ino: u64, epoch: u64, seg: u64, slots: &[u8]) -> Result<Vec<(ChunkId, Vec<u8>)>, ClientError> {
+    let l = *data.layout();
+    let shards = encode_segment(l.data_shards(), l.parity_shards(), slots)?;
+    Ok(shards.into_iter().enumerate().map(|(i, b)| (seg_chunk(ino, epoch, seg, i), b)).collect())
+}
+
+/// Tiering: check that `slots` are a well-formed segment of (ino, epoch,
+/// seg) (summary magic, ids, CRC, slot count).
+pub fn check_segment_slots(data: &Client, ino: u64, epoch: u64, seg: u64, slots: &[u8]) -> bool {
+    let l = *data.layout();
+    decoded_from_slots(ino, l.data_shards(), l.parity_shards(), epoch, seg, slots).is_some_and(|d| d.summary.slots as usize * BLOCK == slots.len())
+}
 
 /// Rebuild shard `shard` of every segment of one epoch onto node `target`
 /// (repair). Walks segments 1, 2, ... while they decode (the same rule
@@ -466,6 +798,40 @@ pub async fn rebuild_shard(data: &Client, ino: u64, epoch: u64, nodes: &[u32], s
         seg += 1;
     }
     Ok(seg - 1)
+}
+
+// ------------------------------------------------------- offline (fsck)
+
+/// One segment as `owfs-fsck` sees it: decoded from the shards it could
+/// read, with every shard re-encoded exactly as the writer stored it.
+pub struct SegmentImage {
+    /// A block-map checkpoint segment (else data).
+    pub is_map: bool,
+    /// Shards it decoded from.
+    pub present: usize,
+    /// All `k + m` shards, byte-identical to what the writer stored (data
+    /// shards trimmed to the rows they use), for rebuilding a lost one.
+    pub shards: Vec<Vec<u8>>,
+    /// Map segments: the payload slots (after the summary), in order.
+    pub payload: Vec<u8>,
+    /// Data segments: (first LBA, block count, hole) per summary entry.
+    pub entries: Vec<(u64, u32, bool)>,
+}
+
+/// Decode segment `seg` of `epoch` of volume `ino` from its shards as read
+/// off the devices (`None` = missing or corrupt). None if it doesn't decode.
+pub fn decode_segment_offline(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, shards: Vec<Option<Vec<u8>>>) -> Option<SegmentImage> {
+    let d = decode_fetched(ino, k, m, epoch, seg, shards)?;
+    let slots: Vec<u8> = (0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
+    let shards = encode_segment(k, m, &slots).ok()?;
+    let payload = slots[d.summary.sum_blocks as usize * BLOCK..].to_vec();
+    Some(SegmentImage {
+        is_map: d.summary.kind == KIND_MAP,
+        present: d.present,
+        shards,
+        payload,
+        entries: d.summary.entries.iter().map(|e| (e.lba, e.count, e.kind == Kind::Hole)).collect(),
+    })
 }
 
 // ----------------------------------------------------------------- volume
@@ -513,6 +879,40 @@ struct Cut {
     blocks: Vec<BlockRef>,
     /// Hole runs (lba, count).
     holes: Vec<(u64, u64)>,
+}
+
+/// A cut as it is stored, after data reduction (docs/design-reduce.md).
+struct Built {
+    entries: Vec<Entry>,
+    sum_blocks: u32,
+    /// Plain data slots, in slot order: indices into the cut's blocks.
+    plain: Vec<usize>,
+    /// The packed area (compressed units back to back), padded to whole slots.
+    packed: Vec<u8>,
+    tags: Option<Vec<u32>>,
+    /// Dedup: (content hash, LBA, segment holding the data if not this one).
+    hashes: Vec<(Hash, u64, Option<(u64, u64)>)>,
+}
+
+/// A segment the log writer stored, waiting to be applied in log order.
+struct Landed {
+    epoch: u64,
+    seg: u64,
+    sum_blocks: u32,
+    entries: Vec<Entry>,
+    hashes: Vec<(Hash, u64, Option<(u64, u64)>)>,
+}
+
+/// Where a block of a segment being built goes, before the summary size
+/// (and so every slot number) is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loc {
+    /// Plain data slot `p` (counted from the first plain slot).
+    Plain(usize),
+    /// Block `k` of compressed unit `u` of this segment.
+    Unit(usize, u8),
+    /// Already stored (dedup hit in an earlier segment).
+    Fixed(Target),
 }
 
 /// Why the log writer stopped (kept until the next flush retries).
@@ -583,6 +983,14 @@ struct State {
     /// Newest segment position known durable and part of the log (applied
     /// cuts and directly written map segments).
     durable_tail: Option<(u64, u64)>,
+    /// Data reduction for new segments (the volume's setting).
+    reduce: Reduce,
+    /// Write integrity tags (summary v2) in data segments.
+    tagged: bool,
+    /// Dedup: recently written blocks by content hash.
+    dedup: DedupIndex,
+    /// Epochs the cleaner is emptying: dedup must not reference them.
+    cleaning: HashSet<u64>,
 }
 
 struct Shared {
@@ -610,6 +1018,15 @@ struct Shared {
     writer_dead: std::sync::atomic::AtomicBool,
     /// How long writes ride out unavailable nodes (milliseconds).
     patience_ms: std::sync::atomic::AtomicU64,
+    /// Write-lease generation + 1 (0: none), sent with epoch starts,
+    /// checkpoints and snapshots (design-fencing.md).
+    fence: std::sync::atomic::AtomicU64,
+}
+
+impl Shared {
+    fn fence(&self) -> Option<u64> {
+        self.fence.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+    }
 }
 
 /// A segment-log volume: open as a reader (replayed map, refreshed from the
@@ -664,6 +1081,9 @@ impl SegVolume {
     }
 
     async fn open_inner(meta: MetaClient, data: Client, ino: u64) -> Result<Self, ClientError> {
+        // The volume's own layout (k, m, segment size), not the cluster's.
+        let inode = meta.inode(ino).await?;
+        let data = data.for_inode(&inode)?;
         let l = *data.layout();
         let max_slots = l.data_shards() * (l.chunk_size() / BLOCK);
         let st = State {
@@ -689,9 +1109,14 @@ impl SegVolume {
             error: None,
             durable_tail: None,
             relaxed_at: None,
+            reduce: Reduce::default(),
+            tagged: false,
+            dedup: DedupIndex::from_env(),
+            cleaning: HashSet::new(),
         };
         let sh = Shared {
             patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
+            fence: Default::default(),
             meta,
             ino,
             k: l.data_shards(),
@@ -706,7 +1131,8 @@ impl SegVolume {
             panic_next_put: Default::default(),
             writer_dead: Default::default(),
         };
-        let origin = sh.meta.inode(ino).await?.origin;
+        sh.data.ensure_tier(&sh.meta);
+        let origin = inode.origin;
         let base = match origin {
             Some(o) => Some(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?)),
             None => None,
@@ -756,6 +1182,11 @@ impl SegVolume {
         self.st().map.len()
     }
 
+    /// A copy of the block map (snapshot diffs for incremental backups).
+    pub fn block_map(&self) -> ExtentMap {
+        self.st().map.clone()
+    }
+
     /// Open snapshot `name` read-only: the map it pinned, nothing replayed.
     pub async fn open_snapshot(meta: MetaClient, data: Client, ino: u64, name: &str) -> Result<Self, ClientError> {
         let v = Self::open(meta, data, ino).await?;
@@ -769,6 +1200,11 @@ impl SegVolume {
             st.snapshot = Some(name.to_string());
         }
         Ok(v)
+    }
+
+    /// The write-lease generation this writer holds (from the lease grant).
+    pub fn set_fence(&self, gen: Option<u64>) {
+        self.sh.fence.store(gen.map_or(0, |g| g + 1), std::sync::atomic::Ordering::Release);
     }
 
     pub fn read_only(&self) -> bool {
@@ -799,7 +1235,7 @@ impl SegVolume {
             let st = self.st();
             (st.checkpoint.expect("just checkpointed"), st.size)
         };
-        self.sh.meta.seg_snapshot(self.sh.ino, name, ckpt, size).await
+        self.sh.meta.seg_snapshot_fenced(self.sh.ino, name, ckpt, size, self.sh.fence()).await
     }
 
     /// Make the volume's contents those of snapshot `name` again (writer
@@ -834,10 +1270,7 @@ impl SegVolume {
                     let m = self.load_checkpoint(&seg.epochs, &s.ckpt).await?;
                     let e: HashSet<u64> = m
                         .iter()
-                        .filter_map(|(_, _, t)| match t {
-                            Target::At { epoch, .. } => Some(epoch),
-                            Target::Hole => None,
-                        })
+                        .filter_map(|(_, _, t)| t.epoch())
                         .collect();
                     self.sh.pin_cache.lock().unwrap().insert(key, e.clone());
                     e
@@ -869,6 +1302,9 @@ impl SegVolume {
     /// `replay_forward`).
     async fn replay_all(&self) -> Result<Vec<(u64, u64)>, ClientError> {
         let (size, seg) = self.seglog().await?;
+        if let Some(t) = self.sh.data.tier() {
+            t.learn_epochs(self.sh.ino, &seg.tiered);
+        }
         let (map, cursor) = match seg.checkpoint {
             Some(c) => (self.load_checkpoint(&seg.epochs, &c).await?, (c.epoch, c.first_seg + c.nsegs)),
             None => (ExtentMap::default(), (seg.epochs.first().map_or(0, |e| e.0), 1)),
@@ -881,6 +1317,11 @@ impl SegVolume {
             st.checkpoint = seg.checkpoint;
             st.map = map;
             st.cursor = cursor;
+            st.reduce = seg.reduce;
+            if !st.reduce.is_off() && self.sh.max_slots * BLOCK > u32::MAX as usize {
+                tracing::warn!(ino = self.sh.ino, "segments of 4 GiB or more can't hold compressed units; data reduction off");
+                st.reduce = Reduce::default();
+            }
         }
         self.replay_forward().await
     }
@@ -985,7 +1426,13 @@ impl SegVolume {
             }
         }
         if as_writer {
+            // Segment format v2 (integrity tags) once the whole cluster reads it.
+            let v2 = self.sh.meta.level().await.is_ok_and(|l| l.level >= LEVEL_REDUCE);
             let suspects = self.replay_all().await?;
+            {
+                let mut st = self.st();
+                st.tagged = v2 || !st.reduce.is_off();
+            }
             {
                 let mut st = self.st();
                 st.writer = None;
@@ -1034,7 +1481,7 @@ impl SegVolume {
             .st()
             .map
             .iter()
-            .filter(|(_, _, t)| matches!(t, Target::At { epoch, seg, .. } if want.contains(&(*epoch, *seg))))
+            .filter(|(_, _, t)| t.segment().is_some_and(|s| want.contains(&s)))
             .map(|(s, l, _)| (s, l))
             .collect();
         tracing::info!(ino = self.sh.ino, segments = segs.len(), runs = runs.len(), "re-protecting segments a previous writer left incomplete");
@@ -1078,7 +1525,8 @@ impl SegVolume {
                 if t.is_none() && self.base.is_some() {
                     gaps.push((s, len));
                 }
-                if let Some(t @ Target::At { epoch, .. }) = t {
+                if let Some(epoch) = t.and_then(|t| t.epoch()) {
+                    let t = t.unwrap();
                     let nodes = st.epochs.iter().find(|e| e.0 == epoch).map(|e| e.1.clone()).unwrap_or_default();
                     // Cap the size of one request.
                     let mut at = 0;
@@ -1378,7 +1826,7 @@ impl SegVolume {
             }
             let (epoch, first_seg) = first.expect("at least one map segment");
             let ckpt = MapCheckpoint { epoch, first_seg, nsegs, bytes: bytes.len() as u64 };
-            sh.meta.map_checkpoint(sh.ino, ckpt).await?;
+            sh.meta.map_checkpoint_fenced(sh.ino, ckpt, sh.fence()).await?;
             let mut st = sh.st.lock().unwrap();
             st.checkpoint = Some(ckpt);
             st.segs_since_ckpt = 0;
@@ -1393,14 +1841,35 @@ impl SegVolume {
     /// cleaner wants (they waste the most).
     pub fn epoch_usage(&self) -> Vec<(u64, u64, u64, u64)> {
         let st = self.st();
-        let mut live: HashMap<u64, u64> = HashMap::new();
-        for (_, len, t) in st.map.iter() {
-            if let Target::At { epoch, .. } = t {
-                *live.entry(epoch).or_default() += len;
-            }
-        }
+        let live = live_blocks(&st.map);
         let per_seg = self.sh.max_slots as u64;
         st.sealed.iter().map(|&(e, last)| (e, live.get(&e).copied().unwrap_or(0), last * per_seg, last)).collect()
+    }
+
+    /// How much the volume's mapped data is reduced (durable data only).
+    pub fn reduce_stats(&self) -> ReduceStats {
+        let st = self.st();
+        let logical = st.map.iter().filter(|(_, _, t)| *t != Target::Hole).map(|(_, l, _)| l).sum();
+        ReduceStats { logical_blocks: logical, stored_blocks: live_blocks(&st.map).values().sum() }
+    }
+
+    /// The data-reduction setting this writer uses for new segments.
+    pub fn reduce_setting(&self) -> Reduce {
+        self.st().reduce
+    }
+
+    /// Use `r` for new segments from now on (the setting in metadata is the
+    /// caller's business: `MetaClient::seg_set_reduce`; a writer also picks
+    /// it up when it reloads).
+    pub fn set_reduce(&self, r: Reduce) {
+        let mut st = self.st();
+        st.reduce = if self.sh.max_slots * BLOCK > u32::MAX as usize { Reduce::default() } else { r };
+        if !st.reduce.is_off() {
+            st.tagged = true;
+        }
+        if !st.reduce.dedup {
+            st.dedup.clear();
+        }
     }
 
     /// Cleaner: relocate the live blocks of up to `max_victims` sealed
@@ -1437,13 +1906,28 @@ impl SegVolume {
         victims.truncate(max_victims);
 
         // Relocate, in LBA order (fragmentation heals as data is cleaned).
+        // Dedup must not point new writes back into the victims.
+        self.st().cleaning = victims.iter().map(|v| v.1).collect();
+        // (Segments are built, and dedup looks things up, in the log writer:
+        // keep the exclusion until everything relocated is durable.)
+        let r = match self.relocate(&victims).await {
+            Ok(m) => self.flush().await.map(|()| m),
+            Err(e) => Err(e),
+        };
+        self.st().cleaning.clear();
+        let moved = r?;
+        self.finish_clean(victims, moved, grace).await
+    }
+
+    /// Move every block still mapped into the victim epochs (cleaner).
+    async fn relocate(&mut self, victims: &[(f64, u64, u64)]) -> Result<u64, ClientError> {
         let mut moved = 0u64;
-        for &(_, e, _) in &victims {
+        for &(_, e, _) in victims {
             let runs: Vec<(u64, u64)> = self
                 .st()
                 .map
                 .iter()
-                .filter(|(_, _, t)| matches!(t, Target::At { epoch, .. } if *epoch == e))
+                .filter(|(_, _, t)| t.epoch() == Some(e))
                 .map(|(lba, len, _)| (lba, len))
                 .collect();
             for (lba, len) in runs {
@@ -1464,7 +1948,11 @@ impl SegVolume {
                 }
             }
         }
-        self.flush().await?;
+        Ok(moved)
+    }
+
+    /// Cleaner, after relocating: checkpoint, free the victims in metadata.
+    async fn finish_clean(&mut self, victims: Vec<(f64, u64, u64)>, moved: u64, grace: Duration) -> Result<(usize, u64), ClientError> {
         // The map no longer points into the victims; make that durable
         // before forgetting them, so replay never needs them again.
         let usage = self.epoch_usage();
@@ -1532,20 +2020,81 @@ impl Shared {
 
     /// Read and decode a whole segment (needs any `k` of its shards).
     async fn fetch_segment_on(&self, epoch: u64, seg: u64, nodes: &[u32]) -> Option<Decoded> {
-        fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, None).await
+        if !nodes.is_empty() {
+            if let Some(d) = fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, None).await {
+                return Some(d);
+            }
+        }
+        // Released to (or also copied to) an object store.
+        self.tiered_segment(epoch, seg).await
+    }
+
+    /// A segment of a tiered epoch, from its object (cached).
+    async fn tiered_segment(&self, epoch: u64, seg: u64) -> Option<Decoded> {
+        let tier = self.data.tier()?;
+        let r = tier.epoch_ref(self.ino, epoch).await?;
+        match tier.read_segment(&r, seg).await {
+            Ok(Some(slots)) => decoded_from_slots(self.ino, self.k, self.m, epoch, seg, &slots),
+            Ok(None) => None, // past the epoch's last segment
+            Err(e) => {
+                tracing::warn!(ino = self.ino, epoch, seg, error = %e, "reading a tiered segment failed");
+                None
+            }
+        }
     }
 
     /// `len` consecutive slots of one segment: range reads of just those
     /// blocks from each shard involved; the whole segment (reconstructed)
     /// if any shard can't answer.
     async fn read_run(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
+        match t {
+            Target::Packed { .. } => self.read_packed(t, len, nodes, out).await,
+            _ => self.read_slots(t, len, nodes, out).await,
+        }
+    }
+
+    /// `len` blocks of one compressed unit: read the slots holding its
+    /// bytes (range reads, degraded like any other slots), decompress,
+    /// copy out the blocks wanted.
+    async fn read_packed(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
+        let Target::Packed { epoch, seg, pos, clen, alg, ulen, idx } = t else { unreachable!() };
+        let (pos, clen) = (pos as usize, clen as usize);
+        let first = pos / BLOCK;
+        let nslots = (pos + clen).div_ceil(BLOCK) - first;
+        let mut buf = vec![0u8; nslots * BLOCK];
+        self.read_slots(Target::At { epoch, seg, slot: first as u32 }, nslots as u64, nodes, &mut buf).await?;
+        let mut unit = vec![0u8; ulen as usize * BLOCK];
+        let off = pos - first * BLOCK;
+        reduce::decompress(alg, &buf[off..off + clen], &mut unit).map_err(|e| {
+            ClientError::Meta(format!("volume {}: segment {epoch}/{seg}: compressed unit at byte {pos} is corrupt: {e}", self.ino))
+        })?;
+        let a = idx as usize * BLOCK;
+        let b = a + len as usize * BLOCK;
+        if b > unit.len() || out.len() != b - a {
+            return Err(ClientError::Meta(format!("volume {}: segment {epoch}/{seg}: bad unit reference", self.ino)));
+        }
+        out.copy_from_slice(&unit[a..b]);
+        Ok(())
+    }
+
+    /// `len` consecutive slots of one segment from slot `t` (`Target::At`).
+    async fn read_slots(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
         let Target::At { epoch, seg, slot } = t else {
             out.fill(0);
             return Ok(());
         };
         let unreadable = || ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k };
         if nodes.len() != self.k + self.m {
-            return Err(unreadable());
+            // No shards (a released epoch): the whole segment from its object.
+            let d = self.fetch_segment_on(epoch, seg, &[]).await.ok_or_else(unreadable)?;
+            let (s0, n) = (slot as usize, len as usize);
+            if s0 + n > d.summary.slots as usize {
+                return Err(unreadable());
+            }
+            for s in s0..s0 + n {
+                out[(s - s0) * BLOCK..(s - s0 + 1) * BLOCK].copy_from_slice(d.slot(s));
+            }
+            return Ok(());
         }
         let k = self.k;
         let (s0, n) = (slot as usize, len as usize);
@@ -1596,16 +2145,20 @@ impl Shared {
     fn make_cut(&self, st: &mut State) -> Cut {
         let mut entries: Vec<Entry> = Vec::new();
         let mut holes = Vec::new();
+        // A reduced segment is never bigger than the unreduced one, except
+        // for rounding (summary and packed area): one slot of slack.
+        let limit = self.max_slots - usize::from(!st.reduce.is_off());
+        let tagged = st.tagged;
         let pend_holes: Vec<(u64, u64)> = st.pend_holes.iter().map(|(s, l, _)| (s, l)).collect();
         'holes: for (s, l) in pend_holes {
             // A huge hole is split into runs of u32 blocks.
             let mut at = 0;
             while at < l {
                 let c = (l - at).min(u32::MAX as u64);
-                if summary_blocks(entries.len() + 1) + 1 > self.max_slots {
+                if summary_blocks(entries.len() + 1, 0) + 1 > limit {
                     break 'holes;
                 }
-                entries.push(Entry { lba: s + at, count: c as u32, hole: true });
+                entries.push(Entry::hole(s + at, c as u32));
                 holes.push((s + at, c));
                 at += c;
             }
@@ -1614,11 +2167,12 @@ impl Shared {
         for &b in st.pend.keys() {
             let new_run = lbas.last().is_none_or(|&p| p + 1 != b);
             let ents = entries.len() + usize::from(new_run);
-            if summary_blocks(ents) + lbas.len() + 1 > self.max_slots {
+            let tags = if tagged { lbas.len() + 1 } else { 0 };
+            if summary_blocks(ents, tags) + lbas.len() + 1 > limit {
                 break;
             }
             if new_run {
-                entries.push(Entry { lba: b, count: 1, hole: false });
+                entries.push(Entry::data(b, 1));
             } else {
                 entries.last_mut().unwrap().count += 1;
             }
@@ -1634,6 +2188,206 @@ impl Shared {
         let seq = st.next_cut;
         st.next_cut += 1;
         Cut { seq, entries, lbas, blocks, holes }
+    }
+
+    /// Turn a cut into what is stored: all-zero blocks become holes,
+    /// duplicates (of a block in this cut, or one the dedup index knows and
+    /// the map still points at) become references, and runs of the rest,
+    /// split at `unit`-aligned LBAs, are compressed when that saves enough.
+    /// Falls back to the plain layout (always fits: `make_cut` sized the cut
+    /// for it) if the reduced one would not fit the segment.
+    fn build(&self, cut: &Cut, epoch: u64, seg: u64, red: Reduce, tagged: bool) -> Built {
+        let n = cut.blocks.len();
+        let tags_of = |ix: &mut dyn Iterator<Item = usize>| ix.map(|i| crc32c::crc32c(cut.blocks[i].bytes())).collect::<Vec<u32>>();
+        let plain_build = || {
+            let entries = cut.entries.clone();
+            let tags = tagged.then(|| tags_of(&mut (0..n)));
+            let sum_blocks = summary_blocks(words(&entries), tags.as_ref().map_or(0, |t| t.len())) as u32;
+            Built { entries, sum_blocks, plain: (0..n).collect(), packed: vec![], tags, hashes: vec![] }
+        };
+        if red.is_off() {
+            return plain_build();
+        }
+        #[derive(Clone, Copy)]
+        enum Class {
+            Zero,
+            Store,
+            Ref(Target),
+            DupOf(usize),
+        }
+        let mut class: Vec<Class> =
+            cut.blocks.iter().map(|b| if red.zeros && reduce::is_zero(b.bytes()) { Class::Zero } else { Class::Store }).collect();
+        let hashes: Vec<Option<Hash>> = cut
+            .blocks
+            .iter()
+            .zip(&class)
+            .map(|(b, c)| (red.dedup && !matches!(c, Class::Zero)).then(|| reduce::hash(b.bytes())))
+            .collect();
+        if red.dedup {
+            let st = self.st.lock().unwrap();
+            let mut local: HashMap<Hash, usize> = HashMap::new();
+            for i in 0..n {
+                let Some(h) = hashes[i] else { continue };
+                if let Some(&j) = local.get(&h) {
+                    class[i] = Class::DupOf(j);
+                    continue;
+                }
+                // Only while the map still maps the LBA that wrote it into
+                // that segment (so the location is live), and never into an
+                // epoch the cleaner is emptying.
+                let hit = st.dedup.get(&h).filter(|s| !st.cleaning.contains(&s.epoch)).and_then(|s| {
+                    st.map.get(s.lba).filter(|t| t.segment() == Some((s.epoch, s.seg)) && !st.cleaning.contains(&s.epoch))
+                });
+                match hit {
+                    Some(t) => class[i] = Class::Ref(t),
+                    None => {
+                        local.insert(h, i);
+                    }
+                }
+            }
+        }
+        // Stored blocks: compressed units or plain slots.
+        let unit = red.unit.clamp(1, reduce::MAX_UNIT as u8) as u64;
+        let mut loc: Vec<Option<Loc>> = vec![None; n];
+        let mut plain: Vec<usize> = Vec::new();
+        let mut units: Vec<(usize, usize, u8, Vec<u8>)> = Vec::new(); // first block, blocks, alg, bytes
+        let mut raw = Vec::with_capacity(unit as usize * BLOCK);
+        let mut i = 0;
+        while i < n {
+            if !matches!(class[i], Class::Store) {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < n && matches!(class[j], Class::Store) && cut.lbas[j] == cut.lbas[j - 1] + 1 && cut.lbas[j] / unit == cut.lbas[i] / unit {
+                j += 1;
+            }
+            let z = if red.compress != Compress::None {
+                raw.clear();
+                for b in &cut.blocks[i..j] {
+                    raw.extend_from_slice(b.bytes());
+                }
+                reduce::compress(red.compress, &raw)
+            } else {
+                None
+            };
+            match z {
+                Some((alg, bytes)) => {
+                    for (k, x) in (i..j).enumerate() {
+                        loc[x] = Some(Loc::Unit(units.len(), k as u8));
+                    }
+                    units.push((i, j - i, alg, bytes));
+                }
+                None => {
+                    for x in i..j {
+                        loc[x] = Some(Loc::Plain(plain.len()));
+                        plain.push(x);
+                    }
+                }
+            }
+            i = j;
+        }
+        // Entries: the cut's holes, then every block in LBA order, merged
+        // into runs where consecutive.
+        enum P {
+            Hole,
+            Data(usize),
+            Unit(usize),
+            Ref(Loc),
+        }
+        let advance = |l: Loc, by: usize| -> Option<Loc> {
+            match l {
+                Loc::Plain(p) => Some(Loc::Plain(p + by)),
+                Loc::Unit(u, k) => (k as usize + by < units[u].1).then(|| Loc::Unit(u, k + by as u8)),
+                Loc::Fixed(t @ Target::Packed { ulen, idx, .. }) => (idx as usize + by < ulen as usize).then(|| Loc::Fixed(t.advance(by as u64))),
+                Loc::Fixed(t) => Some(Loc::Fixed(t.advance(by as u64))),
+            }
+        };
+        let mut runs: Vec<(u64, u32, P)> = Vec::new();
+        for i in 0..n {
+            let lba = cut.lbas[i];
+            let p = match class[i] {
+                Class::Zero => P::Hole,
+                Class::Store => match loc[i].expect("stored block placed") {
+                    Loc::Plain(x) => P::Data(x),
+                    Loc::Unit(u, 0) => P::Unit(u),
+                    Loc::Unit(..) => continue, // covered by its unit's entry
+                    Loc::Fixed(_) => unreachable!(),
+                },
+                Class::Ref(t) => P::Ref(Loc::Fixed(t)),
+                Class::DupOf(j) => P::Ref(loc[j].expect("first copy placed")),
+            };
+            if let Some((l0, c, p0)) = runs.last_mut() {
+                let next = *l0 + *c as u64 == lba;
+                let merge = next
+                    && match (&*p0, &p) {
+                        (P::Hole, P::Hole) => true,
+                        (P::Data(a), P::Data(b)) => a + *c as usize == *b,
+                        (P::Ref(a), P::Ref(b)) => advance(*a, *c as usize) == Some(*b),
+                        _ => false,
+                    };
+                if merge {
+                    *c += 1;
+                    continue;
+                }
+            }
+            let count = if let P::Unit(u) = p { units[u].1 as u32 } else { 1 };
+            runs.push((lba, count, p));
+        }
+        let mut entries: Vec<Entry> = cut.entries.iter().filter(|e| e.kind == Kind::Hole).copied().collect();
+        let nwords = words(&entries) + runs.iter().map(|r| if matches!(r.2, P::Ref(_)) { 2 } else { 1 }).sum::<usize>();
+        let ntags = if tagged { plain.len() + units.iter().map(|u| u.1).sum::<usize>() } else { 0 };
+        let sum_blocks = summary_blocks(nwords, ntags);
+        let packed_start = (sum_blocks + plain.len()) * BLOCK;
+        let mut unit_pos = Vec::with_capacity(units.len());
+        let mut packed: Vec<u8> = Vec::with_capacity(units.iter().map(|u| u.3.len()).sum::<usize>() + BLOCK);
+        for u in &units {
+            unit_pos.push(packed_start + packed.len());
+            packed.extend_from_slice(&u.3);
+        }
+        packed.resize(packed.len().div_ceil(BLOCK) * BLOCK, 0);
+        if sum_blocks + plain.len() + packed.len() / BLOCK > self.max_slots || packed_start + packed.len() > u32::MAX as usize {
+            return plain_build();
+        }
+        let resolve = |l: Loc| -> Target {
+            match l {
+                Loc::Plain(p) => Target::At { epoch, seg, slot: (sum_blocks + p) as u32 },
+                Loc::Unit(u, k) => Target::Packed {
+                    epoch,
+                    seg,
+                    pos: unit_pos[u] as u32,
+                    clen: units[u].3.len() as u16,
+                    alg: units[u].2,
+                    ulen: units[u].1 as u8,
+                    idx: k,
+                },
+                Loc::Fixed(t) => t,
+            }
+        };
+        for (lba, count, p) in runs {
+            let kind = match p {
+                P::Hole => Kind::Hole,
+                P::Data(_) => Kind::Data,
+                P::Unit(u) => Kind::Packed { alg: units[u].2, clen: units[u].3.len() as u16 },
+                P::Ref(l) => Kind::Ref(resolve(l)),
+            };
+            entries.push(Entry { lba, count, kind });
+        }
+        let tags = tagged.then(|| {
+            let mut ix = plain.iter().copied().chain(units.iter().flat_map(|u| u.0..u.0 + u.1));
+            tags_of(&mut ix)
+        });
+        let hashes = (0..n)
+            .filter_map(|i| {
+                let h = hashes[i]?;
+                let at = match class[i] {
+                    Class::Ref(t) => t.segment(),
+                    _ => None,
+                };
+                Some((h, cut.lbas[i], at))
+            })
+            .collect();
+        Built { entries, sum_blocks: sum_blocks as u32, plain, packed, tags, hashes }
     }
 
     /// Shards that must be durable before a segment counts as written: `k`
@@ -1722,7 +2476,7 @@ impl Shared {
             tracing::warn!(ino = self.ino, up = nodes.len(), width, "opening a degraded segment epoch");
             nodes.resize(width, NO_NODE);
         }
-        let inode = self.meta.epoch_start(self.ino, nodes.clone(), to_seal).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
+        let inode = self.meta.epoch_start_fenced(self.ino, nodes.clone(), to_seal, self.fence()).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
         let seg = inode.seg.ok_or(ClientError::Fs(FsError::Invalid))?;
         let (epoch, recorded) = seg.epochs.last().cloned().ok_or(ClientError::Fs(FsError::Invalid))?;
         if recorded != nodes {
@@ -1740,11 +2494,21 @@ impl Shared {
     /// Store one segment's shards at (epoch, seg) on `nodes` (positions
     /// without a node are skipped). Returns (shards acked, nodes failed).
     #[allow(clippy::too_many_arguments)]
-    async fn put_segment(&self, nodes: &[u32], epoch: u64, seg: u64, kind: u8, entries: &[Entry], payload: &[&[u8]], map_bytes: u64) -> (usize, Vec<u32>) {
+    async fn put_segment(
+        &self,
+        nodes: &[u32],
+        epoch: u64,
+        seg: u64,
+        kind: u8,
+        entries: &[Entry],
+        tags: Option<Vec<u32>>,
+        payload: &[&[u8]],
+        map_bytes: u64,
+    ) -> (usize, Vec<u32>) {
         if self.panic_next_put.swap(false, std::sync::atomic::Ordering::SeqCst) {
             panic!("injected segment put failure (test hook)");
         }
-        let sum_blocks = summary_blocks(entries.len());
+        let sum_blocks = summary_blocks(words(entries), tags.as_ref().map_or(0, |t| t.len()));
         let summary = Summary {
             kind,
             epoch,
@@ -1753,6 +2517,7 @@ impl Shared {
             sum_blocks: sum_blocks as u32,
             map_bytes,
             entries: entries.to_vec(),
+            tags,
         };
         let sum = encode_summary(self.ino, &summary);
         let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + payload.len());
@@ -1799,7 +2564,7 @@ impl Shared {
                 }
                 Err(e) => return Err(e),
             };
-            let (acked, failed) = self.put_segment(&nodes, epoch, seg, kind, entries, &[payload], map_bytes).await;
+            let (acked, failed) = self.put_segment(&nodes, epoch, seg, kind, entries, None, &[payload], map_bytes).await;
             self.avoid_nodes(&failed);
             if acked >= self.write_quorum() {
                 self.st.lock().unwrap().durable_tail = Some((epoch, seg));
@@ -1818,23 +2583,28 @@ impl Shared {
     }
 
     /// Move durable cuts into the map, in log order, as far as they go.
-    fn apply_done(&self, done: &mut BTreeMap<u64, (u64, u64)>) {
+    fn apply_done(&self, done: &mut BTreeMap<u64, Landed>) {
         let mut st = self.st.lock().unwrap();
         let mut moved = false;
-        while let Some((epoch, seg)) = done.remove(&st.applied) {
+        while let Some(l) = done.remove(&st.applied) {
             let c = st.cuts.pop_front().expect("a cut for every applied seq");
             debug_assert_eq!(c.seq, st.applied);
-            let sum_blocks = summary_blocks(c.entries.len());
+            let (epoch, seg) = (l.epoch, l.seg);
             let summary = Summary {
                 kind: KIND_DATA,
                 epoch,
                 seg,
-                slots: (sum_blocks + c.lbas.len()) as u32,
-                sum_blocks: sum_blocks as u32,
+                slots: 0,
+                sum_blocks: l.sum_blocks,
                 map_bytes: 0,
-                entries: c.entries.clone(),
+                entries: l.entries,
+                tags: None,
             };
             apply_summary(&mut st.map, &summary);
+            for (h, lba, at) in l.hashes {
+                let (e, s) = at.unwrap_or((epoch, seg));
+                st.dedup.insert(h, Seen { lba, epoch: e, seg: s });
+            }
             st.durable_tail = Some((epoch, seg));
             st.applied += 1;
             st.segs_since_ckpt += 1;
@@ -1875,10 +2645,10 @@ impl Shared {
 /// (each segment on its own task, so encoding runs in parallel too), and
 /// applies them to the map in order. See `SegVolume`.
 async fn log_writer(sh: Arc<Shared>) {
-    type Done = (u64, u64, u64, usize, Vec<u32>); // seq, epoch, seg, acked, failed
+    type Done = (u64, u64, u64, usize, Vec<u32>, Landed); // seq, epoch, seg, acked, failed, what was written
     let mut inflight: tokio::task::JoinSet<Done> = tokio::task::JoinSet::new();
-    // Durable but waiting for an earlier cut: seq -> (epoch, segment).
-    let mut done: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    // Durable but waiting for an earlier cut: seq -> what landed where.
+    let mut done: BTreeMap<u64, Landed> = BTreeMap::new();
     let mut next_issue: Option<u64> = None;
     let mut attempts: HashMap<u64, (usize, Instant)> = HashMap::new();
     // Since when no epoch could be opened (too few usable nodes).
@@ -1907,9 +2677,28 @@ async fn log_writer(sh: Arc<Shared>) {
                     let sh = sh.clone();
                     next_issue = Some(cut.seq + 1);
                     inflight.spawn(async move {
-                        let blocks: Vec<&[u8]> = cut.blocks.iter().map(BlockRef::bytes).collect();
-                        let (acked, failed) = sh.put_segment(&nodes, epoch, seg, KIND_DATA, &cut.entries, &blocks, 0).await;
-                        (cut.seq, epoch, seg, acked, failed)
+                        let (red, tagged) = {
+                            let st = sh.st.lock().unwrap();
+                            (st.reduce, st.tagged)
+                        };
+                        let built = if red.is_off() {
+                            sh.build(&cut, epoch, seg, red, tagged)
+                        } else {
+                            // Compression and hashing are CPU work: off the async workers.
+                            let (sh, cut) = (sh.clone(), cut.clone());
+                            match tokio::task::spawn_blocking(move || sh.build(&cut, epoch, seg, red, tagged)).await {
+                                Ok(b) => b,
+                                Err(e) => std::panic::resume_unwind(e.into_panic()),
+                            }
+                        };
+                        let mut parts: Vec<&[u8]> = built.plain.iter().map(|&i| cut.blocks[i].bytes()).collect();
+                        if !built.packed.is_empty() {
+                            parts.push(&built.packed);
+                        }
+                        let (acked, failed) =
+                            sh.put_segment(&nodes, epoch, seg, KIND_DATA, &built.entries, built.tags.clone(), &parts, 0).await;
+                        let landed = Landed { epoch, seg, sum_blocks: built.sum_blocks, entries: built.entries, hashes: built.hashes };
+                        (cut.seq, epoch, seg, acked, failed, landed)
                     });
                 }
                 Err(e) => {
@@ -1947,7 +2736,7 @@ async fn log_writer(sh: Arc<Shared>) {
             }
             continue;
         }
-        let (seq, epoch, seg, acked, failed) = match inflight.join_next().await {
+        let (seq, epoch, seg, acked, failed, landed) = match inflight.join_next().await {
             Some(Ok(r)) => r,
             Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             _ => panic!("segment write task cancelled"),
@@ -1960,7 +2749,7 @@ async fn log_writer(sh: Arc<Shared>) {
                 tracing::warn!(ino = sh.ino, epoch, seg, ?failed, acked, "segment written degraded; closing the epoch");
                 sh.st.lock().unwrap().close_requested = true;
             }
-            done.insert(seq, (epoch, seg));
+            done.insert(seq, landed);
             sh.apply_done(&mut done);
             continue;
         }
@@ -1969,7 +2758,7 @@ async fn log_writer(sh: Arc<Shared>) {
         // segment and everything after it again in a new epoch.
         let (mut first_fail, mut fail_seg, mut nodes_failed) = (seq, seg, failed);
         while let Some(j) = inflight.join_next().await {
-            let (s, e, g, a, f) = match j {
+            let (s, e, g, a, f, l) = match j {
                 Ok(r) => r,
                 Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                 Err(_) => panic!("segment write task cancelled"),
@@ -1977,7 +2766,7 @@ async fn log_writer(sh: Arc<Shared>) {
             debug_assert_eq!(e, epoch, "segments in flight share one epoch");
             sh.avoid_nodes(&f);
             if a >= quorum {
-                done.insert(s, (e, g));
+                done.insert(s, l);
             } else if s < first_fail {
                 (first_fail, fail_seg) = (s, g);
             }
@@ -1999,16 +2788,84 @@ async fn log_writer(sh: Arc<Shared>) {
     }
 }
 
+/// Blocks each epoch physically holds for `map`: distinct slots (dedup lets
+/// several LBAs share one) plus the bytes of distinct compressed units,
+/// rounded up to blocks (one live block keeps its whole unit).
+fn live_blocks(map: &ExtentMap) -> HashMap<u64, u64> {
+    let mut slots: HashMap<(u64, u64), Vec<(u64, u64)>> = HashMap::new();
+    let mut units: HashSet<(u64, u64, u32)> = HashSet::new();
+    let mut unit_bytes: HashMap<u64, u64> = HashMap::new();
+    for (_, len, t) in map.iter() {
+        match t {
+            Target::At { epoch, seg, slot } => slots.entry((epoch, seg)).or_default().push((slot as u64, slot as u64 + len)),
+            Target::Packed { epoch, seg, pos, clen, .. } => {
+                if units.insert((epoch, seg, pos)) {
+                    *unit_bytes.entry(epoch).or_default() += clen as u64;
+                }
+            }
+            Target::Hole => {}
+        }
+    }
+    let mut live: HashMap<u64, u64> = HashMap::new();
+    for ((epoch, _), mut iv) in slots {
+        iv.sort_unstable();
+        let (mut total, mut end) = (0u64, 0u64);
+        for (a, b) in iv {
+            let a = a.max(end);
+            if b > a {
+                total += b - a;
+                end = b;
+            }
+        }
+        *live.entry(epoch).or_default() += total;
+    }
+    for (epoch, bytes) in unit_bytes {
+        *live.entry(epoch).or_default() += bytes.div_ceil(BLOCK as u64);
+    }
+    live
+}
+
+/// Data reduction of a volume's current contents (`SegVolume::reduce_stats`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReduceStats {
+    /// Blocks the map points at data (not holes, not unmapped).
+    pub logical_blocks: u64,
+    /// Blocks those take in segments (shared and compressed counted once).
+    pub stored_blocks: u64,
+}
+
+impl ReduceStats {
+    /// logical / stored (1.0 when nothing is stored).
+    pub fn ratio(&self) -> f64 {
+        if self.stored_blocks == 0 {
+            1.0
+        } else {
+            self.logical_blocks as f64 / self.stored_blocks as f64
+        }
+    }
+}
+
 /// Apply a data segment's summary to a map: data runs take consecutive
-/// slots after the summary; hole runs map to zeros.
+/// slots after the summary; packed units take consecutive bytes of the
+/// packed area after the plain slots; hole runs map to zeros; references
+/// map to where they point.
 fn apply_summary(map: &mut ExtentMap, s: &Summary) {
     let mut slot = s.sum_blocks;
+    let mut pos = (s.sum_blocks + s.plain_slots()) as usize * BLOCK;
     for e in &s.entries {
-        if e.hole {
-            map.insert(e.lba, e.count as u64, Target::Hole);
-        } else {
-            map.insert(e.lba, e.count as u64, Target::At { epoch: s.epoch, seg: s.seg, slot });
-            slot += e.count;
+        let n = e.count as u64;
+        match e.kind {
+            Kind::Hole => map.insert(e.lba, n, Target::Hole),
+            Kind::Data => {
+                map.insert(e.lba, n, Target::At { epoch: s.epoch, seg: s.seg, slot });
+                slot += e.count;
+            }
+            Kind::Packed { alg, clen } => {
+                let t = Target::Packed { epoch: s.epoch, seg: s.seg, pos: pos as u32, clen, alg, ulen: e.count as u8, idx: 0 };
+                map.insert(e.lba, n, t);
+                pos += clen as usize;
+            }
+            Kind::Ref(t) => map.insert(e.lba, n, t),
         }
     }
 }
@@ -2092,6 +2949,103 @@ mod tests {
     }
 
     #[test]
+    fn summary_v2_packed_refs_tags_roundtrip() {
+        let pk = Target::Packed { epoch: 2, seg: 5, pos: 9000, clen: 3000, alg: 1, ulen: 8, idx: 3 };
+        let mut s = Summary {
+            kind: KIND_DATA,
+            epoch: 3,
+            seg: 9,
+            slots: 0,
+            sum_blocks: 0,
+            map_bytes: 0,
+            entries: vec![
+                Entry::hole(0, 4),
+                Entry::data(10, 2),
+                Entry { lba: 16, count: 8, kind: Kind::Packed { alg: reduce::ALG_ZSTD, clen: 5000 } },
+                Entry { lba: 30, count: 3, kind: Kind::Ref(at(1, 1, 7)) },
+                Entry { lba: 40, count: 2, kind: Kind::Ref(pk) },
+                Entry { lba: 50, count: 1, kind: Kind::Packed { alg: reduce::ALG_LZ4, clen: 100 } },
+            ],
+            tags: Some((0..11).collect()),
+        };
+        s.sum_blocks = summary_blocks(words(&s.entries), 11) as u32;
+        s.slots = s.sum_blocks + 2 + 2;
+        let b = encode_summary(42, &s);
+        assert_eq!(b[4], 2);
+        assert_eq!(summary_len(&b), Some(s.sum_blocks as usize));
+        assert_eq!(decode_summary(42, 3, 9, &b), Some(s.clone()));
+        // Tag order: plain slots, then units' blocks in entry order.
+        assert_eq!(s.tag_index(at(3, 9, s.sum_blocks + 1)), Some(1));
+        let p0 = (s.sum_blocks as usize + 2) * BLOCK;
+        let unit = |pos: usize, idx| Target::Packed { epoch: 3, seg: 9, pos: pos as u32, clen: 5000, alg: 2, ulen: 8, idx };
+        assert_eq!(s.tag_index(unit(p0, 5)), Some(7));
+        assert_eq!(s.tag_index(unit(p0 + 5000, 0)), Some(10));
+        assert_eq!(s.tag_index(at(3, 8, 1)), None, "another segment");
+        // The map sees units, refs and plain slots where they are.
+        let mut m = ExtentMap::default();
+        apply_summary(&mut m, &s);
+        assert_eq!(m.get(11), Some(at(3, 9, s.sum_blocks + 1)));
+        assert_eq!(m.get(19), Some(unit(p0, 3)));
+        assert_eq!(m.get(32), Some(at(1, 1, 9)));
+        assert_eq!(m.get(41), Some(pk.advance(1)));
+        assert_eq!(m.get(2), Some(Target::Hole));
+        // Unknown flag bits or features are refused, not guessed at.
+        let mut bad = b.clone();
+        bad[SUM_HDR + 12] |= 8;
+        bad[60..64].fill(0);
+        let c = crc32c::crc32c(&bad);
+        bad[60..64].copy_from_slice(&c.to_le_bytes());
+        assert_eq!(decode_summary(42, 3, 9, &bad), None);
+        let mut bad = b.clone();
+        bad[6] |= 2;
+        bad[60..64].fill(0);
+        let c = crc32c::crc32c(&bad);
+        bad[60..64].copy_from_slice(&c.to_le_bytes());
+        assert_eq!(decode_summary(42, 3, 9, &bad), None);
+        let mut newer = b.clone();
+        newer[4] = 3;
+        assert_eq!(summary_len(&newer), None);
+        // Without packed/ref entries and tags: still v1, byte for byte.
+        let v1 = Summary { entries: vec![Entry::data(1, 1)], tags: None, sum_blocks: 1, slots: 2, ..s.clone() };
+        assert_eq!(encode_summary(42, &v1)[4], 1);
+    }
+
+    #[test]
+    fn checkpoint_v2_only_with_packed_targets() {
+        let mut m = ExtentMap::default();
+        m.insert(0, 10, at(1, 1, 1));
+        m.insert(20, 5, Target::Hole);
+        let v1 = m.encode();
+        assert_eq!(&v1[4..8], &1u32.to_le_bytes());
+        assert_eq!(ExtentMap::decode(&v1), Some(m.clone()));
+        let pk = Target::Packed { epoch: 4, seg: 2, pos: 123_456, clen: 65_000, alg: 2, ulen: 16, idx: 0 };
+        m.insert(32, 16, pk);
+        m.insert(36, 1, at(5, 1, 3)); // splits the unit: idx advances
+        let v2 = m.encode();
+        assert_eq!(&v2[4..8], &2u32.to_le_bytes());
+        let back = ExtentMap::decode(&v2).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(back.get(40), Some(pk.advance(8)));
+        let mut bad = v2.clone();
+        let n = bad.len();
+        bad[n - 10] ^= 1;
+        assert_eq!(ExtentMap::decode(&bad), None);
+    }
+
+    #[test]
+    fn live_blocks_counts_shared_slots_and_units_once() {
+        let mut m = ExtentMap::default();
+        m.insert(0, 10, at(1, 1, 1));
+        m.insert(100, 5, at(1, 1, 3)); // dedup: shares slots 3..8
+        let pk = Target::Packed { epoch: 2, seg: 1, pos: 4096, clen: 5000, alg: 1, ulen: 8, idx: 0 };
+        m.insert(200, 8, pk);
+        m.insert(203, 1, Target::Hole); // splits the unit: still one unit
+        let live = live_blocks(&m);
+        assert_eq!(live[&1], 10);
+        assert_eq!(live[&2], 2);
+    }
+
+    #[test]
     fn summary_roundtrip_and_segment_layout() {
         let s = Summary {
             kind: KIND_DATA,
@@ -2100,7 +3054,8 @@ mod tests {
             slots: 5,
             sum_blocks: 1,
             map_bytes: 0,
-            entries: vec![Entry { lba: 7, count: 3, hole: false }, Entry { lba: 100, count: 1 << 20, hole: true }],
+            entries: vec![Entry::data(7, 3), Entry::hole(100, 1 << 20)],
+            tags: None,
         };
         let b = encode_summary(42, &s);
         assert_eq!(decode_summary(42, 3, 9, &b), Some(s.clone()));

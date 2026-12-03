@@ -19,10 +19,12 @@
 # files: they never touch the server's running owfs services or its drives
 # (OWFS_TEST_DEVICE is left unset).
 #
-# Env: OWFS_DEV_HOST (default $OWFS_DEV_HOST), OWFS_DEV_JOBS (cargo -j).
+# Env: OWFS_DEV_HOST (user@host of the dev server; else the first line of
+# .owfs-dev-host in the worktree root, which git ignores), OWFS_DEV_JOBS (cargo -j).
 set -euo pipefail
-HOST=${OWFS_DEV_HOST:-$OWFS_DEV_HOST}
 ROOT=$(git rev-parse --show-toplevel)
+HOST=${OWFS_DEV_HOST:-$(head -n1 "$ROOT/.owfs-dev-host" 2>/dev/null || true)}
+[ -n "$HOST" ] || { echo "set OWFS_DEV_HOST=user@host (or write it to $ROOT/.owfs-dev-host)" >&2; exit 2; }
 NAME=$(basename "$ROOT")
 DEST="dev/$NAME"
 JOBS=${OWFS_DEV_JOBS:-}
@@ -47,11 +49,18 @@ case "$cmd" in
 esac
 # -tt only when we have a terminal (colors, Ctrl-C reaches the remote side).
 TT=; [ -t 1 ] && TT=-tt
-LOCKED="exec 9>/tmp/owfs-dev.lock; flock -n $LOCK 9 || { echo '[remote.sh] waiting for the server lock (another agent is benchmarking or testing)' >&2; flock $LOCK 9; }"
+# Lock: see scripts/server-lock.sh (exclusive requests have priority; a
+# waiter whose caller went away gives up).
+LOCKED="cd $DEST && . scripts/server-lock.sh $LOCK && cd"
+# Builds: no debug info and no incremental cache by default (22 worktrees'
+# target dirs filled the server's root fs; backtraces keep function names).
+# Override per call, e.g. CARGO_PROFILE_DEV_DEBUG=1 in the command. Tests
+# open many sockets and files: raise the fd limit (1024 after a reboot made
+# test chunk servers fail with EMFILE).
 # The command runs in a subshell without fd 9: the wrapper shell holds the
 # lock for exactly as long as the command runs, and nothing the command
 # starts (a daemon left running, a deploy that then waits for the deploy
 # lock) can inherit it. An inherited fd 9 once deadlocked the server: an
 # orphaned deploy waiter held the dev lock exclusively while waiting for the
 # deploy lock, which the lab held while waiting for the dev lock.
-exec ssh $TT -o BatchMode=yes "$HOST" "$LOCKED; cd $DEST && source ~/.cargo/env && unset OWFS_TEST_DEVICE && ( exec 9>&-; $remote )"
+exec ssh $TT -o BatchMode=yes "$HOST" "$LOCKED; cd $DEST && source ~/.cargo/env && unset OWFS_TEST_DEVICE && ulimit -n 65536 && export CARGO_PROFILE_DEV_DEBUG=\${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_INCREMENTAL=\${CARGO_INCREMENTAL:-0} && ( exec 9>&-; $remote )"

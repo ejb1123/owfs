@@ -136,8 +136,49 @@ leader, and reports why.
 | 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
 | 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
 | 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
+| 11 (`LEVEL_EVENTS`) | `Event` (cluster event log). `FsSnapshot` gains `events` and `event_seq`, both `serde(default)` and omitted when empty, so snapshots without events are byte-identical to before. *Placeholder number (`events::LEVEL_EVENTS`), assigned at merge |
+| 5 (`LEVEL_DRAIN`, placeholder until merge) | `SetNodeDrain`, `RemoveNode`, `UpdateWalPlacement` (online drain and removal of chunk servers); `NodeInfo.draining` and `FsSnapshot.node_floor`, both omitted when unset so snapshots without them encode exactly as before |
+
+| `LEVEL_POSIX` (placeholder 5, see LEVELS.md) | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; `Kind` `symlink`/`fifo`/`socket`/`chardev`/`blockdev`; `Inode.posix` (`uid`, `gid`, `atime_ns`, `change`, `gen`, `rdev`, `target`, `xattrs` with base64 values; absent = all defaults); `change` counting by every op (only from this level on, so replicas agree); `Unlink`/`Rename` decrement `nlink` (files only reach `nlink > 1` through `Link`, so older entries replay the same) |
+
+| 5* | `LEVEL_TENANCY` (placeholder number): `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone` across filesystems |
+| 8 (`LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), filesystem default layouts, and `Create.layout` validated (1..=16 data, 1..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
+| 5 (placeholder `LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), and `Create.layout` validated (3..=16 data, 2..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
+| 5* | `SetReduce` (`LEVEL_REDUCE`, *placeholder number): per-volume data reduction (`SegLog.reduce`); from this level writers emit segment summary v2 (integrity tags) and, with reduction, packed units, references and map checkpoint v2 |
+| 10 (`LEVEL_ENCRYPTION`) | `SetVolumeKeys`; `Inode.crypt` (encrypted volumes); `CommitStripes` on an encrypted inode requires each version's low byte to be a live key generation. At this level the metadata service refuses requests without `x-owfs-features: crypt1` (412 `EUPGRADE`), except `/health`, `/config`, `/raft/*`, `/cluster/*` |
+| 7 (`LEVEL_TENANCY`) | `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone`/`Link`/`Rename2` across filesystems |
+| 14* (`LEVEL_FS_KEYS`, placeholder) | `FsSetKeys`; `Filesystem.crypt` = `{fmt: 1, keys: [{gen, provider, kek, wrapped (base64), retired}], encrypt_new}` (per-filesystem keys wrapped by the KMS, W9; omitted when unset) |
+| 12 (`LEVEL_TIERING`) | `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate`; `Inode.tier`, `SegLog.tiered`, `StripeLoc.tier`, `FsSnapshot.tier_targets` and `.tiered` (all serde-default, absent until used). A unit with a tier ref and an **empty node list** is released: its data is only in the object store |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
+
+ACL xattrs (`system.posix_acl_access` / `_default`) use Linux's xattr
+encoding (version 2, `tag u16 | perm u16 | id u32` LE), stored in canonical
+(sorted) form; an access ACL equivalent to the mode is not stored.
+Orphans (open files whose last name was removed) are inodes with `nlink 0`
+until `Reap`; fsck must treat them as live. Locks, sessions and open
+references are leader soft state (not journaled).
+### Tenancy state (`FsSnapshot.tenancy`, `FsSnapshot.fs_next`)
+
+Both `#[serde(default)]`: a snapshot without them loads as one tenant and one
+filesystem, both "default" (id 0), holding every existing inode. Inode
+numbers carry their filesystem in the top 24 bits, so filesystem 0's inodes
+(all below 2^40) are exactly the numbers from before filesystems existed.
+`tenancy = {tenants, filesystems, credentials, next_tenant, next_fs,
+next_cred}`; credentials store only the hex SHA-256 of their secret.
+`fs_next = [(fs, next local inode)]` for filesystems other than 0. Usage
+counters are derived on load, never stored. See
+[design-tenancy.md](design-tenancy.md).
+
+## Encrypted volumes (`owfs-crypt`, docs/design-security.md)
+
+`Inode.crypt = { fmt: 1, cipher: "aes-256-xts", keys: [{gen, provider, kek,
+wrapped (base64)}] }`. Data blocks are XTS-AES-256 with tweak
+`block u24 LE | first 13 bytes of SHA-256("owfs-xts-v1" | ino | stripe |
+version)` over the chunk family they are stored in (stripes: block =
+offset in the stripe / 4096). Encrypted stripe versions carry the key
+generation in their low byte. Chunk contents are otherwise unchanged
+(length-preserving); the chunk store never sees the difference.
 
 ## Segment-log volumes (client → chunk servers)
 
@@ -169,6 +210,24 @@ A data entry takes the next `count` data slots after the summary, in order;
 a hole entry takes none and maps its blocks to zeros. Map segments carry a
 slice of the checkpoint in their data slots.
 
+**Summary v2** (data segments, from `LEVEL_REDUCE`; see
+[design-reduce.md](design-reduce.md)): version 2, `features u16 @6`
+(bit 0 = integrity tags), `tags u32 @52`; `entries` counts 16-byte words.
+
+```
+word 0: lba u64 | count u32 | flags u32
+flags:  bit 0 hole | bit 1 packed | bit 2 ref (one more word) | bits 4..7 algorithm (1 lz4, 2 zstd) |
+        bits 8..11 unit blocks - 1, bits 12..15 first block (ref to a packed unit) | bits 16..31 compressed length
+word 1 (ref): epoch u64 | segment u32 | slot or byte position u32
+then:   tags × CRC32C of each stored block's logical 4 KiB (plain slots in order, then packed units' blocks)
+slots:  [summary][plain data slots][packed area: compressed units back to back, padded to a slot]
+```
+
+A packed entry is one compressed unit of `count` (1..16) blocks: the next
+`clen` bytes of the packed area. A ref maps `count` blocks to blocks stored
+in an earlier segment (or earlier in this one). Unknown versions, flags or
+feature bits make the summary undecodable (never guessed at).
+
 Map checkpoint (concatenated data slots of the `nsegs` map segments,
 truncated to `bytes`):
 
@@ -177,9 +236,48 @@ truncated to `bytes`):
 epoch u64 | segment u64) × extents | crc32c of everything before
 ```
 
+Version 2 (only when some extent is in a compressed unit): 48-byte records,
+the v1 fields plus `aux u64`; kind 2 = packed, `slot` field = byte position,
+`aux = clen | alg << 16 | ulen << 24 | idx << 32`. After the records,
+`ntags u64 | ntags × u32` (integrity tags of live blocks; currently 0),
+then the CRC.
+
 Replay: checkpoint (if any), then every later segment in (epoch, segment)
 order, moving to the next epoch at the first segment with fewer than k
 shards or a summary that doesn't check out.
+
+## Tier objects (client → S3; docs/design-tiering.md)
+
+One object per sealed epoch (`<prefix>tier/v1/<ino>/e<epoch>-<nonce>`) or
+per stripe group of one owner inode (`.../g<group>-<nonce>`, group =
+stripe / 256):
+
+```
+blocks (4 KiB, decoded data only: no parity) | index | index length u64 | "OWTE"
+index  "OWTI" | version u32 (1) | kind u8 (1 epoch, 2 stripe group) | 0u8 x3 | ino u64 @12 | unit u64 @20 |
+       entries u32 @28 | blocks u32 @32 | entries @36 | crc32c per block (u32 x blocks) | crc32c of the index so far
+  epoch entry  (24 B): segment u64 | first block u64 | slots u32 | 0u32
+  stripe entry (32 B): stripe u64 | version u64 | first block u64 | bytes u32 | 0u32
+```
+
+An epoch's slots are stored exactly as the writer laid them out (summary
+first), so its segments replay from the object. `TierRef` (metadata) =
+`{target, key, off, len, crc}`: for a stripe, its bytes in the object and
+their CRC-32C; for an epoch, `off` 0, `len` = object size, `crc` = the
+index's CRC. A newer index version is refused by readers (unknown version).
+
+## Backups (owfsctl backup; S3)
+
+```
+<prefix>backup/v1/chunks/<sha256[0..2]>/<sha256>   4 MiB of volume data, zero-padded at the end of the volume
+<prefix>backup/v1/manifests/<volume>/<id>.json      JSON: format "owfs-backup", version 1, id, volume, snapshot,
+                                                    snapshot_created, size, chunk_size, layout, parent, created,
+                                                    chunks [[index, sha256], ...] (all-zero chunks omitted), uploaded
+<prefix>backup/v1/pending/<id>                       a push in progress
+```
+
+Readers refuse a manifest with another `format` or a newer `version`;
+new fields are additive (serde defaults).
 
 ## Write-ahead-log records (client → chunk servers)
 
@@ -188,6 +286,10 @@ Stored as chunks `{inode, stripe: 1<<63 | epoch, version: seq, index: replica}`.
 ```
 "OWWL" | version u16 (1) | incompat flags u16 | count u32 | (offset u64 | len u32 | bytes)*
 ```
+
+Incompat flag 1 `ENCRYPTED`: after the 8-byte header comes `gen u8 |
+nonce[12] | AES-256-GCM(count | entries) | tag[16]`, key = HKDF(volume key,
+"owfs-wal-v1"), associated data `"owfs-wal" | ino | epoch | seq`.
 
 Records written before the header existed start with the count and are still
 read. A record with a newer version or unknown flags makes replay fail
@@ -217,6 +319,11 @@ the highest version in common, so mixed releases interoperate during a
 rolling upgrade. No overlap → status 9 `Unsupported` with a message naming
 both ranges.
 
+**TLS** (`OWFS_TLS`): a connection may start with a TLS 1.3 handshake
+(first byte 0x16, ALPN `owd1`) and then carry exactly the protocol above;
+the version range doesn't change. A server requiring TLS answers a
+plaintext handshake with status 6.
+
 Status codes: 0 ok, 1 not found, 2 corrupt, 3 too large, 4 no space, 5 I/O,
 6 denied, 7 bad request, 8 read-only, 9 unsupported.
 
@@ -239,10 +346,28 @@ size needed. The same version range and status codes as TCP apply.
 
 ## Metadata HTTP API
 
+Tiering routes: `GET/POST /tier/targets`, `POST /tier/policy`,
+`/tier/copied`, `/tier/release`, `/tier/rehydrate`, `GET /tier/view`. Chunk
+servers: `GET /heat[?drain=1]` → `{"overflow": bool, "keys": [[inode,
+unit, unix secs]]}` (unit: `SEG_STRIPE | epoch`, or stripe / 256).
+
 JSON over HTTP. Additive fields use serde defaults (for example
 `RaftStatus.max_level` and `build`), so mixed versions read each other.
+`POST /create` takes an optional `layout: {data, parity, chunk_size}`
+(chunk 0 = the default's); older servers ignore it, so clients check the
+returned inode's layout. Requests the server can't honor as asked answer
+422 `EINVAL: <message>`.
 Errors: `{"error": "<ERRNO>", "leader"?: url}`; upgrade problems are HTTP 412
-with `EUPGRADE: <message>`.
+with `EUPGRADE: <message>`. Error names added with `LEVEL_POSIX`: `EPERM`,
+`EACCES`, `ENODATA`, `ERANGE`, `ENOSPC`, `EMLINK`, `EDEADLK` (only new routes
+return them).
+
+POSIX routes (design-posixfs.md): `POST /posix` (`PosixReq`, tagged by
+`req`: `mk_node`, `link`, `set_attrs`, `set_xattr`, `remove_xattr`, `rename`,
+`unlink`), `GET /posix/readdir/{ino}?after=&limit=` (entries with cookies and
+inodes), `POST /session` (`{id}`; 0 opens), `/session/close`, `/open`,
+`/close` (open references), `/lock`, `/lock/test`, `/unlock`, `/grant`,
+`/grant/release` (cache grants), `/session/events` (long poll for revokes).
 
 ## Upgrade procedure
 

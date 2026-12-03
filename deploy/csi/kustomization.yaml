@@ -1,0 +1,10 @@
+# kubectl apply -k deploy/csi   (after creating the owfs-cluster Secret,
+# see secret.example.yaml; VolumeSnapshot CRDs and the snapshot controller
+# come from kubernetes-csi/external-snapshotter).
+resources:
+  - namespace.yaml
+  - csidriver.yaml
+  - rbac.yaml
+  - controller.yaml
+  - node.yaml
+  - storageclass.yaml
