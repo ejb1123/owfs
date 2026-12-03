@@ -55,7 +55,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | |
 | 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); online drive add/remove not yet |
 | 20 | later | Testing | Offline `fsck`, fault injection, Jepsen-style tests | |
-| 21 | later | Clients | Kubernetes CSI driver | |
+| 21 | wip | Clients | Kubernetes CSI driver `csi.owfs.io` ([design](design-csi.md)) | `crates/owfs-csi` + `deploy/csi`: dynamic provisioning, ext4/xfs and raw block, attach records, online expansion, snapshots, clones, topology; ublk (or NBD) device servers as host systemd units. Tested with csi-sanity and k3s (`scripts/csi-vm.sh`) |
 | 22 | done | Clients | Online resize of attached disks | ublk grows live (UPDATE_SIZE, SIGHUP to re-check at once); QEMU's NBD client can't, so online resize needs `owfs-attach ublk`. Validated on real Proxmox |
 
 ## Known limits today

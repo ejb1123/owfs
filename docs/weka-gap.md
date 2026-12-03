@@ -55,7 +55,7 @@ then a cluster) it's much shorter.
 - **Multiple filesystems** with tenant isolation, quotas, and encryption at
   rest (keys from a key server).
 - **TLS** between all nodes.
-- **Kubernetes CSI driver.**
+- **Kubernetes CSI driver.** *(In progress: `csi.owfs.io`, see design-csi.md.)*
 
 ### 5. Operations
 
