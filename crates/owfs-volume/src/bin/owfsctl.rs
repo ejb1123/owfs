@@ -77,6 +77,10 @@ enum VolCmd {
         name: String,
         #[arg(long, value_parser = parse_size)]
         size: u64,
+        /// Data layout: stripes (default) or segments (4 KiB
+        /// redirect-on-write; no snapshots/clones/shrink yet).
+        #[arg(long, default_value = "stripes")]
+        layout: owfs_volume::volume::VolumeLayout,
     },
     /// Delete a volume and free its data.
     Delete { name: String },
@@ -246,8 +250,8 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
     let vols = Volumes::connect(&cli.meta).await?;
     let json = |v: &dyn erased::Json| println!("{}", v.to_json());
     match cli.cmd {
-        Cmd::Volume(VolCmd::Create { name, size }) => {
-            let v = vols.create(&name, size).await?;
+        Cmd::Volume(VolCmd::Create { name, size, layout }) => {
+            let v = vols.create_with(&name, size, layout).await?;
             if cli.json { json(&v) } else { println!("created {} ({})", v.name, human(v.size)) }
         }
         Cmd::Volume(VolCmd::Delete { name }) => {

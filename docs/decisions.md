@@ -79,3 +79,12 @@ updating parity in place (write hole, RMW reads) and keeping the WAL with
 smarter destage (still ~99× amplification on large random workloads). Cost:
 a cleaner, map memory on fragmented volumes. Phased so the chunk-store part
 (per-4 KiB checksums, range reads) pays off on its own first.
+
+### 2026-12-03 — Segment summaries live inside the segment
+P2 puts each segment's LBA list in its first block(s), erasure coded with the
+data, instead of in chunk-store headers as the design proposed, and stores
+all k + m shards (empty ones as zero-length chunks). Simpler and robust
+(completeness = any k shards; no store or wire changes) at the cost of one
+extra block and a few tiny puts per small segment. Revisit when tuning small
+synced writes on the NVMe server. Segment volumes are opt-in
+(`--layout segments`) until the cleaner and manager repair exist.

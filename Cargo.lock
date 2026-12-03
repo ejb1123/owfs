@@ -1287,6 +1287,7 @@ name = "owfs-client"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "crc32c",
  "futures",
  "owfs-auth",
  "owfs-blockio",

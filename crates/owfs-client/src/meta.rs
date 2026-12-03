@@ -189,6 +189,21 @@ impl MetaClient {
     pub async fn wals(&self) -> Result<Vec<(u64, Wal)>, ClientError> {
         self.get("/wals").await
     }
+    /// Make an empty file a segment-log volume.
+    pub async fn seg_init(&self, ino: u64) -> Result<Mutated, ClientError> {
+        self.post("/seg/init", &owfs_meta::SegInitReq { ino }).await
+    }
+    /// Open the next segment epoch of a volume; returns the updated inode.
+    pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>) -> Result<Mutated, ClientError> {
+        self.post("/seg/epoch", &WalStartReq { ino, nodes }).await
+    }
+    pub async fn map_checkpoint(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint) -> Result<Mutated, ClientError> {
+        self.post("/seg/checkpoint", &owfs_meta::CheckpointReq { ino, ckpt }).await
+    }
+    /// Every segment-log volume (scrub).
+    pub async fn seglogs(&self) -> Result<Vec<(u64, owfs_meta::fs::SegLog)>, ClientError> {
+        self.get("/seglogs").await
+    }
     /// Cluster feature level and what every metadata server supports.
     pub async fn level(&self) -> Result<owfs_meta::LevelInfo, ClientError> {
         self.get("/cluster/level").await

@@ -9,6 +9,7 @@ owfs-wire = { path = "../owfs-wire" }
 owfs-auth = { path = "../owfs-auth" }
 owfs-core.workspace = true
 owfs-ec = { path = "../owfs-ec" }
+crc32c = "0.6"
 thiserror.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 owfs-meta = { path = "../owfs-meta" }

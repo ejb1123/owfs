@@ -47,7 +47,40 @@ pub struct Inode {
     /// Write-ahead log of small writes (volumes), if one is in use.
     #[serde(default)]
     pub wal: Option<Wal>,
+    /// Volume stored as a segment log (4 KiB redirect-on-write) instead of
+    /// stripes. See docs/design-4k-placement.md.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seg: Option<SegLog>,
 }
+
+/// Segment-log volume state kept in metadata: where each epoch's segments
+/// live, and the latest block-map checkpoint. Segment chunks are
+/// `ChunkId { stripe: SEG_STRIPE | epoch, version: segment, index: shard }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegLog {
+    /// (epoch, nodes: one per shard, k data then m parity), ascending.
+    pub epochs: Vec<(u64, Vec<u32>)>,
+    pub checkpoint: Option<MapCheckpoint>,
+}
+
+impl SegLog {
+    pub fn nodes(&self, epoch: u64) -> Option<&[u32]> {
+        self.epochs.iter().find(|(e, _)| *e == epoch).map(|(_, n)| n.as_slice())
+    }
+}
+
+/// A block-map checkpoint: `nsegs` map segments from `first_seg` in
+/// `epoch`, holding `bytes` bytes. Replay continues after its last segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapCheckpoint {
+    pub epoch: u64,
+    pub first_seg: u64,
+    pub nsegs: u64,
+    pub bytes: u64,
+}
+
+/// Segment-log chunks live in this part of a file's stripe-index space.
+pub const SEG_STRIPE: u64 = 1 << 62;
 
 /// A volume's write-ahead log: records `1..` of `epoch` live (replicated) on
 /// `nodes`; everything up to `applied` has been written back into stripes.
@@ -209,6 +242,13 @@ pub enum Op {
     SetLevel { level: u32 },
     /// Put a node in a failure domain ("" = its own). Level 2.
     SetNodeDomain { id: u32, domain: String },
+    /// Make an empty file a segment-log volume. Level 3.
+    SegInit { ino: u64 },
+    /// Open the next segment epoch on `nodes` (epoch assigned at apply:
+    /// previous + 1). Level 3.
+    EpochStart { ino: u64, nodes: Vec<u32> },
+    /// Record a block-map checkpoint written into the log. Level 3.
+    MapCheckpoint { ino: u64, ckpt: MapCheckpoint },
 }
 
 /// Highest cluster feature level this build understands.
@@ -224,13 +264,15 @@ pub enum Op {
 /// |-------|------|
 /// | 1     | everything up to and including `SetLevel` (the baseline) |
 /// | 2     | `SetNodeDomain` (failure domains) |
-pub const MAX_LEVEL: u32 = 2;
+/// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint` (segment-log volumes) |
+pub const MAX_LEVEL: u32 = 3;
 
 impl Op {
     /// Cluster feature level needed before this op may be committed.
     pub fn min_level(&self) -> u32 {
         match self {
             Op::SetNodeDomain { .. } => 2,
+            Op::SegInit { .. } | Op::EpochStart { .. } | Op::MapCheckpoint { .. } => 3,
             _ => 1,
         }
     }
@@ -431,6 +473,7 @@ impl Fs {
             layout: None,
             origin: None,
             wal: None,
+            seg: None,
         };
         Self {
             inodes: HashMap::from([(ROOT, root)]),
@@ -543,6 +586,13 @@ impl Fs {
     }
 
     /// Every file with a write-ahead log (scrub needs to know live WAL chunks).
+    /// Every segment-log volume's state (scrub keeps their chunks).
+    pub fn seglogs(&self) -> Vec<(u64, SegLog)> {
+        let mut v: Vec<_> = self.inodes.values().filter_map(|i| i.seg.clone().map(|s| (i.ino, s))).collect();
+        v.sort_by_key(|(i, _)| *i);
+        v
+    }
+
     pub fn wals(&self) -> Vec<(u64, Wal)> {
         let mut v: Vec<_> = self.inodes.values().filter_map(|i| i.wal.clone().map(|w| (i.ino, w))).collect();
         v.sort_by_key(|(i, _)| *i);
@@ -694,13 +744,23 @@ impl Fs {
                 }
             }
             Op::SetAttr { ino, size, .. } => {
-                if self.get(*ino)?.kind == Kind::Dir && size.is_some() {
+                let i = self.get(*ino)?;
+                if i.kind == Kind::Dir && size.is_some() {
                     return Err(FsError::IsDir);
+                }
+                // Shrinking a segment volume would leave mapped blocks past
+                // the end that a later grow would expose.
+                if i.seg.is_some() && size.is_some_and(|s| s < i.size) {
+                    return Err(FsError::NotSupported);
                 }
             }
             Op::WalStart { ino, nodes } => {
-                if self.get(*ino)?.kind != Kind::File {
+                let i = self.get(*ino)?;
+                if i.kind != Kind::File {
                     return Err(FsError::IsDir);
+                }
+                if i.seg.is_some() {
+                    return Err(FsError::Invalid);
                 }
                 if nodes.is_empty() || nodes.iter().any(|n| !self.nodes.contains_key(n)) {
                     return Err(FsError::Invalid);
@@ -710,6 +770,9 @@ impl Fs {
                 let i = self.get(*ino)?;
                 if i.kind == Kind::Dir {
                     return Err(FsError::IsDir);
+                }
+                if i.seg.is_some() {
+                    return Err(FsError::Invalid);
                 }
                 let final_size = size.unwrap_or(i.size);
                 let sb = Self::stripe_bytes(i);
@@ -728,19 +791,30 @@ impl Fs {
             }
             Op::Snapshot { ino, name, .. } => {
                 check_snap_name(name)?;
-                if self.get(*ino)?.kind != Kind::File {
+                let i = self.get(*ino)?;
+                if i.kind != Kind::File {
                     return Err(FsError::IsDir);
+                }
+                if i.seg.is_some() {
+                    return Err(FsError::NotSupported); // not yet for segment volumes
                 }
                 if self.snap(*ino, name).is_ok() {
                     return Err(FsError::Exists);
                 }
             }
             Op::DeleteSnapshot { ino, name } | Op::Rollback { ino, name, .. } => {
+                if self.get(*ino)?.seg.is_some() {
+                    return Err(FsError::NotSupported);
+                }
                 self.snap(*ino, name)?;
             }
             Op::Clone { src, snapshot, parent, name, .. } => {
-                if self.get(*src)?.kind != Kind::File {
+                let i = self.get(*src)?;
+                if i.kind != Kind::File {
                     return Err(FsError::IsDir);
+                }
+                if i.seg.is_some() {
+                    return Err(FsError::NotSupported);
                 }
                 self.snap(*src, snapshot)?;
                 check_name(name)?;
@@ -765,6 +839,40 @@ impl Fs {
                 check_domain(domain)?;
                 if !self.nodes.contains_key(id) {
                     return Err(FsError::NotFound);
+                }
+            }
+            Op::SegInit { ino } => {
+                let i = self.get(*ino)?;
+                if i.kind != Kind::File {
+                    return Err(FsError::IsDir);
+                }
+                if i.seg.is_some() {
+                    return Err(FsError::Exists);
+                }
+                // Only an empty file: no stripes, no log, not a clone.
+                if i.wal.is_some() || i.origin.is_some() || self.maps.get(ino).is_some_and(|m| !m.is_empty()) {
+                    return Err(FsError::Invalid);
+                }
+            }
+            Op::EpochStart { ino, nodes } => {
+                if self.get(*ino)?.seg.is_none() {
+                    return Err(FsError::Invalid);
+                }
+                let distinct: std::collections::HashSet<_> = nodes.iter().collect();
+                if nodes.is_empty() || distinct.len() != nodes.len() || nodes.iter().any(|n| !self.nodes.contains_key(n)) {
+                    return Err(FsError::Invalid);
+                }
+            }
+            Op::MapCheckpoint { ino, ckpt } => {
+                let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                if seg.nodes(ckpt.epoch).is_none() || ckpt.nsegs == 0 {
+                    return Err(FsError::Invalid);
+                }
+                // Checkpoints only move forward in the log.
+                if let Some(prev) = seg.checkpoint {
+                    if (ckpt.epoch, ckpt.first_seg) <= (prev.epoch, prev.first_seg) {
+                        return Err(FsError::Stale);
+                    }
                 }
             }
         }
@@ -793,6 +901,7 @@ impl Fs {
                         layout: None,
                         origin: None,
                         wal: None,
+            seg: None,
                     },
                 );
                 self.dirs.insert(ino, BTreeMap::new());
@@ -815,6 +924,7 @@ impl Fs {
                         layout: Some(layout),
                         origin: None,
                         wal: None,
+            seg: None,
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -952,6 +1062,7 @@ impl Fs {
                         layout,
                         origin: Some(Origin { ino: src, snapshot }),
                         wal: None,
+            seg: None,
                     },
                 );
                 self.maps.insert(ino, snap.map);
@@ -966,6 +1077,17 @@ impl Fs {
             }
             Op::SetNodeDomain { id, domain } => {
                 self.nodes.get_mut(&id).unwrap().domain = domain;
+            }
+            Op::SegInit { ino } => {
+                self.inodes.get_mut(&ino).unwrap().seg = Some(SegLog::default());
+            }
+            Op::EpochStart { ino, nodes } => {
+                let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
+                let epoch = seg.epochs.last().map_or(1, |(e, _)| e + 1);
+                seg.epochs.push((epoch, nodes));
+            }
+            Op::MapCheckpoint { ino, ckpt } => {
+                self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().checkpoint = Some(ckpt);
             }
         }
         freed

@@ -74,3 +74,12 @@ opens), wire protocol v2 `GET_RANGE` with end-to-end CRC checks, client reads
 small pieces through it. Test: 45 small reads fetched 352 KiB instead of
 11.25 MiB (whole stripes), with correct bytes at shard/stripe/size edges and
 with a node down.
+
+**P2 steps 4–5 (branch, opt-in):** segment-log volumes. Metadata: `SegInit`,
+`EpochStart`, `MapCheckpoint` (level 3), `Inode.seg`, `/seglogs` for scrub.
+Client: `seglog::SegVolume` (row-wise EC segments with an in-segment
+summary, extent block map, range reads with degraded fallback, holes,
+checkpoints, replay; new epoch on failure). Volumes: `owfsctl volume create
+--layout segments`; `Session` serves stripes or segments. Randomized
+crash/replay model test passes 8 seeds; mutation (replay skipping epochs) is
+caught. Not yet: cleaner, snapshots/clones, manager repair of segments.
