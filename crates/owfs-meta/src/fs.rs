@@ -17,7 +17,7 @@ mod check;
 pub use check::{Problem, StripeUsers};
 mod posix;
 pub use posix::*;
-use crate::tenancy::{self, fs_of, fs_root, Quota, Role, Tenancy, TenancyState, Usage, VolumeLayout, LEVEL_TENANCY};
+use crate::tenancy::{self, fs_of, fs_root, FsCrypt, Quota, Role, Tenancy, TenancyState, Usage, VolumeLayout, LEVEL_FS_KEYS, LEVEL_TENANCY};
 
 pub const ROOT: u64 = 1;
 
@@ -432,6 +432,10 @@ pub enum Op {
     CredCreate { id: u32, tenant: u32, name: String, role: Role, hash: String, now: i64 },
     /// Revoke a credential. LEVEL_TENANCY.
     CredDelete { id: u32 },
+    /// Replace a filesystem's keys (`None`: none). Conditional: ESTALE
+    /// unless its current key generations are `expect_gens` (in order).
+    /// `LEVEL_FS_KEYS`.
+    FsSetKeys { id: u32, expect_gens: Vec<u8>, crypt: Option<FsCrypt> },
 }
 
 /// Highest cluster feature level this build understands.
@@ -452,7 +456,8 @@ pub enum Op {
 /// | 5     | `SetNodeDrain`, `RemoveNode`, `UpdateWalPlacement` (online drain and removal of chunk servers; `LEVEL_DRAIN`) |
 /// | 6     | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; new `Kind`s; `change` counting (`LEVEL_POSIX`) |
 /// | 7     | tenants, filesystems, credentials, quotas (`LEVEL_TENANCY`) |
-pub const MAX_LEVEL: u32 = 7;
+/// | 8*    | `FsSetKeys`, `Filesystem.crypt` (per-filesystem keys; `LEVEL_FS_KEYS`, placeholder) |
+pub const MAX_LEVEL: u32 = LEVEL_FS_KEYS;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
@@ -488,6 +493,7 @@ impl Op {
             | Op::FsDelete { .. }
             | Op::CredCreate { .. }
             | Op::CredDelete { .. } => LEVEL_TENANCY,
+            Op::FsSetKeys { .. } => LEVEL_FS_KEYS,
             _ => 1,
         }
     }
@@ -1342,6 +1348,16 @@ impl Fs {
             Op::CredDelete { id } => {
                 self.tenancy.credential(*id).ok_or(FsError::NotFound)?;
             }
+            Op::FsSetKeys { id, expect_gens, crypt } => {
+                let f = self.tenancy.filesystem(*id)?;
+                let have: Vec<u8> = f.crypt.iter().flat_map(|c| c.keys.iter().map(|k| k.gen)).collect();
+                if &have != expect_gens {
+                    return Err(FsError::Stale);
+                }
+                if let Some(c) = crypt {
+                    tenancy::check_crypt(c)?;
+                }
+            }
             Op::AddNode { id, url } => {
                 if url.is_empty() {
                     return Err(FsError::Invalid);
@@ -1809,7 +1825,7 @@ impl Fs {
                 self.note_ino(root);
                 self.tenancy
                     .filesystems
-                    .insert(id, tenancy::Filesystem { id, name, tenant, layout, volume_layout, quota, created: now });
+                    .insert(id, tenancy::Filesystem { id, name, tenant, layout, volume_layout, quota, created: now, crypt: None });
                 self.tenancy.next_fs = self.tenancy.next_fs.max(id + 1);
             }
             Op::FsUpdate { id, name, layout, clear_layout, volume_layout, quota } => {
@@ -1844,6 +1860,9 @@ impl Fs {
             }
             Op::CredDelete { id } => {
                 self.tenancy.credentials.remove(&id);
+            }
+            Op::FsSetKeys { id, crypt, .. } => {
+                self.tenancy.filesystems.get_mut(&id).unwrap().crypt = crypt;
             }
         }
         freed
@@ -2555,5 +2574,40 @@ mod tests {
         fs.tenancy.filesystems.remove(&a);
         let k = kinds(&fs);
         assert!(k.contains(&"tenancy".to_string()), "{k:?}");
+    }
+
+    fn fs_key(gen: u8, retired: bool) -> tenancy::FsKey {
+        tenancy::FsKey { gen, provider: "file".into(), kek: format!("master-{gen}"), wrapped: "c2VjcmV0LXdyYXBwZWQ=".into(), retired }
+    }
+
+    #[test]
+    fn filesystem_keys_are_replaced_conditionally() {
+        let mut fs = tenancy_fs();
+        let a = new_filesystem(&mut fs, tenancy::DEFAULT_TENANT, "enc", Quota::default()).unwrap();
+        let crypt = |keys| Some(FsCrypt { fmt: tenancy::FS_CRYPT_FMT, keys, encrypt_new: true });
+        let set = |expect_gens: Vec<u8>, crypt| Op::FsSetKeys { id: a, expect_gens, crypt };
+        // Needs its own level, above tenancy's.
+        assert_eq!(exec(&mut fs, set(vec![], crypt(vec![fs_key(1, false)]))), Err(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: LEVEL_FS_KEYS }).unwrap();
+        exec(&mut fs, set(vec![], crypt(vec![fs_key(1, false)]))).unwrap();
+        // Conditional: a second writer that didn't see gen 1 loses.
+        assert_eq!(exec(&mut fs, set(vec![], crypt(vec![fs_key(2, false)]))), Err(FsError::Stale));
+        exec(&mut fs, set(vec![1], crypt(vec![fs_key(1, true), fs_key(2, false)]))).unwrap();
+        assert_eq!(fs.tenancy().filesystem(a).unwrap().crypt.as_ref().unwrap().keys.len(), 2);
+        // Malformed key sets are refused.
+        for bad in [
+            crypt(vec![]),
+            crypt(vec![fs_key(1, true)]),
+            crypt(vec![fs_key(3, false), fs_key(3, false)]),
+            crypt(vec![tenancy::FsKey { wrapped: "not base64!".into(), ..fs_key(3, false) }]),
+            Some(FsCrypt { fmt: 9, keys: vec![fs_key(3, false)], encrypt_new: false }),
+        ] {
+            assert_eq!(exec(&mut fs, set(vec![1, 2], bad.clone())), Err(FsError::Invalid), "{bad:?}");
+        }
+        let back = Fs::restore(fs.snapshot());
+        assert_eq!(back.dump(), fs.dump(), "keys survive snapshots");
+        // Deleting the filesystem drops its keys (crypto-erase of all it wrapped).
+        exec(&mut fs, Op::FsDelete { id: a }).unwrap();
+        assert!(fs.tenancy().filesystem(a).is_err());
     }
 }

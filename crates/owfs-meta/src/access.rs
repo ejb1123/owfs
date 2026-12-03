@@ -225,6 +225,15 @@ impl MetaService {
         self.filesystem(c, id).await
     }
 
+    /// Replace a filesystem's keys (W9): tenant admin, conditional on the
+    /// generations it has now.
+    pub async fn fs_set_keys(&self, c: &Caller, id: u32, r: FsKeysReq) -> Result<FsInfo, MetaError> {
+        let owner = self.filesystem(c, id).await?.fs.tenant;
+        self.allow(c, Access::TenantAdmin(owner)).await?;
+        self.propose(Op::FsSetKeys { id, expect_gens: r.expect_gens, crypt: r.crypt }).await?;
+        self.filesystem(c, id).await
+    }
+
     /// Delete an empty filesystem. The reserved directories the volume and
     /// CSI tooling create (`.volumes`, `.csi`) go too, if empty.
     pub async fn fs_delete(&self, c: &Caller, id: u32) -> Result<(), MetaError> {
@@ -396,6 +405,14 @@ pub struct FsUpdateReq {
     pub quota: Option<Quota>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FsKeysReq {
+    /// The key generations the filesystem has now (ESTALE otherwise).
+    #[serde(default)]
+    pub expect_gens: Vec<u8>,
+    pub crypt: Option<crate::tenancy::FsCrypt>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredCreateReq {
     #[serde(default)]
@@ -466,6 +483,12 @@ pub(crate) fn routes() -> Router<Arc<MetaService>> {
         .route(
             "/fs/{id}/usage",
             get(|State(s): Svc, c: Caller, Path(id): Path<u32>| async move { R::Ok(Json(s.fs_usage(&c, id).await?)) }),
+        )
+        .route(
+            "/fs/{id}/keys",
+            post(|State(s): Svc, c: Caller, Path(id): Path<u32>, Json(r): Json<FsKeysReq>| async move {
+                R::Ok(Json(s.fs_set_keys(&c, id, r).await?))
+            }),
         )
         .route(
             "/fs/{id}/delete",
@@ -682,5 +705,29 @@ mod tests {
             let body = json!({"id": 0, "drain": true, "ino": g, "epoch": 1, "old": [], "nodes": []});
             assert_eq!(api.call(&b, m, path, body).await.0, 403, "{m} {path}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn filesystem_keys_belong_to_their_tenant_admins() {
+        let (api, _dir) = start().await;
+        let t = api.ok(CLUSTER, "POST", "/tenants", json!({"name": "acme"})).await["id"].as_u64().unwrap();
+        let o = api.ok(CLUSTER, "POST", "/tenants", json!({"name": "other"})).await["id"].as_u64().unwrap();
+        let tok = |tenant, name: &str, role: &str| {
+            let api = &api;
+            let body = json!({"tenant": tenant, "name": name, "role": role});
+            async move { api.ok(CLUSTER, "POST", "/creds", body).await["token"].as_str().unwrap().to_string() }
+        };
+        let (admin, user, stranger) = (tok(t, "ops", "admin").await, tok(t, "ci", "user").await, tok(o, "ops", "admin").await);
+        let id = api.ok(&admin, "POST", "/fs", json!({"name": "enc"})).await["id"].as_u64().unwrap();
+        let keys = json!({"expect_gens": [], "crypt": {"fmt": 1, "encrypt_new": true,
+            "keys": [{"gen": 1, "provider": "file", "kek": "m1", "wrapped": "d3JhcHBlZA=="}]}});
+        let path = format!("/fs/{id}/keys");
+        assert_eq!(api.call(&user, "POST", &path, keys.clone()).await.0, 403, "users don't manage keys");
+        assert_eq!(api.call(&stranger, "POST", &path, keys.clone()).await.0, 404, "other tenants don't see the filesystem");
+        let f = api.ok(&admin, "POST", &path, keys.clone()).await;
+        assert_eq!(f["crypt"]["keys"][0]["kek"], "m1");
+        assert_eq!(api.call(&admin, "POST", &path, keys).await.1["error"], "ESTALE", "conditional on the generations");
+        assert_eq!(api.ok(&user, "GET", &format!("/fs/{id}"), Value::Null).await["crypt"]["encrypt_new"], true);
+        assert_eq!(api.call(&stranger, "GET", &format!("/fs/{id}"), Value::Null).await.0, 404);
     }
 }

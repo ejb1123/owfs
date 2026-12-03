@@ -185,7 +185,8 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::FsUpdate { .. }
         | Op::FsDelete { .. }
         | Op::CredCreate { .. }
-        | Op::CredDelete { .. } => None,
+        | Op::CredDelete { .. }
+        | Op::FsSetKeys { .. } => None,
         Op::FsCreate { id, .. } => Some(tenancy::fs_root(*id)),
     };
     Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
