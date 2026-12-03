@@ -27,6 +27,7 @@
 //! The framing is transport-agnostic: the RDMA transport carries the same
 //! headers with the payload moved by the NIC.
 
+pub mod limits;
 pub mod rdma;
 
 use owfs_core::{ChunkId, StripeId};
@@ -460,7 +461,10 @@ pub async fn serve_conn_advertising<B: Backend>(
     let mut presented = vec![0u8; tlen];
     r.read_exact(&mut presented).await?;
     let (cmin, cmax) = (r.read_u16_le().await?, r.read_u16_le().await?);
-    let ok = token.as_ref().is_none_or(|t| constant_time_eq(t.as_bytes(), &presented));
+    let mut ok = token.as_ref().is_none_or(|t| constant_time_eq(t.as_bytes(), &presented));
+    // Not the cluster token: maybe a tenant capability (limited connection).
+    let limit = if ok { None } else { limits::verify(&presented) };
+    ok |= limit.is_some();
     let version = negotiate((cmin, cmax), (PROTO_MIN, PROTO_MAX));
     let status = match (ok, version) {
         (false, _) => Status::Denied,
@@ -483,6 +487,7 @@ pub async fn serve_conn_advertising<B: Backend>(
     let sink = FrameSink::start(w.into_inner(), Box::new(|| {}));
     let tx = sink.clone();
 
+    let rights = limit;
     let reader = async move {
         let limit = Arc::new(Semaphore::new(SERVER_CONCURRENCY));
         let mut tasks = tokio::task::JoinSet::new();
@@ -500,6 +505,19 @@ pub async fn serve_conn_advertising<B: Backend>(
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("payload of {len} bytes exceeds {max_payload}")));
             }
             let payload = read_body(&mut r, len).await?;
+            if let Some(l) = &rights {
+                match l.check(h[0], chunk.stripe.inode) {
+                    limits::Verdict::Allow => {}
+                    limits::Verdict::Deny => {
+                        let mut rh = [0u8; RESP_HDR];
+                        rh[0..8].copy_from_slice(&id.to_le_bytes());
+                        rh[8] = Status::Denied as u8;
+                        let _ = tx.send(Frame::new(&rh, vec![], vec![]));
+                        continue;
+                    }
+                    limits::Verdict::Expired => break, // client reconnects with a fresh capability
+                }
+            }
             let permit = limit.clone().acquire_owned().await.expect("semaphore open");
             let (backend, tx) = (backend.clone(), tx.clone());
             let op = h[0];
@@ -692,10 +710,14 @@ enum RdmaState {
     On { target: std::net::SocketAddr, conns: Vec<Option<Arc<rdma::ClientConn>>> },
 }
 
+/// Where a client gets its handshake token, read on every (re)connect:
+/// the cluster token, or a tenant capability that gets refreshed.
+pub type TokenSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// Pooled, multiplexed client for one chunk server.
 pub struct WireClient {
     addr: String,
-    token: Option<String>,
+    token: TokenSource,
     /// Live connections; requests only read-lock this.
     conns: std::sync::RwLock<Vec<Option<Arc<Conn>>>>,
     /// Held while (re)connecting, so concurrent requests don't all dial.
@@ -720,7 +742,7 @@ impl WireClient {
     pub fn new(addr: impl Into<String>, token: Option<String>) -> Self {
         Self {
             addr: addr.into(),
-            token,
+            token: Arc::new(move || token.clone()),
             conns: std::sync::RwLock::new((0..POOL).map(|_| None).collect()),
             connecting: tokio::sync::Mutex::new(()),
             next: AtomicUsize::new(0),
@@ -738,6 +760,13 @@ impl WireClient {
     pub fn from_url(url: &str, token: Option<String>) -> Self {
         let hostport = url.trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
         Self::new(hostport, token)
+    }
+
+    /// Take the handshake token from `source` on every (re)connect (a
+    /// tenant's capability, refreshed before it expires).
+    pub fn with_token_source(mut self, source: TokenSource) -> Self {
+        self.token = source;
+        self
     }
 
     /// Override the RDMA policy (and optionally its configuration).
@@ -767,7 +796,8 @@ impl WireClient {
         if let Some(c) = live(&self.conns.read().unwrap()) {
             return Ok(c); // someone else just connected it
         }
-        let c = Arc::new(Conn::connect(&self.addr, self.token.as_deref()).await?);
+        let token = (self.token)();
+        let c = Arc::new(Conn::connect(&self.addr, token.as_deref()).await?);
         self.conns.write().unwrap()[slot] = Some(c.clone());
         Ok(c)
     }
@@ -826,7 +856,8 @@ impl WireClient {
                 }
             }
         };
-        match rdma::ClientConn::connect(target, self.token.as_deref(), &self.rdma_cfg).await {
+        let token = (self.token)();
+        match rdma::ClientConn::connect(target, token.as_deref(), &self.rdma_cfg).await {
             Ok(c) => {
                 let c = Arc::new(c);
                 let mut st = self.rdma.lock().unwrap();

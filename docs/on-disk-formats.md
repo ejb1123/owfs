@@ -140,6 +140,8 @@ leader, and reports why.
 
 | `LEVEL_POSIX` (placeholder 5, see LEVELS.md) | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; `Kind` `symlink`/`fifo`/`socket`/`chardev`/`blockdev`; `Inode.posix` (`uid`, `gid`, `atime_ns`, `change`, `gen`, `rdev`, `target`, `xattrs` with base64 values; absent = all defaults); `change` counting by every op (only from this level on, so replicas agree); `Unlink`/`Rename` decrement `nlink` (files only reach `nlink > 1` through `Link`, so older entries replay the same) |
 
+| 5* | `LEVEL_TENANCY` (placeholder number): `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone` across filesystems |
+
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
 ACL xattrs (`system.posix_acl_access` / `_default`) use Linux's xattr
@@ -148,6 +150,17 @@ encoding (version 2, `tag u16 | perm u16 | id u32` LE), stored in canonical
 Orphans (open files whose last name was removed) are inodes with `nlink 0`
 until `Reap`; fsck must treat them as live. Locks, sessions and open
 references are leader soft state (not journaled).
+### Tenancy state (`FsSnapshot.tenancy`, `FsSnapshot.fs_next`)
+
+Both `#[serde(default)]`: a snapshot without them loads as one tenant and one
+filesystem, both "default" (id 0), holding every existing inode. Inode
+numbers carry their filesystem in the top 24 bits, so filesystem 0's inodes
+(all below 2^40) are exactly the numbers from before filesystems existed.
+`tenancy = {tenants, filesystems, credentials, next_tenant, next_fs,
+next_cred}`; credentials store only the hex SHA-256 of their secret.
+`fs_next = [(fs, next local inode)]` for filesystems other than 0. Usage
+counters are derived on load, never stored. See
+[design-tenancy.md](design-tenancy.md).
 
 ## Segment-log volumes (client → chunk servers)
 

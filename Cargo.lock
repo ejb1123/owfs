@@ -1632,6 +1632,8 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "reqwest",
+ "serde",
+ "sha2 0.10.9",
  "tokio",
  "tower",
  "tracing",

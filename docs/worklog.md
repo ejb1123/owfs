@@ -29,6 +29,14 @@ it: requests run concurrently (was one at a time on the FUSE thread), FUSE
 ABI 7.31 (was 7.8), every op incl. locks. Tests: 48 owfs-meta unit tests,
 7 multi-client integration tests. Found: the server's root fs at 100% made
 unrelated tests fail with ENOSPC (cleaned incremental dirs).
+**Tenancy, rounds 1–3 (roadmap #17):** filesystems as first-class objects
+(own root, inode range `fs<<40`, default EC and volume layout, quota),
+quotas on provisioned bytes and inodes per filesystem and tenant (EDQUOT in
+`check`), tenants with tokens `owfs1.<id>.<secret>` (admin/user/readonly),
+every metadata route authorized (foreign inodes ENOENT, cluster routes
+EACCES), volumes in a filesystem (`fs/vol`, `$OWFS_FS`), `owfsctl
+fs|tenant|token|whoami`. One new level (LEVEL_TENANCY). Design agreed with
+metashard ([design-tenancy.md](design-tenancy.md)).
 
 **RDMA, round 3 (ublk + metrics):** `owfs-ublk` uses ublk user copy
 (pread/pwrite on the char device into the session's own buffers; tag-buffer
