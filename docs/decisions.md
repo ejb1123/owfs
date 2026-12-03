@@ -88,3 +88,16 @@ all k + m shards (empty ones as zero-length chunks). Simpler and robust
 extra block and a few tiny puts per small segment. Revisit when tuning small
 synced writes on the NVMe server. Segment volumes are opt-in
 (`--layout segments`) until the cleaner and manager repair exist.
+
+### 2026-12-03 — RDMA: rdma-mummy-sys, discovery in the TCP handshake, no spin by default
+The RDMA transport uses `rdma-mummy-sys` (runtime-loaded rdma-core) with
+its own small safe layer rather than `sideway`'s, whose rdma_cm wrapper
+can't carry private data or reject: the handshake lives in the private data.
+The token travels as a SHA-256 digest (56 bytes of connect private data).
+Chunk servers advertise their RDMA endpoint in the TCP handshake (wire v3)
+and `/format` instead of the node table, so the metadata service is
+untouched and a client always has TCP to fall back on. The completion
+thread doesn't spin by default: spinning bought no throughput and up to
+2.4× the client CPU per GiB; it does buy qd-1 latency, so it's a knob
+(`OWFS_RDMA_SPIN=always`) for hosts that can dedicate a core. See
+[design-rdma.md](design-rdma.md#as-built).

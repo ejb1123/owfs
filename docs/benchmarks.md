@@ -51,6 +51,63 @@ Reads use ~28 cores (saturated). One 100G port (~11 GiB/s) on ~24 cores
 needs ≤ 2 CPU-s/GiB end to end: 3–5× better. Writes use only ~14 cores, so
 they're also limited by latency/serialization, not just CPU.
 
+## RDMA vs TCP (2026-12-03)
+
+Data-path transport (roadmap #5, [design](design-rdma.md)). Same host:
+client and server talk through 172.16.1.12 (`mlx5_0`), so RDMA runs through
+the NIC's loopback and TCP through the kernel's; no second machine yet.
+CPU-seconds per GiB from each process's utime + stime over the timed phase.
+
+**Transport alone** (`scripts/bench-rdma.sh`: one `wirebench` server with an
+in-memory backend, one client process, 8 s per run, default settings):
+
+| Job | TCP GiB/s | RDMA GiB/s | TCP CPU-s/GiB client / server | RDMA CPU-s/GiB client / server |
+|---|---|---|---|---|
+| PUT 1M qd32 | 5.79 | **11.67** | 0.69 / 0.49 | 0.36 / 0.26 |
+| GET 1M qd32 | 7.44 | **11.72** | 0.41 / 0.71 | 0.09 / 0.28 |
+| PUT 64K qd64 | 4.55 | **12.14** | 1.06 / 0.57 | 0.48 / 0.38 |
+| GET 64K qd64 | 4.58 | **12.60** | 0.85 / 0.94 | 0.27 / 0.45 |
+| GET_RANGE 4K qd64 | 172k IOPS | **456k IOPS** | 5.89 / 5.46 | 2.30 / 5.68 |
+
+RDMA runs at the port's line rate (~100 Gb/s) where TCP tops out at
+4.6–7.4 GiB/s. The client's CPU per GiB includes the benchmark's own buffer
+copies (same for both). With a real chunk store on a file in /var/tmp
+behind the server, PUTs are store-bound (~1.2 GiB/s either way); GET 64K
+goes 2.90 → 4.82 GiB/s and its client CPU 0.91 → 0.30 CPU-s/GiB.
+
+Completion-thread spin (`OWFS_RDMA_SPIN`), RDMA PUT 64K qd64, store-bound:
+client CPU-s/GiB 0.70 (no spin, the default), 0.80 (5 µs), 1.09 (20 µs),
+1.65 (always), throughput unchanged at ~0.9 GiB/s. Latency is the other
+side of it, queue depth 1:
+
+| qd 1, 64K | TCP | RDMA, no spin | RDMA, spin always |
+|---|---|---|---|
+| GET_RANGE 4K | 29.8k IOPS | 20.9k | **33.7k** |
+| GET | 18.9k IOPS | 18.7k | **27.0k** |
+| PUT | 18.6k IOPS | 12.9k | **20.4k** |
+
+Without spinning, each request crosses the completion thread's sleep/wake
+and a hand-off to tokio (twice on the server for PUT), which costs more than
+TCP's syscalls at qd 1. Spinning costs ~1.5 cores per process.
+
+**Full stack** (`scripts/bench-cpu-rdma.sh 4`: this tree's binaries, a
+throwaway cluster with 5 chunk servers on tmpfs images, 3+2, 64 KiB chunks,
+4 segment volumes through ublk, a fresh cluster per transport, pidstat per
+process type):
+
+| Job | TCP | RDMA | TCP CPU-s/GiB (ublk / chunk servers) | RDMA CPU-s/GiB (ublk / chunk servers) |
+|---|---|---|---|---|
+| Seq write 1M qd32 | 0.55 GiB/s | **0.74** | 12.60 (5.14 / 7.46) | **8.62** (2.49 / 6.14) |
+| Seq read 1M qd32 | 3.58 GiB/s | **4.34** | 5.99 (3.31 / 2.69) | **5.60** (2.98 / 2.62) |
+| Rand read 4k qd64 | 0.76 GiB/s | **1.11** | 28.43 (14.02 / 14.41) | **18.60** (8.42 / 10.18) |
+| Rand write 4k qd64 | 0.58 GiB/s | **0.80** | 18.30 (10.04 / 8.26) | **13.13** (6.24 / 6.88) |
+
+RDMA takes 7–35% off the CPU per GiB and adds 20–46% throughput, but the
+total stays far from the ≤ 2 CPU-s/GiB target: most of the cost is owfs
+itself (session, segment log, EC, chunk store), not the transport. The
+transport's share is visible in the first table: ~0.4–0.7 CPU-s/GiB both
+sides together on RDMA for large I/O.
+
 Load average 36 on 32 cores during the run: **CPU-bound** (clients, ublk
 daemons and chunk servers share the box). The next limit is CPU per byte,
 not the drives or the layout.

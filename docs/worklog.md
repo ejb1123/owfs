@@ -2,6 +2,24 @@
 
 ## 2026-12-03
 
+**RDMA transport (roadmap #5):** `owfs-wire::rdma` (rdma_cm + RC queue
+pairs, handshake in private data, inline SEND/RECV control messages,
+payloads by RDMA READ/WRITE between per-connection registered pools, one
+completion thread per device), wire v3 advertises the endpoint, chunk
+server `--rdma-listen` (default auto), transparent choice and TCP fallback
+in `WireClient`. Tests on Soft-RoCE and mlx5. Transport: ~12 GiB/s vs
+4.6–7.4 on TCP at 2–4× less CPU per GiB; full stack: +20–46% throughput,
+7–35% less CPU per GiB (benchmarks.md). Found on the way:
+- A 20 µs completion spin raised client CPU per GiB ~55% at store-bound
+  rates for nothing; default is now no spin. At qd 1 that makes RDMA slower
+  than TCP unless the poller spins (documented trade-off).
+- Every request SEND was signaled: two completion-thread wakeups per
+  request. Now every 16th.
+- The first full-stack RDMA run failed all shard writes: the TCP phase had
+  filled the throwaway cluster. The script now builds a fresh cluster per
+  transport.
+
+
 **Built (initial commit `d61f3cc`):** EC + placement, raw-device chunk store,
 io_uring engine, metadata state machine + journal, client, FUSE, copy-on-write
 stripes, cluster map, manager (repair/rebalance/scrub), NBD volumes, Proxmox
