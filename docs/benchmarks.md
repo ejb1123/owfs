@@ -1,6 +1,6 @@
 # Benchmarks
 
-## Real hardware: dev-server (2026-12-03)
+## Real hardware: the dev server (2026-12-03)
 
 Single server, 5 × KIOXIA CD6 7.68 TB (PCIe links at Gen3 x4), 32 cores,
 247 GB RAM, Ubuntu 26.04, kernel 7.0. Installed from the `.deb` with
@@ -166,7 +166,7 @@ MB/s raw with 2383 error-log entries: excluded. See hardware.md.
 
 **Not end-to-end numbers.** `crates/owfs-volume/examples/volbench.rs`: five
 v3 chunk servers + one metadata server + a volume `Session`, all in one
-process on dev-server, drive images in `/dev/shm` (tmpfs, buffered: no
+process on the dev server, drive images in `/dev/shm` (tmpfs, buffered: no
 NVMe, so io_uring falls back to kernel worker threads), 3+2, 64 KiB chunks,
 4 GiB volume, no ublk/NBD. Driven like ublk drives a session (512 KiB
 sequential = ublk's max_io, qd32; random 4k qd128; 10 s per random job).

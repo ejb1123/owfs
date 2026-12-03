@@ -19,10 +19,12 @@
 # files: they never touch the server's running owfs services or its drives
 # (OWFS_TEST_DEVICE is left unset).
 #
-# Env: OWFS_DEV_HOST (default $OWFS_DEV_HOST), OWFS_DEV_JOBS (cargo -j).
+# Env: OWFS_DEV_HOST (user@host of the dev server; else the first line of
+# .owfs-dev-host in the worktree root, which git ignores), OWFS_DEV_JOBS (cargo -j).
 set -euo pipefail
-HOST=${OWFS_DEV_HOST:-$OWFS_DEV_HOST}
 ROOT=$(git rev-parse --show-toplevel)
+HOST=${OWFS_DEV_HOST:-$(head -n1 "$ROOT/.owfs-dev-host" 2>/dev/null || true)}
+[ -n "$HOST" ] || { echo "set OWFS_DEV_HOST=user@host (or write it to $ROOT/.owfs-dev-host)" >&2; exit 2; }
 NAME=$(basename "$ROOT")
 DEST="dev/$NAME"
 JOBS=${OWFS_DEV_JOBS:-}

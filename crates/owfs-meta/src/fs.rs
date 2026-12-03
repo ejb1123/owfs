@@ -141,10 +141,22 @@ pub struct Inode {
     /// (`LEVEL_POSIX`; see fs/posix.rs).
     #[serde(default, skip_serializing_if = "Posix::is_empty")]
     pub posix: Posix,
+    /// Write-lease generation (`LEVEL_FENCING`): bumped by `LeaseFence`
+    /// whenever the lease goes to a different holder. Writers send it with
+    /// their commits; older generations are refused (ESTALE).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub lease_gen: u64,
+    /// The holder `lease_gen` was issued to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lease_holder: String,
     /// Encryption at rest: the volume's wrapped keys (docs/design-security.md).
     /// Level `LEVEL_ENCRYPTION`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crypt: Option<VolCrypt>,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 /// An encrypted volume's key material, as stored in metadata: only wrapped
@@ -471,10 +483,21 @@ pub enum Op {
         now: i64,
         #[serde(default)]
         wal: Option<(u64, u64)>,
+        /// Writer's lease generation (`LEVEL_FENCING`): refused with ESTALE
+        /// unless it is the inode's current `lease_gen`. None: unfenced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fence: Option<u64>,
     },
     /// Start a new write-ahead-log epoch on `nodes` (the epoch number is
     /// assigned at apply time: previous + 1).
-    WalStart { ino: u64, nodes: Vec<u32> },
+    WalStart {
+        ino: u64,
+        nodes: Vec<u32>,
+        /// Writer's lease generation (`LEVEL_FENCING`): refused with ESTALE
+        /// unless it is the inode's current `lease_gen`. None: unfenced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fence: Option<u64>,
+    },
     /// Move shards of a stripe version to other nodes (rebuild, rebalance,
     /// repair). Conditional: refused with ESTALE if the stripe has been
     /// rewritten since, so a move can never clobber newer data.
@@ -505,9 +528,20 @@ pub enum Op {
         nodes: Vec<u32>,
         #[serde(default)]
         seal: Option<(u64, u64)>,
+        /// Writer's lease generation (`LEVEL_FENCING`): refused with ESTALE
+        /// unless it is the inode's current `lease_gen`. None: unfenced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fence: Option<u64>,
     },
     /// Record a block-map checkpoint written into the log. Level 3.
-    MapCheckpoint { ino: u64, ckpt: MapCheckpoint },
+    MapCheckpoint {
+        ino: u64,
+        ckpt: MapCheckpoint,
+        /// Writer's lease generation (`LEVEL_FENCING`): refused with ESTALE
+        /// unless it is the inode's current `lease_gen`. None: unfenced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fence: Option<u64>,
+    },
     /// Move shards of a segment epoch (repair/rebalance). Conditional:
     /// refused with ESTALE unless the epoch's nodes are still `old`. Level 3.
     UpdateEpochPlacement { ino: u64, epoch: u64, old: Vec<u32>, nodes: Vec<u32> },
@@ -516,7 +550,17 @@ pub enum Op {
     /// holding the current map checkpoint. Level 3.
     EpochFree { ino: u64, epoch: u64 },
     /// Pin a map checkpoint the writer just took as snapshot `name`. Level 3.
-    SegSnapshot { ino: u64, name: String, ckpt: MapCheckpoint, size: u64, now: i64 },
+    SegSnapshot {
+        ino: u64,
+        name: String,
+        ckpt: MapCheckpoint,
+        size: u64,
+        now: i64,
+        /// Writer's lease generation (`LEVEL_FENCING`): refused with ESTALE
+        /// unless it is the inode's current `lease_gen`. None: unfenced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fence: Option<u64>,
+    },
     /// Drop a segment-volume snapshot (its epochs become cleanable). Level 3.
     SegSnapshotDelete { ino: u64, name: String },
     /// Start (`drain`) or stop draining a node: it stays readable, new data
@@ -611,6 +655,11 @@ pub enum Op {
     /// Set a segment volume's data reduction (compression, zero blocks,
     /// dedup) for new writes. `LEVEL_REDUCE`.
     SetReduce { ino: u64, reduce: Reduce },
+    /// The write lease of `ino` went to `holder`, a different holder than
+    /// the generation was last issued to: `lease_gen += 1`, fencing off the
+    /// previous holder's in-flight commits. `LEVEL_FENCING`. See
+    /// docs/design-fencing.md.
+    LeaseFence { ino: u64, holder: String },
     /// Set a volume's encryption keys (`LEVEL_ENCRYPTION`). Conditional:
     /// `expect` must be the generations it has now (empty: not encrypted,
     /// and then the volume must hold no data yet). Generations can be added
@@ -642,8 +691,11 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 7     | tenants, filesystems, credentials, quotas (`LEVEL_TENANCY`) |
 /// | 8     | `Create` with a non-default layout; `Create.layout` validated (`LEVEL_FILE_LAYOUT`) |
 /// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries and map checkpoints (`LEVEL_REDUCE`) |
+
 /// | 10    | `SetVolumeKeys`, `Inode.crypt` (encryption at rest; `LEVEL_ENCRYPTION`) |
-pub const MAX_LEVEL: u32 = LEVEL_ENCRYPTION;
+/// | 11-12 | reserved: observe, tiering (assigned, merged separately) |
+/// | 13    | `LeaseFence`, `fence` on writer ops (write-lease fencing; `LEVEL_FENCING`) |
+pub const MAX_LEVEL: u32 = 13;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
@@ -664,8 +716,37 @@ pub const LEVEL_FILE_LAYOUT: u32 = 8;
 /// is assigned at merge time (see LEVELS.md).
 pub const LEVEL_REDUCE: u32 = 9;
 
+/// Write-lease fencing: `LeaseFence`, `Inode.lease_gen`/`lease_holder`, and
+/// `fence` on `CommitStripes`, `WalStart`, `EpochStart`, `MapCheckpoint`,
+/// `SegSnapshot`. Assigned 13 by the main session (owfs-coord/LEVELS.md).
+pub const LEVEL_FENCING: u32 = 13;
+
 impl Op {
     /// Cluster feature level needed before this op may be committed.
+    /// (inode, generation) a fenced writer op carries.
+    pub fn fence(&self) -> Option<(u64, u64)> {
+        match self {
+            Op::CommitStripes { ino, fence: Some(g), .. }
+            | Op::WalStart { ino, fence: Some(g), .. }
+            | Op::EpochStart { ino, fence: Some(g), .. }
+            | Op::MapCheckpoint { ino, fence: Some(g), .. }
+            | Op::SegSnapshot { ino, fence: Some(g), .. } => Some((*ino, *g)),
+            _ => None,
+        }
+    }
+
+    /// The same op without its fence.
+    pub fn without_fence(self) -> Op {
+        match self {
+            Op::CommitStripes { ino, stripes, size, now, wal, .. } => Op::CommitStripes { ino, stripes, size, now, wal, fence: None },
+            Op::WalStart { ino, nodes, .. } => Op::WalStart { ino, nodes, fence: None },
+            Op::EpochStart { ino, nodes, seal, .. } => Op::EpochStart { ino, nodes, seal, fence: None },
+            Op::MapCheckpoint { ino, ckpt, .. } => Op::MapCheckpoint { ino, ckpt, fence: None },
+            Op::SegSnapshot { ino, name, ckpt, size, now, .. } => Op::SegSnapshot { ino, name, ckpt, size, now, fence: None },
+            op => op,
+        }
+    }
+
     pub fn min_level(&self) -> u32 {
         match self {
             Op::SetNodeDomain { .. } => 2,
@@ -691,6 +772,10 @@ impl Op {
             | Op::CredCreate { .. }
             | Op::CredDelete { .. } => LEVEL_TENANCY,
             Op::SetReduce { .. } => LEVEL_REDUCE,
+            Op::LeaseFence { .. } => LEVEL_FENCING,
+            // A fenced writer op means more than the plain one: only once
+            // every server checks fences.
+            op if op.fence().is_some() => LEVEL_FENCING,
             Op::SetVolumeKeys { .. } => LEVEL_ENCRYPTION,
             _ => 1,
         }
@@ -964,6 +1049,8 @@ impl Fs {
             seg: None,
             crypt: None,
             posix: Posix::default(),
+            lease_gen: 0,
+            lease_holder: String::new(),
         };
         Self {
             inodes: HashMap::from([(ROOT, root)]),
@@ -1334,14 +1421,6 @@ impl Fs {
             }
             Op::Rename { new_parent, new_name, .. } => self.lookup(*new_parent, new_name).map(|i| vec![i.ino]).unwrap_or_default(),
             Op::FsCreate { id, .. } | Op::FsDelete { id } => vec![fs_root(*id)],
-            // POSIX ops (LEVEL_POSIX): every inode they create, resize,
-            // replace or free.
-            Op::MkNode { ino, .. } | Op::Link { ino, .. } | Op::SetAttrs { ino, .. } | Op::Reap { ino } => vec![*ino],
-            Op::Orphan { parent, name, .. } => self.lookup(*parent, name).map(|i| vec![i.ino]).unwrap_or_default(),
-            Op::Rename2 { parent, name, new_parent, new_name, .. } => {
-                // EXCHANGE and replace both touch two inodes.
-                [self.lookup(*parent, name).ok(), self.lookup(*new_parent, new_name).ok()].into_iter().flatten().map(|i| i.ino).collect()
-            }
             _ => vec![],
         }
     }
@@ -1369,8 +1448,20 @@ impl Fs {
         if op.min_level() > self.level {
             return Err(FsError::NotSupported);
         }
+        // A writer that lost its lease (another holder took over since it
+        // was granted) can't change the volume any more.
+        if let Some((ino, gen)) = op.fence() {
+            if self.get(ino)?.lease_gen != gen {
+                return Err(FsError::Stale);
+            }
+        }
         self.check_posix_tenancy(op)?;
         match op {
+            Op::LeaseFence { ino, holder } => {
+                if self.get(*ino)?.kind != Kind::File || holder.is_empty() {
+                    return Err(FsError::Invalid);
+                }
+            }
             Op::MkNode { .. }
             | Op::Link { .. }
             | Op::SetAttrs { .. }
@@ -1455,7 +1546,7 @@ impl Fs {
                 }
                 self.check_grow(i, *size)?;
             }
-            Op::WalStart { ino, nodes } => {
+            Op::WalStart { ino, nodes, .. } => {
                 let i = self.get(*ino)?;
                 if i.kind != Kind::File {
                     return Err(FsError::IsDir);
@@ -1556,12 +1647,22 @@ impl Fs {
             Op::TenantUpdate { id, name, .. } => self.tenancy.check_tenant_update(*id, name)?,
             Op::TenantDelete { id } => self.tenancy.check_tenant_delete(*id)?,
             Op::FsCreate { id, tenant, name, layout, .. } => {
+                // A filesystem default layout makes new files non-default:
+                // only once every client honors per-file layouts.
+                if layout.is_some() && self.level < LEVEL_FILE_LAYOUT {
+                    return Err(FsError::NotSupported);
+                }
                 self.tenancy.check_fs_create(*id, *tenant, name, layout)?;
                 if self.inodes.contains_key(&fs_root(*id)) {
                     return Err(FsError::Exists);
                 }
             }
-            Op::FsUpdate { id, name, layout, .. } => self.tenancy.check_fs_update(*id, name, layout)?,
+            Op::FsUpdate { id, name, layout, .. } => {
+                if layout.is_some() && self.level < LEVEL_FILE_LAYOUT {
+                    return Err(FsError::NotSupported);
+                }
+                self.tenancy.check_fs_update(*id, name, layout)?
+            }
             Op::FsDelete { id } => {
                 self.tenancy.filesystem(*id)?;
                 if *id == tenancy::DEFAULT_FS {
@@ -1672,7 +1773,7 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
             }
-            Op::EpochStart { ino, nodes, seal } => {
+            Op::EpochStart { ino, nodes, seal, .. } => {
                 let log = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
                 // Sealing twice with the same end is harmless (a retried
                 // request); a different end for a sealed epoch is not.
@@ -1731,7 +1832,7 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
             }
-            Op::MapCheckpoint { ino, ckpt } => {
+            Op::MapCheckpoint { ino, ckpt, .. } => {
                 let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
                 if seg.nodes(ckpt.epoch).is_none() || ckpt.nsegs == 0 {
                     return Err(FsError::Invalid);
@@ -1792,6 +1893,8 @@ impl Fs {
                         wal: None,
                         seg: None,
                         posix: Posix::default(),
+                        lease_gen: 0,
+                        lease_holder: String::new(),
                         crypt: None,
                     },
                 );
@@ -1817,6 +1920,8 @@ impl Fs {
                         wal: None,
                         seg: None,
                         posix: Posix::default(),
+                        lease_gen: 0,
+                        lease_holder: String::new(),
                         crypt: None,
                     },
                 );
@@ -1875,12 +1980,12 @@ impl Fs {
                 }
                 i.ctime_ns = now;
             }
-            Op::WalStart { ino, nodes } => {
+            Op::WalStart { ino, nodes, .. } => {
                 let i = self.inodes.get_mut(&ino).unwrap();
                 let epoch = i.wal.as_ref().map_or(1, |w| w.epoch + 1);
                 i.wal = Some(Wal { epoch, nodes, applied: 0 });
             }
-            Op::CommitStripes { ino, stripes, size, now, wal } => {
+            Op::CommitStripes { ino, stripes, size, now, wal, .. } => {
                 if let (Some((epoch, seq)), Some(w)) = (wal, self.inodes.get_mut(&ino).unwrap().wal.as_mut()) {
                     if w.epoch == epoch && seq > w.applied {
                         w.applied = seq;
@@ -1958,6 +2063,8 @@ impl Fs {
                         seg: Some(SegLog::default()),
                         crypt: self.inodes[&src].crypt.clone(),
                         posix: Posix::default(),
+                        lease_gen: 0,
+                        lease_holder: String::new(),
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -1983,6 +2090,8 @@ impl Fs {
                         wal: None,
                         seg: None,
                         posix: Posix::default(),
+                        lease_gen: 0,
+                        lease_holder: String::new(),
                         crypt: self.inodes[&src].crypt.clone(),
                     },
                 );
@@ -1992,6 +2101,11 @@ impl Fs {
             }
             Op::AddNode { id, url } => {
                 self.nodes.insert(id, NodeInfo { id, url, state: NodeState::Up, domain: String::new(), draining: false });
+            }
+            Op::LeaseFence { ino, holder } => {
+                let i = self.inodes.get_mut(&ino).unwrap();
+                i.lease_gen += 1;
+                i.lease_holder = holder;
             }
             Op::SetNodeState { id, state } => {
                 self.nodes.get_mut(&id).unwrap().state = state;
@@ -2015,7 +2129,7 @@ impl Fs {
             Op::SegInit { ino } => {
                 self.inodes.get_mut(&ino).unwrap().seg = Some(SegLog::default());
             }
-            Op::EpochStart { ino, nodes, seal } => {
+            Op::EpochStart { ino, nodes, seal, .. } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
                 if let Some(s) = seal {
                     if !seg.sealed.contains(&s) {
@@ -2025,10 +2139,10 @@ impl Fs {
                 let epoch = seg.epochs.last().map_or(1, |(e, _)| e + 1);
                 seg.epochs.push((epoch, nodes));
             }
-            Op::MapCheckpoint { ino, ckpt } => {
+            Op::MapCheckpoint { ino, ckpt, .. } => {
                 self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().checkpoint = Some(ckpt);
             }
-            Op::SegSnapshot { ino, name, ckpt, size, now } => {
+            Op::SegSnapshot { ino, name, ckpt, size, now, .. } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
                 seg.snapshots.push(SegSnap { name, ckpt, size, created: now });
             }
@@ -2085,6 +2199,8 @@ impl Fs {
                         wal: None,
                         seg: None,
                         posix: Posix::default(),
+                        lease_gen: 0,
+                        lease_holder: String::new(),
                         crypt: None,
                     },
                 );
@@ -2235,7 +2351,7 @@ mod tests {
         let mut fs = new_fs();
         let d = mkdir(&mut fs, ROOT, "d").unwrap();
         let f = create(&mut fs, d, "f").unwrap();
-        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 11)], size: Some(10), now: 2, wal: None }).unwrap();
+        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 11)], size: Some(10), now: 2, wal: None, fence: None }).unwrap();
         assert_eq!(run(&mut fs, Op::Rmdir { parent: ROOT, name: "d".into(), now: 3 }), Err(FsError::NotEmpty));
         assert_eq!(run(&mut fs, Op::Unlink { parent: ROOT, name: "d".into(), now: 3 }), Err(FsError::IsDir));
         let freed = run(&mut fs, Op::Unlink { parent: d, name: "f".into(), now: 3 }).unwrap();
@@ -2252,7 +2368,7 @@ mod tests {
         let b = mkdir(&mut fs, a, "b").unwrap();
         let f = create(&mut fs, ROOT, "f").unwrap();
         let g = create(&mut fs, ROOT, "g").unwrap();
-        run(&mut fs, Op::CommitStripes { ino: g, stripes: vec![w(0, 5)], size: Some(1), now: 2, wal: None }).unwrap();
+        run(&mut fs, Op::CommitStripes { ino: g, stripes: vec![w(0, 5)], size: Some(1), now: 2, wal: None, fence: None }).unwrap();
 
         assert_eq!(rename(&mut fs, ROOT, "a", b, "a2"), Err(FsError::Invalid), "dir into its own subtree");
         assert_eq!(rename(&mut fs, ROOT, "f", ROOT, "a"), Err(FsError::IsDir));
@@ -2273,7 +2389,7 @@ mod tests {
         let f = create(&mut fs, ROOT, "f").unwrap(); // stripe = 4 x 64 KiB = 256 KiB
         let sb = 4 * 65536;
         let commit = |fs: &mut Fs, stripes: Vec<StripeWrite>, size: Option<u64>| {
-            run(fs, Op::CommitStripes { ino: f, stripes, size, now: 9, wal: None })
+            run(fs, Op::CommitStripes { ino: f, stripes, size, now: 9, wal: None, fence: None })
         };
         let versions = |fs: &Fs| fs.stripe_map(f).unwrap().into_iter().map(|(s, l)| (s, l.version)).collect::<Vec<_>>();
         assert!(commit(&mut fs, vec![w(0, 100), w(2, 102)], Some(3 * sb)).unwrap().is_empty());
@@ -2300,7 +2416,7 @@ mod tests {
         let mut fs = new_fs();
         let f = create(&mut fs, ROOT, "f").unwrap();
         let commit = |fs: &mut Fs, nodes: Vec<u32>| {
-            run(fs, Op::CommitStripes { ino: f, stripes: vec![StripeWrite { stripe: 0, version: 7, nodes }], size: Some(1), now: 1, wal: None })
+            run(fs, Op::CommitStripes { ino: f, stripes: vec![StripeWrite { stripe: 0, version: 7, nodes }], size: Some(1), now: 1, wal: None, fence: None })
         };
         assert_eq!(commit(&mut fs, vec![0, 1, 2, 3, 4]), Err(FsError::Invalid), "wrong width");
         assert_eq!(commit(&mut fs, vec![0, 1, 2, 3, 4, 4]), Err(FsError::Invalid), "two shards on one node");
@@ -2326,7 +2442,7 @@ mod tests {
         let sb = 4 * 65536;
         let f = create(&mut fs, ROOT, "base").unwrap();
         let commit = |fs: &mut Fs, ino: u64, stripes: Vec<StripeWrite>| {
-            run(fs, Op::CommitStripes { ino, stripes, size: Some(2 * sb), now: 1, wal: None })
+            run(fs, Op::CommitStripes { ino, stripes, size: Some(2 * sb), now: 1, wal: None, fence: None })
         };
         commit(&mut fs, f, vec![w(0, 10), w(1, 11)]).unwrap();
         run(&mut fs, Op::Snapshot { ino: f, name: "s1".into(), now: 2 }).unwrap();
@@ -2410,9 +2526,9 @@ mod tests {
         run(&mut fs, Op::SetLevel { level: 3 }).unwrap();
         let f = create(&mut fs, ROOT, "base").unwrap();
         run(&mut fs, Op::SegInit { ino: f }).unwrap();
-        run(&mut fs, Op::EpochStart { ino: f, nodes: (0..6).collect(), seal: None }).unwrap();
+        run(&mut fs, Op::EpochStart { ino: f, nodes: (0..6).collect(), seal: None, fence: None }).unwrap();
         let ckpt = MapCheckpoint { epoch: 1, first_seg: 1, nsegs: 1, bytes: 8 };
-        run(&mut fs, Op::SegSnapshot { ino: f, name: "s1".into(), ckpt, size: 4096, now: 2 }).unwrap();
+        run(&mut fs, Op::SegSnapshot { ino: f, name: "s1".into(), ckpt, size: 4096, now: 2, fence: None }).unwrap();
         let c = fs.next_ino();
         let clone = Op::Clone { src: f, snapshot: "s1".into(), parent: ROOT, name: "c".into(), ino: c, mode: 0o600, now: 3 };
         assert_eq!(run(&mut fs, clone.clone()), Err(FsError::NotSupported), "level 3 can't replay it");
@@ -2435,6 +2551,50 @@ mod tests {
         run(&mut fs, Op::Unlink { parent: ROOT, name: "c".into(), now: 6 }).unwrap();
         run(&mut fs, Op::SegSnapshotDelete { ino: f, name: "s1".into() }).unwrap();
         run(&mut fs, Op::Unlink { parent: ROOT, name: "base".into(), now: 7 }).unwrap();
+    }
+
+    /// A writer whose lease another holder took can't change the volume:
+    /// fenced ops with an older generation are refused, unfenced ones
+    /// (manager, owfsctl, old clients) still work. docs/design-fencing.md.
+    #[test]
+    fn lease_fence_refuses_stale_writers() {
+        let mut fs = new_fs();
+        let f = create(&mut fs, ROOT, "vol").unwrap();
+        run(&mut fs, Op::SetAttr { ino: f, size: Some(1 << 20), mode: None, mtime_ns: None, now: 1 }).unwrap();
+        let commit = |fence: Option<u64>, version: u64| Op::CommitStripes {
+            ino: f,
+            stripes: vec![StripeWrite { stripe: 0, version, nodes: (0..6).collect() }],
+            size: None,
+            now: 2,
+            wal: None,
+            fence,
+        };
+        // Below the level: neither the op nor fenced writes exist.
+        assert_eq!(run(&mut fs, Op::LeaseFence { ino: f, holder: "a".into() }), Err(FsError::NotSupported));
+        assert_eq!(run(&mut fs, commit(Some(0), 2)), Err(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: LEVEL_FENCING }).unwrap();
+
+        run(&mut fs, Op::LeaseFence { ino: f, holder: "a".into() }).unwrap();
+        assert_eq!((fs.get(f).unwrap().lease_gen, fs.get(f).unwrap().lease_holder.as_str()), (1, "a"));
+        run(&mut fs, commit(Some(1), 2)).unwrap();
+        // B takes over: A's in-flight commit is refused, B's goes through.
+        run(&mut fs, Op::LeaseFence { ino: f, holder: "b".into() }).unwrap();
+        assert_eq!(run(&mut fs, commit(Some(1), 3)), Err(FsError::Stale));
+        assert_eq!(run(&mut fs, Op::WalStart { ino: f, nodes: vec![0, 1, 2], fence: Some(1) }), Err(FsError::Stale));
+        run(&mut fs, commit(Some(2), 4)).unwrap();
+        assert_eq!(fs.stripe_map(f).unwrap()[0].1.version, 4);
+        run(&mut fs, commit(None, 5)).unwrap(); // unfenced: as before
+        // The generation is replicated state.
+        let back = Fs::restore(fs.snapshot());
+        assert_eq!(back.get(f).unwrap().lease_gen, 2);
+        assert_eq!(back.dump(), fs.dump());
+        // Only files carry leases.
+        assert_eq!(run(&mut fs, Op::LeaseFence { ino: ROOT, holder: "a".into() }), Err(FsError::Invalid));
+        // Ops serialize with the fence only when set (unfenced entries stay
+        // readable by older servers).
+        assert!(!serde_json::to_string(&commit(None, 6)).unwrap().contains("fence"));
+        let j = serde_json::to_string(&commit(Some(7), 6)).unwrap();
+        assert_eq!(serde_json::from_str::<Op>(&j).unwrap().fence(), Some((f, 7)));
     }
 
     #[test]
@@ -2461,9 +2621,9 @@ mod tests {
         let mut fs = new_fs();
         let d = mkdir(&mut fs, ROOT, "d").unwrap();
         let f = create(&mut fs, d, "f").unwrap();
-        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 1), w(1, 2)], size: Some(600_000), now: 1, wal: None }).unwrap();
+        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 1), w(1, 2)], size: Some(600_000), now: 1, wal: None, fence: None }).unwrap();
         run(&mut fs, Op::Snapshot { ino: f, name: "s".into(), now: 2 }).unwrap();
-        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 3)], size: None, now: 3, wal: None }).unwrap();
+        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 3)], size: None, now: 3, wal: None, fence: None }).unwrap();
         let c = fs.next_ino();
         run(&mut fs, Op::Clone { src: f, snapshot: "s".into(), parent: ROOT, name: "c".into(), ino: c, mode: 0o600, now: 4 }).unwrap();
         run(&mut fs, Op::SetNodeState { id: 2, state: NodeState::Down }).unwrap();
@@ -2482,17 +2642,17 @@ mod tests {
     fn wal_epochs_and_atomic_applied_marker() {
         let mut fs = new_fs();
         let f = create(&mut fs, ROOT, "vol").unwrap();
-        run(&mut fs, Op::WalStart { ino: f, nodes: vec![0, 1, 2] }).unwrap();
+        run(&mut fs, Op::WalStart { ino: f, nodes: vec![0, 1, 2], fence: None }).unwrap();
         assert_eq!(fs.get(f).unwrap().wal, Some(Wal { epoch: 1, nodes: vec![0, 1, 2], applied: 0 }));
-        let commit = |fs: &mut Fs, wal| run(fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 9)], size: Some(10), now: 1, wal });
+        let commit = |fs: &mut Fs, wal| run(fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 9)], size: Some(10), now: 1, wal, fence: None });
         commit(&mut fs, Some((1, 5))).unwrap();
         assert_eq!(fs.get(f).unwrap().wal.as_ref().unwrap().applied, 5);
         commit(&mut fs, Some((1, 3))).unwrap(); // never goes backwards
         commit(&mut fs, Some((7, 99))).unwrap(); // other epoch: ignored
         assert_eq!(fs.get(f).unwrap().wal.as_ref().unwrap().applied, 5);
-        run(&mut fs, Op::WalStart { ino: f, nodes: vec![3, 4, 5] }).unwrap();
+        run(&mut fs, Op::WalStart { ino: f, nodes: vec![3, 4, 5], fence: None }).unwrap();
         assert_eq!(fs.get(f).unwrap().wal, Some(Wal { epoch: 2, nodes: vec![3, 4, 5], applied: 0 }));
-        assert_eq!(run(&mut fs, Op::WalStart { ino: f, nodes: vec![77] }), Err(FsError::Invalid));
+        assert_eq!(run(&mut fs, Op::WalStart { ino: f, nodes: vec![77], fence: None }), Err(FsError::Invalid));
         assert_eq!(fs.wals().len(), 1);
     }
 
@@ -2516,7 +2676,7 @@ mod tests {
         let mut fs = new_fs();
         run(&mut fs, Op::AddNode { id: 6, url: "http://n6".into() }).unwrap();
         let f = create(&mut fs, ROOT, "vol").unwrap();
-        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 1)], size: Some(1), now: 1, wal: None }).unwrap();
+        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 1)], size: Some(1), now: 1, wal: None, fence: None }).unwrap();
         let drain = |id, keep| Op::SetNodeDrain { id, drain: true, keep };
         assert_eq!(run(&mut fs, drain(6, 6)), Err(FsError::NotSupported), "needs LEVEL_DRAIN");
         run(&mut fs, Op::SetLevel { level: LEVEL_DRAIN }).unwrap();
@@ -2536,7 +2696,7 @@ mod tests {
         run(&mut fs, Op::AddNode { id: 7, url: "http://n7".into() }).unwrap();
 
         // Referenced by a stripe and a write-ahead log: not removable until moved.
-        run(&mut fs, Op::WalStart { ino: f, nodes: vec![0, 1, 2] }).unwrap();
+        run(&mut fs, Op::WalStart { ino: f, nodes: vec![0, 1, 2], fence: None }).unwrap();
         run(&mut fs, drain(0, 6)).unwrap();
         let refs = fs.node_refs();
         assert_eq!(refs[&0], NodeRefs { stripe_shards: 1, epoch_shards: 0, wals: 1 });
@@ -2575,12 +2735,12 @@ mod tests {
         let d = mkdir(&mut fs, ROOT, "vms").unwrap();
         let sub = mkdir(&mut fs, d, "old").unwrap();
         let f = create(&mut fs, d, "disk").unwrap();
-        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 1), w(1, 1)], size: Some(L.data as u64 * 65536 * 2), now: 1, wal: None }).unwrap();
+        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 1), w(1, 1)], size: Some(L.data as u64 * 65536 * 2), now: 1, wal: None, fence: None }).unwrap();
         run(&mut fs, Op::Snapshot { ino: f, name: "s1".into(), now: 2 }).unwrap();
-        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 2)], size: None, now: 3, wal: None }).unwrap();
+        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 2)], size: None, now: 3, wal: None, fence: None }).unwrap();
         let c = fs.next_ino();
         run(&mut fs, Op::Clone { src: f, snapshot: "s1".into(), parent: sub, name: "c".into(), ino: c, mode: 0o600, now: 4 }).unwrap();
-        run(&mut fs, Op::WalStart { ino: f, nodes: vec![0, 1, 2] }).unwrap();
+        run(&mut fs, Op::WalStart { ino: f, nodes: vec![0, 1, 2], fence: None }).unwrap();
         assert_eq!(fs.fsck(), vec![], "consistent");
         assert_eq!(fs.path_of(c), "/vms/old/c");
         let users = fs.stripe_users();
@@ -2605,6 +2765,26 @@ mod tests {
         fs.apply(&op);
         Ok(op)
     }
+    #[test]
+    fn filesystem_layouts_need_the_file_layout_level() {
+        let mut fs = tenancy_fs();
+        assert!(LEVEL_TENANCY < LEVEL_FILE_LAYOUT, "test assumes tenancy comes first");
+        let t = new_tenant(&mut fs, "t", Quota::default());
+        let wide = Layout { data: 16, parity: 2, chunk_size: 16384 };
+        let create = |layout| Op::FsCreate { id: ALLOCATE_ID, tenant: t, name: "w".into(), layout, volume_layout: VolumeLayout::Stripes, quota: Quota::default(), now: 1 };
+        assert_eq!(exec(&mut fs, create(Some(wide))).err(), Some(FsError::NotSupported));
+        let id = new_filesystem(&mut fs, t, "plain", Quota::default()).unwrap();
+        let update = |layout| Op::FsUpdate { id, name: None, layout, clear_layout: false, volume_layout: None, quota: None };
+        assert_eq!(exec(&mut fs, update(Some(wide))).err(), Some(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: LEVEL_FILE_LAYOUT }).unwrap();
+        exec(&mut fs, create(Some(wide))).unwrap();
+        exec(&mut fs, update(Some(wide))).unwrap();
+        assert_eq!(fs.tenancy().filesystem(id).unwrap().layout, Some(wide));
+        // Limits are the file limits.
+        let bad = Layout { data: 40, parity: 1, chunk_size: 4096 };
+        assert_eq!(exec(&mut fs, update(Some(bad))).err(), Some(FsError::Invalid));
+    }
+
     fn tenancy_fs() -> Fs {
         let mut fs = new_fs();
         run(&mut fs, Op::SetLevel { level: LEVEL_TENANCY }).unwrap();
@@ -2676,7 +2856,7 @@ mod tests {
         // Conditional on the generations it has now.
         assert_eq!(set(&mut fs, &[], &[1, 2]), Err(FsError::Stale));
         // Commits must name a live generation in the version's low byte.
-        let commit = |fs: &mut Fs, v: u64| run(fs, Op::CommitStripes { ino: f, stripes: vec![w(0, v)], size: Some(10), now: 2, wal: None });
+        let commit = |fs: &mut Fs, v: u64| run(fs, Op::CommitStripes { ino: f, stripes: vec![w(0, v)], size: Some(10), now: 2, wal: None, fence: None });
         assert_eq!(commit(&mut fs, 0x1200 | 2), Err(FsError::Stale));
         commit(&mut fs, 0x1200 | 1).unwrap();
         // Add generation 2 (rekey); gen 1 can't be dropped while used.
@@ -2694,7 +2874,7 @@ mod tests {
         assert_eq!(fs.get(c).unwrap().crypt, fs.get(f).unwrap().crypt);
         // A file holding plaintext can't become encrypted.
         let p = create(&mut fs, ROOT, "plain").unwrap();
-        run(&mut fs, Op::CommitStripes { ino: p, stripes: vec![w(0, 7)], size: Some(10), now: 2, wal: None }).unwrap();
+        run(&mut fs, Op::CommitStripes { ino: p, stripes: vec![w(0, 7)], size: Some(10), now: 2, wal: None, fence: None }).unwrap();
         assert_eq!(run(&mut fs, Op::SetVolumeKeys { ino: p, expect: vec![], crypt: crypt(&[1]) }), Err(FsError::Invalid));
         // Survives snapshot/restore (the journal).
         let back = Fs::restore(serde_json::from_str(&serde_json::to_string(&fs.snapshot()).unwrap()).unwrap());
@@ -2847,7 +3027,7 @@ mod tests {
         size(&mut fs, g, 400).unwrap();
         assert_eq!(fs.tenancy().tenant_usage(t), Usage { bytes: 1000, inodes: 5 });
         // Writes that grow the file are refused too; shrinking always works.
-        let grow = Op::CommitStripes { ino: g, stripes: vec![], size: Some(500), now: 3, wal: None };
+        let grow = Op::CommitStripes { ino: g, stripes: vec![], size: Some(500), now: 3, wal: None, fence: None };
         assert_eq!(run(&mut fs, grow), Err(FsError::QuotaExceeded));
         size(&mut fs, f, 100).unwrap();
         size(&mut fs, g, 900).unwrap();

@@ -184,22 +184,29 @@ impl MetaService {
     /// Until per-file layouts reach the data path (widestripe,
     /// LEVEL_FILE_LAYOUT), a filesystem layout other than the server
     /// default would make files that clients encode with the wrong layout.
-    fn check_fs_layout(&self, l: &Option<crate::fs::Layout>) -> Result<(), MetaError> {
-        match l {
-            Some(l) if *l != self.layout => Err(FsError::NotSupported.into()),
-            _ => Ok(()),
+    /// A filesystem default layout, normalized (chunk size 0 = the server's)
+    /// and checked like a file's (`resolve_layout`: level, limits, width).
+    async fn check_fs_layout(&self, l: Option<crate::fs::Layout>) -> Result<Option<crate::fs::Layout>, MetaError> {
+        let Some(l) = l else { return Ok(None) };
+        let l = self.resolve_layout(Some(l)).await?;
+        // Below the level only the server default gets through
+        // resolve_layout; that is what "no layout" means too, and only
+        // "no layout" is allowed in a filesystem op there.
+        if self.fs.lock().await.level() < crate::fs::LEVEL_FILE_LAYOUT {
+            return Ok(None);
         }
+        Ok(Some(l))
     }
 
     pub async fn fs_create(&self, c: &Caller, r: FsCreateReq) -> Result<FsInfo, MetaError> {
         let tenant = Self::caller_tenant(c, r.tenant);
         self.allow(c, Access::TenantAdmin(tenant)).await?;
-        self.check_fs_layout(&r.layout)?;
+        let layout = self.check_fs_layout(r.layout).await?;
         let op = Op::FsCreate {
             id: ALLOCATE_ID,
             tenant,
             name: r.name,
-            layout: r.layout,
+            layout,
             volume_layout: r.volume_layout.unwrap_or_default(),
             quota: r.quota,
             now: now_ns(),
@@ -212,11 +219,11 @@ impl MetaService {
     pub async fn fs_update(&self, c: &Caller, id: u32, r: FsUpdateReq) -> Result<FsInfo, MetaError> {
         let owner = self.filesystem(c, id).await?.fs.tenant;
         self.allow(c, Access::TenantAdmin(owner)).await?;
-        self.check_fs_layout(&r.layout)?;
+        let layout = self.check_fs_layout(r.layout).await?;
         let op = Op::FsUpdate {
             id,
             name: r.name,
-            layout: r.layout,
+            layout,
             clear_layout: r.clear_layout,
             volume_layout: r.volume_layout,
             quota: r.quota,
@@ -544,9 +551,14 @@ mod tests {
         let ro_b = tok(api.ok(CLUSTER, "POST", "/creds", json!({"tenant": b, "name": "view", "role": "readonly"})).await);
 
         // Tenant admin creates its own filesystem and works in it.
-        // Layouts other than the server default wait for per-file layouts.
+        // A filesystem layout follows the file-layout rules (LEVEL_FILE_LAYOUT,
+        // limits, width <= nodes): 8+2 doesn't fit 6 nodes, 3+3 does.
         let wide = json!({"name": "wide", "layout": {"data": 8, "parity": 2, "chunk_size": 65536}});
-        assert_eq!(api.call(&admin_a, "POST", "/fs", wide).await.1["error"], "EOPNOTSUPP");
+        let (s, v) = api.call(&admin_a, "POST", "/fs", wide).await;
+        assert_eq!(s, 422);
+        assert!(v["error"].as_str().unwrap().starts_with("EINVAL: layout 8+2 needs 10 chunk servers"), "{v}");
+        let fit = json!({"name": "fit", "layout": {"data": 3, "parity": 3, "chunk_size": 0}});
+        assert_eq!(api.ok(&admin_a, "POST", "/fs", fit).await["layout"], json!({"data": 3, "parity": 3, "chunk_size": 65536}));
         let fs_a = api.ok(&admin_a, "POST", "/fs", json!({"name": "home", "quota": {"bytes": 1000}})).await;
         assert_eq!(fs_a["tenant"].as_u64(), Some(a));
         let root_a = fs_a["root"].as_u64().unwrap();
@@ -607,7 +619,7 @@ mod tests {
         api.ok(CLUSTER, "POST", &format!("/creds/{ro_id}/delete"), Value::Null).await;
         assert_eq!(api.call(&ro_b, "GET", "/fs", Value::Null).await.0, 401);
         // The cluster token still sees everything.
-        assert_eq!(api.ok(CLUSTER, "GET", "/fs", Value::Null).await.as_array().unwrap().len(), 3);
+        assert_eq!(api.ok(CLUSTER, "GET", "/fs", Value::Null).await.as_array().unwrap().len(), 4); // default, vms, home, fit
         api.ok(CLUSTER, "GET", &format!("/readdir/{root_a}"), Value::Null).await;
     }
 

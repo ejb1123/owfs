@@ -229,21 +229,11 @@ pub fn check_object_name(name: &str) -> FsResult<()> {
     }
 }
 
-/// Same bounds as widestripe's `Layout::validate()` (3..=16 data, 2..=4
-/// parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Merge note: call
-/// `Layout::validate()` once both branches are in phase2, and refuse
-/// `Some(layout)` below `fs::LEVEL_FILE_LAYOUT` in check (agreed with
-/// widestripe); until then the service refuses non-default layouts.
+/// A filesystem's default layout must be one owfs can store
+/// (`Layout::validate`). Below `LEVEL_FILE_LAYOUT`, `Fs::check` refuses any.
 fn check_layout(l: &Option<Layout>) -> FsResult<()> {
     match l {
-        Some(l)
-            if !(3..=16).contains(&l.data)
-                || !(2..=4).contains(&l.parity)
-                || !(4096..=1 << 20).contains(&l.chunk_size)
-                || l.chunk_size % 4096 != 0 =>
-        {
-            Err(FsError::Invalid)
-        }
+        Some(l) if l.validate().is_err() => Err(FsError::Invalid),
         _ => Ok(()),
     }
 }

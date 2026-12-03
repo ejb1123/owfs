@@ -371,3 +371,10 @@ chunk server / wire connect (`OWFS_TLS=off|on|mixed`, `OWFS_TLS_DATA`);
 encrypted stripe volumes (`owfsctl volume create --encrypt`, `volume rekey
 [--kek]`), `Op::SetVolumeKeys` at `LEVEL_ENCRYPTION`. Untested: server
 rebooted before the first run.
+**W5, placement by free space and load (widestripe):** new stripes and
+segment epochs go preferentially to emptier and less busy nodes (weighted
+rendezvous over `GET /usage` free fractions and in-flight writes, domain
+spreading unchanged; identical to before on an even cluster). Test: 12
+nodes, 4 of them 75% full, take well under half the shards each of the
+empty ones. Also: filesystem default layouts follow the per-file layout
+rules (finishing widestripe x tenancy).

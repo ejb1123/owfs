@@ -1,0 +1,12 @@
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: csi.owfs.io
+spec:
+  attachRequired: true        # ControllerPublish records attachments (single-node volumes stay single-node)
+  podInfoOnMount: false
+  fsGroupPolicy: File
+  volumeLifecycleModes: [Persistent]
+  storageCapacity: true
+  requiresRepublish: false
+  seLinuxMount: false
