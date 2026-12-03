@@ -323,7 +323,8 @@ POSIX routes (design-posixfs.md): `POST /posix` (`PosixReq`, tagged by
 `req`: `mk_node`, `link`, `set_attrs`, `set_xattr`, `remove_xattr`, `rename`,
 `unlink`), `GET /posix/readdir/{ino}?after=&limit=` (entries with cookies and
 inodes), `POST /session` (`{id}`; 0 opens), `/session/close`, `/open`,
-`/close` (open references), `/lock`, `/lock/test`, `/unlock`.
+`/close` (open references), `/lock`, `/lock/test`, `/unlock`, `/grant`,
+`/grant/release` (cache grants), `/session/events` (long poll for revokes).
 
 ## Upgrade procedure
 
