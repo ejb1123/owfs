@@ -23,8 +23,12 @@ rand = "0.8"
 axum = { version = "0.8", optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 
 [[test]]
 name = "client"
+required-features = ["server"]
+
+[[example]]
+name = "s3server"
 required-features = ["server"]

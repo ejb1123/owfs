@@ -24,6 +24,11 @@ pub enum TierCmd {
         /// Ignore read heat (write age only).
         #[arg(long)]
         no_heat: bool,
+        /// Heat/age state file shared between runs (without it, every unit
+        /// counts as first seen now, so only `--copy-after 0` copies). The
+        /// daemon uses /var/lib/owfs-tier/state.json.
+        #[arg(long)]
+        state: Option<std::path::PathBuf>,
     },
     /// Bring every released part of a volume back to SSD. Clear its policy
     /// first, or the mover releases it again.
@@ -208,9 +213,9 @@ pub async fn tier(cmd: TierCmd, meta: &MetaClient, meta_url: &str, json: bool) -
                 }
             });
         }
-        TierCmd::Run { no_heat } => {
+        TierCmd::Run { no_heat, state } => {
             let data = owfs_client::meta::data_client(&meta.config().await?)?;
-            let mut m = Mover::new(meta.clone(), data, MoverConfig { heat: !no_heat, ..Default::default() });
+            let mut m = Mover::new(meta.clone(), data, MoverConfig { heat: !no_heat, state_path: state, ..Default::default() });
             let r = m.pass().await.map_err(err)?;
             print(json, &r, |r| {
                 println!(
