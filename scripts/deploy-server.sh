@@ -47,7 +47,7 @@ done
 TOKEN=$(sudo cat /etc/owfs/token)
 raft() { curl -sf -m 2 -H "Authorization: Bearer $TOKEN" "$1/raft/status"; }
 for u in $(systemctl list-units --plain --no-legend 'owfs-meta@*' | awk '{print $1}'); do
-  url=$(sudo systemctl cat "$u" | grep -o 'http://[0-9.:]*' | head -1)
+  url=$(sudo systemctl cat "$u" | grep -o 'http://[0-9.:]*' | head -1 || true)
   [ -n "$url" ] || url="http://172.16.1.12:$((7000 + ${u//[!0-9]/}))"
   commit=$(for p in 7000 7001 7002; do raft "http://172.16.1.12:$p"; echo; done | python3 -c 'import sys,json
 print(max([json.loads(l)["commit"] for l in sys.stdin if l.strip()] or [0]))')
@@ -58,7 +58,8 @@ print(max([json.loads(l)["commit"] for l in sys.stdin if l.strip()] or [0]))')
     if raft "$url" | python3 -c "import sys,json; s=json.load(sys.stdin); sys.exit(0 if s.get('leader') and s['applied'] >= $commit else 1)" 2>/dev/null; then ok=1; break; fi
     sleep 0.2
   done
-  echo "  $u: $(systemctl is-active "$u") ($(( $(date +%s) - t0 ))s${ok:+, caught up}${ok:-, NOT caught up after 60s})"
+  state=$([ -n "$ok" ] && echo "caught up" || echo "NOT caught up after 60s")
+  echo "  $u: $(systemctl is-active "$u") ($(( $(date +%s) - t0 ))s, $state)"
 done
 for u in owfs-manager owfs-nbd; do
   sudo systemctl restart "$u"; sleep 2; echo "  $u: $(systemctl is-active "$u")"
