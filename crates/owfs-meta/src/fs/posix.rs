@@ -400,6 +400,7 @@ impl Fs {
                         wal: None,
                         seg: None,
                         posix: Posix { uid, gid, atime_ns: now, change: 0, gen: now as u64, rdev, target, xattrs },
+                        tier: None,
                     },
                 );
                 if kind == Kind::Dir {

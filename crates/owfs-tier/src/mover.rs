@@ -193,6 +193,18 @@ impl Mover {
         Ok(c)
     }
 
+    /// The data client for one file: its own EC layout (files may differ
+    /// from the cluster default). The cluster's when the inode is gone (a
+    /// linked clone keeps its deleted origin's stripes alive; clones share
+    /// their origin's layout, but we can't look it up any more).
+    async fn client_for(&self, ino: u64) -> Result<Client, TierError> {
+        match self.meta.inode(ino).await {
+            Ok(i) => Ok(self.data.for_inode(&i)?),
+            Err(ClientError::Fs(FsError::NotFound)) => Ok(self.data.clone()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     // ------------------------------------------------------------- heat
 
     /// Drain every chunk server's read heat into the unit table.
@@ -349,6 +361,7 @@ impl Mover {
         let s3 = self.s3(target, &view.targets).await?;
         let t = &view.targets.iter().find(|(n, _)| n == target).unwrap().1;
         let key = tier::object_key(t, ino, &format!("e{epoch}"));
+        let data = self.client_for(ino).await?;
         let started = owfs_s3::time::now_secs();
         let mut up = s3.upload(&key, self.cfg.part_size, self.cfg.parallel);
         let mut idx = ObjIndex { kind: KIND_EPOCH, ino, unit: epoch, entries: Vec::new(), crcs: Vec::new() };
@@ -360,7 +373,7 @@ impl Mover {
             let mut want = 1u64;
             while want <= last {
                 while next <= last && reads.len() < 8 {
-                    let (data, s) = (&self.data, next);
+                    let (data, s) = (&data, next);
                     reads.push(async move { (s, seglog::read_segment_slots(data, ino, epoch, s, nodes).await) });
                     next += 1;
                 }
@@ -468,13 +481,14 @@ impl Mover {
         let t = view.targets.iter().find(|(n, _)| n == target).unwrap().1.clone();
         let key = tier::object_key(&t, ino, &format!("g{g}"));
         let started = owfs_s3::time::now_secs();
-        let sb = self.data.layout().stripe_bytes();
+        let data = self.client_for(ino).await?;
+        let sb = data.layout().stripe_bytes();
         let mut up = s3.upload(&key, self.cfg.part_size, self.cfg.parallel);
         let mut idx = ObjIndex { kind: KIND_GROUP, ino, unit: g, entries: Vec::new(), crcs: Vec::new() };
         let mut units = Vec::new();
         let r: Result<(), TierError> = async {
             for (stripe, loc) in members {
-                let bytes = self.data.read_stripe(ino, *stripe, loc, sb).await?;
+                let bytes = data.read_stripe(ino, *stripe, loc, sb).await?;
                 let first = idx.crcs.len() as u64;
                 let mut padded = bytes.clone();
                 padded.resize(bytes.len().div_ceil(BLOCK) * BLOCK, 0);
@@ -610,12 +624,13 @@ impl Mover {
             self.data.update_nodes(&cfg.nodes);
         }
         let reader = self.data.tier().expect("installed in new()");
+        let data = self.client_for(ino).await?;
         let mut done = 0;
         if let Some(seg) = view.volumes.iter().find(|v| v.ino == ino).and_then(|v| v.seg.clone()) {
             for (epoch, _) in seg.epochs.iter().filter(|(_, n)| n.is_empty()) {
                 let Some(r) = seg.tier(*epoch).cloned() else { continue };
-                let width = self.data.layout().width();
-                let place: Vec<u32> = self.data.up_candidates(StripeId { inode: ino, stripe: SEG_STRIPE | epoch }).into_iter().take(width).collect();
+                let width = data.layout().width();
+                let place: Vec<u32> = data.up_candidates(StripeId { inode: ino, stripe: SEG_STRIPE | epoch }).into_iter().take(width).collect();
                 if place.len() < width {
                     return Err(TierError::Other(format!("need {width} up nodes to rehydrate, have {}", place.len())));
                 }
@@ -623,9 +638,9 @@ impl Mover {
                 for e in &idx.entries {
                     let IndexEntry::Segment { seg: s, .. } = *e else { continue };
                     let slots = reader.read_segment(&r, s).await?.ok_or_else(|| TierError::Other(format!("segment {s} missing from {}", r.key)))?;
-                    let shards = seglog::segment_shards(&self.data, ino, *epoch, s, &slots)?;
+                    let shards = seglog::segment_shards(&data, ino, *epoch, s, &slots)?;
                     let puts = shards.into_iter().zip(&place).map(|((c, b), &n)| {
-                        let data = &self.data;
+                        let data = &data;
                         async move { data.put_shard(n, &c, b).await }
                     });
                     if !futures::future::join_all(puts).await.into_iter().all(|ok| ok) {
@@ -641,14 +656,14 @@ impl Mover {
         }
         let released: Vec<(u64, StripeLoc)> =
             view.stripes.iter().filter(|(o, _, l)| *o == ino && l.nodes.is_empty() && l.tier.is_some()).map(|(_, s, l)| (*s, l.clone())).collect();
-        let sb = self.data.layout().stripe_bytes();
+        let sb = data.layout().stripe_bytes();
         for (stripe, loc) in released {
             let bytes = reader.read_stripe(loc.tier.as_ref().unwrap(), sb).await?;
-            let nodes = self.data.write_stripe(ino, stripe, loc.version, &bytes).await?;
+            let nodes = data.write_stripe(ino, stripe, loc.version, &bytes).await?;
             match self.meta.tier_rehydrate(vec![(TierUnit::Stripe { ino, stripe, version: loc.version }, nodes.clone())]).await {
                 Ok(()) => done += 1,
                 Err(ClientError::Fs(FsError::Stale)) => {
-                    let _ = self.data.delete_stripe(ino, stripe, loc.version, &nodes).await;
+                    let _ = data.delete_stripe(ino, stripe, loc.version, &nodes).await;
                 }
                 Err(e) => return Err(e.into()),
             }

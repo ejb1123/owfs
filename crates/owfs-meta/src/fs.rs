@@ -166,6 +166,10 @@ pub struct SegLog {
     /// Data reduction for new writes (docs/design-reduce.md). Absent = off.
     #[serde(default, skip_serializing_if = "Reduce::is_off")]
     pub reduce: Reduce,
+    /// Epochs copied to an object store: (epoch, object). An epoch whose
+    /// node list is empty is *released*: its data is only there. Level 12.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiered: Vec<(u64, TierRef)>,
 }
 
 /// Compression algorithm of a segment volume.
@@ -222,10 +226,6 @@ impl Reduce {
         }
         Ok(())
     }
-    /// Epochs copied to an object store: (epoch, object). An epoch whose
-    /// node list is empty is *released*: its data is only there. Level 12.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tiered: Vec<(u64, TierRef)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1397,6 +1397,11 @@ impl Fs {
             }
         }
         if seen.is_empty() {
+            return Err(FsError::Invalid);
+        }
+        Ok(())
+    }
+
     /// A new inode must be numbered in its parent directory's filesystem.
     fn check_new_ino(&self, parent: u64, ino: u64) -> FsResult<()> {
         if fs_of(ino) != fs_of(parent) || self.inodes.contains_key(&ino) {
@@ -1450,6 +1455,8 @@ impl Fs {
             .collect();
         volumes.sort_by_key(|v| v.ino);
         TierView { targets: self.tier_targets(), volumes, stripes }
+    }
+
     /// Quota check for setting file `i`'s size to `size` (growing only).
     fn check_grow(&self, i: &Inode, size: Option<u64>) -> FsResult<()> {
         match size {
@@ -2311,6 +2318,7 @@ impl Fs {
                         wal: None,
                         seg: None,
                         posix: Posix::default(),
+                        tier: None,
                     },
                 );
                 self.dirs.insert(root, BTreeMap::new());

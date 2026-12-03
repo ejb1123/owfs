@@ -371,6 +371,6 @@ groups into one object each, release = empty node list, compaction of
 mostly-dead stripe-group objects, GC of unreferenced objects, rehydrate;
 `owfs-tier` daemon; backups: content-addressed 4 MiB chunks, manifests,
 incremental from metadata diffs, restore, verify, prune). Cluster level 12
-(placeholder) ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
+ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
 Clients read released data straight from S3 (`owfs_client::tier`, LRU
 cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.

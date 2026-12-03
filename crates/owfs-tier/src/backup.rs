@@ -495,7 +495,7 @@ pub async fn changed_ranges(meta: &MetaClient, data: &Client, ino: u64, from: &s
         Err(e) => return Err(e.into()),
     };
     let b = meta.snapshot_map(ino, to).await?;
-    let sb = data.layout().stripe_bytes() as u64;
+    let sb = data.for_inode(&inode)?.layout().stripe_bytes() as u64; // the file's own layout
     let am: BTreeMap<u64, (u64, u64)> = a.stripes.iter().map(|(s, l)| (*s, (l.ino, l.version))).collect();
     let bm: BTreeMap<u64, (u64, u64)> = b.stripes.iter().map(|(s, l)| (*s, (l.ino, l.version))).collect();
     let keys: BTreeSet<u64> = am.keys().chain(bm.keys()).copied().collect();
