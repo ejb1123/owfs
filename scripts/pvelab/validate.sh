@@ -6,7 +6,7 @@
 #   ssh $OWFS_DEV_HOST 'cd dev/open-weka-pvelab && sudo scripts/pvelab/validate.sh [owfs|owfs-seg|lxc|storage]...'
 #   sudo scripts/pvelab/validate.sh cleanup     # destroy the lab's VMs/CTs (ids 9100-9399)
 #
-# Default: everything. Results: $LAB_DIR/results/<time>/summary.md (one row
+# Suites: owfs owfs-seg lxc (= lxc-owfs lxc-owfs-seg) storage redeploy. Default: everything but redeploy. Results: $LAB_DIR/results/<time>/summary.md (one row
 # per check) and one log per check; failures include the task log and the
 # nodes' journal. VM ids: 91xx on 'owfs' (stripes, NBD), 92xx on 'owfs-seg'
 # (segments, ublk), 93xx containers/misc. Guests get 10.77.0.1xx and are
@@ -272,6 +272,8 @@ for s in "${suites[@]}"; do
     owfs) suite_vm owfs 9101 ;;
     owfs-seg) suite_vm owfs-seg 9201 ;;
     lxc) suite_lxc owfs 9301; suite_lxc owfs-seg 9311 ;;
+    lxc-owfs) suite_lxc owfs 9301 ;;
+    lxc-owfs-seg) suite_lxc owfs-seg 9311 ;;
     storage) suite_storage ;;
     *) echo "unknown suite $s" >&2 ;;
   esac
