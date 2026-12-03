@@ -1,7 +1,7 @@
 //! `owfs-nfsd`: the NFS gateway daemon.
 
 use clap::Parser;
-use owfs_nfs::{ExportConfig, NfsServer};
+use owfs_nfs::{ExportConfig, NfsServer, Options};
 use owfs_vfs::MemFs;
 use std::sync::Arc;
 
@@ -15,6 +15,17 @@ struct Args {
     /// anonuid=N|anongid=N|clients=CIDR+CIDR. Repeatable.
     #[arg(long = "export", default_value = "/")]
     exports: Vec<String>,
+    /// Serve a portmapper here too (e.g. 127.0.0.1:111) when no system
+    /// rpcbind runs, so clients need no port= options and NFSv3 locking works.
+    #[arg(long)]
+    portmap: Option<String>,
+    /// Register with the system rpcbind at this address (e.g. 127.0.0.1:111).
+    #[arg(long)]
+    register: Option<String>,
+    /// State directory: NFSv4 client records, NLM hosts, NSM state (lock
+    /// recovery after a restart).
+    #[arg(long)]
+    state_dir: Option<std::path::PathBuf>,
     /// Backend. `mem` serves an in-memory filesystem (testing).
     #[arg(long, default_value = "mem")]
     backend: String,
@@ -33,7 +44,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(listen = %listener.local_addr()?, backend = %args.backend, "owfs-nfsd serving");
         match args.backend.as_str() {
             "mem" => {
-                let srv = Arc::new(NfsServer::new(Arc::new(MemFs::new()), exports).await?);
+                let opts = Options { state_dir: args.state_dir.clone(), ..Default::default() };
+                let srv = Arc::new(NfsServer::with_options(Arc::new(MemFs::new()), exports, opts).await?);
+                srv.set_addr(listener.local_addr()?);
+                owfs_nfs::nlm::spawn_tasks(&srv);
+                if let Some(pm) = &args.portmap {
+                    let l = tokio::net::TcpListener::bind(pm).await?;
+                    tracing::info!(listen = %l.local_addr()?, "portmapper serving");
+                    tokio::spawn(owfs_nfs::rpc::serve(srv.clone(), l));
+                }
+                if let Some(rb) = &args.register {
+                    owfs_nfs::portmap::register(rb.parse()?, listener.local_addr()?.port()).await?;
+                    tracing::info!(rpcbind = %rb, "registered with rpcbind");
+                }
                 tokio::select! {
                     r = owfs_nfs::rpc::serve(srv, listener) => r?,
                     _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),

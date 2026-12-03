@@ -20,7 +20,7 @@ LIB=$PREFIX/owfs/lib
 JOBS=${JOBS:-16}
 
 need=()
-for p in build-essential python3 bison flex perl pkg-config libgnutls28-dev zlib1g-dev libtirpc-dev libpopt-dev libicu-dev libacl1-dev libattr1-dev; do
+for p in build-essential python3 bison flex perl pkg-config libgnutls28-dev zlib1g-dev libtirpc-dev libpopt-dev libicu-dev libacl1-dev libattr1-dev libparse-yapp-perl; do
   dpkg -s "$p" >/dev/null 2>&1 || need+=("$p")
 done
 if [ ${#need[@]} -gt 0 ]; then
@@ -78,7 +78,7 @@ export LDFLAGS="-L$LIB -Wl,-rpath,$LIB"
 if [ ! -f bin/c4che/default_cache.py ] || [ "${RECONFIGURE:-0}" = 1 ]; then
   ./configure --prefix="$PREFIX" --without-ad-dc --without-ads --without-ldap --without-pam \
     --without-systemd --without-libarchive --disable-cups --disable-iprint --without-quotas \
-    --without-json --disable-python --without-winbind --without-gpgme \
+    --without-json --disable-python --without-winbind --without-gpgme --without-ldb-lmdb \
     --with-shared-modules='!vfs_snapper' -j "$JOBS" >configure.log 2>&1 \
     || { tail -40 configure.log; exit 1; }
 fi
