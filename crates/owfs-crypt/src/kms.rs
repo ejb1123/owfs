@@ -54,6 +54,39 @@ fn kms_err(e: impl std::fmt::Display) -> CryptError {
     CryptError::Kms(e.to_string())
 }
 
+// ------------------------------------------------------------------- gcm
+
+fn dek_aad(ino: u64, kek: &str) -> Vec<u8> {
+    let mut a = b"owfs-dek-v1".to_vec();
+    a.extend_from_slice(&ino.to_le_bytes());
+    a.extend_from_slice(kek.as_bytes());
+    a
+}
+
+/// `nonce[12] | AES-256-GCM(plain) | tag[16]` under `key`.
+fn gcm_wrap(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>, CryptError> {
+    let k = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, key).map_err(kms_err)?);
+    let mut nonce = [0u8; 12];
+    SystemRandom::new().fill(&mut nonce).map_err(kms_err)?;
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(plain);
+    let tag = k.seal_in_place_separate_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(aad), &mut out[12..]).map_err(kms_err)?;
+    out.extend_from_slice(tag.as_ref());
+    Ok(out)
+}
+
+fn gcm_unwrap(key: &[u8; 32], aad: &[u8], wrapped: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let k = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, key).ok()?);
+    if wrapped.len() < 12 + 16 {
+        return None;
+    }
+    let nonce = aead::Nonce::try_assume_unique_for_key(&wrapped[..12]).ok()?;
+    let mut body = Zeroizing::new(wrapped[12..].to_vec());
+    let n = k.open_in_place(nonce, aead::Aad::from(aad), &mut body).ok()?.len();
+    body.truncate(n);
+    Some(body)
+}
+
 // ------------------------------------------------------------------- file
 
 pub struct FileKms {
@@ -87,40 +120,15 @@ impl FileKms {
         Ok(std::fs::read_to_string(&p).map_err(|e| kms_err(format!("{}: {e}", p.display())))?.trim().to_string())
     }
 
-    fn aad(ino: u64, id: &str) -> Vec<u8> {
-        let mut a = b"owfs-dek-v1".to_vec();
-        a.extend_from_slice(&ino.to_le_bytes());
-        a.extend_from_slice(id.as_bytes());
-        a
-    }
-
     fn wrap(&self, ino: u64, key: &[u8]) -> Result<Wrapped, CryptError> {
         let id = self.current()?;
-        let kek = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &self.key(&id)?[..]).map_err(kms_err)?);
-        let mut nonce = [0u8; 12];
-        SystemRandom::new().fill(&mut nonce).map_err(kms_err)?;
-        let mut out = nonce.to_vec();
-        out.extend_from_slice(key);
-        let tag = kek
-            .seal_in_place_separate_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(Self::aad(ino, &id)), &mut out[12..])
-            .map_err(kms_err)?;
-        out.extend_from_slice(tag.as_ref());
-        Ok(Wrapped { provider: "file".into(), kek: id, wrapped: out })
+        let wrapped = gcm_wrap(&*self.key(&id)?, &dek_aad(ino, &id), key)?;
+        Ok(Wrapped { provider: "file".into(), kek: id, wrapped })
     }
 
     fn unwrap(&self, ino: u64, w: &Wrapped) -> Result<Zeroizing<Vec<u8>>, CryptError> {
-        let kek = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &self.key(&w.kek)?[..]).map_err(kms_err)?);
-        if w.wrapped.len() < 12 + 16 {
-            return Err(kms_err("wrapped key too short"));
-        }
-        let nonce = aead::Nonce::try_assume_unique_for_key(&w.wrapped[..12]).map_err(kms_err)?;
-        let mut body = Zeroizing::new(w.wrapped[12..].to_vec());
-        let n = kek
-            .open_in_place(nonce, aead::Aad::from(Self::aad(ino, &w.kek)), &mut body)
-            .map_err(|_| kms_err(format!("volume key doesn't unwrap with file KEK {:?} (wrong key or volume)", w.kek)))?
-            .len();
-        body.truncate(n);
-        Ok(body)
+        gcm_unwrap(&*self.key(&w.kek)?, &dek_aad(ino, &w.kek), &w.wrapped)
+            .ok_or_else(|| kms_err(format!("volume key doesn't unwrap with file KEK {:?} (wrong key or volume)", w.kek)))
     }
 
     fn has(&self, kek: &str) -> bool {
@@ -281,6 +289,88 @@ impl VaultKms {
     }
 }
 
+// --------------------------------------------------------------------- fs
+
+/// Filesystem keys (W9, docs/design-tenancy.md): volume keys of a volume in
+/// an encrypted filesystem are wrapped by that filesystem's key (provider
+/// `fs`, kek `<fs id>/<gen>`), and the filesystem key itself by the master
+/// key in the KMS. The client unwraps each filesystem key once (through the
+/// real providers, with [`fs_key_ino`] as its identity) and puts it here, so
+/// opening a volume costs no KMS call.
+#[derive(Default)]
+pub struct FsKeyring {
+    keys: std::sync::Mutex<std::collections::HashMap<String, Zeroizing<[u8; 32]>>>,
+}
+
+/// The kek name of generation `gen` of filesystem `fs`.
+pub fn fs_kek(fs: u32, gen: u8) -> String {
+    format!("{fs}/{gen}")
+}
+
+/// The identity a filesystem key is wrapped under by the master key (bound
+/// like a volume key is to its inode; never a real inode number).
+pub fn fs_key_ino(fs: u32) -> u64 {
+    1 << 63 | fs as u64
+}
+
+/// A fresh filesystem key.
+pub fn new_fs_key() -> Zeroizing<Vec<u8>> {
+    let mut k = Zeroizing::new(vec![0u8; 32]);
+    SystemRandom::new().fill(&mut k[..]).expect("system RNG");
+    k
+}
+
+impl FsKeyring {
+    /// Add an unwrapped filesystem key (32 bytes) under its kek name.
+    pub fn insert(&self, kek: &str, key: &[u8]) -> Result<(), CryptError> {
+        let k: [u8; 32] = key.try_into().map_err(|_| kms_err("filesystem key must be 32 bytes"))?;
+        self.keys.lock().unwrap().insert(kek.to_string(), Zeroizing::new(k));
+        Ok(())
+    }
+
+    pub fn has(&self, kek: &str) -> bool {
+        self.keys.lock().unwrap().contains_key(kek)
+    }
+
+    fn get(&self, kek: &str) -> Result<Zeroizing<[u8; 32]>, CryptError> {
+        self.keys
+            .lock()
+            .unwrap()
+            .get(kek)
+            .cloned()
+            .ok_or_else(|| kms_err(format!("filesystem key {kek} is not loaded")))
+    }
+
+    /// Wrap volume key `key` of inode `ino` with filesystem key `kek`.
+    pub fn wrap(&self, ino: u64, kek: &str, key: &[u8]) -> Result<Wrapped, CryptError> {
+        let wrapped = gcm_wrap(&*self.get(kek)?, &dek_aad(ino, kek), key)?;
+        Ok(Wrapped { provider: "fs".into(), kek: kek.into(), wrapped })
+    }
+
+    pub fn unwrap(&self, ino: u64, w: &Wrapped) -> Result<Zeroizing<Vec<u8>>, CryptError> {
+        gcm_unwrap(&*self.get(&w.kek)?, &dek_aad(ino, &w.kek), &w.wrapped)
+            .ok_or_else(|| kms_err(format!("volume key doesn't unwrap with filesystem key {} (wrong key or volume)", w.kek)))
+    }
+}
+
+/// HKDF-SHA256 per-file key for POSIX files of an encrypted filesystem:
+/// no per-file wrapped key and no KMS call per file. 64 bytes (XTS).
+pub fn file_key(fs_key: &[u8], ino: u64) -> Zeroizing<Vec<u8>> {
+    let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"owfs-file-key-v1");
+    let prk = salt.extract(fs_key);
+    let ino = ino.to_le_bytes();
+    let info = [ino.as_slice()];
+    struct Len64;
+    impl ring::hkdf::KeyType for Len64 {
+        fn len(&self) -> usize {
+            64
+        }
+    }
+    let mut k = Zeroizing::new(vec![0u8; 64]);
+    prk.expand(&info, Len64).and_then(|o| o.fill(&mut k[..])).expect("hkdf 64 bytes");
+    k
+}
+
 // -------------------------------------------------------------------- kms
 
 pub enum Provider {
@@ -303,9 +393,10 @@ impl Provider {
     }
 }
 
-/// The configured key providers.
+/// The configured key providers, plus the filesystem keys loaded so far.
 pub struct Kms {
     providers: Vec<Provider>,
+    pub fs: FsKeyring,
 }
 
 impl Kms {
@@ -331,12 +422,12 @@ impl Kms {
         if providers.is_empty() {
             return Err(kms_err("OWFS_KMS is empty"));
         }
-        Ok(Self { providers })
+        Ok(Self { providers, fs: FsKeyring::default() })
     }
 
     pub fn new(providers: Vec<Provider>) -> Self {
         assert!(!providers.is_empty());
-        Self { providers }
+        Self { providers, fs: FsKeyring::default() }
     }
 
     /// Wrap a volume key with the first provider.
@@ -348,6 +439,9 @@ impl Kms {
     }
 
     pub async fn unwrap(&self, ino: u64, w: &Wrapped) -> Result<Zeroizing<Vec<u8>>, CryptError> {
+        if w.provider == "fs" {
+            return self.fs.unwrap(ino, w);
+        }
         let p = self.providers.iter().find(|p| p.can_unwrap(w)).ok_or_else(|| {
             kms_err(format!(
                 "no configured key provider holds KEK {}:{} (OWFS_KMS has {})",
@@ -365,6 +459,11 @@ impl Kms {
     /// Re-wrap with the first provider's current KEK (KEK rotation). Vault
     /// to the same Vault key rewraps server-side, without the plaintext key.
     pub async fn rewrap(&self, ino: u64, w: &Wrapped) -> Result<Wrapped, CryptError> {
+        if w.provider == "fs" {
+            // Master-key rotation never touches volume keys under a
+            // filesystem key: the filesystem key is what gets rewrapped.
+            return Ok(w.clone());
+        }
         if let p @ Provider::Vault(v) = &self.providers[0] {
             if p.can_unwrap(w) {
                 return v.rewrap(w).await;
@@ -440,5 +539,29 @@ mod tests {
         assert!(Kms::parse("kmip:foo", &none).is_err());
         let v = VaultKms::new("https://v.example:8200/ns1/transit/owfs-kek/", &none).unwrap();
         assert_eq!((v.addr.as_str(), v.mount.as_str(), v.key.as_str()), ("https://v.example:8200", "ns1/transit", "owfs-kek"));
+    }
+
+    #[tokio::test]
+    async fn filesystem_keys_wrap_volume_keys() {
+        let d = tempfile::tempdir().unwrap();
+        FileKms::generate(d.path()).unwrap();
+        let kms = Kms::new(vec![Provider::File(FileKms::new(d.path()))]);
+        // Filesystem 3's key, wrapped by the master key (stored in metadata).
+        let fs_key = new_fs_key();
+        let wrapped_fs = kms.wrap(fs_key_ino(3), &fs_key).await.unwrap();
+        // A client: unwrap the fs key once, load it, then volume keys need no KMS.
+        let kek = fs_kek(3, 1);
+        assert!(kms.fs.wrap(10, &kek, &[1; 64]).is_err(), "not loaded yet");
+        kms.fs.insert(&kek, &kms.unwrap(fs_key_ino(3), &wrapped_fs).await.unwrap()).unwrap();
+        let vk = crate::generate_key();
+        let w = kms.fs.wrap(10, &kek, &vk[..]).unwrap();
+        assert_eq!((w.provider.as_str(), w.kek.as_str()), ("fs", "3/1"));
+        assert_eq!(&kms.unwrap(10, &w).await.unwrap()[..], &vk[..]);
+        assert!(kms.unwrap(11, &w).await.is_err(), "bound to its inode");
+        assert_eq!(kms.rewrap(10, &w).await.unwrap(), w, "master rotation leaves fs-wrapped keys alone");
+        // Per-file keys: deterministic per (fs key, ino), distinct per ino.
+        assert_eq!(file_key(&fs_key, 5), file_key(&fs_key, 5));
+        assert_ne!(file_key(&fs_key, 5), file_key(&fs_key, 6));
+        assert!(crate::VolumeCipher::new(crate::FORMAT, [(1, file_key(&fs_key, 5))]).is_ok());
     }
 }

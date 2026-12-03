@@ -47,10 +47,22 @@ struct Inner {
     reap: Vec<u64>,
     /// After grace, orphans nobody reclaimed were queued for reaping.
     orphans_checked: bool,
+    /// Cache grants (W7): ino -> session -> kind.
+    grants: HashMap<u64, HashMap<u64, Grant>>,
+    /// Revokes waiting for a session to pick them up: session -> inodes.
+    revokes: HashMap<u64, std::collections::BTreeSet<u64>>,
 }
 
 impl Inner {
     /// Forget a session's open references; queue inodes nobody has open now.
+    fn drop_grants(&mut self, session: u64) {
+        self.grants.retain(|_, by| {
+            by.remove(&session);
+            !by.is_empty()
+        });
+        self.revokes.remove(&session);
+    }
+
     fn drop_opens(&mut self, session: u64) {
         let mut gone = Vec::new();
         for (&ino, by) in self.opens.iter_mut() {
@@ -69,7 +81,10 @@ impl Inner {
 #[derive(Default)]
 pub struct LockService {
     inner: Mutex<Inner>,
+    /// Locks or grants were released (wakes waiting requests).
     changed: Notify,
+    /// Revokes were queued (wakes `/session/events` long polls).
+    events: Notify,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,7 +172,9 @@ impl LockService {
             s.sessions.remove(&id);
             s.tenants.remove(&id);
             woke |= !s.locks.remove_session(id).is_empty();
+            woke |= s.grants.values().any(|by| by.contains_key(&id));
             s.drop_opens(id);
+            s.drop_grants(id);
         }
         if woke {
             self.changed.notify_waiters();
@@ -165,6 +182,43 @@ impl LockService {
         s
     }
 }
+
+/// A cache grant (W7, docs/design-posixfs.md §2.4): what a client may
+/// cache of a file. Read grants coexist; a write grant is exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Grant {
+    /// Data and attributes may be cached.
+    Read,
+    /// The only client with the file cached; may also buffer writes.
+    Write,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantReq {
+    pub session: u64,
+    pub ino: u64,
+    pub want: Grant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantResp {
+    /// False: holders haven't given theirs back yet (or the leader is in
+    /// grace); ask again (they've been asked to).
+    pub granted: bool,
+    pub term: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventsResp {
+    /// Inodes whose grant this session must give back: flush, drop cached
+    /// data, then `/grant/release`.
+    pub revoke: Vec<u64>,
+    pub term: u64,
+}
+
+/// How long `/session/events` waits for something to report.
+pub const EVENTS_WAIT: Duration = Duration::from_secs(8);
 
 impl MetaService {
     fn lock_term_grace(&self) -> Result<(u64, bool), MetaError> {
@@ -301,6 +355,7 @@ impl MetaService {
             s.sessions.remove(&req.id);
             s.tenants.remove(&req.id);
             s.drop_opens(req.id);
+            s.drop_grants(req.id);
             if !s.locks.remove_session(req.id).is_empty() {
                 self.locks.changed.notify_waiters();
             }
@@ -396,6 +451,109 @@ impl MetaService {
     }
 }
 
+impl MetaService {
+    /// Ask for a cache grant. Conflicting holders get a revoke; the request
+    /// waits (up to `MAX_WAIT`) for them to release, or for their session
+    /// to expire, so an unreachable reader delays a writer by at most the
+    /// lease TTL. Write grants also wait out the grace period after a leader
+    /// change, so every client has seen the new term (and dropped grants it
+    /// held from the old leader) first.
+    pub async fn grant(&self, req: &GrantReq) -> Result<GrantResp, MetaError> {
+        let deadline = Instant::now() + MAX_WAIT;
+        loop {
+            let (term, grace) = self.lock_term_grace()?;
+            let notified = self.locks.changed.notified();
+            {
+                let mut s = self.locks.state(term);
+                if !s.sessions.contains_key(&req.session) {
+                    return Err(FsError::Stale.into());
+                }
+                let others: Vec<(u64, Grant)> = s
+                    .grants
+                    .get(&req.ino)
+                    .map(|by| by.iter().filter(|(&o, _)| o != req.session).map(|(&o, &g)| (o, g)).collect())
+                    .unwrap_or_default();
+                let blockers: Vec<u64> = others
+                    .iter()
+                    .filter(|(_, g)| req.want == Grant::Write || *g == Grant::Write)
+                    .map(|(o, _)| *o)
+                    .collect();
+                let may = blockers.is_empty() && !(grace && req.want == Grant::Write);
+                if may {
+                    let by = s.grants.entry(req.ino).or_default();
+                    let cur = by.get(&req.session).copied();
+                    // Never downgrade a write grant by asking for read.
+                    if cur != Some(Grant::Write) {
+                        by.insert(req.session, req.want);
+                    }
+                    return Ok(GrantResp { granted: true, term });
+                }
+                let mut queued = false;
+                for o in blockers {
+                    queued |= s.revokes.entry(o).or_default().insert(req.ino);
+                }
+                if queued {
+                    self.locks.events.notify_waiters();
+                }
+                if Instant::now() >= deadline {
+                    return Ok(GrantResp { granted: false, term });
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(left.min(Duration::from_secs(1)), notified).await;
+        }
+    }
+
+    /// Give a grant back (after a revoke, or on last close).
+    pub fn grant_release(&self, req: &GrantReq) -> Result<(), MetaError> {
+        let (term, _) = self.lock_term_grace()?;
+        let mut s = self.locks.state(term);
+        if let Some(by) = s.grants.get_mut(&req.ino) {
+            by.remove(&req.session);
+            if by.is_empty() {
+                s.grants.remove(&req.ino);
+            }
+        }
+        if let Some(r) = s.revokes.get_mut(&req.session) {
+            r.remove(&req.ino);
+        }
+        self.locks.changed.notify_waiters();
+        Ok(())
+    }
+
+    /// Long poll: revokes for this session (waits up to `EVENTS_WAIT`).
+    /// Doubles as a renewal: a client polling here keeps its session alive.
+    pub async fn session_events(&self, req: &SessionReq) -> Result<EventsResp, MetaError> {
+        let deadline = Instant::now() + EVENTS_WAIT;
+        loop {
+            let (term, _) = self.lock_term_grace()?;
+            let notified = self.locks.events.notified();
+            {
+                let mut s = self.locks.state(term);
+                if !s.sessions.contains_key(&req.id) {
+                    return Err(FsError::Stale.into());
+                }
+                s.sessions.insert(req.id, Instant::now() + LEASE_TTL);
+                let revoke: Vec<u64> = s.revokes.get(&req.id).map(|r| r.iter().copied().collect()).unwrap_or_default();
+                if !revoke.is_empty() || Instant::now() >= deadline {
+                    return Ok(EventsResp { revoke, term });
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(left, notified).await;
+        }
+    }
+
+    /// Current grants on an inode (tests, debugging).
+    pub fn grants_of(&self, ino: u64) -> Result<Vec<(u64, Grant)>, MetaError> {
+        let (term, _) = self.lock_term_grace()?;
+        let s = self.locks.state(term);
+        let mut v: Vec<(u64, Grant)> = s.grants.get(&ino).map(|by| by.iter().map(|(&o, &g)| (o, g)).collect()).unwrap_or_default();
+        v.sort_by_key(|x| x.0);
+        Ok(v)
+    }
+}
+
 fn lock_of(r: &LockReq) -> Lock {
     let (start, end) = if r.kind == LockKind::Flock { (0, EOF) } else { (r.start, r.end) };
     Lock { owner: r.owner.clone(), kind: r.kind, typ: r.typ, start, end, pid: r.pid }
@@ -453,6 +611,32 @@ pub(crate) fn routes() -> Router<Arc<MetaService>> {
                 s.allow(&c, Read(r.ino)).await?;
                 s.session_allowed(&c, r.owner.session)?;
                 s.lock_test(&r).map(Json)
+            }),
+        )
+        .route(
+            "/grant",
+            post(|State(s): Svc, c: Caller, Json(r): Json<GrantReq>| async move {
+                match r.want {
+                    Grant::Read => s.allow(&c, Read(r.ino)).await?,
+                    Grant::Write => s.allow(&c, crate::access::Access::Write(r.ino)).await?,
+                }
+                s.session_allowed(&c, r.session)?;
+                s.grant(&r).await.map(Json)
+            }),
+        )
+        .route(
+            "/grant/release",
+            post(|State(s): Svc, c: Caller, Json(r): Json<GrantReq>| async move {
+                s.allow(&c, Read(r.ino)).await?;
+                s.session_allowed(&c, r.session)?;
+                s.grant_release(&r).map(Json)
+            }),
+        )
+        .route(
+            "/session/events",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SessionReq>| async move {
+                s.session_allowed(&c, r.id)?;
+                s.session_events(&r).await.map(Json)
             }),
         )
         .route(
@@ -514,6 +698,44 @@ mod tests {
         assert!(wa.await.unwrap().unwrap().granted);
         assert!(matches!(s.lock(&req(b.id, 2, LockType::Read, 0, 0, false)).await, Err(MetaError::Fs(FsError::Stale))));
         assert!(matches!(s.session_renew(&SessionReq { id: b.id }).await, Err(MetaError::Fs(FsError::Stale))), "expired session can't come back after grace");
+    }
+
+    #[tokio::test]
+    async fn cache_grants_revoke_on_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = svc(&dir).await;
+        let a = s.session_renew(&SessionReq { id: 0 }).await.unwrap().id;
+        let b = s.session_renew(&SessionReq { id: 0 }).await.unwrap().id;
+        let c = s.session_renew(&SessionReq { id: 0 }).await.unwrap().id;
+        let g = |session, want| GrantReq { session, ino: 9, want };
+        // Readers share.
+        assert!(s.grant(&g(a, Grant::Read)).await.unwrap().granted);
+        assert!(s.grant(&g(b, Grant::Read)).await.unwrap().granted);
+        // A writer waits until both readers have given theirs back.
+        let s2 = s.clone();
+        let w = tokio::spawn(async move { s2.grant(&g(c, Grant::Write)).await });
+        let ev = s.session_events(&SessionReq { id: a }).await.unwrap();
+        assert_eq!(ev.revoke, vec![9]);
+        s.grant_release(&g(a, Grant::Read)).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!w.is_finished(), "b still holds a read grant");
+        // b never answers: closing (or expiry of) its session drops it.
+        assert_eq!(s.session_events(&SessionReq { id: b }).await.unwrap().revoke, vec![9]);
+        s.session_close(&SessionReq { id: b }).await.unwrap();
+        assert!(w.await.unwrap().unwrap().granted);
+        assert_eq!(s.grants_of(9).unwrap(), vec![(c, Grant::Write)]);
+        // A reader now revokes the writer.
+        let s3 = s.clone();
+        let r = tokio::spawn(async move { s3.grant(&g(a, Grant::Read)).await });
+        assert_eq!(s.session_events(&SessionReq { id: c }).await.unwrap().revoke, vec![9]);
+        s.grant_release(&g(c, Grant::Write)).unwrap();
+        assert!(r.await.unwrap().unwrap().granted);
+        // The revoke is gone once handled.
+        let s4 = s.clone();
+        let quiet = tokio::spawn(async move { s4.session_events(&SessionReq { id: c }).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!quiet.is_finished(), "nothing to report: the poll waits");
+        quiet.abort();
     }
 
     #[tokio::test]
