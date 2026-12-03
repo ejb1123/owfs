@@ -135,6 +135,7 @@ leader, and reports why.
 | 1 | baseline: every op up to and including `SetLevel` |
 | 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
 | 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
+| 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 

@@ -1,7 +1,8 @@
 #!/usr/bin/perl
 # OwfsPlugin with "owfs-layout segments": new disks are segment-log volumes;
 # snapshots, snapshot reads and rollback work through the plugin; linked
-# clones are not offered (Proxmox falls back to a full clone).
+# clones and templates are offered once the cluster is at feature level 4
+# (below that, Proxmox falls back to a full clone).
 #   OWFS_META=... OWFS_NBD_SOCKET=... prove -I t/lib -I . t/plugin-segments.t
 use strict;
 use warnings;
@@ -27,8 +28,9 @@ my ($rc, $out) = sh("qemu-io -f raw -c 'write -P 0x11 0 8M' -c flush '$path'");
 is($rc, 0, 'QEMU writes a segment volume') or diag $out;
 
 ok($P->volume_has_feature($scfg, 'snapshot', $sid, $d), 'snapshots offered');
-ok(!$P->volume_has_feature($scfg, 'clone', $sid, $d, 'snap1'), 'linked clone not offered');
-ok(!$P->volume_has_feature($scfg, 'template', $sid, $d), 'template not offered');
+my $level = PVE::Storage::Custom::OwfsPlugin::cluster_level($scfg);
+is(!!$P->volume_has_feature($scfg, 'clone', $sid, $d, 'snap1'), $level >= 4, "linked clone offered iff level >= 4 (level $level)");
+is(!!$P->volume_has_feature($scfg, 'template', $sid, $d), $level >= 4, 'template likewise');
 ok($P->volume_has_feature($scfg, 'copy', $sid, $d), 'full copy offered');
 
 $P->volume_snapshot($scfg, $sid, $d, 'snap1');
@@ -46,6 +48,27 @@ $P->volume_snapshot_delete($scfg, $sid, $d, 'snap1');
 ($rc) = sh("qemu-img info '$spath'");
 isnt($rc, 0, 'deleted snapshot is gone');
 
+SKIP: {
+    skip "linked clones need cluster level 4 (is $level)", 6 if $level < 4;
+    # Template + linked clone, the way Proxmox does it.
+    my $base = $P->create_base($sid, $scfg, $d);
+    is($base, 'base-700-disk-0', 'template (create_base)');
+    my $clone = $P->clone_image($scfg, $sid, $base, 701);
+    is($clone, 'base-700-disk-0/vm-701-disk-0', 'linked clone');
+    my ($cpath) = $P->path($scfg, $clone, $sid);
+    ($rc, $out) = sh("qemu-io -f raw -r -c 'read -P 0x11 0 8M' '$cpath'");
+    unlike($out, qr/verification failed|error/i, 'clone reads the template data') or diag $out;
+    ($rc, $out) = sh("qemu-io -f raw -c 'write -P 0x33 0 4M' -c flush '$cpath'");
+    is($rc, 0, 'clone writes') or diag $out;
+    my ($bpath) = $P->path($scfg, $base, $sid);
+    ($rc, $out) = sh("qemu-io -f raw -r -c 'read -P 0x11 0 8M' '$bpath'");
+    unlike($out, qr/verification failed|error/i, 'template untouched') or diag $out;
+    eval { $P->free_image($sid, $scfg, $base) };
+    like($@, qr/linked clones/, 'template with clones is not deleted');
+    $P->free_image($sid, $scfg, $clone);
+    $d = $base;
+}
+
 $P->free_image($sid, $scfg, $d);
-ok(!grep({ $_->{volid} eq "$sid:$d" } @{ $P->list_images($sid, $scfg, 700) }), 'freed');
+ok(!grep({ $_->{volid} =~ /-700-disk-0$/ } @{ $P->list_images($sid, $scfg, 700) }), 'freed');
 done_testing();
