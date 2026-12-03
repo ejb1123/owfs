@@ -93,13 +93,23 @@ struct ObjMeta {
 
 impl<V: Vfs> Gateway<V> {
     /// Serve buckets under `root` (a directory, created if missing).
+    /// A root the gateway creates is mode 1777 (like /tmp): every user may
+    /// create buckets, only a bucket's owner may delete it. An existing
+    /// directory keeps its mode, so an admin can restrict bucket creation.
     pub async fn new(vfs: Arc<V>, root_path: &str, users: Users, anonymous: Option<Caller>) -> Result<Self, VfsError> {
         let c = Caller::root();
         let mut ino = vfs.root();
-        for comp in root_path.split('/').filter(|s| !s.is_empty()) {
+        let comps: Vec<&str> = root_path.split('/').filter(|s| !s.is_empty()).collect();
+        for (i, comp) in comps.iter().enumerate() {
             ino = match vfs.lookup(&c, ino, comp).await {
                 Ok(a) => a.ino,
-                Err(VfsError::NoEnt) => vfs.mkdir(&c, ino, comp, 0o755).await?.ino,
+                Err(VfsError::NoEnt) => {
+                    let a = vfs.mkdir(&c, ino, comp, 0o755).await?;
+                    if i + 1 == comps.len() {
+                        vfs.setattr(&c, a.ino, SetAttr { mode: Some(0o1777), ..Default::default() }).await?;
+                    }
+                    a.ino
+                }
                 Err(e) => return Err(e),
             };
         }
