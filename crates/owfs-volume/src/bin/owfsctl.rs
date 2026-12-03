@@ -212,30 +212,10 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         return Ok(());
     }
     if let Cmd::Health = cli.cmd {
-        use owfs_meta::fs::{NodeState, NO_NODE};
+        use owfs_meta::fs::NodeState;
         let cfg = meta.config().await?;
-        let state: std::collections::HashMap<u32, NodeState> = cfg.nodes.iter().map(|n| (n.id, n.state)).collect();
-        let stripes = meta.all_stripes().await?;
-        let degraded = stripes
-            .iter()
-            .filter(|(_, _, l)| l.nodes.iter().any(|n| *n == NO_NODE || state.get(n) != Some(&NodeState::Up)))
-            .count();
+        let ex = owfs_client::health::exposure(&meta).await?;
         let up = cfg.nodes.iter().filter(|n| n.state == NodeState::Up).count();
-        // Failure domains: a stripe survives losing any one domain only if
-        // the shards it has already lost (on nodes that aren't Up) plus the
-        // most it has in any one domain don't exceed its parity.
-        let dom: std::collections::HashMap<u32, String> = cfg.nodes.iter().map(|n| (n.id, n.domain_key())).collect();
-        let domains: std::collections::HashSet<&String> =
-            cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| &dom[&n.id]).collect();
-        let parity = cfg.layout.parity as usize;
-        let exposed = stripes
-            .iter()
-            .filter(|(_, _, l)| {
-                let live: Vec<u32> = l.nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
-                let lost = l.nodes.len() - live.len();
-                lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > parity
-            })
-            .count();
         // Data transport per chunk server (its /rdma counters; older
         // servers without the endpoint show as unknown).
         let http = owfs_auth::http_builder().timeout(std::time::Duration::from_secs(2)).build().ok();
@@ -254,8 +234,9 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 transports.iter().map(|(id, url, v)| serde_json::json!({"id": id, "url": url, "rdma": v})).collect();
             println!(
                 "{}",
-                serde_json::json!({"stripes": stripes.len(), "degraded": degraded, "nodes_up": up, "nodes": cfg.nodes.len(),
-                    "domains": domains.len(), "domain_exposed": exposed, "transport": t})
+                serde_json::json!({"stripes": ex.stripes, "epochs": ex.epochs, "degraded": ex.degraded, "nodes_up": up,
+                    "nodes": cfg.nodes.len(), "domains": ex.domains, "domain_exposed": ex.domain_exposed,
+                    "too_few_domains": ex.too_few_domains, "transport": t})
             );
         } else {
             for (id, url, v) in &transports {
@@ -275,16 +256,22 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                     ),
                 }
             }
-            println!("{} stripes, {degraded} degraded; {up}/{} nodes up", stripes.len(), cfg.nodes.len());
-            match exposed {
-                0 => println!("{} failure domains; every stripe survives losing any one domain", domains.len()),
+            println!(
+                "{} stripes, {} segment epochs; {} degraded; {up}/{} nodes up",
+                ex.stripes,
+                ex.epochs,
+                ex.degraded,
+                cfg.nodes.len()
+            );
+            match ex.domain_exposed {
+                0 => println!("{} failure domains; everything survives losing any one domain", ex.domains),
                 n => println!(
-                    "{} failure domains; {n} stripes would become unreadable if one domain failed{}",
-                    domains.len(),
-                    if domains.len() as u64 * cfg.layout.parity as u64 >= (cfg.layout.data + cfg.layout.parity) as u64 {
-                        " (the manager is spreading them)"
+                    "{} failure domains; {n} stripes/epochs would become unreadable if one domain failed{}",
+                    ex.domains,
+                    if ex.too_few_domains {
+                        " (too few domains for this layout: it needs domains x parity >= data + parity)"
                     } else {
-                        " (too few domains for this layout)"
+                        " (the manager is spreading them)"
                     }
                 ),
             }

@@ -16,7 +16,9 @@
 //! `meta::MetaClient` talks to the metadata service.
 
 pub mod cache;
+pub mod health;
 pub mod meta;
+pub mod pace;
 pub mod seglog;
 
 use futures::stream::{FuturesUnordered, StreamExt};

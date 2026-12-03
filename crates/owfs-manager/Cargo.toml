@@ -10,6 +10,7 @@ owfs-client = { path = "../owfs-client" }
 owfs-meta = { path = "../owfs-meta" }
 owfs-core.workspace = true
 thiserror.workspace = true
+futures = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,5 +21,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [dev-dependencies]
 owfs-chunkserver = { path = "../owfs-chunkserver" }
 owfs-blockio = { path = "../owfs-blockio" }
+owfs-volume = { path = "../owfs-volume" }
 axum = "0.8"
 tempfile = "3"

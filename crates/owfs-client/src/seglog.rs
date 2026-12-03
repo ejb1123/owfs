@@ -397,6 +397,14 @@ async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u6
         }),
     )
     .await;
+    decode_fetched(ino, k, m, epoch, seg, fetched)
+}
+
+/// Decode a segment from the shards that could be read (`None`: missing).
+fn decode_fetched(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, fetched: Vec<Option<Vec<u8>>>) -> Option<Decoded> {
+    if fetched.len() != k + m {
+        return None;
+    }
     let present = fetched.iter().filter(|s| s.is_some()).count();
     if present < k {
         return None;
@@ -443,29 +451,112 @@ async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u6
 
 
 /// Rebuild shard `shard` of every segment of one epoch onto node `target`
-/// (repair). Walks segments 1, 2, ... while they decode (the same rule
-/// replay uses: nothing after the first undecodable segment was ever
-/// acknowledged), re-encodes each from its slots (byte-identical shards,
-/// trimmed exactly as the writer trimmed them) and stores the lost one.
-/// Returns how many segments were rebuilt. The caller then records the move
-/// with a conditional `UpdateEpochPlacement`.
+/// (repair). See `rebuild_shards`; this is the one-shard, no-hints form.
 pub async fn rebuild_shard(data: &Client, ino: u64, epoch: u64, nodes: &[u32], shard: usize, target: u32) -> Result<u64, ClientError> {
+    rebuild_shards(data, ino, epoch, nodes, &[(shard, target)], &RebuildOpts::default()).await
+}
+
+/// How `rebuild_shards` runs.
+#[derive(Debug, Clone)]
+pub struct RebuildOpts {
+    /// The epoch's last segment if it is sealed (`SegLog::sealed`): every
+    /// segment up to it must decode. `None`: walk until the first segment
+    /// that doesn't (an unacknowledged tail).
+    pub last: Option<u64>,
+    /// Shards not to read (on nodes known to be down): reads go to the
+    /// others without waiting for a dead node first.
+    pub avoid: Vec<usize>,
+    /// Segments rebuilt at once.
+    pub window: usize,
+    /// Shared rate limit on bytes written by rebuilds.
+    pub pace: Option<std::sync::Arc<crate::pace::Pacer>>,
+}
+
+impl Default for RebuildOpts {
+    fn default() -> Self {
+        Self { last: None, avoid: Vec::new(), window: 8, pace: None }
+    }
+}
+
+/// Read one segment for a rebuild: `k` surviving shards first (data shards
+/// preferred), the remaining survivors only if one of those fails.
+async fn fetch_for_rebuild(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: &[usize]) -> Option<Decoded> {
+    let usable: Vec<usize> = (0..k + m).filter(|i| !skip.contains(i) && nodes[*i] != NO_NODE).collect();
+    let get = |i: usize| async move { (i, data.get_raw(nodes[i], &seg_chunk(ino, epoch, seg, i)).await) };
+    let mut fetched: Vec<Option<Vec<u8>>> = vec![None; k + m];
+    let (first, rest) = usable.split_at(usable.len().min(k));
+    for (i, s) in futures::future::join_all(first.iter().map(|&i| get(i))).await {
+        fetched[i] = s;
+    }
+    if fetched.iter().flatten().count() < k {
+        for (i, s) in futures::future::join_all(rest.iter().map(|&i| get(i))).await {
+            fetched[i] = s;
+        }
+    }
+    decode_fetched(ino, k, m, epoch, seg, fetched)
+}
+
+/// Rebuild shards `lost` (index, target node) of every segment of one epoch
+/// (repair). Each segment is read once from `k` survivors, re-encoded from
+/// its slots (byte-identical shards, trimmed exactly as the writer trimmed
+/// them) and every lost shard stored on its target; `opts.window` segments
+/// are in flight at once. Without `opts.last` it walks segments 1, 2, ...
+/// while they decode (the rule replay uses: nothing after the first
+/// undecodable segment was ever acknowledged). Returns how many segments
+/// were rebuilt. The caller then records the move with a conditional
+/// `UpdateEpochPlacement`.
+pub async fn rebuild_shards(data: &Client, ino: u64, epoch: u64, nodes: &[u32], lost: &[(usize, u32)], opts: &RebuildOpts) -> Result<u64, ClientError> {
     let l = *data.layout();
     let (k, m) = (l.data_shards(), l.parity_shards());
-    if nodes.len() != k + m || shard >= nodes.len() {
+    if nodes.len() != k + m || lost.is_empty() || lost.iter().any(|&(i, _)| i >= nodes.len()) {
         return Err(ClientError::Meta(format!("volume {ino} epoch {epoch}: {} nodes for a {k}+{m} layout", nodes.len())));
     }
-    let mut seg = 1u64;
-    loop {
-        let Some(d) = fetch_segment_on(data, ino, k, m, epoch, seg, nodes, Some(shard)).await else { break };
+    let mut skip: Vec<usize> = lost.iter().map(|&(i, _)| i).collect();
+    skip.extend(opts.avoid.iter().copied());
+    let skip = &skip;
+    // Ok(true): rebuilt; Ok(false): doesn't decode (end of the log).
+    let one = |seg: u64| async move {
+        let Some(d) = fetch_for_rebuild(data, ino, k, m, epoch, seg, nodes, skip).await else { return Ok(false) };
         let slots: Vec<u8> = (0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
         let shards = encode_segment(k, m, &slots)?;
-        if !data.put_shard(target, &seg_chunk(ino, epoch, seg, shard), shards[shard].clone()).await {
-            return Err(ClientError::Meta(format!("volume {ino} epoch {epoch} segment {seg}: write to node {target} failed")));
+        let puts = lost.iter().map(|&(i, target)| {
+            let bytes = shards[i].clone();
+            async move {
+                if let Some(p) = &opts.pace {
+                    p.take(bytes.len() as u64).await;
+                }
+                data.put_shard(target, &seg_chunk(ino, epoch, seg, i), bytes).await.then_some(()).ok_or(target)
+            }
+        });
+        for r in futures::future::join_all(puts).await {
+            if let Err(target) = r {
+                return Err(ClientError::Meta(format!("volume {ino} epoch {epoch} segment {seg}: write to node {target} failed")));
+            }
         }
-        seg += 1;
+        Ok(true)
+    };
+    let window = opts.window.max(1) as u64;
+    let mut next = 1u64; // first segment not yet started
+    let mut inflight = FuturesUnordered::new();
+    let mut end: Option<u64> = None; // first segment that doesn't decode
+    loop {
+        while inflight.len() < window as usize && end.is_none_or(|e| next < e) && opts.last.is_none_or(|last| next <= last) {
+            let seg = next;
+            inflight.push(async move { (seg, one(seg).await) });
+            next += 1;
+        }
+        let Some((seg, r)) = inflight.next().await else { break };
+        if !r? {
+            end = Some(end.map_or(seg, |e| e.min(seg)));
+        }
     }
-    Ok(seg - 1)
+    if let (Some(last), Some(e)) = (opts.last, end) {
+        if e <= last {
+            return Err(ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: k });
+        }
+    }
+    // Every segment before `end` (or up to `last`) was started and rebuilt.
+    Ok(end.map_or(next - 1, |e| e - 1))
 }
 
 // ----------------------------------------------------------------- volume
