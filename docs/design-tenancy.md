@@ -285,6 +285,57 @@ life); `Volumes::connect` sets it up when the configured token is a tenant
 token. Merge note: @security's TLS record-budget retirement should share
 the `Conn::usable()` path.
 
+## W9: filesystem keys (with security)
+
+Three levels; the master key never leaves the KMS:
+
+```
+KMS master key (file KMS or Vault transit; per filesystem if BYOK)
+  └─ filesystem key (32 random bytes, per filesystem and generation)
+       ├─ volume data keys: VolCrypt keys with provider "fs", kek "<fs id>/<gen>"
+       └─ POSIX file keys: HKDF-SHA256(fs key, ino), no per-file wrap (security)
+```
+
+**Metadata (tenancy, `LEVEL_FS_KEYS` placeholder).** `Filesystem.crypt:
+Option<FsCrypt>`, the same JSON shape as security's `VolCrypt` so
+owfs-crypt reuses its code:
+
+```
+FsCrypt { fmt: u32 (1), keys: [{ gen: u8, provider: String, kek: String,
+          wrapped: base64, retired: bool }], encrypt_new: bool }
+```
+
+`provider`/`kek` name the KMS key that wraps this generation of the
+filesystem key (`file` + key id, or `vault` + key name). `encrypt_new`:
+every volume/file created in the filesystem is encrypted. New op
+`FsSetKeys { id, expect_gens, crypt }`: conditional replace (ESTALE unless
+the current generations are `expect_gens`), like `SetVolumeKeys`. Routes:
+`POST /fs/{id}/keys` (tenant admin) `{expect_gens, crypt}`; reading is part
+of `GET /fs/{id}` (wrapped material only, own tenant only).
+
+**Wrapping a volume key with a filesystem key (security, owfs-crypt
+provider `fs`).** `wrapped = nonce || AES-256-GCM(fs key, dek) || tag`,
+AAD = `b"owfs-dek-v1" || ino (LE u64) || kek string`, so a wrapped key is
+bound to its inode and key id. The client unwraps each (fs, gen) once
+through the real KMS and caches it: one KMS call per filesystem, not per
+file.
+
+**Operations.**
+- `owfsctl fs create --encrypt [--kms <provider>:<key>]`: generates the fs
+  key, wraps it with the KMS, stores gen 1, `encrypt_new = true`.
+- `owfsctl fs rekey --kek`: rewraps every generation with the KMS's current
+  master key: one `FsSetKeys`, no volume touched.
+- `owfsctl fs rekey --new-gen`: a new filesystem key generation; new
+  volume keys wrap with it; old generations stay until their volumes are
+  rewrapped (`volume rekey`), then retire.
+- `fs delete` removes the filesystem record and with it its keys
+  (crypto-erase for everything wrapped by them). Wrapped copies remain in
+  older Raft snapshots until compaction; with BYOK, destroying the
+  filesystem's KMS key makes them useless at once.
+
+Isolation: a tenant reads only its own filesystems' wrapped keys (and
+can't unwrap another tenant's BYOK key in the KMS anyway).
+
 ## Rounds
 
 1. Filesystems: ino partitioning, `FsCreate/Update/Delete`, per-fs layout
