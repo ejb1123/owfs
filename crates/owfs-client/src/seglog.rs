@@ -359,6 +359,93 @@ fn encode_segment(k: usize, m: usize, slots: &[u8]) -> Result<Vec<Vec<u8>>, Clie
     Ok(shards)
 }
 
+/// Read and decode a whole segment of volume `ino` stored on `nodes` (one
+/// per shard), from any `k` shards. `skip`: a shard index not to read (a
+/// node known to be gone).
+#[allow(clippy::too_many_arguments)]
+async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: Option<usize>) -> Option<Decoded> {
+    if nodes.len() != k + m {
+        return None;
+    }
+    let fetched = futures::future::join_all(
+        nodes.iter().enumerate().map(|(i, &n)| async move {
+            if skip == Some(i) {
+                return None;
+            }
+            data.get_raw(n, &seg_chunk(ino, epoch, seg, i)).await
+        }),
+    )
+    .await;
+    if fetched.iter().filter(|s| s.is_some()).count() < k {
+        return None;
+    }
+    let rows = fetched.iter().flatten().map(|s| s.len()).max()? / BLOCK;
+    if rows == 0 || fetched.iter().flatten().any(|s| s.len() % BLOCK != 0) {
+        return None;
+    }
+    let padded: Vec<Option<Vec<u8>>> = fetched
+        .into_iter()
+        .map(|s| {
+            s.map(|mut v| {
+                v.resize(rows * BLOCK, 0);
+                v
+            })
+        })
+        .collect();
+    let data = if padded[..k].iter().all(|s| s.is_some()) {
+        padded.into_iter().take(k).flatten().flatten().collect()
+    } else {
+        let layout = StripeLayout::new(k as u8, m as u8, rows * BLOCK).ok()?;
+        decode_stripe(&layout, padded, k * rows * BLOCK).ok()?
+    };
+    let mut d = Decoded { summary: Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![] }, k, rows, data };
+    let first: Vec<u8> = d.slot(0).to_vec();
+    let need = {
+        let n = u32::from_le_bytes(first[40..44].try_into().ok()?) as usize;
+        if &first[0..4] != SUM_MAGIC {
+            return None;
+        }
+        summary_blocks(n)
+    };
+    if need > k * rows {
+        return None;
+    }
+    let sum: Vec<u8> = (0..need).flat_map(|s| d.slot(s).to_vec()).collect();
+    let summary = decode_summary(ino, epoch, seg, &sum)?;
+    if summary.slots as usize > k * rows || (summary.slots as usize) < summary.sum_blocks as usize {
+        return None;
+    }
+    d.summary = summary;
+    Some(d)
+}
+
+
+/// Rebuild shard `shard` of every segment of one epoch onto node `target`
+/// (repair). Walks segments 1, 2, ... while they decode (the same rule
+/// replay uses: nothing after the first undecodable segment was ever
+/// acknowledged), re-encodes each from its slots (byte-identical shards,
+/// trimmed exactly as the writer trimmed them) and stores the lost one.
+/// Returns how many segments were rebuilt. The caller then records the move
+/// with a conditional `UpdateEpochPlacement`.
+pub async fn rebuild_shard(data: &Client, ino: u64, epoch: u64, nodes: &[u32], shard: usize, target: u32) -> Result<u64, ClientError> {
+    let l = *data.layout();
+    let (k, m) = (l.data_shards(), l.parity_shards());
+    if nodes.len() != k + m || shard >= nodes.len() {
+        return Err(ClientError::Meta(format!("volume {ino} epoch {epoch}: {} nodes for a {k}+{m} layout", nodes.len())));
+    }
+    let mut seg = 1u64;
+    loop {
+        let Some(d) = fetch_segment_on(data, ino, k, m, epoch, seg, nodes, Some(shard)).await else { break };
+        let slots: Vec<u8> = (0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
+        let shards = encode_segment(k, m, &slots)?;
+        if !data.put_shard(target, &seg_chunk(ino, epoch, seg, shard), shards[shard].clone()).await {
+            return Err(ClientError::Meta(format!("volume {ino} epoch {epoch} segment {seg}: write to node {target} failed")));
+        }
+        seg += 1;
+    }
+    Ok(seg - 1)
+}
+
 // ----------------------------------------------------------------- volume
 
 struct Writer {
@@ -532,55 +619,7 @@ impl SegVolume {
     /// Read and decode a whole segment (needs any `k` of its shards).
     async fn fetch_segment(&self, epoch: u64, seg: u64) -> Option<Decoded> {
         let nodes = self.nodes(epoch)?.to_vec();
-        let (k, m) = (self.k, self.m);
-        if nodes.len() != k + m {
-            return None;
-        }
-        let fetched = futures::future::join_all(
-            nodes.iter().enumerate().map(|(i, &n)| async move { self.data.get_raw(n, &seg_chunk(self.ino, epoch, seg, i)).await }),
-        )
-        .await;
-        if fetched.iter().filter(|s| s.is_some()).count() < k {
-            return None;
-        }
-        let rows = fetched.iter().flatten().map(|s| s.len()).max()? / BLOCK;
-        if rows == 0 || fetched.iter().flatten().any(|s| s.len() % BLOCK != 0) {
-            return None;
-        }
-        let padded: Vec<Option<Vec<u8>>> = fetched
-            .into_iter()
-            .map(|s| {
-                s.map(|mut v| {
-                    v.resize(rows * BLOCK, 0);
-                    v
-                })
-            })
-            .collect();
-        let data = if padded[..k].iter().all(|s| s.is_some()) {
-            padded.into_iter().take(k).flatten().flatten().collect()
-        } else {
-            let layout = StripeLayout::new(k as u8, m as u8, rows * BLOCK).ok()?;
-            decode_stripe(&layout, padded, k * rows * BLOCK).ok()?
-        };
-        let mut d = Decoded { summary: Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![] }, k, rows, data };
-        let first: Vec<u8> = d.slot(0).to_vec();
-        let need = {
-            let n = u32::from_le_bytes(first[40..44].try_into().ok()?) as usize;
-            if &first[0..4] != SUM_MAGIC {
-                return None;
-            }
-            summary_blocks(n)
-        };
-        if need > k * rows {
-            return None;
-        }
-        let sum: Vec<u8> = (0..need).flat_map(|s| d.slot(s).to_vec()).collect();
-        let summary = decode_summary(self.ino, epoch, seg, &sum)?;
-        if summary.slots as usize > k * rows || (summary.slots as usize) < summary.sum_blocks as usize {
-            return None;
-        }
-        d.summary = summary;
-        Some(d)
+        fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, &nodes, None).await
     }
 
     // -------------------------------------------------------------- reads

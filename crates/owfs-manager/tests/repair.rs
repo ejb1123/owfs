@@ -349,3 +349,64 @@ async fn failure_domains_spread_stripes_so_a_whole_server_can_fail() {
     // Bad domain names are refused.
     assert!(c.meta().set_node_domain(0, "#nope").await.is_err());
 }
+
+/// Segment-log volumes: a drive goes out; the manager rebuilds that shard of
+/// every sealed epoch elsewhere, so two *more* failures are survivable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebuilds_segment_volume_epochs() {
+    use owfs_client::seglog::SegVolume;
+    let mut c = Cluster::start(9).await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "segvol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.seg_init(ino).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(8 << 20), ..Default::default() }).await.unwrap();
+    let meta_url = c.meta_url.clone();
+    let open = |writer: bool| {
+        let url = meta_url.clone();
+        async move {
+            let meta = MetaClient::new(&url).unwrap();
+            let dc = data_client(&meta.config().await.unwrap()).unwrap();
+            let mut v = SegVolume::open(meta, dc, ino).await.unwrap();
+            if writer {
+                v.reload(true).await.unwrap();
+            }
+            v
+        }
+    };
+    // Two writers in turn: each starts its own epoch, so epoch 1 is sealed.
+    let a = sample(3 << 20);
+    let mut w = open(true).await;
+    w.write(0, &a).await.unwrap();
+    w.flush().await.unwrap();
+    w.checkpoint().await.unwrap();
+    drop(w);
+    let b = sample(1 << 20);
+    let mut w = open(true).await;
+    w.write(5 << 20, &b).await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+
+    let seglog = || async { meta.seglogs().await.unwrap().into_iter().find(|(i, _)| *i == ino).unwrap().1 };
+    let first = seglog().await.epochs[0].clone();
+    assert!(seglog().await.epochs.len() >= 2);
+    let victim = first.1[1];
+
+    c.kill(victim as usize).await;
+    let mut m = c.manager().await;
+    m.health_pass().await.unwrap(); // down
+    m.health_pass().await.unwrap(); // out (down_out = 0)
+    let r = m.repair_pass().await.unwrap();
+    assert!(r.epochs_repaired >= 1 && r.segments_rebuilt > 0, "{r:?}");
+    let now = seglog().await;
+    let e1 = &now.epochs[0].1;
+    assert!(!e1.contains(&victim), "epoch 1 moved off the dead node: {e1:?}");
+    assert_eq!(m.repair_pass().await.unwrap().epochs_repaired, 0, "idempotent");
+
+    // Two more of epoch 1's original nodes die: still fully readable, which
+    // needs the rebuilt shard (3 of 6 shards would otherwise be gone).
+    for &n in first.1.iter().filter(|&&n| n != victim).take(2) {
+        c.kill(n as usize).await;
+    }
+    let r = open(false).await;
+    assert_eq!(r.read(0, a.len() as u64).await.unwrap(), a);
+}

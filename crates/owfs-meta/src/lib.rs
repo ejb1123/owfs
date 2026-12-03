@@ -147,6 +147,7 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::Clone { ino, .. }
         | Op::SegInit { ino }
         | Op::EpochStart { ino, .. }
+        | Op::UpdateEpochPlacement { ino, .. }
         | Op::MapCheckpoint { ino, .. } => Some(*ino),
         Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
         Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
@@ -457,6 +458,11 @@ impl MetaService {
         self.mutate(|_| Op::EpochStart { ino, nodes }).await
     }
 
+    /// Move a segment epoch's shards (conditional, see the op).
+    pub async fn update_epoch_placement(&self, r: EpochPlacementReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::UpdateEpochPlacement { ino: r.ino, epoch: r.epoch, old: r.old, nodes: r.nodes }).await
+    }
+
     /// Record a block-map checkpoint.
     pub async fn map_checkpoint(&self, ino: u64, ckpt: fs::MapCheckpoint) -> Result<Mutated, MetaError> {
         self.mutate(|_| Op::MapCheckpoint { ino, ckpt }).await
@@ -626,6 +632,14 @@ pub struct AddNodeReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpochPlacementReq {
+    pub ino: u64,
+    pub epoch: u64,
+    pub old: Vec<u32>,
+    pub nodes: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeDomainReq {
     pub id: u32,
     pub domain: String,
@@ -766,6 +780,10 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         .route(
             "/seg/checkpoint",
             post(|State(s): Svc, Json(r): Json<CheckpointReq>| async move { R::Ok(Json(s.map_checkpoint(r.ino, r.ckpt).await?)) }),
+        )
+        .route(
+            "/seg/epoch/placement",
+            post(|State(s): Svc, Json(r): Json<EpochPlacementReq>| async move { R::Ok(Json(s.update_epoch_placement(r).await?)) }),
         )
         .route("/seglogs", get(|State(s): Svc| async move { R::Ok(Json(s.seglogs().await?)) }))
         .route("/allstripes", get(|State(s): Svc| async move { R::Ok(Json(s.all_stripes().await?)) }))

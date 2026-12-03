@@ -249,6 +249,9 @@ pub enum Op {
     EpochStart { ino: u64, nodes: Vec<u32> },
     /// Record a block-map checkpoint written into the log. Level 3.
     MapCheckpoint { ino: u64, ckpt: MapCheckpoint },
+    /// Move shards of a segment epoch (repair/rebalance). Conditional:
+    /// refused with ESTALE unless the epoch's nodes are still `old`. Level 3.
+    UpdateEpochPlacement { ino: u64, epoch: u64, old: Vec<u32>, nodes: Vec<u32> },
 }
 
 /// Highest cluster feature level this build understands.
@@ -264,7 +267,7 @@ pub enum Op {
 /// |-------|------|
 /// | 1     | everything up to and including `SetLevel` (the baseline) |
 /// | 2     | `SetNodeDomain` (failure domains) |
-/// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint` (segment-log volumes) |
+/// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement` (segment-log volumes) |
 pub const MAX_LEVEL: u32 = 3;
 
 impl Op {
@@ -272,7 +275,7 @@ impl Op {
     pub fn min_level(&self) -> u32 {
         match self {
             Op::SetNodeDomain { .. } => 2,
-            Op::SegInit { .. } | Op::EpochStart { .. } | Op::MapCheckpoint { .. } => 3,
+            Op::SegInit { .. } | Op::EpochStart { .. } | Op::MapCheckpoint { .. } | Op::UpdateEpochPlacement { .. } => 3,
             _ => 1,
         }
     }
@@ -863,6 +866,17 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
             }
+            Op::UpdateEpochPlacement { ino, epoch, old, nodes } => {
+                let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                let cur = seg.nodes(*epoch).ok_or(FsError::NotFound)?;
+                if cur != old.as_slice() {
+                    return Err(FsError::Stale);
+                }
+                let distinct: std::collections::HashSet<_> = nodes.iter().collect();
+                if nodes.len() != old.len() || distinct.len() != nodes.len() || nodes.iter().any(|n| !self.nodes.contains_key(n)) {
+                    return Err(FsError::Invalid);
+                }
+            }
             Op::MapCheckpoint { ino, ckpt } => {
                 let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
                 if seg.nodes(ckpt.epoch).is_none() || ckpt.nsegs == 0 {
@@ -1088,6 +1102,12 @@ impl Fs {
             }
             Op::MapCheckpoint { ino, ckpt } => {
                 self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().checkpoint = Some(ckpt);
+            }
+            Op::UpdateEpochPlacement { ino, epoch, nodes, .. } => {
+                let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
+                if let Some(e) = seg.epochs.iter_mut().find(|(e, _)| *e == epoch) {
+                    e.1 = nodes;
+                }
             }
         }
         freed

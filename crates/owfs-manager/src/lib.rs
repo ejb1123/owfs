@@ -50,6 +50,9 @@ type ShardKey = (u64, u64, u64, u8);
 pub struct RepairReport {
     pub stripes_repaired: usize,
     pub shards_rebuilt: usize,
+    /// Segment-volume epochs moved off out nodes, and segment shards rebuilt.
+    pub epochs_repaired: usize,
+    pub segments_rebuilt: u64,
     /// Degraded stripes that couldn't be repaired this pass (no spare healthy
     /// node, or too few survivors to reconstruct).
     pub stuck: usize,
@@ -171,7 +174,65 @@ impl Manager {
         // Missing records for stripe versions that no longer exist (rewritten
         // or deleted since scrub saw them) are moot.
         self.missing.retain(|&(ino, stripe, version, _)| live.contains(&(ino, stripe, version)));
+        self.repair_segment_volumes(&state, &mut report).await?;
         Ok(report)
+    }
+
+    /// Segment-log volumes: rebuild epochs that have a shard on an out node.
+    /// The newest epoch of each volume is skipped: its writer may still be
+    /// appending, and a writer abandons an epoch as soon as a shard write
+    /// fails, so the epoch it moves to is healthy and this one becomes
+    /// repairable.
+    async fn repair_segment_volumes(&self, state: &HashMap<u32, NodeState>, report: &mut RepairReport) -> Result<(), ClientError> {
+        let up: Vec<u32> = state.iter().filter(|(_, s)| **s == NodeState::Up).map(|(&n, _)| n).collect();
+        for (ino, seg) in self.meta.seglogs().await? {
+            let Some(newest) = seg.epochs.last().map(|e| e.0) else { continue };
+            for (epoch, nodes) in seg.epochs.iter().filter(|(e, _)| *e != newest) {
+                let mut cur = nodes.clone();
+                let mut moved = 0;
+                for i in 0..cur.len() {
+                    if state.get(&cur[i]).is_some_and(|s| *s != NodeState::Out) {
+                        continue;
+                    }
+                    // A healthy node not in this epoch, in the failure domain
+                    // holding the fewest of its other shards.
+                    let others = self.domain_counts(cur.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &n)| n));
+                    let Some(target) = up
+                        .iter()
+                        .copied()
+                        .filter(|n| !cur.contains(n))
+                        .min_by_key(|&n| (others.get(&self.data.domain_key(n)).copied().unwrap_or(0), n))
+                    else {
+                        report.stuck += 1;
+                        continue;
+                    };
+                    match owfs_client::seglog::rebuild_shard(&self.data, ino, *epoch, &cur, i, target).await {
+                        Ok(n) => {
+                            let mut next = cur.clone();
+                            next[i] = target;
+                            match self.meta.update_epoch_placement(ino, *epoch, cur.clone(), next.clone()).await {
+                                Ok(()) => {
+                                    tracing::info!(ino, epoch, shard = i, from = cur[i], to = target, segments = n, "repaired segment epoch");
+                                    report.segments_rebuilt += n;
+                                    cur = next;
+                                    moved += 1;
+                                }
+                                Err(ClientError::Fs(FsError::Stale)) => break, // changed under us: next pass
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(ino, epoch, shard = i, error = %e, "segment epoch repair failed");
+                            report.stuck += 1;
+                        }
+                    }
+                }
+                if moved > 0 {
+                    report.epochs_repaired += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns the number of shards rebuilt (0 = no healthy target).
