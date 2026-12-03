@@ -64,6 +64,12 @@ const FLAG_HOLE: u32 = 1;
 pub const SEGS_PER_EPOCH: u64 = 256;
 /// Background write-back checkpoints the map after this many segments.
 const CKPT_AFTER_SEGS: u64 = 64;
+/// ... and only once the log grew by this many times the map's size
+/// (checkpoints then take at most ~1/8 of what's written) ...
+const CKPT_LOG_PER_MAP: u64 = 8;
+/// ... or the cleaner has emptied this many times the map's size of epochs
+/// that a checkpoint would let it free.
+const CKPT_FREE_PER_MAP: u64 = 2;
 /// Attempts (each in a fresh epoch) to write one segment.
 const WRITE_ATTEMPTS: usize = 4;
 use crate::write_patience;
@@ -469,6 +475,46 @@ pub async fn rebuild_shard(data: &Client, ino: u64, epoch: u64, nodes: &[u32], s
     Ok(seg - 1)
 }
 
+// ---------------------------------------------------------------- cleaner
+
+/// Victim segments the cleaner reads at once per batch.
+pub const CLEAN_BATCH_SEGS: usize = 16;
+
+/// One cleaner pass in progress (`SegVolume::clean_plan`).
+pub struct CleanPass {
+    /// (epoch, last segment, capacity in blocks).
+    victims: Vec<(u64, u64, u64)>,
+    /// Segments still to relocate: (epoch, segment, live (slot, lba)).
+    todo: VecDeque<(u64, u64, Vec<(u32, u64)>)>,
+    nodes: HashMap<u64, Vec<u32>>,
+    moved: u64,
+    t0: Instant,
+}
+
+impl CleanPass {
+    pub fn done(&self) -> bool {
+        self.todo.is_empty()
+    }
+    pub fn victims(&self) -> usize {
+        self.victims.len()
+    }
+    /// Live blocks still to relocate.
+    pub fn remaining(&self) -> u64 {
+        self.todo.iter().map(|t| t.2.len() as u64).sum()
+    }
+}
+
+/// (bytes used, bytes total) over the up chunk servers (unreachable ones
+/// left out).
+pub async fn cluster_usage(data: &Client) -> (u64, u64) {
+    let nodes = data.up_nodes();
+    futures::future::join_all(nodes.iter().map(|&n| data.node_usage(n)))
+        .await
+        .into_iter()
+        .flatten()
+        .fold((0, 0), |a, u| (a.0 + u.0, a.1 + u.1))
+}
+
 // ----------------------------------------------------------------- volume
 
 /// Segments the log writer has in flight at once.
@@ -609,7 +655,10 @@ struct State {
     /// Epochs the cleaner freed in metadata, waiting out a grace period
     /// before their chunks are deleted (readers elsewhere may still have
     /// them mapped until they refresh): (freed at, epoch, last seg, nodes).
-    doomed: Vec<(Instant, u64, u64, Vec<u32>)>,
+    doomed: Vec<(Instant, u64, u64, Vec<u32>, u64)>,
+    /// Victims the cleaner emptied, waiting for a checkpoint before they
+    /// are freed: (epoch, last segment, capacity in blocks).
+    cleaned: Vec<(u64, u64, u64)>,
     segs_since_ckpt: u64,
     checkpoint: Option<MapCheckpoint>,
     /// Cut, not yet in the map, in log order (`seq` = `applied`, +1, ...).
@@ -711,6 +760,7 @@ impl SegVolume {
             to_seal: None,
             close_requested: false,
             doomed: Vec::new(),
+            cleaned: Vec::new(),
             segs_since_ckpt: 0,
             checkpoint: None,
             cuts: VecDeque::new(),
@@ -1348,9 +1398,19 @@ impl SegVolume {
     /// the last one (bounds replay time for the next writer or reader).
     pub async fn destage(&mut self, force: bool) -> Result<(), ClientError> {
         self.flush().await?;
-        let segs = self.st().segs_since_ckpt;
-        if segs > 0 && (force || segs >= CKPT_AFTER_SEGS) {
+        let (segs, waiting) = {
+            let st = self.st();
+            (st.segs_since_ckpt, st.cleaned.iter().map(|c| c.2).sum::<u64>() * BLOCK as u64)
+        };
+        // A full map dump costs map_bytes: take one only once the log has
+        // grown by several times that since the last (bounds the checkpoint
+        // share of the writes), or the cleaner has a few times that waiting
+        // to be freed.
+        let map = self.map_bytes();
+        let written = segs * (self.sh.max_slots * BLOCK) as u64;
+        if segs > 0 && (force || (segs >= CKPT_AFTER_SEGS && (written >= CKPT_LOG_PER_MAP * map || waiting >= CKPT_FREE_PER_MAP * map))) {
             self.checkpoint().await?;
+            self.free_after_checkpoint().await?;
         }
         Ok(())
     }
@@ -1408,112 +1468,292 @@ impl SegVolume {
         st.sealed.iter().map(|&(e, last)| (e, live.get(&e).copied().unwrap_or(0), last * per_seg, last)).collect()
     }
 
-    /// Cleaner: relocate the live blocks of up to `max_victims` sealed
-    /// epochs whose live fraction is below `below`, emptiest first, then
-    /// checkpoint the map and free them. Their chunks are deleted on a later
-    /// call once `grace` has passed. Flushes first. Writer only. Returns
-    /// (epochs freed, blocks moved). Live blocks go through the ordinary
-    /// write path (pending blocks, cut segments, the log writer).
+    /// Cleaner, all steps at once (tests, tools): plan a pass over up to
+    /// `max_victims` epochs under `below` live, relocate their live blocks,
+    /// checkpoint, free them; chunks of freed epochs are deleted once
+    /// `grace` has passed (on this or a later call). Returns (epochs freed,
+    /// blocks moved). The session's background cleaner runs the same steps
+    /// separately, without blocking guest I/O (see `clean_plan`).
     pub async fn clean(&mut self, max_victims: usize, below: f64, grace: Duration) -> Result<(usize, u64), ClientError> {
         if !self.st().is_writer {
             return Ok((0, 0));
         }
-        // Always a flush point, whether or not there is anything to clean.
         self.flush().await?;
         self.purge(grace).await;
-        let (newest, ckpt, current) = {
-            let st = self.st();
-            (st.epochs.last().map(|e| e.0), st.checkpoint.map(|c| c.epoch), st.writer.as_ref().map(|w| w.epoch))
-        };
-        let pinned = self.pinned_epochs().await?;
-        let mut victims: Vec<(f64, u64, u64)> = self
-            .epoch_usage()
-            .into_iter()
-            .filter(|&(e, _, _, _)| Some(e) != newest && Some(e) != ckpt && Some(e) != current && !pinned.contains(&e))
-            .filter_map(|(e, live, cap, last)| {
-                let frac = if cap == 0 { 0.0 } else { live as f64 / cap as f64 };
-                (frac < below).then_some((frac, e, last))
-            })
-            .collect();
-        if victims.is_empty() {
-            return Ok((0, 0));
-        }
-        let t0 = Instant::now();
-        victims.sort_by(|a, b| a.0.total_cmp(&b.0));
-        victims.truncate(max_victims);
-
-        // Relocate, in LBA order (fragmentation heals as data is cleaned).
-        let mut moved = 0u64;
-        for &(_, e, _) in &victims {
-            let runs: Vec<(u64, u64)> = self
-                .st()
-                .map
-                .iter()
-                .filter(|(_, _, t)| matches!(t, Target::At { epoch, .. } if *epoch == e))
-                .map(|(lba, len, _)| (lba, len))
-                .collect();
-            for (lba, len) in runs {
-                let mut at = 0u64;
-                while at < len {
-                    let n = (len - at).min(256);
-                    let bytes: Arc<[u8]> = self.read_blocks(lba + at, n).await?.into();
-                    {
-                        let mut st = self.st();
-                        for (b, r) in (lba + at..).zip(BlockRef::split(bytes)) {
-                            st.pend.entry(b).or_insert(r);
-                        }
-                    }
-                    self.cut_now(false);
-                    self.throttle().await?;
-                    moved += n;
-                    at += n;
-                }
+        let mut moved = 0;
+        if let Some(mut pass) = self.clean_plan(below, max_victims).await? {
+            while !pass.done() {
+                self.clean_batch(&mut pass, CLEAN_BATCH_SEGS).await?;
             }
+            moved = self.clean_finish(pass).await?;
         }
-        self.flush().await?;
-        // The map no longer points into the victims; make that durable
-        // before forgetting them, so replay never needs them again.
-        let usage = self.epoch_usage();
-        let left: Vec<u64> = victims.iter().map(|v| v.1).filter(|e| usage.iter().any(|u| u.0 == *e && u.1 > 0)).collect();
-        if !left.is_empty() {
-            return Err(ClientError::Meta(format!("volume {}: cleaner left live blocks in epochs {left:?}", self.sh.ino)));
-        }
-        self.checkpoint().await?;
-        let mut freed = 0;
-        for &(_, e, last) in &victims {
-            let nodes = self.st().epochs.iter().find(|x| x.0 == e).map(|x| x.1.clone()).unwrap_or_default();
-            match self.sh.meta.epoch_free(self.sh.ino, e).await {
-                Ok(()) => {
-                    let mut st = self.st();
-                    st.epochs.retain(|(x, _)| *x != e);
-                    st.sealed.retain(|(x, _)| *x != e);
-                    st.doomed.push((Instant::now(), e, last, nodes));
-                    freed += 1;
-                }
-                Err(ClientError::Fs(FsError::Busy)) => {} // became the checkpoint/newest: next time
-                Err(err) => return Err(err),
-            }
-        }
-        tracing::info!(ino = self.sh.ino, freed, moved, "segment cleaner pass");
-        let c = &self.sh.counters;
-        c.clean_blocks.fetch_add(moved, Relaxed);
-        c.clean_epochs.fetch_add(freed as u64, Relaxed);
-        c.clean_passes.fetch_add(1, Relaxed);
-        c.clean_us.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+        let freed = self.free_cleaned().await?;
         self.purge(grace).await;
         Ok((freed, moved))
     }
 
+    /// Cleaner step 1: choose victims and list their live blocks. Victims
+    /// are sealed epochs under `max_live` live (never the newest, current,
+    /// checkpoint or snapshot-pinned epoch, nor one already cleaned and
+    /// waiting to be freed), best **cost-benefit** first, as in LFS:
+    /// `(1 - u) × age / (1 + u)`, `u` the live fraction and `age` how many
+    /// epochs ago it was opened: freeing `1 - u` costs reading `1` and
+    /// writing `u`, and older data is less likely to die soon by itself.
+    pub async fn clean_plan(&self, max_live: f64, max_victims: usize) -> Result<Option<CleanPass>, ClientError> {
+        if !self.st().is_writer || max_victims == 0 {
+            return Ok(None);
+        }
+        let pinned = self.pinned_epochs().await?;
+        let usage = self.epoch_usage();
+        let st = self.st();
+        let newest = st.epochs.last().map(|e| e.0);
+        let ckpt = st.checkpoint.map(|c| c.epoch);
+        let current = st.writer.as_ref().map(|w| w.epoch);
+        let waiting: HashSet<u64> = st.cleaned.iter().map(|c| c.0).collect();
+        let top = newest.unwrap_or(0);
+        let mut cands: Vec<(f64, u64, u64, u64)> = usage
+            .into_iter()
+            .filter(|&(e, ..)| Some(e) != newest && Some(e) != ckpt && Some(e) != current && !pinned.contains(&e) && !waiting.contains(&e))
+            .filter_map(|(e, live, cap, last)| {
+                let u = if cap == 0 { 0.0 } else { live as f64 / cap as f64 };
+                let age = (top.saturating_sub(e) + 1) as f64;
+                (u < max_live).then_some(((1.0 - u) * age / (1.0 + u), e, last, cap))
+            })
+            .collect();
+        if cands.is_empty() {
+            return Ok(None);
+        }
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+        cands.truncate(max_victims);
+        let want: HashSet<u64> = cands.iter().map(|c| c.1).collect();
+        let mut segs: BTreeMap<(u64, u64), Vec<(u32, u64)>> = BTreeMap::new();
+        for (lba, len, t) in st.map.iter() {
+            if let Target::At { epoch, seg, slot } = t {
+                if want.contains(&epoch) {
+                    segs.entry((epoch, seg)).or_default().extend((0..len).map(|i| (slot + i as u32, lba + i)));
+                }
+            }
+        }
+        let nodes = st.epochs.iter().filter(|e| want.contains(&e.0)).map(|e| (e.0, e.1.clone())).collect();
+        Ok(Some(CleanPass {
+            victims: cands.iter().map(|c| (c.1, c.2, c.3)).collect(),
+            todo: segs.into_iter().map(|((e, s), live)| (e, s, live)).collect(),
+            nodes,
+            moved: 0,
+            t0: Instant::now(),
+        }))
+    }
+
+    /// Cleaner step 2 (repeat until `pass.done()`): relocate the live blocks
+    /// of up to `max_segs` victim segments. Runs concurrently with guest
+    /// writes: a block is relocated only if, at that moment, the map still
+    /// points at the copy read and no newer write (pending, cut, or a hole)
+    /// is on its way; otherwise the newer write wins anyway. Relocated
+    /// blocks go into segments of their own, in LBA order (cold data stays
+    /// together, away from fresh writes), queued behind everything already
+    /// cut, so log order still puts later guest writes after them.
+    pub async fn clean_batch(&self, pass: &mut CleanPass, max_segs: usize) -> Result<(), ClientError> {
+        let take: Vec<(u64, u64, Vec<(u32, u64)>)> = (0..max_segs.max(1)).map_while(|_| pass.todo.pop_front()).collect();
+        let reads = futures::future::join_all(take.iter().map(|(e, s, live)| {
+            let nodes = pass.nodes.get(e).cloned().unwrap_or_default();
+            async move { (*e, *s, self.read_slots(*e, *s, &nodes, live).await) }
+        }))
+        .await;
+        let mut blocks: Vec<(u64, Target, BlockRef)> = Vec::new();
+        for (e, s, r) in reads {
+            match r {
+                Some(b) => blocks.extend(b),
+                None => {
+                    return Err(ClientError::Meta(format!("volume {}: cleaner cannot read epoch {e} segment {s}", self.sh.ino)));
+                }
+            }
+        }
+        blocks.sort_unstable_by_key(|b| b.0);
+        let n = {
+            let mut st = self.st();
+            if !st.is_writer {
+                return Err(ClientError::Meta(format!("volume {}: no longer the writer; cleaner pass abandoned", self.sh.ino)));
+            }
+            let keep: Vec<(u64, BlockRef)> = blocks
+                .into_iter()
+                .filter(|(b, t, _)| {
+                    st.map.get(*b) == Some(*t)
+                        && !st.pend.contains_key(b)
+                        && st.pend_holes.get(*b).is_none()
+                        && !st.cuts.iter().any(|c| c.lbas.binary_search(b).is_ok() || c.holes.iter().any(|&(h, n)| *b >= h && *b < h + n))
+                })
+                .map(|(b, _, r)| (b, r))
+                .collect();
+            let n = keep.len() as u64;
+            self.sh.push_cuts(&mut st, keep);
+            n
+        };
+        pass.moved += n;
+        if n > 0 {
+            self.ensure_driver();
+            self.sh.kick.notify_one();
+            self.throttle().await?;
+        }
+        Ok(())
+    }
+
+    /// The live slots `live` (slot, lba) of one segment, read from its data
+    /// shards (whole shards: a victim is mostly live), or decoded from any
+    /// `k` shards if one is missing.
+    async fn read_slots(&self, epoch: u64, seg: u64, nodes: &[u32], live: &[(u32, u64)]) -> Option<Vec<(u64, Target, BlockRef)>> {
+        let k = self.sh.k;
+        if nodes.len() != k + self.sh.m {
+            return None;
+        }
+        let ino = self.sh.ino;
+        // Data shards that hold a live slot.
+        let need: Vec<usize> = (0..k).filter(|i| live.iter().any(|(s, _)| *s as usize % k == *i)).collect();
+        let got = futures::future::join_all(need.iter().map(|&i| async move {
+            let n = nodes[i];
+            if n == NO_NODE {
+                return None;
+            }
+            self.sh.data.get_raw(n, &seg_chunk(ino, epoch, seg, i)).await
+        }))
+        .await;
+        let mut slab = Vec::with_capacity(live.len() * BLOCK);
+        let direct = got.iter().all(|g| g.is_some())
+            && live.iter().all(|(s, _)| {
+                let j = need.iter().position(|&i| i == *s as usize % k).unwrap();
+                got[j].as_ref().is_some_and(|d| d.len() >= (*s as usize / k + 1) * BLOCK)
+            });
+        if direct {
+            for (s, _) in live {
+                let j = need.iter().position(|&i| i == *s as usize % k).unwrap();
+                let row = *s as usize / k;
+                slab.extend_from_slice(&got[j].as_ref().unwrap()[row * BLOCK..(row + 1) * BLOCK]);
+            }
+        } else {
+            let d = self.sh.fetch_segment_on(epoch, seg, nodes).await?;
+            for (s, _) in live {
+                if *s >= d.summary.slots {
+                    return None;
+                }
+                slab.extend_from_slice(d.slot(*s as usize));
+            }
+        }
+        let slab: Arc<[u8]> = slab.into();
+        Some(live.iter().zip(BlockRef::split(slab)).map(|((s, lba), r)| (*lba, Target::At { epoch, seg, slot: *s }, r)).collect())
+    }
+
+    /// Cleaner step 3: make the relocated blocks durable; victims now
+    /// without live blocks wait for the next checkpoint to be freed
+    /// (`free_cleaned`). Returns the blocks moved.
+    pub async fn clean_finish(&self, pass: CleanPass) -> Result<u64, ClientError> {
+        self.flush().await?;
+        let usage = self.epoch_usage();
+        let mut st = self.st();
+        for &(e, last, cap) in &pass.victims {
+            match usage.iter().find(|u| u.0 == e) {
+                Some(u) if u.1 == 0 => st.cleaned.push((e, last, cap)),
+                Some(u) => tracing::warn!(ino = self.sh.ino, epoch = e, live = u.1, "cleaner left live blocks in a victim; retrying later"),
+                None => {}
+            }
+        }
+        drop(st);
+        let c = &self.sh.counters;
+        c.clean_blocks.fetch_add(pass.moved, Relaxed);
+        c.clean_passes.fetch_add(1, Relaxed);
+        c.clean_us.fetch_add(pass.t0.elapsed().as_micros() as u64, Relaxed);
+        Ok(pass.moved)
+    }
+
+    /// Cleaner step 4: checkpoint the map, then free the cleaned victims in
+    /// metadata (their chunks are deleted by `purge` after a grace period).
+    /// The checkpoint is what makes this safe: replay starts from a map
+    /// that no longer points into them, holes (TRIM) included, which live
+    /// only in the map once a segment's hole entry is gone. Needs `&mut`
+    /// like `checkpoint`. Returns the epochs freed.
+    pub async fn free_cleaned(&mut self) -> Result<usize, ClientError> {
+        if self.st().cleaned.is_empty() {
+            return Ok(0);
+        }
+        self.checkpoint().await?;
+        self.free_after_checkpoint().await
+    }
+
+    /// Free cleaned victims, right after a checkpoint (which covered
+    /// everything cleaned before it).
+    async fn free_after_checkpoint(&mut self) -> Result<usize, ClientError> {
+        let cleaned = std::mem::take(&mut self.st().cleaned);
+        if cleaned.is_empty() {
+            return Ok(0);
+        }
+        // A snapshot taken since the pass may pin a victim.
+        let pinned = self.pinned_epochs().await?;
+        let usage = self.epoch_usage();
+        let mut freed = 0;
+        for (e, last, cap) in cleaned {
+            if pinned.contains(&e) || usage.iter().any(|u| u.0 == e && u.1 > 0) {
+                continue;
+            }
+            let nodes = self.st().epochs.iter().find(|x| x.0 == e).map(|x| x.1.clone()).unwrap_or_default();
+            match self.sh.meta.epoch_free(self.sh.ino, e).await {
+                Ok(()) => {
+                    let bytes = cap * BLOCK as u64 * (self.sh.k + self.sh.m) as u64 / self.sh.k as u64;
+                    let mut st = self.st();
+                    st.epochs.retain(|(x, _)| *x != e);
+                    st.sealed.retain(|(x, _)| *x != e);
+                    st.doomed.push((Instant::now(), e, last, nodes, bytes));
+                    freed += 1;
+                }
+                Err(ClientError::Fs(FsError::Busy | FsError::NotFound)) => {} // became busy, or already gone
+                Err(err) => return Err(err),
+            }
+        }
+        self.sh.counters.clean_epochs.fetch_add(freed as u64, Relaxed);
+        if freed > 0 {
+            tracing::debug!(ino = self.sh.ino, freed, "segment cleaner freed epochs");
+        }
+        Ok(freed)
+    }
+
+    /// Bytes (data + parity, as full segments) the cleaner has made free
+    /// but the chunk servers don't show as free yet: victims waiting for a
+    /// checkpoint, and freed epochs waiting out their grace period.
+    pub fn reclaimable_bytes(&self) -> u64 {
+        let st = self.st();
+        let f = (self.sh.k + self.sh.m) as u64 * BLOCK as u64 / self.sh.k as u64;
+        st.cleaned.iter().map(|c| c.2 * f).sum::<u64>() + st.doomed.iter().map(|d| d.4).sum::<u64>()
+    }
+
+    /// Victims waiting for a checkpoint, and their capacity in bytes.
+    pub fn cleaned_waiting(&self) -> (usize, u64) {
+        let st = self.st();
+        (st.cleaned.len(), st.cleaned.iter().map(|c| c.2).sum::<u64>() * BLOCK as u64)
+    }
+
+    /// Size of a map checkpoint now (bytes).
+    pub fn map_bytes(&self) -> u64 {
+        16 + 40 * self.st().map.len() as u64 + 4
+    }
+
+    /// (bytes used, bytes total) over the cluster's up chunk servers.
+    pub async fn cluster_usage(&self) -> (u64, u64) {
+        cluster_usage(&self.sh.data).await
+    }
+
+    /// A handle for asking the chunk servers about space without holding
+    /// the volume (`cluster_usage`).
+    pub fn data_client(&self) -> Client {
+        self.sh.data.clone()
+    }
+
     /// Delete the chunks of freed epochs whose grace period is over (best
     /// effort; scrub collects anything left as orphans).
-    async fn purge(&self, grace: Duration) {
-        let due: Vec<(Instant, u64, u64, Vec<u32>)> = {
+    pub async fn purge(&self, grace: Duration) {
+        let due: Vec<(Instant, u64, u64, Vec<u32>, u64)> = {
             let mut st = self.st();
             let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.doomed).into_iter().partition(|d| d.0.elapsed() >= grace);
             st.doomed = keep;
             due
         };
-        for (_, e, last, nodes) in due {
+        for (_, e, last, nodes, _) in due {
             let (data, ino) = (&self.sh.data, self.sh.ino);
             let mut dels = FuturesUnordered::new();
             for seg in 1..=last {
@@ -1622,6 +1862,32 @@ impl Shared {
             out[(s - s0) * BLOCK..(s - s0 + 1) * BLOCK].copy_from_slice(d.slot(s));
         }
         Ok(())
+    }
+
+    /// Queue `blocks` (ascending LBAs, none pending or cut) as cuts of their
+    /// own, behind everything cut so far (the cleaner's relocations).
+    fn push_cuts(&self, st: &mut State, blocks: Vec<(u64, BlockRef)>) {
+        let mut it = blocks.into_iter().peekable();
+        while it.peek().is_some() {
+            let (mut entries, mut lbas, mut refs): (Vec<Entry>, Vec<u64>, Vec<BlockRef>) = (vec![], vec![], vec![]);
+            while let Some((b, _)) = it.peek() {
+                let new_run = lbas.last().is_none_or(|&p| p + 1 != *b);
+                if summary_blocks(entries.len() + usize::from(new_run)) + lbas.len() + 1 > self.max_slots {
+                    break;
+                }
+                let (b, r) = it.next().unwrap();
+                if new_run {
+                    entries.push(Entry { lba: b, count: 1, hole: false });
+                } else {
+                    entries.last_mut().unwrap().count += 1;
+                }
+                lbas.push(b);
+                refs.push(r);
+            }
+            let seq = st.next_cut;
+            st.next_cut += 1;
+            st.cuts.push_back(Arc::new(Cut { seq, entries, lbas, blocks: refs, holes: vec![] }));
+        }
     }
 
     /// Take one segment's worth of pending holes and blocks (holes first:
