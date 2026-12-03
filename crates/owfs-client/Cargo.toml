@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 owfs-wire = { path = "../owfs-wire" }
 owfs-auth = { path = "../owfs-auth" }
+owfs-fault = { path = "../owfs-fault" }
 owfs-core.workspace = true
 owfs-ec = { path = "../owfs-ec" }
 owfs-crypt = { path = "../owfs-crypt" }
