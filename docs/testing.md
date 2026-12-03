@@ -16,6 +16,15 @@ scripts/remote.sh run 'OWFS_SEED=7 cargo test -p owfs-client --test seglog rando
 These tests use in-process clusters on temp files and never touch the
 server's running owfs services or its drives.
 
+`scripts/deploy-server.sh [--upgrade]` deploys the current worktree to the
+server's running cluster (package, reinstall, rolling restart with readiness
+checks). Plugin tests against that live cluster, with real QEMU:
+
+```sh
+scripts/remote.sh run 'cd proxmox && sudo OWFS_META=$(sudo grep -o "http[^ ]*" /etc/owfs/owfs.env | head -1) \
+  prove -I t/lib -I . t/plugin.t t/plugin-segments.t'
+```
+
 ## Unit and integration tests
 
 ```sh

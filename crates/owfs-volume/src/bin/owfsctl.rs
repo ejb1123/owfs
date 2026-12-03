@@ -78,7 +78,8 @@ enum VolCmd {
         #[arg(long, value_parser = parse_size)]
         size: u64,
         /// Data layout: stripes (default) or segments (4 KiB
-        /// redirect-on-write; no snapshots/clones/shrink yet).
+        /// redirect-on-write: much faster random writes; no linked clones
+        /// or shrinking yet).
         #[arg(long, default_value = "stripes")]
         layout: owfs_volume::volume::VolumeLayout,
     },

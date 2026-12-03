@@ -72,6 +72,12 @@ sub properties {
             type => 'string',
             optional => 1,
         },
+        'owfs-layout' => {
+            description => "Layout of new disks: 'stripes' (default) or 'segments' (4 KiB redirect-on-write: much faster random writes; no linked clones yet).",
+            type => 'string',
+            enum => [ 'stripes', 'segments' ],
+            optional => 1,
+        },
         'owfs-attach' => {
             description => "How VMs attach disks: 'nbd' (QEMU's NBD client, default) or 'ublk' (/dev/ublkbN via owfs-ublk).",
             type => 'string',
@@ -86,6 +92,7 @@ sub options {
         'owfs-meta' => { fixed => 1 },
         'owfs-nbd-socket' => { optional => 1 },
         'owfs-attach' => { optional => 1 },
+        'owfs-layout' => { optional => 1 },
         nodes => { optional => 1 },
         disable => { optional => 1 },
         content => { optional => 1 },
@@ -184,7 +191,8 @@ sub alloc_image {
     } else {
         $name = $class->find_free_diskname($storeid, $scfg, $vmid, $fmt);
     }
-    owfsctl($scfg, 'volume', 'create', $name, '--size', $size_kib * 1024);
+    my @layout = $scfg->{'owfs-layout'} ? ('--layout', $scfg->{'owfs-layout'}) : ();
+    owfsctl($scfg, 'volume', 'create', $name, '--size', $size_kib * 1024, @layout);
     return $name;
 }
 
@@ -251,7 +259,15 @@ sub volume_has_feature {
     my ($class, $scfg, $feature, $storeid, $volname, $snapname, $running, $opts) = @_;
     my (undef, undef, undef, undef, undef, $isBase) = $class->parse_volname($volname);
     my $key = defined($snapname) ? 'snap' : $isBase ? 'base' : 'current';
-    return $FEATURES->{$feature} && $FEATURES->{$feature}->{$key} ? 1 : undef;
+    return undef if !($FEATURES->{$feature} && $FEATURES->{$feature}->{$key});
+    # Segment volumes can't be linked-cloned yet (Proxmox then offers a
+    # full clone). Templates are only useful for linked clones, so the same.
+    if ($feature eq 'clone' || $feature eq 'template') {
+        my (undef, $name) = $class->parse_volname($volname);
+        my $info = eval { owfsctl($scfg, 'volume', 'info', $name) };
+        return undef if $info && ($info->{layout} // 'stripes') eq 'segments';
+    }
+    return 1;
 }
 
 sub volume_snapshot {
