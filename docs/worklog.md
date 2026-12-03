@@ -284,3 +284,15 @@ Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
 the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
+**Offbox round 1 (clients off the storage server):** the benchmark scripts
+can put clients elsewhere: `scripts/bench-clients.sh` (sourced by
+bench-cpu.sh and bench-aggregate.sh, defaults unchanged) runs ublk + fio on
+another host over ssh (`CLIENT_HOST`), on pinned CPUs (`CLIENT_CPUS`), in a
+network namespace (`CLIENT_NETNS`), and pins the cluster's services for the
+run (`STORAGE_CPUS`, runtime only). `bench_cpu_report.py` splits CPU-s/GiB
+into the storage side and the client side (a VM's whole cost = its qemu
+process). Stand-ins for a second machine: `offbox-vm.sh` (KVM VM, pinned
+cores, an SR-IOV VF), `offbox-netns.sh` (macvlan on port 2, so traffic
+crosses the switch). Learned: card 1 has SR-IOV off in firmware, and both
+card-1 PFs carry the default routes that remote access depends on, so whole
+port passthrough is out (docs/hardware.md).
