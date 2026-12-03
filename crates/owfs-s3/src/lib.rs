@@ -309,6 +309,25 @@ impl S3 {
         Ok(b)
     }
 
+    /// Up to `len` bytes from `off`: fewer if the object ends first.
+    pub async fn get_range_upto(&self, key: &str, off: u64, len: u64) -> Result<Bytes> {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let range = format!("bytes={off}-{}", off + len - 1);
+        let r = self.send(reqwest::Method::GET, key, &[], &[("range", range)], Bytes::new()).await?;
+        let full = r.status().as_u16() == 200; // a server that ignores Range
+        let b = Self::body(r).await?;
+        if full {
+            let a = (off as usize).min(b.len());
+            return Ok(b.slice(a..(a + len as usize).min(b.len())));
+        }
+        if b.len() as u64 > len {
+            return Err(S3Error::Invalid(format!("{key}: asked for at most {len} bytes at {off}, got {}", b.len())));
+        }
+        Ok(b)
+    }
+
     /// Size and ETag, or None if there's no such object.
     pub async fn head(&self, key: &str) -> Result<Option<ObjectInfo>> {
         let r = self.send(reqwest::Method::HEAD, key, &[], &[], Bytes::new()).await?;

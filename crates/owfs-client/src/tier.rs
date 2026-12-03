@@ -15,8 +15,11 @@
 //! (`len` = object size, `crc` = the index's CRC); readers fetch the index
 //! once, then whole segments (verified per block) as needed.
 //!
-//! [`TierReader`] caches what it fetched (LRU, `OWFS_TIER_CACHE_MB`, default
-//! 256) and collapses concurrent misses of the same piece into one GET.
+//! [`TierReader`] reads objects in aligned 1 MiB pieces (partial
+//! rehydration: a 4 KiB read fetches one piece, not the unit), caches them
+//! (LRU, `OWFS_TIER_CACHE_MB`, default 256), collapses concurrent misses of
+//! the same piece into one GET, and prefetches the next pieces of an object
+//! read sequentially (`OWFS_TIER_PREFETCH`, default 4 pieces).
 
 use crate::meta::MetaClient;
 use crate::ClientError;
@@ -33,6 +36,8 @@ pub const FOOTER_LEN: usize = 12;
 const INDEX_HDR: usize = 40;
 pub const KIND_EPOCH: u8 = 1;
 pub const KIND_GROUP: u8 = 2;
+/// Bytes per read piece of an object (WEKA's tiering unit).
+pub const PIECE: u64 = 1 << 20;
 
 // ----------------------------------------------------------------- format
 
@@ -241,6 +246,9 @@ pub struct TierReader {
     /// Epoch refs learned from metadata (readers whose state predates a
     /// copy): (ino, epoch) -> ref.
     epoch_refs: Mutex<HashMap<(u64, u64), TierRef>>,
+    /// Last piece read per object: sequential access triggers prefetch.
+    last_piece: Mutex<HashMap<String, u64>>,
+    prefetch: u64,
     gets: AtomicU64,
     bytes: AtomicU64,
     hits: AtomicU64,
@@ -267,6 +275,8 @@ impl TierReader {
             indexes: Mutex::default(),
             inflight: Mutex::default(),
             epoch_refs: Mutex::default(),
+            last_piece: Mutex::default(),
+            prefetch: std::env::var("OWFS_TIER_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
             gets: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             hits: AtomicU64::new(0),
@@ -300,40 +310,114 @@ impl TierReader {
         Ok(s3)
     }
 
-    /// One cached, de-duplicated ranged GET, checked by `verify`.
-    async fn piece(&self, r: &TierRef, off: u64, len: u64, verify: impl Fn(&[u8]) -> bool) -> Result<Piece, ClientError> {
-        let key = (r.key.clone(), off);
-        if let Some(p) = self.cache.lock().unwrap().get(&key) {
-            if p.len() as u64 == len {
+    pub fn with_prefetch(mut self, pieces: u64) -> Self {
+        self.prefetch = pieces;
+        self
+    }
+
+    /// Piece `i` of an object (cached; concurrent misses share one GET).
+    /// The last piece of an object is short.
+    async fn piece(&self, target: &str, key: &str, i: u64) -> Result<Piece, ClientError> {
+        let ck = (key.to_string(), i);
+        // Check the cache under the in-flight lock: a fetch puts its piece
+        // in the cache before it drops its in-flight cell, so we either
+        // join that fetch or find its piece, never fetch it again.
+        let cell = {
+            let mut inflight = self.inflight.lock().unwrap();
+            if let Some(p) = self.cache.lock().unwrap().get(&ck) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(p);
             }
-        }
-        let cell = self.inflight.lock().unwrap().entry(key.clone()).or_default().clone();
+            inflight.entry(ck.clone()).or_default().clone()
+        };
         let res = cell
             .get_or_try_init(|| async {
-                let s3 = self.s3(&r.target).await?;
-                let b = s3.get_range(&r.key, off, len).await.map_err(s3_err)?;
+                let s3 = self.s3(target).await?;
+                let b = s3.get_range_upto(key, i * PIECE, PIECE).await.map_err(s3_err)?;
                 self.gets.fetch_add(1, Ordering::Relaxed);
-                self.bytes.fetch_add(len, Ordering::Relaxed);
-                if !verify(&b) {
-                    return Err(ClientError::Meta(format!("tiered object {} bytes {off}+{len}: checksum mismatch", r.key)));
-                }
+                self.bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
                 let p: Piece = Arc::new(b.to_vec());
-                self.cache.lock().unwrap().put(key.clone(), p.clone());
+                self.cache.lock().unwrap().put(ck.clone(), p.clone());
                 Ok::<_, ClientError>(p)
             })
             .await
             .cloned();
-        self.inflight.lock().unwrap().remove(&key);
+        self.inflight.lock().unwrap().remove(&ck);
         res
     }
 
+    /// Bytes `[off, off + len)` of an object (`size` if known), from its pieces.
+    async fn range(self: &Arc<Self>, target: &str, key: &str, off: u64, len: u64, size: Option<u64>) -> Result<Vec<u8>, ClientError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let (first, last) = (off / PIECE, (off + len - 1) / PIECE);
+        let pieces = futures::future::try_join_all((first..=last).map(|i| self.piece(target, key, i))).await?;
+        let mut out = Vec::with_capacity(len as usize);
+        for (i, p) in (first..=last).zip(&pieces) {
+            let a = if i == first { (off - first * PIECE) as usize } else { 0 };
+            let b = if i == last { (off + len - last * PIECE) as usize } else { PIECE as usize };
+            let part = p.get(a..b).ok_or_else(|| ClientError::Meta(format!("tiered object {key}: shorter than expected")))?;
+            out.extend_from_slice(part);
+        }
+        self.maybe_prefetch(target, key, first, last, size);
+        Ok(out)
+    }
+
+    /// Sequential reader of an object: fetch the next pieces in the background.
+    fn maybe_prefetch(self: &Arc<Self>, target: &str, key: &str, first: u64, last: u64, size: Option<u64>) {
+        let seq = {
+            let mut m = self.last_piece.lock().unwrap();
+            let prev = m.insert(key.to_string(), last);
+            prev.is_some_and(|p| p + 1 == first || p == first)
+        };
+        if !seq || self.prefetch == 0 {
+            return;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        let end = size.map_or(u64::MAX, |s| s.div_ceil(PIECE)); // pieces in the object
+        for i in (last + 1..=last + self.prefetch).filter(|&i| i < end) {
+            if self.cache.lock().unwrap().map.contains_key(&(key.to_string(), i)) {
+                continue;
+            }
+            let (me, target, key) = (self.clone(), target.to_string(), key.to_string());
+            rt.spawn(async move {
+                let _ = me.piece(&target, &key, i).await; // past the end: harmless 416
+            });
+        }
+    }
+
+    /// Forget cached pieces of `[off, off + len)` (after a checksum failure).
+    fn drop_range(&self, key: &str, off: u64, len: u64) {
+        let mut c = self.cache.lock().unwrap();
+        for i in off / PIECE..=(off + len.max(1) - 1) / PIECE {
+            if let Some(e) = c.map.remove(&(key.to_string(), i)) {
+                c.used -= e.0.len();
+            }
+        }
+    }
+
+    /// `[off, off + len)` of an object, checked by `verify`; refetched once
+    /// if the cached or fetched bytes don't verify.
+    async fn verified(self: &Arc<Self>, r: &TierRef, size: Option<u64>, off: u64, len: u64, verify: impl Fn(&[u8]) -> bool) -> Result<Vec<u8>, ClientError> {
+        for attempt in 0..2 {
+            let b = self.range(&r.target, &r.key, off, len, size).await?;
+            if verify(&b) {
+                return Ok(b);
+            }
+            self.drop_range(&r.key, off, len);
+            if attempt == 1 {
+                break;
+            }
+        }
+        Err(ClientError::Meta(format!("tiered object {} bytes {off}+{len}: checksum mismatch", r.key)))
+    }
+
     /// A tiered stripe's data: its first `len` bytes (zero-padded).
-    pub async fn read_stripe(&self, r: &TierRef, len: usize) -> Result<Vec<u8>, ClientError> {
+    pub async fn read_stripe(self: &Arc<Self>, r: &TierRef, len: usize) -> Result<Vec<u8>, ClientError> {
         let crc = r.crc;
-        let p = self.piece(r, r.off, r.len, |b| crc32c::crc32c(b) == crc).await?;
-        let mut v = p[..len.min(p.len())].to_vec();
+        let mut v = self.verified(r, None, r.off, r.len, |b| crc32c::crc32c(b) == crc).await?;
+        v.truncate(len);
         v.resize(len, 0);
         Ok(v)
     }
@@ -369,17 +453,17 @@ impl TierReader {
     /// The slots (summary and data blocks, as the writer laid them out) of
     /// segment `seg` of a tiered epoch, each block verified. None if the
     /// object has no such segment.
-    pub async fn read_segment(&self, r: &TierRef, seg: u64) -> Result<Option<Piece>, ClientError> {
+    pub async fn read_segment(self: &Arc<Self>, r: &TierRef, seg: u64) -> Result<Option<Piece>, ClientError> {
         let idx = self.index(r).await?;
         let Some((first, slots)) = idx.segment(seg) else { return Ok(None) };
         let crcs = idx.crcs.get(first as usize..first as usize + slots as usize).map(|c| c.to_vec());
         let Some(crcs) = crcs else { return Err(ClientError::Meta(format!("tiered object {}: bad index", r.key))) };
-        let p = self
-            .piece(r, first * BLOCK as u64, slots as u64 * BLOCK as u64, |b| {
+        let b = self
+            .verified(r, Some(r.len), first * BLOCK as u64, slots as u64 * BLOCK as u64, |b| {
                 b.chunks(BLOCK).zip(&crcs).all(|(blk, &c)| crc32c::crc32c(blk) == c)
             })
             .await?;
-        Ok(Some(p))
+        Ok(Some(Arc::new(b)))
     }
 
     /// The object of a tiered epoch, asking metadata if it isn't known

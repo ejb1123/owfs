@@ -66,6 +66,7 @@ async fn segment_volume_copy_release_read_clean() {
     assert_eq!(stale.read(0, size).await.unwrap(), image, "stale reader falls back to the object");
     let fresh = c.open_seg(ino, false).await;
     assert_eq!(fresh.read(0, size).await.unwrap(), image, "replay reads released epochs from S3");
+    tokio::time::sleep(Duration::from_millis(300)).await; // prefetches settle
     let gets = c.s3srv.stats().gets.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(fresh.read(0, size).await.unwrap(), image);
     assert_eq!(c.s3srv.stats().gets.load(std::sync::atomic::Ordering::Relaxed), gets, "second read is served from the cache");
@@ -436,4 +437,41 @@ async fn usage(c: &Cluster) -> u64 {
         used += v["used_bytes"].as_u64().unwrap();
     }
     used
+}
+
+/// Released data is read in 1 MiB pieces: a small read fetches one piece,
+/// a sequential read about one GET per MiB (plus prefetch), not one per unit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_released_data_in_pieces() {
+    let c = Cluster::start().await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "s", 0o600).await.unwrap().inode.unwrap().ino;
+    let size = 160 * STRIPE; // 10 MiB
+    let mut image = vec![0u8; size];
+    let mut w = c.stripes(ino).await;
+    for i in 0..160usize {
+        let d = pattern(STRIPE, 7 + i as u64);
+        w.write((i * STRIPE) as u64, &d).await.unwrap();
+        image[i * STRIPE..(i + 1) * STRIPE].copy_from_slice(&d);
+    }
+    w.flush().await.unwrap();
+    c.policy(ino, 0, 1).await;
+    let mut m = c.mover(fast()).await;
+    m.pass().await.unwrap();
+    m.advance_clock(2);
+    assert_eq!(m.pass().await.unwrap().released_units, 160);
+    m.purge_now().await;
+    let gets = || c.s3srv.stats().gets.load(std::sync::atomic::Ordering::Relaxed);
+    let r = c.stripes(ino).await;
+    let g0 = gets();
+    let off = 5 * (1 << 20) + 12345;
+    assert_eq!(r.read(off as u64, 4096).await.unwrap(), image[off..off + 4096]);
+    assert!(gets() - g0 <= 2, "a 4 KiB read fetches its piece, not the object: {}", gets() - g0);
+    let g1 = gets();
+    for chunk in 0..10u64 {
+        let a = (chunk << 20) as usize;
+        assert_eq!(r.read(a as u64, 1 << 20).await.unwrap(), image[a..a + (1 << 20)]);
+    }
+    let n = gets() - g1;
+    assert!((9..=16).contains(&n), "sequential 10 MiB: {n} GETs (pieces + prefetch)");
 }

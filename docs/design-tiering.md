@@ -150,9 +150,13 @@ Hooks (small, by agreement with the owners):
   epoch reads summaries from the object. `State` keeps `tiered` from
   `SegLog.tiered`; an unknown epoch asks the reader, which re-reads metadata.
 
-Cache unit: one segment (≤ 4 MiB) or one stripe (≤ k × chunk). Sequential
-reads of cold data become a few large GETs; random 4 KiB reads of released
-data cost one GET each until cached (S3 latency, by design).
+Read unit: aligned **1 MiB pieces** of an object (WEKA's tiering unit),
+whatever the tiering unit: a 4 KiB read of released data fetches one piece
+(partial rehydration), each piece is cached once, concurrent misses share
+one GET, and an object read sequentially prefetches its next
+`OWFS_TIER_PREFETCH` (4) pieces, stopping at the object's end when its size
+is known. Checksums are checked on the assembled stripe or segment; a
+mismatch drops the cached pieces and refetches once before failing.
 
 ## The mover: `owfs-tier` daemon
 

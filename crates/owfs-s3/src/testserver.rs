@@ -285,7 +285,6 @@ async fn handle(State(s): State<Arc<Inner>>, method: Method, uri: Uri, headers: 
                 r.headers_mut().insert("content-length", len.into());
                 return r;
             }
-            s.stats.gets.fetch_add(1, Ordering::Relaxed);
             let range = headers.get("range").and_then(|v| v.to_str().ok()).and_then(|r| r.strip_prefix("bytes=")).map(|r| r.to_string());
             let (status, a, b) = match range {
                 None => (StatusCode::OK, 0, len),
@@ -299,6 +298,7 @@ async fn handle(State(s): State<Arc<Inner>>, method: Method, uri: Uri, headers: 
                     (StatusCode::PARTIAL_CONTENT, a, b)
                 }
             };
+            s.stats.gets.fetch_add(1, Ordering::Relaxed); // served GETs only
             s.stats.bytes_out.fetch_add(b - a, Ordering::Relaxed);
             let mut r = (status, o.data.slice(a as usize..b as usize)).into_response();
             for (k, v) in common {
