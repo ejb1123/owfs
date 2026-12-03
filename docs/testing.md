@@ -115,3 +115,17 @@ everyone uses. It waits for `/tmp/owfs-deploy.lock`, which the Proxmox lab
 holds (shared) during a validation run, and records what's deployed:
 `cat /var/lib/owfs-deployed`. Agents: deploy only to benchmark, and say so in
 your report; the main session redeploys `phase2` afterwards.
+
+## POSIX conformance (pjdfstest through FUSE)
+
+`scripts/e2e-posix.sh [tests/<dir> ...]` starts a private cluster (6 chunk
+servers on image files in /tmp, one metadata server, ports 17460–17466 or
+`$OWFS_POSIX_PORT`), mounts it as root with `--allow-other`, and runs
+pjdfstest (built from source into /var/lib/posixfs/pjdfstest on first use)
+with `prove`. On the server, with the build output on tmpfs:
+
+    scripts/remote.sh run 'export CARGO_TARGET_DIR=/tmp/owfs-target-posixfs; \
+      cargo build --release -q -p owfs-meta -p owfs-chunkserver -p owfs-fuse && \
+      BIN=$CARGO_TARGET_DIR/release scripts/e2e-posix.sh'
+
+2026-12-03: all 238 files, 8798 tests pass.

@@ -106,6 +106,19 @@ impl From<ClientError> for Errno {
 
 pub type Result<T> = std::result::Result<T, Errno>;
 
+/// Longest name component (NAME_MAX).
+pub const NAME_MAX: usize = 255;
+
+/// A component longer than NAME_MAX is ENAMETOOLONG on every call, even
+/// lookups of names that can't exist (POSIX; pjdfstest checks it).
+fn check_len(name: &str) -> Result<()> {
+    if name.len() > NAME_MAX {
+        Err(Errno::ENAMETOOLONG)
+    } else {
+        Ok(())
+    }
+}
+
 /// Who is asking. `groups` are the supplementary groups (the primary `gid`
 /// may or may not be repeated). `umask` is applied to new inodes when the
 /// parent has no default ACL (FUSE passes the process umask; protocols that
@@ -334,6 +347,7 @@ impl PosixFs {
     }
 
     pub async fn lookup(&self, c: &Caller, parent: u64, name: &str) -> Result<Attr> {
+        check_len(name)?;
         if self.checks() {
             perm::check(c, &self.inode(parent).await?, X)?;
         }
@@ -359,6 +373,7 @@ impl PosixFs {
     }
 
     async fn mknode(&self, c: &Caller, parent: u64, name: &str, kind: Kind, mode: u32, rdev: u64, target: Option<String>) -> Result<Attr> {
+        check_len(name)?;
         self.check_create(c, parent).await?;
         let i = if self.posix {
             let req = PosixReq::MkNode {
@@ -444,6 +459,7 @@ impl PosixFs {
     }
 
     pub async fn link(&self, c: &Caller, ino: u64, parent: u64, name: &str) -> Result<Attr> {
+        check_len(name)?;
         self.need_posix()?;
         self.check_create(c, parent).await?;
         let i = self.meta.posix(PosixReq::Link { ino, parent, name: name.into() }).await?.inode.ok_or(Errno::EIO)?;
@@ -451,6 +467,7 @@ impl PosixFs {
     }
 
     async fn check_remove(&self, c: &Caller, parent: u64, name: &str) -> Result<Inode> {
+        check_len(name)?;
         let victim = self.meta.lookup(parent, name).await?;
         if self.checks() {
             perm::check_remove(c, &self.inode(parent).await?, &victim)?;
@@ -494,6 +511,8 @@ impl PosixFs {
 
     /// rename(2) / renameat2 with `RENAME_NOREPLACE` / `RENAME_EXCHANGE`.
     pub async fn rename(&self, c: &Caller, parent: u64, name: &str, new_parent: u64, new_name: &str, flags: u32) -> Result<()> {
+        check_len(name)?;
+        check_len(new_name)?;
         if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 {
             return Err(Errno::EINVAL);
         }
