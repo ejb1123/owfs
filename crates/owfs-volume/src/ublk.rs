@@ -194,9 +194,14 @@ fn serve(o: MapOpts) -> i32 {
         let (session, dev_id) = (session.clone(), dev_id.clone());
         rt.spawn(async move {
             let mut t = tokio::time::interval(RENEW_EVERY);
+            // SIGHUP: re-check the volume size now (the Proxmox plugin sends
+            // it after a resize, so a mapped device grows before a VM opens it).
+            let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).expect("signal");
             loop {
-                t.tick().await;
-                session.tick().await;
+                tokio::select! {
+                    _ = t.tick() => session.tick().await,
+                    _ = hup.recv() => {}
+                }
                 // Online resize: the volume grew (owfsctl volume resize while
                 // attached); grow the kernel device to match.
                 if let Ok(Some(size)) = session.refresh_size().await {
@@ -226,7 +231,12 @@ fn serve(o: MapOpts) -> i32 {
             .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
             .build()
     };
-    let ctrl = match build(libublk::sys::UBLK_F_UPDATE_SIZE as u64).or_else(|_| build(0)) {
+    // Also skip the kernel's partition scan (Linux 6.17+): volumes are whole
+    // disks for VMs, and a scan racing an early stop left devices stuck in
+    // del_gendisk, blocking udev and every sync() on the host.
+    const NO_AUTO_PART_SCAN: u64 = 1 << 18; // UBLK_F_NO_AUTO_PART_SCAN
+    let resize = libublk::sys::UBLK_F_UPDATE_SIZE as u64;
+    let ctrl = match build(resize | NO_AUTO_PART_SCAN).or_else(|_| build(resize)).or_else(|_| build(0)) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!("creating ublk device failed: {e} (is ublk_drv loaded, and are we root?)");
@@ -412,28 +422,33 @@ fn unmap(device: &str) -> i32 {
         eprintln!("owfs-ublk: {device:?} isn't /dev/ublkbN or N");
         return 1;
     };
-    // Ask the serving process to stop (it writes back and releases the
-    // lease, then deletes the device); fall back to deleting directly.
+    // Ask the serving process to stop (it writes back, releases the lease
+    // and deletes the device). If there's no live server (it crashed or was
+    // killed), or it doesn't stop, delete the device here: an orphaned ublk
+    // device blocks udev and every sync() on the host.
     let pid = UblkCtrl::new_simple(id).ok().map(|c| c.dev_info().ublksrv_pid);
-    match pid {
-        Some(pid) if pid > 0 => {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-            for _ in 0..600 {
-                if unsafe { libc::kill(pid, 0) } != 0 {
-                    return 0;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+    if let Some(pid) = pid.filter(|&p| p > 0 && unsafe { libc::kill(p, 0) } == 0) {
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        for _ in 0..600 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                break;
             }
-            eprintln!("owfs-ublk: server {pid} didn't stop within 60s");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            eprintln!("owfs-ublk: server {pid} didn't stop within 60s; deleting the device");
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+    if !std::path::Path::new(&format!("/dev/ublkc{id}")).exists() {
+        return 0; // the server removed it
+    }
+    match UblkCtrl::new_simple(id).and_then(|c| c.del_dev()) {
+        Ok(_) => 0,
+        Err(e) => {
+            eprintln!("owfs-ublk: {device}: {e}");
             1
         }
-        _ => match UblkCtrl::new_simple(id).and_then(|c| c.del_dev()) {
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("owfs-ublk: {device}: {e}");
-                1
-            }
-        },
     }
 }
 

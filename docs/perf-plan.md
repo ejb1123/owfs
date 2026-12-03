@@ -28,6 +28,21 @@ server lock (`scripts/remote.sh bench`).
 Clients (ublk daemons) and chunk servers each burn about half the CPU. Reads
 saturate the box; writes don't (latency/serialization too).
 
+### After integrating perf + RDMA (phase2 46e9425, same test)
+
+| | Throughput | CPU-s per GiB | % of target | vs before |
+|---|---|---|---|---|
+| Sequential read | 4.76–5.07 GiB/s | 5.6 | ~43% of one port | +15% |
+| Sequential write | **3.71 GiB/s** | **5.1** | ~37% of usable writes | **2.9×**, half the CPU |
+| Random 4k read | 325k IOPS | — | 10% | +28% |
+| Random 4k write | **503k IOPS** | 9.1 | 15% | **2.2×**, half the CPU |
+
+Where it came from: pipelined segment writer, group-append index log,
+SIMD erasure coding, far fewer copies, 4 workers per daemon instead of one per
+core, RDMA between ublk clients and chunk servers (same host, NIC loopback).
+Reads are now the laggard: one ublk queue per device and several thread
+hand-offs per request (perf report: next steps).
+
 ## Target
 
 ≤ 2 CPU-seconds per GiB end to end (client + server), with writes not

@@ -21,16 +21,18 @@ struct Cluster {
     _dir: tempfile::TempDir,
     meta_url: String,
     servers: Vec<JoinHandle<()>>,
+    addrs: Vec<String>,
 }
 
 impl Cluster {
     async fn start(n: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let (mut urls, mut servers) = (Vec::new(), Vec::new());
+        let (mut urls, mut servers, mut addrs) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..n {
             let store = ChunkStore::create_image(dir.path().join(format!("cs{i}.img")), 48 << 20, 64 * 1024).await.unwrap();
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             urls.push(format!("http://{}", l.local_addr().unwrap()));
+            addrs.push(l.local_addr().unwrap().to_string());
             servers.push(tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() }));
         }
         let io = IoEngine::start(FileDevice::create_image(dir.path().join("meta.img"), 16 << 20).unwrap(), IoOptions::default())
@@ -40,7 +42,7 @@ impl Cluster {
         let meta_url = format!("http://{}", l.local_addr().unwrap());
         let router = owfs_meta::router(Arc::new(svc));
         tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
-        Self { _dir: dir, meta_url, servers }
+        Self { _dir: dir, meta_url, servers, addrs }
     }
 
     fn meta(&self) -> MetaClient {
@@ -64,6 +66,15 @@ impl Cluster {
             v.reload(true).await.unwrap();
         }
         v
+    }
+
+    /// Bring a killed chunk server back on the same address and device.
+    async fn restart(&mut self, i: usize) {
+        let path = self._dir.path().join(format!("cs{i}.img"));
+        let io = IoEngine::start(FileDevice::open_with_wait(&path, std::time::Duration::from_secs(5)).unwrap(), IoOptions::default()).unwrap();
+        let store = ChunkStore::open(io).await.unwrap();
+        let l = tokio::net::TcpListener::bind(&self.addrs[i]).await.unwrap();
+        self.servers[i] = tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() });
     }
 
     async fn kill(&mut self, i: usize) {
@@ -317,14 +328,20 @@ async fn degraded_epochs_and_no_epoch_storm() {
     // The one node epoch 1 doesn't use, so no epoch loses more than m.
     let victim = *last.iter().find(|&&n| n != NO_NODE && !used.contains(&n)).unwrap();
     c.kill(victim as usize).await;
+    // Writes would wait up to a minute for nodes to come back; this test
+    // wants the failure itself.
+    v.set_write_patience(std::time::Duration::from_secs(1));
     let t = std::time::Instant::now();
     for i in 0..5u64 {
         v.write(1_000_000 + i * 4096, &pattern(4096, 9)).await.unwrap();
         assert!(v.flush().await.is_err(), "too few nodes to write safely");
     }
     assert!(t.elapsed() < std::time::Duration::from_secs(10), "failing writes must not hang: {:?}", t.elapsed());
+    // A dead node is retried at most once per 2 s (it might be restarting):
+    // at most one epoch per 2 s, never one per attempt.
     let after = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.len();
-    assert!(after <= epochs + 1, "no epoch storm: {epochs} -> {after}");
+    let bound = epochs + 1 + (t.elapsed().as_secs() / 2) as usize;
+    assert!(after <= bound, "no epoch storm: {epochs} -> {after} in {:?}", t.elapsed());
     // Acknowledged data is all still there (4 of 6 shards = k).
     assert_eq!(c.open(ino, false).await.read(0, 700_000).await.unwrap(), &image[..700_000]);
 }
@@ -496,4 +513,33 @@ async fn log_writer_panic_fails_flush_then_recovers() {
     }
     assert_eq!(v.read(0, size).await.unwrap(), image);
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image, "replay");
+}
+
+/// A rolling restart under load: two of six chunk servers go away (4 left,
+/// below the k+1 = 5 write quorum) and come back on the same addresses a few
+/// seconds later. The flush waits it out instead of failing the I/O.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_ride_out_chunk_servers_restarting() {
+    let mut c = Cluster::start(6).await;
+    let size = 2 << 20;
+    let ino = c.volume("v", size).await;
+    let v = c.open(ino, true).await;
+    let a = pattern(400_000, 1);
+    v.write(0, &a).await.unwrap();
+    v.flush().await.unwrap();
+    c.kill(1).await;
+    c.kill(4).await;
+    let b = pattern(300_000, 2);
+    v.write(1_000_000, &b).await.unwrap();
+    let t = std::time::Instant::now();
+    let (flushed, _) = tokio::join!(v.flush(), async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        c.restart(1).await;
+        c.restart(4).await;
+    });
+    flushed.expect("the flush waits for the nodes to return");
+    assert!(t.elapsed() >= std::time::Duration::from_secs(3), "it really waited ({:?})", t.elapsed());
+    let r = c.open(ino, false).await;
+    assert_eq!(r.read(0, 400_000).await.unwrap(), a);
+    assert_eq!(r.read(1_000_000, 300_000).await.unwrap(), b);
 }
