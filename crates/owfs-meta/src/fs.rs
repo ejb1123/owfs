@@ -308,7 +308,11 @@ pub enum Op {
 /// | 1     | everything up to and including `SetLevel` (the baseline) |
 /// | 2     | `SetNodeDomain` (failure domains) |
 /// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`, `SegSnapshot`, `SegSnapshotDelete` (segment-log volumes) |
-pub const MAX_LEVEL: u32 = 3;
+/// | 4     | `Clone` of a segment volume (linked clone: a new segment log whose unwritten blocks read from the origin snapshot) |
+pub const MAX_LEVEL: u32 = 4;
+
+/// Cluster level at which `Clone` accepts a segment volume.
+pub const SEG_CLONE_LEVEL: u32 = 4;
 
 impl Op {
     /// Cluster feature level needed before this op may be committed.
@@ -740,6 +744,19 @@ impl Fs {
         }
     }
 
+    /// Refuse (EBUSY) to drop a segment volume, or one of its snapshots,
+    /// that a linked clone reads from.
+    fn check_not_seg_base(&self, ino: u64, snapshot: Option<&str>) -> FsResult<()> {
+        let used = self.inodes.values().any(|i| {
+            i.seg.is_some() && i.origin.as_ref().is_some_and(|o| o.ino == ino && snapshot.is_none_or(|s| s == o.snapshot))
+        });
+        if used {
+            Err(FsError::Busy)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn check(&self, op: &Op) -> FsResult<()> {
         if op.min_level() > self.level {
             return Err(FsError::NotSupported);
@@ -760,9 +777,11 @@ impl Fs {
                 }
             }
             Op::Unlink { parent, name, .. } => {
-                if self.lookup(*parent, name)?.kind == Kind::Dir {
+                let i = self.lookup(*parent, name)?;
+                if i.kind == Kind::Dir {
                     return Err(FsError::IsDir);
                 }
+                self.check_not_seg_base(i.ino, None)?;
             }
             Op::Rmdir { parent, name, .. } => {
                 let i = self.lookup(*parent, name)?;
@@ -787,6 +806,8 @@ impl Fs {
                         (Kind::Dir, Kind::Dir) if !self.dirs[&dst.ino].is_empty() => return Err(FsError::NotEmpty),
                         (Kind::Dir, Kind::File) => return Err(FsError::NotDir),
                         (Kind::File, Kind::Dir) => return Err(FsError::IsDir),
+                        // Replacing a file deletes it: not a clone's base.
+                        (Kind::File, Kind::File) => self.check_not_seg_base(dst.ino, None)?,
                         _ => {}
                     }
                 }
@@ -861,10 +882,18 @@ impl Fs {
                 if i.kind != Kind::File {
                     return Err(FsError::IsDir);
                 }
-                if i.seg.is_some() {
-                    return Err(FsError::NotSupported);
+                match &i.seg {
+                    // Same op, new meaning for segment volumes: only once
+                    // every server can replay it (the level is replicated
+                    // state, so this is deterministic on every replica).
+                    Some(_) if self.level < SEG_CLONE_LEVEL => return Err(FsError::NotSupported),
+                    Some(seg) => {
+                        seg.snapshot(snapshot).ok_or(FsError::NotFound)?;
+                    }
+                    None => {
+                        self.snap(*src, snapshot)?;
+                    }
                 }
-                self.snap(*src, snapshot)?;
                 check_name(name)?;
                 if self.dir(*parent)?.contains_key(name) {
                     return Err(FsError::Exists);
@@ -943,6 +972,7 @@ impl Fs {
             Op::SegSnapshotDelete { ino, name } => {
                 let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
                 seg.snapshot(name).ok_or(FsError::NotFound)?;
+                self.check_not_seg_base(*ino, Some(name))?;
             }
             Op::UpdateEpochPlacement { ino, epoch, old, nodes } => {
                 let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
@@ -1136,6 +1166,32 @@ impl Fs {
                 i.size = snap.size;
                 i.mtime_ns = now;
                 i.ctime_ns = now;
+            }
+            Op::Clone { src, snapshot, parent, name, ino, mode, now } if self.inodes[&src].seg.is_some() => {
+                // Linked clone of a segment volume: an empty segment log
+                // layered over the origin snapshot (which stays pinned:
+                // deleting it, or its volume, is refused while clones exist).
+                let size = self.inodes[&src].seg.as_ref().unwrap().snapshot(&snapshot).unwrap().size;
+                let layout = self.inodes[&src].layout;
+                self.inodes.insert(
+                    ino,
+                    Inode {
+                        ino,
+                        kind: Kind::File,
+                        mode,
+                        size,
+                        mtime_ns: now,
+                        ctime_ns: now,
+                        nlink: 1,
+                        parent: 0,
+                        layout,
+                        origin: Some(Origin { ino: src, snapshot }),
+                        wal: None,
+                        seg: Some(SegLog::default()),
+                    },
+                );
+                self.link(parent, name, ino, now);
+                self.next_ino = self.next_ino.max(ino + 1);
             }
             Op::Clone { src, snapshot, parent, name, ino, mode, now } => {
                 let snap = self.snaps[&src][&snapshot].clone();
@@ -1437,6 +1493,41 @@ mod tests {
         freed.sort_by_key(|f| f.version);
         assert_eq!(freed, vec![gone(f, 0, 10), gone(c, 1, 31)]);
         assert!(fs.all_stripes().is_empty(), "no leaked chunks");
+    }
+
+    /// Cloning a segment volume is a level-4 meaning of `Clone`: refused
+    /// below it, and a clone pins its origin (volume and snapshot).
+    #[test]
+    fn segment_clones_need_level_4_and_pin_their_origin() {
+        let mut fs = new_fs();
+        run(&mut fs, Op::SetLevel { level: 3 }).unwrap();
+        let f = create(&mut fs, ROOT, "base").unwrap();
+        run(&mut fs, Op::SegInit { ino: f }).unwrap();
+        run(&mut fs, Op::EpochStart { ino: f, nodes: (0..6).collect(), seal: None }).unwrap();
+        let ckpt = MapCheckpoint { epoch: 1, first_seg: 1, nsegs: 1, bytes: 8 };
+        run(&mut fs, Op::SegSnapshot { ino: f, name: "s1".into(), ckpt, size: 4096, now: 2 }).unwrap();
+        let c = fs.next_ino();
+        let clone = Op::Clone { src: f, snapshot: "s1".into(), parent: ROOT, name: "c".into(), ino: c, mode: 0o600, now: 3 };
+        assert_eq!(run(&mut fs, clone.clone()), Err(FsError::NotSupported), "level 3 can't replay it");
+        run(&mut fs, Op::SetLevel { level: 4 }).unwrap();
+        run(&mut fs, clone).unwrap();
+        let ci = fs.get(c).unwrap();
+        assert_eq!(ci.size, 4096);
+        assert_eq!(ci.origin, Some(Origin { ino: f, snapshot: "s1".into() }));
+        assert_eq!(ci.seg, Some(SegLog::default()), "an empty log of its own");
+        assert_eq!(run(&mut fs, Op::SegSnapshotDelete { ino: f, name: "s1".into() }), Err(FsError::Busy));
+        assert_eq!(run(&mut fs, Op::Unlink { parent: ROOT, name: "base".into(), now: 4 }), Err(FsError::Busy));
+        let other = create(&mut fs, ROOT, "other").unwrap();
+        assert_eq!(rename(&mut fs, ROOT, "other", ROOT, "base"), Err(FsError::Busy), "replacing it deletes it");
+        let _ = other;
+        let d = fs.next_ino();
+        assert_eq!(
+            run(&mut fs, Op::Clone { src: f, snapshot: "nope".into(), parent: ROOT, name: "d".into(), ino: d, mode: 0o600, now: 5 }),
+            Err(FsError::NotFound)
+        );
+        run(&mut fs, Op::Unlink { parent: ROOT, name: "c".into(), now: 6 }).unwrap();
+        run(&mut fs, Op::SegSnapshotDelete { ino: f, name: "s1".into() }).unwrap();
+        run(&mut fs, Op::Unlink { parent: ROOT, name: "base".into(), now: 7 }).unwrap();
     }
 
     #[test]
