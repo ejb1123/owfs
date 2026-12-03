@@ -713,6 +713,32 @@ mod tests {
         fs
     }
 
+    /// Every sharding op survives the JSON the Raft log and AppendEntries use.
+    #[test]
+    fn shard_ops_roundtrip_through_json() {
+        let a = populated();
+        let evens = evens(&a);
+        let mut global = a.global();
+        global.map.assign(0, &evens, 1);
+        global.map.groups.insert(1, GroupInfo { members: vec!["http://a".into()], initial: vec!["http://a".into()] });
+        let part = a.export_buckets(0, &evens, 50).remove(0);
+        let ops = vec![
+            Op::GlobalSync { global },
+            Op::GroupCreate { id: 1, members: vec!["http://a".into()] },
+            Op::MoveBegin { id: 1, fs: 0, buckets: evens.clone(), from: 0, to: 1 },
+            Op::BucketFreeze { fs: 0, buckets: Buckets::All },
+            Op::BucketImport { part: Box::new(part) },
+            Op::TxnPrepare { id: 7, ops: vec![super::TxnOp::DropInode { ino: 5 }] },
+            Op::TxnBegin { id: 7, plan: vec![(1, vec![super::TxnOp::SetParent { ino: 5, parent: 1 }])], now: 1 },
+        ];
+        for op in ops {
+            let e = crate::raft::Entry { term: 3, op };
+            let j = serde_json::to_string(&e).unwrap();
+            let back: crate::raft::Entry = serde_json::from_str(&j).unwrap_or_else(|err| panic!("{err}: {}", &j[..j.len().min(300)]));
+            assert_eq!(back.op, e.op);
+        }
+    }
+
     /// Even buckets (ROOT = inode 1 stays put), closed over clone families.
     fn evens(fs: &Fs) -> Buckets {
         fs.clone_closure(0, &Buckets::Some((0..NB).filter(|b| b % 2 == 0).collect()))

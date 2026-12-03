@@ -17,6 +17,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub type GroupId = u32;
 
+/// Maps with integer keys travel as lists of pairs: inside an internally
+/// tagged `Op`, serde buffers the content and can't read integer map keys
+/// back from JSON strings.
+mod pairs {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<K: Serialize + Ord, V: Serialize, S: Serializer>(m: &BTreeMap<K, V>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(m.iter())
+    }
+
+    pub fn deserialize<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<K, V>, D::Error> {
+        Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
+    }
+}
+
 /// The root group: cluster-global state, the routing table, the
 /// transaction coordinator. The pre-sharding single group becomes it.
 pub const ROOT_GROUP: GroupId = 0;
@@ -159,7 +177,7 @@ impl Buckets {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ownership {
     pub default_all: bool,
-    #[serde(default)]
+    #[serde(default, with = "pairs")]
     pub fs: BTreeMap<u32, Buckets>,
 }
 
@@ -257,12 +275,13 @@ pub struct ShardMap {
     pub epoch: u64,
     /// Groups other than the root (whose members come from its own Raft
     /// configuration). Also lists the root once it's known.
+    #[serde(with = "pairs")]
     pub groups: BTreeMap<GroupId, GroupInfo>,
     /// Filesystem -> group, for filesystems not in the root group.
-    #[serde(default)]
+    #[serde(default, with = "pairs")]
     pub homes: BTreeMap<u32, GroupId>,
     /// Split filesystems: one group per bucket.
-    #[serde(default)]
+    #[serde(default, with = "pairs")]
     pub splits: BTreeMap<u32, Vec<GroupId>>,
     #[serde(default)]
     pub moves: Vec<BucketMove>,

@@ -280,7 +280,6 @@ impl MetaNode {
     /// Push one move as far as it goes. Every step is idempotent.
     async fn drive_move(&self, map: &ShardMap, m: &BucketMove) -> Result<(), String> {
         let req = BucketsReq { fs: m.fs, buckets: m.buckets.clone() };
-        let q = format!("?fs={}&buckets={}", m.fs, m.buckets.describe());
         if !m.committed {
             if let Err(e) = self.post::<_, ()>(map, m.from, "/bucket/freeze", &req).await {
                 if e.contains("EINVAL") || e.contains("EWRONGGROUP") {
@@ -292,14 +291,14 @@ impl MetaNode {
                 }
                 return Err(e);
             }
-            let parts: Vec<BucketPart> = self.get(map, m.from, &format!("/bucket/export{q}")).await?;
+            let parts: Vec<BucketPart> = self.post(map, m.from, "/bucket/export", &req).await?;
             // Discard anything a failed earlier attempt left on the target.
             self.post::<_, ()>(map, m.to, "/bucket/drop", &req).await?;
             for p in &parts {
                 self.post::<_, ()>(map, m.to, "/bucket/import", p).await?;
             }
             self.root_op(Op::MoveCommit { id: m.id }).await?;
-            tracing::info!(id = m.id, fs = m.fs, buckets = %m.buckets.describe(), from = m.from, to = m.to, parts = parts.len(), "bucket move committed");
+            tracing::info!(id = m.id, fs = m.fs, buckets = m.buckets.iter().count(), from = m.from, to = m.to, parts = parts.len(), "bucket move committed");
         }
         self.post::<_, ()>(map, m.to, "/bucket/activate", &req).await?;
         self.post::<_, ()>(map, m.from, "/bucket/drop", &req).await?;
@@ -326,8 +325,8 @@ impl MetaNode {
         let mut ids = Vec::new();
         for (from, set) in by_from {
             let want = Buckets::Some(set);
-            let q = format!("/bucket/closure?fs={fs}&buckets={}", want.describe());
-            let closed: Buckets = self.get(&map, from, &q).await.map_err(MetaError::Membership)?;
+            let closed: Buckets =
+                self.post(&map, from, "/bucket/closure", &BucketsReq { fs, buckets: want }).await.map_err(MetaError::Membership)?;
             let closed = closed.intersect(&map.buckets_of(fs, from));
             ids.push(self.root.move_begin(MoveBeginReq { fs, buckets: closed, from, to }).await?);
         }

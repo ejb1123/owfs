@@ -902,7 +902,7 @@ pub(crate) async fn ticker(svc: Weak<MetaService>) {
             if lost {
                 // Can't reach a majority: stop accepting proposals that can
                 // never commit, so clients move on to the new leader.
-                tracing::warn!(term = c.term, "lost contact with a majority; stepping down");
+                tracing::warn!(group = s.raft.group, term = c.term, "lost contact with a majority; stepping down");
                 let term = c.term;
                 c.step_down(term, &s.raft);
                 c.leader = None;
@@ -957,7 +957,7 @@ pub(crate) async fn election(s: &MetaService, transfer: bool) {
         (req, peers)
     };
     s.persist_hard_state().await;
-    tracing::debug!(term = req.term, "starting election");
+    tracing::debug!(group = s.raft.group, term = req.term, "starting election");
 
     let mut votes = 1;
     enum Outcome {
@@ -1009,7 +1009,7 @@ pub(crate) async fn election(s: &MetaService, transfer: bool) {
         Outcome::Continue | Outcome::Over => {}
         Outcome::SteppedDown => s.persist_hard_state().await,
         Outcome::Won => {
-            tracing::info!(term = req.term, "elected leader");
+            tracing::info!(group = s.raft.group, term = req.term, transfer, "elected leader");
             s.replicate.notify_waiters();
             // Commit everything from earlier terms by committing an
             // entry from ours (Raft §5.4.2).

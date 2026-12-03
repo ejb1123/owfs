@@ -148,6 +148,10 @@ async fn moves_done(m: &MetaClient) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn buckets_move_between_groups_and_clients_follow() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("OWFS_TEST_LOG").unwrap_or_else(|_| "warn".into()))
+        .with_test_writer()
+        .try_init();
     let mut c = Cluster::start(3).await;
     let m = c.client();
     eventually("a root leader", 10, || async { m.config().await.is_ok() }).await;
@@ -256,7 +260,8 @@ async fn buckets_move_between_groups_and_clients_follow() {
     // Rmdir of a remote, non-empty then empty directory.
     for k in 0..16 {
         let sub = m.lookup(d0, &format!("sub{k}")).await.unwrap().ino;
-        assert!(matches!(m.rmdir(d0, &format!("sub{k}")).await, Err(ClientError::Fs(FsError::NotEmpty))));
+        let r = m.rmdir(d0, &format!("sub{k}")).await;
+        assert!(matches!(r, Err(ClientError::Fs(FsError::NotEmpty))), "sub{k} (group {}): {r:?}", map.group_of(sub));
         m.unlink(sub, "x").await.unwrap();
         m.rmdir(d0, &format!("sub{k}")).await.unwrap();
     }

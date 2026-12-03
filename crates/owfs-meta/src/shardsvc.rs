@@ -7,7 +7,7 @@ use crate::fs::{BucketPart, FsError, Kind, Op, Prepared, TxnId, TxnOp, ALLOCATE_
 use crate::shard::{Buckets, Global, GroupId, ShardMap, ROOT_GROUP};
 use crate::{MetaError, MetaService, Mutated};
 use axum::{
-    extract::{Query, State},
+    extract::State,
     routing::{get, post},
     Json, Router,
 };
@@ -18,20 +18,6 @@ use std::sync::Arc;
 pub struct BucketsReq {
     pub fs: u32,
     pub buckets: Buckets,
-}
-
-/// Query form of `BucketsReq` (`?fs=0&buckets=0-99,200`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BucketsQuery {
-    pub fs: u32,
-    pub buckets: String,
-}
-
-impl BucketsQuery {
-    fn parse(&self) -> Result<BucketsReq, MetaError> {
-        let buckets = Buckets::parse(&self.buckets).ok_or(MetaError::Fs(FsError::Invalid))?;
-        Ok(BucketsReq { fs: self.fs, buckets })
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,10 +292,7 @@ pub(crate) fn routes() -> Router<Arc<MetaService>> {
         )
         .route(
             "/bucket/export",
-            get(|State(s): Svc, Query(q): Query<BucketsQuery>| async move {
-                let r = q.parse()?;
-                R::Ok(Json(s.bucket_export(r.fs, &r.buckets).await?))
-            }),
+            post(|State(s): Svc, Json(r): Json<BucketsReq>| async move { R::Ok(Json(s.bucket_export(r.fs, &r.buckets).await?)) }),
         )
         .route(
             "/txn/prepare",
@@ -329,9 +312,6 @@ pub(crate) fn routes() -> Router<Arc<MetaService>> {
         )
         .route(
             "/bucket/closure",
-            get(|State(s): Svc, Query(q): Query<BucketsQuery>| async move {
-                let r = q.parse()?;
-                R::Ok(Json(s.bucket_closure(r.fs, &r.buckets).await?))
-            }),
+            post(|State(s): Svc, Json(r): Json<BucketsReq>| async move { R::Ok(Json(s.bucket_closure(r.fs, &r.buckets).await?)) }),
         )
 }
