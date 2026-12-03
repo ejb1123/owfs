@@ -279,6 +279,28 @@ impl Client {
         ranked.into_iter().filter(|n| t.state.get(n) == Some(&NodeState::Up)).collect()
     }
 
+    /// Nodes currently up.
+    pub fn up_nodes(&self) -> Vec<u32> {
+        let t = self.nodes.read().unwrap();
+        let mut v: Vec<u32> = t.state.iter().filter(|(_, s)| **s == NodeState::Up).map(|(n, _)| *n).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// A chunk server's (bytes used, bytes total) for chunk data, from its
+    /// `/usage` endpoint (None if unreachable).
+    pub async fn node_usage(&self, node: u32) -> Option<(u64, u64)> {
+        let url = self.nodes.read().unwrap().urls.get(&node)?.clone();
+        let r = self.http.get(format!("{url}/usage")).timeout(Duration::from_secs(2)).send().await.ok()?;
+        #[derive(serde::Deserialize)]
+        struct Usage {
+            used_bytes: u64,
+            total_bytes: u64,
+        }
+        let u: Usage = r.error_for_status().ok()?.json().await.ok()?;
+        Some((u.used_bytes, u.total_bytes))
+    }
+
     pub async fn delete_shard(&self, node: u32, c: &ChunkId) {
         if let Some(w) = self.wire(node) {
             let _ = w.delete(c).await;

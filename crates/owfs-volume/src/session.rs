@@ -246,6 +246,11 @@ impl Session {
         })
     }
 
+    /// Segment-log counters and space accounting (None for stripe volumes).
+    pub async fn seg_stats(&self) -> Option<owfs_client::seglog::SegStats> {
+        self.cache.read().await.shared().map(|v| v.stats())
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

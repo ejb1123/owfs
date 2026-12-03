@@ -47,6 +47,7 @@ use owfs_core::{ChunkId, StripeId};
 use owfs_ec::decode_stripe;
 use owfs_meta::fs::{FsError, MapCheckpoint, SegLog, NO_NODE, SEG_STRIPE};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -540,6 +541,45 @@ impl From<ClientError> for LogError {
     }
 }
 
+/// Write and cleaner counters for one volume (since open). Shard bytes are
+/// what the chunk servers were asked to store (data + parity + summaries,
+/// map checkpoints included); each shard also costs the chunk store one
+/// 4 KiB header block, counted in `shards`.
+#[derive(Debug, Default)]
+pub struct SegCounters {
+    pub shard_bytes: std::sync::atomic::AtomicU64,
+    pub shards: std::sync::atomic::AtomicU64,
+    pub segments: std::sync::atomic::AtomicU64,
+    /// Of `shard_bytes`: map checkpoint segments.
+    pub ckpt_shard_bytes: std::sync::atomic::AtomicU64,
+    pub checkpoints: std::sync::atomic::AtomicU64,
+    /// Blocks the cleaner relocated, epochs it freed, passes that freed any.
+    pub clean_blocks: std::sync::atomic::AtomicU64,
+    pub clean_epochs: std::sync::atomic::AtomicU64,
+    pub clean_passes: std::sync::atomic::AtomicU64,
+    /// Wall time inside cleaner passes (microseconds).
+    pub clean_us: std::sync::atomic::AtomicU64,
+}
+
+/// A point-in-time copy of `SegCounters` plus space accounting.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SegStats {
+    pub shard_bytes: u64,
+    pub shards: u64,
+    pub segments: u64,
+    pub ckpt_shard_bytes: u64,
+    pub checkpoints: u64,
+    pub clean_blocks: u64,
+    pub clean_epochs: u64,
+    pub clean_passes: u64,
+    pub clean_us: u64,
+    /// Live blocks (in the map) and blocks of capacity in sealed epochs.
+    pub live_blocks: u64,
+    pub sealed_cap_blocks: u64,
+    pub epochs: u64,
+    pub map_extents: u64,
+}
+
 /// Everything a volume's readers, writers and log writer share.
 struct State {
     /// When recently failed nodes were last given another chance.
@@ -610,6 +650,7 @@ struct Shared {
     writer_dead: std::sync::atomic::AtomicBool,
     /// How long writes ride out unavailable nodes (milliseconds).
     patience_ms: std::sync::atomic::AtomicU64,
+    counters: SegCounters,
 }
 
 /// A segment-log volume: open as a reader (replayed map, refreshed from the
@@ -694,6 +735,7 @@ impl SegVolume {
             pin_cache: Mutex::default(),
             panic_next_put: Default::default(),
             writer_dead: Default::default(),
+            counters: SegCounters::default(),
         };
         let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()) };
         v.replay_all().await?;
@@ -1344,6 +1386,7 @@ impl SegVolume {
             let mut st = sh.st.lock().unwrap();
             st.checkpoint = Some(ckpt);
             st.segs_since_ckpt = 0;
+            sh.counters.checkpoints.fetch_add(1, Relaxed);
             return Ok(());
         }
         Err(ClientError::Meta(format!("volume {}: could not write a map checkpoint", sh.ino)))
@@ -1395,6 +1438,7 @@ impl SegVolume {
         if victims.is_empty() {
             return Ok((0, 0));
         }
+        let t0 = Instant::now();
         victims.sort_by(|a, b| a.0.total_cmp(&b.0));
         victims.truncate(max_victims);
 
@@ -1451,6 +1495,11 @@ impl SegVolume {
             }
         }
         tracing::info!(ino = self.sh.ino, freed, moved, "segment cleaner pass");
+        let c = &self.sh.counters;
+        c.clean_blocks.fetch_add(moved, Relaxed);
+        c.clean_epochs.fetch_add(freed as u64, Relaxed);
+        c.clean_passes.fetch_add(1, Relaxed);
+        c.clean_us.fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
         self.purge(grace).await;
         Ok((freed, moved))
     }
@@ -1478,6 +1527,28 @@ impl SegVolume {
                 }
             }
             while dels.next().await.is_some() {}
+        }
+    }
+
+    /// Write/cleaner counters since open, and current space accounting.
+    pub fn stats(&self) -> SegStats {
+        let c = &self.sh.counters;
+        let usage = self.epoch_usage();
+        let st = self.st();
+        SegStats {
+            shard_bytes: c.shard_bytes.load(Relaxed),
+            shards: c.shards.load(Relaxed),
+            segments: c.segments.load(Relaxed),
+            ckpt_shard_bytes: c.ckpt_shard_bytes.load(Relaxed),
+            checkpoints: c.checkpoints.load(Relaxed),
+            clean_blocks: c.clean_blocks.load(Relaxed),
+            clean_epochs: c.clean_epochs.load(Relaxed),
+            clean_passes: c.clean_passes.load(Relaxed),
+            clean_us: c.clean_us.load(Relaxed),
+            live_blocks: st.map.iter().filter(|(_, _, t)| matches!(t, Target::At { .. })).map(|(_, l, _)| l).sum(),
+            sealed_cap_blocks: usage.iter().map(|u| u.2).sum(),
+            epochs: st.epochs.len() as u64,
+            map_extents: st.map.len() as u64,
         }
     }
 
@@ -1726,10 +1797,19 @@ impl Shared {
         let puts = futures::future::join_all(shards.into_iter().enumerate().filter(|(i, _)| nodes[*i] != NO_NODE).map(|(i, sh)| {
             let c = seg_chunk(self.ino, epoch, seg, i);
             let node = nodes[i];
-            async move { (node, self.data.put_shard(node, &c, sh).await) }
+            let len = sh.len();
+            async move { (node, len, self.data.put_shard(node, &c, sh).await) }
         }))
         .await;
-        let failed: Vec<u32> = puts.iter().filter(|(_, ok)| !ok).map(|(n, _)| *n).collect();
+        let failed: Vec<u32> = puts.iter().filter(|(_, _, ok)| !ok).map(|(n, _, _)| *n).collect();
+        let bytes: u64 = puts.iter().filter(|p| p.2).map(|p| p.1 as u64).sum();
+        let c = &self.counters;
+        c.shard_bytes.fetch_add(bytes, Relaxed);
+        c.shards.fetch_add((puts.len() - failed.len()) as u64, Relaxed);
+        c.segments.fetch_add(1, Relaxed);
+        if kind == KIND_MAP {
+            c.ckpt_shard_bytes.fetch_add(bytes, Relaxed);
+        }
         (puts.len() - failed.len(), failed)
     }
 
