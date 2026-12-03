@@ -13,7 +13,8 @@ Run them on the dev server: `scripts/remote.sh test -p owfs-chaos`
 
 | Assumption | Test | Status |
 |---|---|---|
-| A segment acknowledged at k+1 of k+m shards, then m more nodes lost before repair (including the node that never got its shard): reads fail, never return wrong or zeroed data; with the nodes back the data reads correctly | `kplus1::segments_ack_at_k_plus_1_then_lose_m` | untested |
+| A segment acknowledged at k+1 of k+m shards, then m more nodes lost before repair (including the node that never got its shard): reads fail, never return wrong or zeroed data; with the nodes back the data reads correctly | `kplus1::segments_ack_at_k_plus_1_then_lose_m` | blocked by 4a (a silent node stalls the k+1 ack itself) |
+| The k+1 ack doesn't wait for the slowest shard: `put_segment` joins *all* k+m puts, so every segment waits for the slowest node (up to the 10 s request timeout) | | open question → reduce/readpath (seglog write side): acknowledge at k+1 and let the rest finish in the background? |
 | Ack at k+1, the writer crashes, one more node is lost: k shards are left and the new writer replays the acknowledged write | `kplus1::segments_ack_at_k_plus_1_kill_writer_lose_one` | untested |
 | Stripe volumes: a synced write acknowledged with 2 of 3 WAL copies, writer crashes before write-back, one of the 2 copies lost: unavailable or correct, never the old data served as current; with the copy back, the write is recovered | `kplus1::stripes_wal_ack_at_2_of_3_then_lose_one` | untested |
 
@@ -43,7 +44,8 @@ older lease generation (design-fencing.md); chunk servers need no check.
 
 | Assumption | Test | Status |
 |---|---|---|
-| Nodes down just under / just over the write patience; slow-but-up nodes (delayed acks, half-open TCP); flapping nodes | | untested |
+| 4a. A chunk server that accepts connections but never answers (SIGSTOPped or hung process; the kernel still completes TCP handshakes) costs at most the request timeout, then writes route around it | `wire::silent_server_fails_requests_in_time` (ignored until fixed), `kplus1::segments_ack_at_k_plus_1_kill_writer_lose_one` | **violated**: `owfs-wire` `Conn::connect` runs only the TCP connect (and TLS) under its 2 s timeout; the OWD1 handshake reads wait forever, holding the client's per-node dial lock, so every later request to that node waits too. A segment write needing k+1 of k+m shards never acknowledges. → perf |
+| Nodes down just under / just over the write patience; slow-but-up nodes (delayed acks); flapping nodes | | untested |
 
 ## 5. Unflushed guest writes
 
