@@ -28,7 +28,7 @@ use crate::meta::MetaClient;
 use crate::{new_version, Client, ClientError};
 use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_core::{ChunkId, StripeId};
-use owfs_meta::fs::{StripeLoc, StripeWrite, WAL_STRIPE};
+use owfs_meta::fs::{StripeLoc, StripeWrite, NO_NODE, WAL_STRIPE};
 use owfs_meta::CommitReq;
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -360,6 +360,11 @@ impl StripeCache {
         }
     }
 
+    /// Shard bytes this cache's data client has read from chunk servers.
+    pub fn data_client_bytes(&self) -> u64 {
+        self.data.shard_bytes_read()
+    }
+
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -417,6 +422,53 @@ impl StripeCache {
         Ok(v)
     }
 
+    /// Bytes `a..b` of a stored stripe, reading only the 4 KiB blocks of the
+    /// data shards that hold them (range reads, verified end to end). None
+    /// means "use the whole-stripe path": a shard unavailable, log records
+    /// overlaid, or nothing gained.
+    async fn load_part(&self, stripe: u64, a: usize, b: usize) -> Option<Vec<u8>> {
+        if self.overlay.contains_key(&stripe) {
+            return None;
+        }
+        let sb = self.sb();
+        let start = stripe * sb;
+        let loc = self.map.lock().unwrap().get(&stripe).cloned();
+        let Some(loc) = loc.filter(|l| start < self.size && l.version != 0) else {
+            return Some(vec![0; b - a]); // hole or past the end
+        };
+        if let Some(hit) = self.clean.lock().unwrap().get((stripe, loc.version)) {
+            return Some(hit[a..b].to_vec());
+        }
+        // Bytes at or past the file size read as zeros (a shrink leaves old
+        // data behind in the last stripe).
+        let hi = b.min((self.size - start) as usize);
+        let mut out = Vec::with_capacity(b - a);
+        if a < hi {
+            const BLK: usize = owfs_wire::RANGE_BLOCK;
+            let cs = self.data.layout().chunk_size();
+            let mut reads = Vec::new();
+            for i in a / cs..=(hi - 1) / cs {
+                let (lo_i, hi_i) = (a.max(i * cs) - i * cs, hi.min((i + 1) * cs) - i * cs);
+                let node = *loc.nodes.get(i)?;
+                if node == NO_NODE {
+                    return None;
+                }
+                let first = lo_i / BLK;
+                let count = hi_i.div_ceil(BLK) - first;
+                let c = ChunkId { stripe: StripeId { inode: loc.ino, stripe }, version: loc.version, index: i as u8 };
+                reads.push(async move {
+                    let d = self.data.get_shard_range(node, &c, first as u32, count as u32).await?;
+                    d.get(lo_i - first * BLK..hi_i - first * BLK).map(|s| s.to_vec())
+                });
+            }
+            for part in futures::future::join_all(reads).await {
+                out.extend_from_slice(&part?);
+            }
+        }
+        out.resize(b - a, 0);
+        Some(out)
+    }
+
     fn check_range(&self, off: u64, len: u64) -> Result<(), ClientError> {
         if !self.growable && off.checked_add(len).is_none_or(|end| end > self.size) {
             return Err(ClientError::OutOfRange { off, len, size: self.size });
@@ -443,9 +495,23 @@ impl StripeCache {
         let len = if self.growable { len.min(self.size.saturating_sub(off)) } else { len };
         self.check_range(off, len)?;
         let pieces = self.pieces(off, len);
-        // Fetch every non-dirty stripe the range touches, concurrently.
+        let sb = self.sb() as usize;
+        // Small pieces (up to a quarter stripe): read just their blocks.
+        let mut parts: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut tries: FuturesUnordered<_> = pieces
+            .iter()
+            .filter(|(s, a, b)| !self.dirty.contains_key(s) && (b - a) * 4 <= sb)
+            .map(|&(s, a, b)| async move { (s, self.load_part(s, a, b).await) })
+            .collect();
+        while let Some((s, r)) = tries.next().await {
+            if let Some(v) = r {
+                parts.insert(s, v);
+            }
+        }
+        drop(tries);
+        // Fetch every other non-dirty stripe the range touches, concurrently.
         let mut loaded: HashMap<u64, Vec<u8>> = HashMap::new();
-        let mut todo = pieces.iter().map(|p| p.0).filter(|s| !self.dirty.contains_key(s));
+        let mut todo = pieces.iter().map(|p| p.0).filter(|s| !self.dirty.contains_key(s) && !parts.contains_key(s));
         let mut inflight = FuturesUnordered::new();
         loop {
             while inflight.len() < READ_PARALLELISM {
@@ -461,10 +527,11 @@ impl StripeCache {
         }
         let mut out = Vec::with_capacity(len as usize);
         for (stripe, a, b) in pieces {
-            match self.dirty.get(&stripe) {
-                Some(Slot::Data(d)) => out.extend_from_slice(&d[a..b]),
-                Some(Slot::Hole) => out.resize(out.len() + (b - a), 0),
-                None => out.extend_from_slice(&loaded[&stripe][a..b]),
+            match (self.dirty.get(&stripe), parts.get(&stripe)) {
+                (Some(Slot::Data(d)), _) => out.extend_from_slice(&d[a..b]),
+                (Some(Slot::Hole), _) => out.resize(out.len() + (b - a), 0),
+                (None, Some(p)) => out.extend_from_slice(p),
+                (None, None) => out.extend_from_slice(&loaded[&stripe][a..b]),
             }
         }
         Ok(out)

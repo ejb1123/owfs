@@ -40,8 +40,8 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 4 | next | Validation | Run on the NVMe server: real numbers, real Proxmox | everything so far ran in a VM on RAM-backed files |
 | 5 | next | Data | RDMA (RoCE v2) transport for the wire protocol | ConnectX-5, biggest network win |
 | 6 | done | Clients | `ublk` block device (`owfs-ublk`) | 2× sequential read, 5× sequential write vs kernel NBD |
-| 7 | next | Data | 4 KiB redirect-on-write placement + allocator + GC ([design](design-4k-placement.md)) | P1 chunk store v3 + range reads; P2 volume segment log + cleaner; P3 files |
-| 7a | next | Data | Partial-chunk reads (range GET on the wire protocol) | a 4 KiB read fetches whole 64 KiB chunks; needs per-4 KiB checksums (chunk CRCs cover the whole chunk), so it lands with #7's block layout |
+| 7 | wip | Data | 4 KiB redirect-on-write placement + allocator + GC ([design](design-4k-placement.md)) | **P1 done** (chunk store v3, range reads); next P2 volume segment log + cleaner; P3 files |
+| 7a | done | Data | Partial-chunk reads (GET_RANGE, wire v2) | small reads fetch only their 4 KiB blocks, verified end to end |
 | 8 | later | Data | SPDK userspace NVMe backend, core pinning | remove the kernel from the drive path |
 | 9 | later | Security | TLS between nodes | token auth doesn't encrypt |
 | 10 | later | Data | Wider stripes (16+2, 16+4), per-filesystem layout | capacity efficiency at scale |

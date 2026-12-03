@@ -62,8 +62,18 @@ retires the epoch so stale records can never be replayed over newer data.
 
 ## Read path
 
-Read the data shards of each needed stripe (parallel, up to 16 stripes in
-flight). If any are missing or fail their CRC, read parity and reconstruct.
+Small pieces (up to a quarter stripe) are read with `GET_RANGE`: only the
+4 KiB blocks of the data shards that hold them, each checked against the CRC
+stored with it. Everything else reads the data shards of each needed stripe
+(parallel, up to 16 stripes in flight). If any are missing or fail their CRC,
+read parity and reconstruct.
+
+## Chunk store
+
+v3 (new devices): each chunk is a header block (one CRC per 4 KiB block)
+plus its data, in extents allocated at 4 KiB granularity, indexed by an
+append-only, self-checksummed log that compacts into a second region. v2
+(fixed slots, one CRC per chunk) devices still work.
 
 ## Metadata
 

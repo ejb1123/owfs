@@ -1289,6 +1289,7 @@ dependencies = [
  "axum",
  "futures",
  "owfs-auth",
+ "owfs-blockio",
  "owfs-chunkserver",
  "owfs-core",
  "owfs-ec",
@@ -1404,6 +1405,7 @@ dependencies = [
 name = "owfs-wire"
 version = "0.1.0"
 dependencies = [
+ "crc32c",
  "owfs-core",
  "tokio",
 ]

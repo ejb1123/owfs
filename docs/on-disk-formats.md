@@ -28,37 +28,64 @@ feature bit can express, and ship an offline converter with it.
 
 ## Chunk store device (`owfs-chunkserver::store`)
 
-Major version **2**. `SUPPORT = { oldest: 2, current: 2, known: none }`.
+`SUPPORT = { oldest: 2, current: 3, known: none }`. New devices are v3; v2
+devices still open. Both start with the same superblock prefix: magic
+"OWBDEV01" at 0, version u32 at 8, block size u32 at 12, feature masks at
+44..68, `created_by` [32] at 68, CRC at 4092. Check a device offline with
+`owfs-chunkserver --device <dev> --inspect`; a running server reports the
+same at `GET /format`. Unknown `ro_compat`: reads served, writes and deletes
+fail with `ReadOnly` (HTTP 503, wire status 8).
+
+### v3 (extents, per-block checksums)
 
 ```
-block 0 (4 KiB) superblock
-  0   magic "OWBDEV01"
-  8   version u32
-  12  block size u32 (4096)
-  16  slot size u64
-  24  slot count u32
-  28  table offset u64
-  36  data offset u64
-  44  features: compat u64, ro_compat u64, incompat u64
-  68  created_by [32] (owfs release, zero padded)
-  ... zero
-  4092 crc u32 over bytes 0..4092
-table           slot count × 64-byte entries (all zero = free)
-data            slot count × slot size
+block 0      superblock: max chunk u64 @16 | index region length u64 @24 |
+             data offset u64 @32 | data end u64 @100   (+ common prefix)
+block 1, 2   index hard state A/B (newest valid counter wins):
+             "OWXH" | counter u64 @4 | active region u8 @12 | region gen u64 @16 | crc @60
+region 0/1   index log (each dev/128, 64 KiB..4 GiB)
+data         extents, allocated in 4 KiB blocks
 ```
 
-Slot table entry (64 bytes):
+Chunk extent = header block + payload padded to whole blocks:
 
 ```
-0  magic "OWSE"     4  payload len u32   8  inode u64     16 stripe u64
-24 generation u64   32 payload crc u32   36 shard index u8
-40 stripe version u64                    60 entry crc u32 over 0..60
+"OWCH" | version u16 | inode @8 | stripe @16 | stripe version @24 | shard index @32 |
+payload length u32 @36 | blocks u32 @40 | CRC32C per block @64 (≤1007) | header crc @4092
 ```
 
-Unknown `ro_compat`: the server serves reads; writes and deletes fail with
-`ReadOnly` (HTTP 503, wire status 8). Check a device offline with
-`owfs-chunkserver --device <dev> --inspect`; a running server reports the same
-at `GET /format`.
+Each block's CRC covers its payload bytes (a short last block as is).
+
+Index log record, 64 B, appended in order, 64 per 4 KiB block:
+
+```
+"OWIR" | kind u8 (1 put, 2 delete) | shard index u8 | seq u64 @8 | inode @16 | stripe @24 |
+stripe version @32 | extent start block u64 @40 | payload length u32 @48 |
+header crc u32 @52 | chain u32 @56 | record crc @60
+```
+
+`chain` is the previous record's CRC (the first record of a region use is
+seeded from the region generation). Replay stops at the first record that
+fails magic/CRC/chain/sequence. A put supersedes earlier puts of the same
+chunk and earlier chunks whose extents it overlaps; if one chunk has several
+surviving puts the newest whose data verifies wins. Compaction writes the
+live index into the other region with generation + 1, then flips the hard
+state.
+
+### v2 (fixed slots)
+
+```
+block 0      superblock: slot size u64 @16 | slot count u32 @24 | table offset u64 @28 |
+             data offset u64 @36   (+ common prefix)
+table        slot count × 64-byte entries (all zero = free)
+slots        slot count × slot size
+```
+
+Slot table entry: `"OWSE" | len u32 @4 | inode @8 | stripe @16 | generation @24 |
+payload crc @32 | shard index @36 | stripe version @40 | entry crc @60`.
+
+**Migrating v2 → v3:** `owfsctl node out <id>`, wait for the manager to
+rebuild, reformat the drive, `owfsctl node add`. No in-place converter.
 
 ## Metadata journal device (`owfs-meta::journal`)
 
@@ -132,7 +159,12 @@ request    C->S  op u8 | index u8 | 0u16 | len u32 | id u64 | inode u64 | stripe
 response   S->C  id u64 | status u8 | 0u8 x3 | len u32 | payload
 ```
 
-Both sides speak a range (`PROTO_MIN..=PROTO_MAX`, currently 1..=1) and use
+Ops: 1 PUT, 2 GET, 3 DELETE (v1); 4 GET_RANGE (v2): payload
+`first_block u32 | count u32`, reply `n u32 | crc32c u32 × n | data`, the CRCs
+being those stored with each 4 KiB block; the client checks them (end to end).
+Against a v1 server the client falls back to GET and slices.
+
+Both sides speak a range (`PROTO_MIN..=PROTO_MAX`, currently 1..=2) and use
 the highest version in common, so mixed releases interoperate during a
 rolling upgrade. No overlap → status 9 `Unsupported` with a message naming
 both ranges.

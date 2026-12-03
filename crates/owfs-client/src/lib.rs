@@ -127,9 +127,20 @@ pub struct Client {
     layout: StripeLayout,
     quorum: WriteQuorum,
     http: reqwest::Client,
+    /// Shard bytes received from chunk servers (reads), for metrics/tests.
+    shard_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Client {
+    /// Total shard bytes this client (and its clones) has read.
+    pub fn shard_bytes_read(&self) -> u64 {
+        self.shard_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn count(&self, n: usize) {
+        self.shard_bytes.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn new(nodes: Vec<Node>, layout: StripeLayout) -> Result<Self, ClientError> {
         // Short timeouts: a dead node should look like a missing shard
         // quickly, not hang the whole stripe.
@@ -142,7 +153,7 @@ impl Client {
             t.urls.insert(n.id.0, n.url.trim_end_matches('/').to_string());
             t.state.insert(n.id.0, NodeState::Up);
         }
-        Ok(Self { nodes: Arc::new(RwLock::new(t)), wire: Arc::default(), layout, quorum: WriteQuorum::All, http })
+        Ok(Self { nodes: Arc::new(RwLock::new(t)), wire: Arc::default(), layout, quorum: WriteQuorum::All, http, shard_bytes: Arc::default() })
     }
 
     /// Replace the node table (from the metadata service's cluster config).
@@ -215,7 +226,22 @@ impl Client {
     pub async fn get_shard(&self, node: u32, c: &ChunkId) -> Option<Vec<u8>> {
         let w = self.wire(node)?;
         match w.get(c).await {
-            Ok(Ok(body)) if body.len() == self.layout.chunk_size() => Some(body),
+            Ok(Ok(body)) if body.len() == self.layout.chunk_size() => {
+                self.count(body.len());
+                Some(body)
+            }
+            _ => None,
+        }
+    }
+
+    /// `count` 4 KiB blocks of a shard from block `first`, each verified
+    /// end to end against the CRC stored with it. None if unavailable.
+    pub async fn get_shard_range(&self, node: u32, c: &ChunkId, first: u32, count: u32) -> Option<Vec<u8>> {
+        match self.wire(node)?.get_range(c, first, count).await {
+            Ok(Ok(body)) => {
+                self.count(body.len());
+                Some(body)
+            }
             _ => None,
         }
     }

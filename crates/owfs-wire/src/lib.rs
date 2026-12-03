@@ -10,7 +10,11 @@
 //! ```
 //! The magic names the protocol family; the version range is negotiated, so
 //! old and new nodes can talk during a rolling upgrade as long as their
-//! ranges overlap. Version 1 is the layout above.
+//! ranges overlap. Version 1 is the layout above (ops PUT 1, GET 2,
+//! DELETE 3). Version 2 adds GET_RANGE (4): payload `first_block u32 |
+//! count u32`, reply `n u32 | crc32c u32 × n | data` with the stored CRC of
+//! each returned 4 KiB block, which the client checks (end to end). With a
+//! v1 peer the client falls back to a whole GET.
 //!
 //! All integers little-endian. Responses may come back in any order (matched
 //! by `id`), so a slow GET never blocks the requests behind it. The chunk
@@ -33,7 +37,9 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 pub const MAGIC: &[u8; 4] = b"OWD1";
 /// Protocol versions this build speaks.
 pub const PROTO_MIN: u16 = 1;
-pub const PROTO_MAX: u16 = 1;
+pub const PROTO_MAX: u16 = 2;
+/// Block size for GET_RANGE.
+pub const RANGE_BLOCK: usize = 4096;
 const REQ_HDR: usize = 40;
 const RESP_HDR: usize = 16;
 
@@ -43,6 +49,7 @@ pub enum Op {
     Put = 1,
     Get = 2,
     Delete = 3,
+    GetRange = 4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +122,21 @@ pub trait Backend: Clone + Send + Sync + 'static {
     fn put(&self, id: ChunkId, data: Vec<u8>) -> impl Future<Output = Status> + Send;
     fn get(&self, id: ChunkId) -> impl Future<Output = Result<Vec<u8>, Status>> + Send;
     fn delete(&self, id: ChunkId) -> impl Future<Output = Status> + Send;
+    /// `count` 4 KiB blocks from block `first`, with each block's stored
+    /// CRC32C. Default: whole GET, sliced (CRCs computed here).
+    fn get_range(&self, id: ChunkId, first: u32, count: u32) -> impl Future<Output = Result<(Vec<u8>, Vec<u32>), Status>> + Send {
+        async move {
+            let data = self.get(id).await?;
+            let lo = first as usize * RANGE_BLOCK;
+            if count == 0 || lo >= data.len() {
+                return Err(Status::BadRequest);
+            }
+            let hi = (lo + count as usize * RANGE_BLOCK).min(data.len());
+            let d = data[lo..hi].to_vec();
+            let crcs = d.chunks(RANGE_BLOCK).map(crc32c::crc32c).collect();
+            Ok((d, crcs))
+        }
+    }
 }
 
 /// Requests processed concurrently per connection.
@@ -148,6 +170,7 @@ pub async fn serve_conn<B: Backend>(stream: TcpStream, backend: B, token: Option
     if magic != *MAGIC || status != Status::Ok {
         return Ok(());
     }
+    let version = version.unwrap_or(1);
 
     // Writer: batches responses, flushing only when the queue is empty.
     let (tx, mut rx) = mpsc::channel::<([u8; RESP_HDR], Vec<u8>)>(1024);
@@ -191,6 +214,20 @@ pub async fn serve_conn<B: Backend>(stream: TcpStream, backend: B, token: Option
                         Err(s) => (s, vec![]),
                     },
                     3 => (backend.delete(chunk).await, vec![]),
+                    4 if version >= 2 && payload.len() == 8 => {
+                        match backend.get_range(chunk, u32_at(&payload, 0), u32_at(&payload, 4)).await {
+                            Ok((data, crcs)) => {
+                                let mut body = Vec::with_capacity(4 + crcs.len() * 4 + data.len());
+                                body.extend_from_slice(&(crcs.len() as u32).to_le_bytes());
+                                for c in &crcs {
+                                    body.extend_from_slice(&c.to_le_bytes());
+                                }
+                                body.extend_from_slice(&data);
+                                (Status::Ok, body)
+                            }
+                            Err(s) => (s, vec![]),
+                        }
+                    }
                     _ => (Status::BadRequest, vec![]),
                 };
                 let mut rh = [0u8; RESP_HDR];
@@ -215,6 +252,8 @@ pub async fn serve_conn<B: Backend>(stream: TcpStream, backend: B, token: Option
 type Reply = Result<(Status, Vec<u8>), io::Error>;
 
 struct Conn {
+    /// Negotiated protocol version.
+    version: u16,
     tx: mpsc::Sender<([u8; REQ_HDR], Vec<u8>)>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
     alive: Arc<AtomicBool>,
@@ -302,7 +341,7 @@ impl Conn {
             fail_all(&p);
         });
 
-        Ok(Self { tx, pending, alive })
+        Ok(Self { version, tx, pending, alive })
     }
 }
 
@@ -359,6 +398,10 @@ impl WireClient {
 
     async fn call(&self, op: Op, chunk: &ChunkId, payload: Vec<u8>) -> Reply {
         let conn = self.conn().await?;
+        self.call_on(&conn, op, chunk, payload).await
+    }
+
+    async fn call_on(&self, conn: &Conn, op: Op, chunk: &ChunkId, payload: Vec<u8>) -> Reply {
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         conn.pending.lock().unwrap().insert(id, tx);
@@ -389,7 +432,51 @@ impl WireClient {
     pub async fn delete(&self, chunk: &ChunkId) -> io::Result<Status> {
         Ok(self.call(Op::Delete, chunk, vec![]).await?.0)
     }
+
+    /// `count` 4 KiB blocks of a chunk starting at block `first` (the last
+    /// may be short). Each block is checked against the CRC the server
+    /// stored with it; a mismatch is `Status::Corrupt`. Against a v1 server
+    /// this fetches the whole chunk and slices it.
+    pub async fn get_range(&self, chunk: &ChunkId, first: u32, count: u32) -> io::Result<Result<Vec<u8>, Status>> {
+        let conn = self.conn().await?;
+        if conn.version < 2 {
+            let (s, body) = self.call_on(&conn, Op::Get, chunk, vec![]).await?;
+            if s != Status::Ok {
+                return Ok(Err(s));
+            }
+            let lo = first as usize * RANGE_BLOCK;
+            if count == 0 || lo >= body.len() {
+                return Ok(Err(Status::BadRequest));
+            }
+            let hi = (lo + count as usize * RANGE_BLOCK).min(body.len());
+            return Ok(Ok(body[lo..hi].to_vec()));
+        }
+        let mut p = first.to_le_bytes().to_vec();
+        p.extend_from_slice(&count.to_le_bytes());
+        let (s, body) = self.call_on(&conn, Op::GetRange, chunk, p).await?;
+        if s != Status::Ok {
+            return Ok(Err(s));
+        }
+        Ok(parse_range(&body).ok_or(Status::Corrupt))
+    }
 }
+
+/// Split a GET_RANGE reply and verify each block against its CRC.
+fn parse_range(body: &[u8]) -> Option<Vec<u8>> {
+    let n = u32::from_le_bytes(body.get(0..4)?.try_into().ok()?) as usize;
+    let crcs_end = 4 + 4 * n;
+    let data = body.get(crcs_end..)?;
+    if data.chunks(RANGE_BLOCK).count() != n {
+        return None;
+    }
+    for (i, block) in data.chunks(RANGE_BLOCK).enumerate() {
+        if crc32c::crc32c(block) != u32_at(body, 4 + 4 * i) {
+            return None;
+        }
+    }
+    Some(data.to_vec())
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -427,11 +514,12 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let token = token.map(|t| Arc::new(t.to_string()));
+        let mem = Mem::default(); // shared by every connection, like a real server
         let h = tokio::spawn(async move {
             let mut conns = tokio::task::JoinSet::new();
             loop {
                 let (s, _) = l.accept().await.unwrap();
-                conns.spawn(serve_conn(s, Mem::default().clone(), token.clone(), 1 << 20));
+                conns.spawn(serve_conn(s, mem.clone(), token.clone(), 1 << 20));
             }
         });
         (addr, h)
@@ -479,6 +567,31 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         let good = WireClient::new(addr, Some("secret".into()));
         assert_eq!(good.get(&cid(1)).await.unwrap(), Err(Status::NotFound));
+    }
+
+    #[tokio::test]
+    async fn range_reads_return_verified_blocks() {
+        let (addr, _h) = server(None).await;
+        let c = WireClient::new(addr, None);
+        let data: Vec<u8> = (0..(3 * RANGE_BLOCK + 10)).map(|i| (i * 7) as u8).collect();
+        assert_eq!(c.put(&cid(5), data.clone()).await.unwrap(), Status::Ok);
+        assert_eq!(c.get_range(&cid(5), 1, 2).await.unwrap().unwrap(), &data[RANGE_BLOCK..3 * RANGE_BLOCK]);
+        assert_eq!(c.get_range(&cid(5), 3, 1).await.unwrap().unwrap(), &data[3 * RANGE_BLOCK..], "short last block");
+        assert_eq!(c.get_range(&cid(5), 4, 1).await.unwrap(), Err(Status::BadRequest));
+        assert_eq!(c.get_range(&cid(6), 0, 1).await.unwrap(), Err(Status::NotFound));
+    }
+
+    #[test]
+    fn range_replies_with_wrong_crcs_are_rejected() {
+        let block = vec![9u8; RANGE_BLOCK];
+        let mut body = 1u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&crc32c::crc32c(&block).to_le_bytes());
+        body.extend_from_slice(&block);
+        assert_eq!(parse_range(&body), Some(block.clone()));
+        let mut bad = body.clone();
+        bad[100] ^= 1; // a flipped bit in transit or in memory
+        assert_eq!(parse_range(&bad), None);
+        assert_eq!(parse_range(&body[..body.len() - RANGE_BLOCK]), None, "missing data");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Design: 4 KiB redirect-on-write placement
 
-Status: **proposed** (2026-12-03). Roadmap items #7 and #7a.
+Status: **P1 implemented** (2026-12-03); P2 and P3 proposed. Roadmap items #7 and #7a.
 
 ## Summary
 

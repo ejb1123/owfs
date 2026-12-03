@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 owfs-core.workspace = true
+crc32c = "0.6"
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
 
 [dev-dependencies]

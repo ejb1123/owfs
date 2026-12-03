@@ -67,3 +67,10 @@ deactivate unmaps (write-back + lease release, so live migration hands over).
 `proxmox/t/plugin-ublk.t` runs it against the real cluster in the volumes e2e.
 
 **Design doc:** `docs/design-4k-placement.md` (4 KiB redirect-on-write, three phases).
+
+**P1 of 4 KiB placement (done):** chunk store v3 (extents in 4 KiB blocks,
+per-block CRCs, index log with chained records and compaction; v2 still
+opens), wire protocol v2 `GET_RANGE` with end-to-end CRC checks, client reads
+small pieces through it. Test: 45 small reads fetched 352 KiB instead of
+11.25 MiB (whole stripes), with correct bytes at shard/stripe/size edges and
+with a node down.
