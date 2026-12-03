@@ -313,3 +313,39 @@ async fn degraded_epochs_and_no_epoch_storm() {
     // Acknowledged data is all still there (4 of 6 shards = k).
     assert_eq!(c.open(ino, false).await.read(0, 700_000).await.unwrap(), &image[..700_000]);
 }
+
+/// Epochs a writer moved on from are sealed at their last segment, so losing
+/// more than m shards of an acknowledged segment is reported as data loss
+/// instead of its blocks silently reading as zeros.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_segments_in_sealed_epochs_are_errors_not_zeros() {
+    let mut c = Cluster::start(9).await;
+    let size = 2 << 20;
+    let ino = c.volume("v", size).await;
+    let mut v = c.open(ino, true).await;
+    v.write(0, &pattern(400_000, 3)).await.unwrap();
+    v.flush().await.unwrap();
+    drop(v);
+    // A second writer seals the first one's epoch.
+    let mut v = c.open(ino, true).await;
+    v.write(1_000_000, &pattern(100_000, 4)).await.unwrap();
+    v.flush().await.unwrap();
+    drop(v);
+    let seg = c.meta().inode(ino).await.unwrap().seg.unwrap();
+    let (e1, nodes) = seg.epochs[0].clone();
+    let last = seg.sealed(e1).expect("first epoch sealed by the second writer");
+    assert!(last >= 1, "sealed at its last segment: {last}");
+    assert_eq!(c.open(ino, false).await.read(0, 400_000).await.unwrap(), pattern(400_000, 3));
+
+    // Three of epoch 1's six nodes die (m = 2): its segments are gone.
+    for &n in nodes.iter().take(3) {
+        c.kill(n as usize).await;
+    }
+    let meta = c.meta();
+    let dc = owfs_client::meta::data_client(&meta.config().await.unwrap()).unwrap();
+    match owfs_client::seglog::SegVolume::open(meta, dc, ino).await {
+        Err(ClientError::Meta(m)) => assert!(m.contains("data loss"), "{m}"),
+        Err(e) => panic!("unexpected error {e}"),
+        Ok(_) => panic!("must not open as if the lost blocks were zeros"),
+    }
+}

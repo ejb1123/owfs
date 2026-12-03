@@ -101,3 +101,8 @@ original drives die and the volume still reads back exactly.
   down (needed all k+m). Now: k+1 write quorum and degraded epochs.
 - First real benchmark of segment volumes: random 4 KiB write 58k IOPS vs 1.1k
   for stripes (53x).
+- Lost segments read as zeros (found while writing the degraded test):
+  epochs are now sealed at their last segment when the writer moves on, and
+  replay reports an undecodable segment inside a sealed epoch as data loss.
+- Confirmed on the server: chunk servers with ~370k chunks start in 0.9 s
+  (were 80+ s).

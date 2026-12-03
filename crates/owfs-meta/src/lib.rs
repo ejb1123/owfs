@@ -454,8 +454,8 @@ impl MetaService {
     }
 
     /// Open the next segment epoch of a volume on `nodes`.
-    pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>) -> Result<Mutated, MetaError> {
-        self.mutate(|_| Op::EpochStart { ino, nodes }).await
+    pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>, seal: Option<(u64, u64)>) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::EpochStart { ino, nodes, seal }).await
     }
 
     /// Move a segment epoch's shards (conditional, see the op).
@@ -589,6 +589,14 @@ pub struct SegInitReq {
 pub struct CheckpointReq {
     pub ino: u64,
     pub ckpt: fs::MapCheckpoint,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpochStartReq {
+    pub ino: u64,
+    pub nodes: Vec<u32>,
+    #[serde(default)]
+    pub seal: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -776,7 +784,7 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         .route("/wal/start", post(|State(s): Svc, Json(r): Json<WalStartReq>| async move { R::Ok(Json(s.wal_start(r.ino, r.nodes).await?)) }))
         .route("/wals", get(|State(s): Svc| async move { R::Ok(Json(s.wals().await?)) }))
         .route("/seg/init", post(|State(s): Svc, Json(r): Json<SegInitReq>| async move { R::Ok(Json(s.seg_init(r.ino).await?)) }))
-        .route("/seg/epoch", post(|State(s): Svc, Json(r): Json<WalStartReq>| async move { R::Ok(Json(s.epoch_start(r.ino, r.nodes).await?)) }))
+        .route("/seg/epoch", post(|State(s): Svc, Json(r): Json<EpochStartReq>| async move { R::Ok(Json(s.epoch_start(r.ino, r.nodes, r.seal).await?)) }))
         .route(
             "/seg/checkpoint",
             post(|State(s): Svc, Json(r): Json<CheckpointReq>| async move { R::Ok(Json(s.map_checkpoint(r.ino, r.ckpt).await?)) }),

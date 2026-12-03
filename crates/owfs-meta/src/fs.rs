@@ -61,9 +61,19 @@ pub struct SegLog {
     /// (epoch, nodes: one per shard, k data then m parity), ascending.
     pub epochs: Vec<(u64, Vec<u32>)>,
     pub checkpoint: Option<MapCheckpoint>,
+    /// (epoch, last segment) of epochs a writer has moved on from: every
+    /// segment up to that number was written, so replay failing to decode
+    /// one of them is data loss, not an unacknowledged tail.
+    #[serde(default)]
+    pub sealed: Vec<(u64, u64)>,
 }
 
 impl SegLog {
+    /// Last segment of a sealed epoch.
+    pub fn sealed(&self, epoch: u64) -> Option<u64> {
+        self.sealed.iter().find(|(e, _)| *e == epoch).map(|(_, n)| *n)
+    }
+
     pub fn nodes(&self, epoch: u64) -> Option<&[u32]> {
         self.epochs.iter().find(|(e, _)| *e == epoch).map(|(_, n)| n.as_slice())
     }
@@ -245,8 +255,14 @@ pub enum Op {
     /// Make an empty file a segment-log volume. Level 3.
     SegInit { ino: u64 },
     /// Open the next segment epoch on `nodes` (epoch assigned at apply:
-    /// previous + 1). Level 3.
-    EpochStart { ino: u64, nodes: Vec<u32> },
+    /// previous + 1), sealing the writer's previous epoch at its last
+    /// segment (`seal`: (epoch, last segment)). Level 3.
+    EpochStart {
+        ino: u64,
+        nodes: Vec<u32>,
+        #[serde(default)]
+        seal: Option<(u64, u64)>,
+    },
     /// Record a block-map checkpoint written into the log. Level 3.
     MapCheckpoint { ino: u64, ckpt: MapCheckpoint },
     /// Move shards of a segment epoch (repair/rebalance). Conditional:
@@ -857,9 +873,14 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
             }
-            Op::EpochStart { ino, nodes } => {
-                if self.get(*ino)?.seg.is_none() {
-                    return Err(FsError::Invalid);
+            Op::EpochStart { ino, nodes, seal } => {
+                let log = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                // Sealing twice with the same end is harmless (a retried
+                // request); a different end for a sealed epoch is not.
+                if let Some((e, n)) = seal {
+                    if log.nodes(*e).is_none() || log.sealed(*e).is_some_and(|m| m != *n) {
+                        return Err(FsError::Invalid);
+                    }
                 }
                 // NO_NODE marks a shard position with no node (a degraded
                 // epoch, written while too few nodes were up).
@@ -1099,8 +1120,13 @@ impl Fs {
             Op::SegInit { ino } => {
                 self.inodes.get_mut(&ino).unwrap().seg = Some(SegLog::default());
             }
-            Op::EpochStart { ino, nodes } => {
+            Op::EpochStart { ino, nodes, seal } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
+                if let Some(s) = seal {
+                    if !seg.sealed.contains(&s) {
+                        seg.sealed.push(s);
+                    }
+                }
                 let epoch = seg.epochs.last().map_or(1, |(e, _)| e + 1);
                 seg.epochs.push((epoch, nodes));
             }

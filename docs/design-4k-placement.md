@@ -340,11 +340,13 @@ from the design above, and why:
   fewer than `k + 1` usable nodes writes fail without opening epochs.
   (Found on real hardware: retrying failed nodes at once burned 850 epochs,
   i.e. Raft ops, in seconds while chunk servers were starting.)
-- **Known risk: lost data reads as zeros.** Replay stops an epoch at the
-  first segment it can't decode, the same as an unacknowledged tail. If more
-  than `m` shards of an acknowledged segment are lost, its blocks therefore
-  read as zeros instead of failing. To fix: treat an undecodable segment
-  followed by a decodable one (or by shards of later segments) as data loss.
+- **Sealed epochs.** When a writer leaves an epoch, the next `EpochStart`
+  records `(epoch, last segment)` as sealed (a new writer seals its
+  predecessor's newest epoch at what replay could read). Replay then knows
+  exactly how many segments a sealed epoch has: one that won't decode is
+  **data loss and an error**, not a silent end of the epoch that would make
+  its blocks read as zeros. Only the open epoch's tail stays ambiguous, which
+  is exactly the unacknowledged-write case.
 - **Not yet for segment volumes:** snapshots, rollback, clones (refused
   with EOPNOTSUPP), shrinking (refused), cleaner (no space is reclaimed;
   overwritten blocks stay in their segments), rebalance of epochs. Scrub

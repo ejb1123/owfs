@@ -476,6 +476,11 @@ pub struct SegVolume {
     /// Zeroed but not yet in a segment (always disjoint from `pend`).
     pend_holes: ExtentMap,
     avoid: HashMap<u32, Instant>,
+    /// Sealed epochs (epoch, last segment), from metadata.
+    sealed: Vec<(u64, u64)>,
+    /// The epoch this writer last wrote in and its last segment, recorded as
+    /// sealed when the next epoch starts.
+    to_seal: Option<(u64, u64)>,
     segs_since_ckpt: u64,
     checkpoint: Option<MapCheckpoint>,
     /// Pending blocks that trigger writing a segment.
@@ -502,6 +507,8 @@ impl SegVolume {
             pend: BTreeMap::new(),
             pend_holes: ExtentMap::default(),
             avoid: HashMap::new(),
+            sealed: vec![],
+            to_seal: None,
             segs_since_ckpt: 0,
             checkpoint: None,
             seal_at: 0,
@@ -546,6 +553,7 @@ impl SegVolume {
         let (size, seg) = self.seglog().await?;
         self.size = size;
         self.epochs = seg.epochs;
+        self.sealed = seg.sealed;
         self.checkpoint = seg.checkpoint;
         self.map = ExtentMap::default();
         self.cursor = match seg.checkpoint {
@@ -563,11 +571,29 @@ impl SegVolume {
         let epochs: Vec<u64> = self.epochs.iter().map(|e| e.0).filter(|&e| e >= self.cursor.0).collect();
         for e in epochs {
             let mut s = if e == self.cursor.0 { self.cursor.1 } else { 1 };
-            while let Some(d) = self.fetch_segment(e, s).await {
-                if d.summary.kind == KIND_DATA {
-                    apply_summary(&mut self.map, &d.summary);
+            let last = self.sealed.iter().find(|(x, _)| *x == e).map(|(_, n)| *n);
+            loop {
+                if last.is_some_and(|n| s > n) {
+                    break; // a sealed epoch ends exactly here
                 }
-                s += 1;
+                match self.fetch_segment(e, s).await {
+                    Some(d) => {
+                        if d.summary.kind == KIND_DATA {
+                            apply_summary(&mut self.map, &d.summary);
+                        }
+                        s += 1;
+                    }
+                    // Inside a sealed epoch every segment was written: one
+                    // that won't decode lost more than m shards. Say so
+                    // instead of letting its blocks read as zeros.
+                    None if last.is_some() => {
+                        return Err(ClientError::Meta(format!(
+                            "volume {}: epoch {e} segment {s} is unreadable (more than {} shards lost); data loss",
+                            self.ino, self.m
+                        )))
+                    }
+                    None => break, // the open epoch's unacknowledged tail
+                }
             }
             self.cursor = (e, s);
         }
@@ -601,12 +627,19 @@ impl SegVolume {
         if as_writer {
             self.replay_all().await?;
             self.writer = None;
+            // The previous writer's epoch ends at what replay could read.
+            self.to_seal = self
+                .epochs
+                .last()
+                .filter(|(e, _)| self.sealed.iter().all(|(x, _)| x != e))
+                .map(|(e, _)| (*e, if self.cursor.0 == *e { self.cursor.1 - 1 } else { 0 }));
             self.is_writer = true;
             self.segs_since_ckpt = 0;
         } else {
             let (size, seg) = self.seglog().await?;
             self.size = size;
             self.epochs = seg.epochs;
+            self.sealed = seg.sealed;
             self.replay_forward().await?;
         }
         Ok(())
@@ -935,14 +968,14 @@ impl SegVolume {
                     // Written, but short of shards: later segments go to a
                     // new epoch on healthy nodes; repair fills this one in.
                     tracing::warn!(ino = self.ino, epoch, seg, ?failed, acked, "segment written degraded; closing the epoch");
-                    self.writer = None;
+                    self.close_epoch();
                 }
                 return Ok((epoch, seg, sum_blocks));
             }
             // Not durable enough: abandon this epoch (replay treats a
             // segment it can't decode as the epoch's end) and retry.
             tracing::warn!(ino = self.ino, epoch, seg, ?failed, acked, "segment write failed; retrying in a new epoch");
-            self.writer = None;
+            self.close_epoch();
             last_err = Some(ClientError::WriteQuorum { stripe: SEG_STRIPE | epoch, acked, needed: self.write_quorum() });
         }
         Err(last_err.expect("at least one attempt"))
@@ -960,6 +993,13 @@ impl SegVolume {
         self.open_epoch().await?;
         let w = self.writer.as_ref().unwrap();
         Ok((w.epoch, w.next_seg, w.nodes.clone()))
+    }
+
+    /// Stop writing in the current epoch; it is sealed when the next starts.
+    fn close_epoch(&mut self) {
+        if let Some(w) = self.writer.take() {
+            self.to_seal = Some((w.epoch, w.next_seg - 1));
+        }
     }
 
     /// Up nodes not recently failed, in placement order for `epoch`.
@@ -988,13 +1028,20 @@ impl SegVolume {
             tracing::warn!(ino = self.ino, up = nodes.len(), width, "opening a degraded segment epoch");
             nodes.resize(width, NO_NODE);
         }
-        let inode = self.meta.epoch_start(self.ino, nodes.clone()).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
+        // Seal the epoch we're leaving (current writer's, or one closed after
+        // a failure, or the previous writer's when we just took over).
+        if let Some(w) = &self.writer {
+            self.to_seal = Some((w.epoch, w.next_seg - 1));
+        }
+        let inode = self.meta.epoch_start(self.ino, nodes.clone(), self.to_seal).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
+        self.to_seal = None;
         let seg = inode.seg.ok_or(ClientError::Fs(FsError::Invalid))?;
         let (epoch, recorded) = seg.epochs.last().cloned().ok_or(ClientError::Fs(FsError::Invalid))?;
         if recorded != nodes {
             return Err(ClientError::Meta("epoch raced with another writer".into()));
         }
         self.epochs = seg.epochs;
+        self.sealed = seg.sealed;
         self.writer = Some(Writer { epoch, nodes, next_seg: 1 });
         Ok(())
     }
