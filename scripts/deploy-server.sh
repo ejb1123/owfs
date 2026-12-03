@@ -6,15 +6,17 @@
 #   scripts/deploy-server.sh            # deploy
 #   scripts/deploy-server.sh --upgrade  # ...and raise the cluster feature level
 #
-# Env: OWFS_DEV_HOST (default $OWFS_DEV_HOST).
+# Env: OWFS_DEV_HOST (user@host of the dev server; else the first line of
+# .owfs-dev-host in the worktree root, which git ignores).
 #
 # The cluster is shared: the Proxmox lab holds /tmp/owfs-deploy.lock (shared)
 # while a validation run uses it, and this script takes it exclusively, so a
 # deploy waits for the run instead of restarting services under it. The
 # deployed commit is recorded in /var/lib/owfs-deployed on the server.
 set -euo pipefail
-HOST=${OWFS_DEV_HOST:-$OWFS_DEV_HOST}
 ROOT=$(git rev-parse --show-toplevel)
+HOST=${OWFS_DEV_HOST:-$(head -n1 "$ROOT/.owfs-dev-host" 2>/dev/null || true)}
+[ -n "$HOST" ] || { echo "set OWFS_DEV_HOST=user@host (or write it to $ROOT/.owfs-dev-host)" >&2; exit 2; }
 UPGRADE=${1:-}
 DEPLOYED="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD)@$(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet HEAD || echo +dirty) from $(basename "$ROOT") at $(date -u +%FT%TZ)"
 rsync -az --delete --exclude target --exclude .git --exclude .claude "$ROOT/" "$HOST:owfs/"

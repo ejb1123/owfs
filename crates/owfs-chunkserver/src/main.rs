@@ -103,6 +103,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    owfs_auth::tls::init().await?; // OWFS_TLS: fail now on a bad configuration
 
     if args.inspect && !args.device.exists() {
         return Err(format!("{} does not exist", args.device.display()).into());
@@ -145,13 +146,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
-    let rdma = rdma_listener(&args.rdma_listen, listener.local_addr()?)?;
+    let mut rdma = rdma_listener(&args.rdma_listen, listener.local_addr()?)?;
+    if rdma.is_some() && !owfs_auth::tls::global().rdma_ok() {
+        tracing::warn!("RDMA disabled: data-path TLS is on and RDMA isn't encrypted (OWFS_TLS_RDMA=allow to use it on a trusted fabric)");
+        rdma = None;
+    }
     tracing::info!(
         listen = %args.listen,
         rdma = %rdma.as_ref().map_or("off".to_string(), |r| r.local_addr().to_string()),
         device = %args.device.display(),
         "chunk server up"
     );
+    owfs_chunkserver::accept_capabilities(owfs_auth::token());
     tokio::select! {
         r = owfs_chunkserver::serve_with_rdma(listener, store, owfs_auth::token(), rdma) => r?,
         _ = tokio::signal::ctrl_c() => {}
