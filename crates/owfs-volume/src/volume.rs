@@ -49,6 +49,25 @@ pub struct VolumeInfo {
     /// How the data is laid out.
     #[serde(default)]
     pub layout: VolumeLayout,
+    /// Erasure coding, e.g. "16+2" (absent from older servers' answers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ec: Option<String>,
+    /// Shard (chunk) size in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_size: Option<u32>,
+    /// Data reduction of a segment volume (absent = off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduce: Option<owfs_meta::fs::Reduce>,
+}
+
+/// How to create a volume.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VolumeOptions {
+    pub layout: VolumeLayout,
+    /// Erasure-coding layout of its own (e.g. 16+2; chunk size 0 = the
+    /// cluster's). None: the cluster default. Needs cluster feature level
+    /// `LEVEL_FILE_LAYOUT` unless it equals the default.
+    pub ec: Option<owfs_meta::fs::Layout>,
 }
 
 /// Data layout of a volume.
@@ -243,11 +262,34 @@ impl Volumes {
 
     /// Create a sparse volume with the given data layout.
     pub async fn create_with(&self, full: &str, size: u64, layout: VolumeLayout) -> Result<VolumeInfo, VolumeError> {
+        self.create_opts(full, size, VolumeOptions { layout, ec: None }).await
+    }
+
+    /// The data layout a new volume `full` gets by default: its
+    /// filesystem's volume layout (stripes on a server from before
+    /// filesystems).
+    pub async fn default_volume_layout(&self, full: &str) -> Result<VolumeLayout, VolumeError> {
+        let (dir, _) = self.place(full).await?;
+        Ok(match self.meta.filesystem(owfs_meta::tenancy::fs_of(dir)).await {
+            Ok(f) if f.fs.volume_layout == owfs_meta::tenancy::VolumeLayout::Segments => VolumeLayout::Segments,
+            _ => VolumeLayout::Stripes,
+        })
+    }
+
+    /// Create a sparse volume with the given data layout and erasure coding
+    /// (`opts.ec` None: the filesystem's default, else the cluster's).
+    pub async fn create_opts(&self, full: &str, size: u64, opts: VolumeOptions) -> Result<VolumeInfo, VolumeError> {
+        let layout = opts.layout;
         let (dir, name) = self.place(full).await?;
         if size == 0 {
             return Err(VolumeError::Invalid("size must be > 0".into()));
         }
-        let ino = self.meta.create(dir, name, 0o600).await.map_err(|e| map_err(name, e))?.inode.unwrap().ino;
+        let created = match opts.ec {
+            None => self.meta.create(dir, name, 0o600).await,
+            Some(ec) => self.meta.create_with_layout(dir, name, 0o600, ec).await,
+        };
+        let created = created.map_err(|e| map_err(name, e))?.inode.unwrap();
+        let ino = created.ino;
         if layout == VolumeLayout::Segments {
             if let Err(e) = self.meta.seg_init(ino).await {
                 let _ = self.meta.unlink(dir, name).await;
@@ -264,7 +306,26 @@ impl Volumes {
             let _ = self.meta.unlink(dir, name).await;
             return Err(map_err(full, e));
         }
-        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout })
+        let (ec, chunk_size) = ec_of(&created);
+        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout, ec, chunk_size, reduce: None })
+    }
+
+    /// Set a segment volume's data reduction (compression, zero blocks,
+    /// dedup) for new writes. A writer attached now picks it up when it
+    /// next reloads (lease handover, migration, `SIGHUP` to `owfs-ublk`).
+    pub async fn set_reduce(&self, name: &str, reduce: owfs_meta::fs::Reduce) -> Result<(), VolumeError> {
+        let i = self.get(name).await?;
+        if i.seg.is_none() {
+            return Err(VolumeError::Invalid(format!("volume {name:?}: data reduction needs a segment volume (--layout segments)")));
+        }
+        self.meta.seg_set_reduce(i.ino, reduce).await.map_err(|e| match e {
+            ClientError::Fs(FsError::NotSupported) => VolumeError::Invalid(
+                "data reduction needs a newer cluster feature level: upgrade every metadata server and client, then `owfsctl cluster upgrade`".into(),
+            ),
+            ClientError::Fs(FsError::Invalid) => VolumeError::Invalid("invalid reduction setting (unit 1-16, zstd level 1-19)".into()),
+            e => map_err(name, e),
+        })?;
+        Ok(())
     }
 
     pub async fn delete(&self, full: &str) -> Result<(), VolumeError> {
@@ -408,7 +469,9 @@ impl Volumes {
         Ok(VolumeInfo { size, ..info_of(vol, &i, &names) })
     }
 
-    /// Capacity across chunk servers, scaled to user bytes by the EC ratio.
+    /// Capacity across chunk servers, scaled to user bytes by the default
+    /// layout's EC ratio (volumes with a layout of their own use more or
+    /// less raw space per byte; this is an estimate).
     pub async fn capacity(&self) -> Result<Capacity, VolumeError> {
         #[derive(Deserialize)]
         struct Usage {
@@ -444,5 +507,12 @@ fn info_of(name: &str, i: &Inode, names: &std::collections::HashMap<u64, String>
         ino: i.ino,
         origin: i.origin.as_ref().map(|o| VolumeOrigin { volume: names.get(&o.ino).cloned(), snapshot: o.snapshot.clone() }),
         layout: if i.seg.is_some() { VolumeLayout::Segments } else { VolumeLayout::Stripes },
+        ec: ec_of(i).0,
+        chunk_size: ec_of(i).1,
+        reduce: i.seg.as_ref().map(|s| s.reduce).filter(|r| !r.is_off()),
     }
+}
+
+fn ec_of(i: &Inode) -> (Option<String>, Option<u32>) {
+    (i.layout.map(|l| l.to_string()), i.layout.map(|l| l.chunk_size))
 }

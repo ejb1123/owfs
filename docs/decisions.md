@@ -216,3 +216,30 @@ secret), so revocation is one committed op and every metadata server can
 verify them. The existing cluster token is the cluster-admin principal, so
 existing deployments behave as before. Foreign inodes answer ENOENT, not
 EACCES, so tenants can't probe each other's namespaces.
+### 2026-12-03 — Erasure-coding layout per file, chosen at create time
+The inode already stored a layout; the data path ignored it. Now it is the
+source of truth for every reader, writer and repairer (`Client::for_inode`,
+cheap per-layout clones sharing node table and connections), set once at
+create and inherited by clones. Re-striping in place was rejected: a copy
+is simpler and cheaper to get right. Non-default layouts need a cluster
+feature level although metadata servers replay them fine, because older
+*clients* would decode a 16+2 file as 4+2. Limits stay WEKA's (3..=16 data,
+2..=4 parity); width beyond the nodes not out is refused at create.
+### 2026-12-03 — Data reduction in the segment log, map as the only reference count
+Compression, zero-block elimination and dedup happen where a cut becomes a
+segment (in the log writer's per-segment task, in parallel), so the write
+path, ordering and replay rules are unchanged. Units are aligned groups of
+up to 16 blocks, byte-packed after the plain slots and kept only when they
+save ≥ 1/8. Dedup references are ordinary map entries rebuilt from v2
+summaries; liveness stays "some map points here", so snapshots, clones,
+rollback and the cleaner need no reference counts. The dedup index is a
+per-volume, bounded, lossy cache whose hits are checked against the map;
+cross-volume dedup is out (it needs global reference counting; clones
+already share templates). BLAKE3-128, not xxh3: guest users must not be
+able to craft collisions. See docs/design-reduce.md.
+
+### 2026-12-03 — Integrity tags in the segment summary
+Per-block CRC32C of the logical data goes in the (erasure-coded) summary,
+apart from the data, to catch lost and misdirected writes (WEKA research
+notes). Written from `LEVEL_REDUCE` on for all segment volumes; verified by
+the read path (readpath).

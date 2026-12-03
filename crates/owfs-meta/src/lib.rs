@@ -62,6 +62,10 @@ pub enum MetaError {
     /// Version/upgrade problem, with a message for the operator.
     #[error("{0}")]
     Upgrade(String),
+    /// A request that can't be served as asked (e.g. a layout the cluster
+    /// can't place), with a message for the operator. HTTP 422 `EINVAL: ...`.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 pub struct MetaService {
@@ -163,6 +167,7 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::SegSnapshot { ino, .. }
         | Op::SegSnapshotDelete { ino, .. }
         | Op::MapCheckpoint { ino, .. }
+        | Op::SetReduce { ino, .. }
         | Op::UpdateWalPlacement { ino, .. }
         | Op::MkNode { ino, .. }
         | Op::Link { ino, .. }
@@ -417,9 +422,51 @@ impl MetaService {
         self.mutate(|now| Op::Mkdir { parent, name: name.into(), ino: ALLOCATE, mode, now }).await
     }
     pub async fn create(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
-        // The filesystem's default layout, else the cluster's.
-        let layout = self.fs.lock().await.tenancy().filesystem(tenancy::fs_of(parent)).ok().and_then(|f| f.layout).unwrap_or(self.layout);
+        self.create_with_layout(parent, name, mode, None).await
+    }
+
+    /// Create a file with an explicit erasure-coding layout (`None`: this
+    /// server's default). A chunk size of 0 means the default chunk size.
+    /// A layout other than the default needs `LEVEL_FILE_LAYOUT`, must be
+    /// valid, and must fit on the nodes that aren't out.
+    pub async fn create_with_layout(&self, parent: u64, name: &str, mode: u32, layout: Option<Layout>) -> Result<Mutated, MetaError> {
+        // Explicit request > the filesystem's default > this server's default.
+        let layout = match layout {
+            Some(l) => Some(l),
+            None => self.fs.lock().await.tenancy().filesystem(tenancy::fs_of(parent)).ok().and_then(|f| f.layout),
+        };
+        let layout = self.resolve_layout(layout).await?;
         self.mutate(|now| Op::Create { parent, name: name.into(), ino: ALLOCATE, mode, now, layout }).await
+    }
+
+    /// The layout a create asking for `want` gets, or why it can't.
+    pub async fn resolve_layout(&self, want: Option<Layout>) -> Result<Layout, MetaError> {
+        let Some(mut l) = want else { return Ok(self.layout) };
+        if l.chunk_size == 0 {
+            l.chunk_size = self.layout.chunk_size;
+        }
+        if l == self.layout {
+            return Ok(l);
+        }
+        l.validate().map_err(|e| MetaError::Invalid(format!("layout {l}: {e}")))?;
+        let fs = self.fs.lock().await;
+        if fs.level() < fs::LEVEL_FILE_LAYOUT {
+            return Err(MetaError::Upgrade(format!(
+                "layouts other than the default ({}) need cluster feature level {}: upgrade every node, then `owfsctl cluster upgrade`",
+                self.layout,
+                fs::LEVEL_FILE_LAYOUT
+            )));
+        }
+        let members = fs.nodes().iter().filter(|n| n.state != NodeState::Out).count();
+        if l.width() > members {
+            return Err(MetaError::Invalid(format!("layout {l} needs {} chunk servers, the cluster has {members}", l.width())));
+        }
+        Ok(l)
+    }
+
+    /// The layout new files get unless they ask for another.
+    pub fn default_layout(&self) -> Layout {
+        self.layout
     }
     pub async fn unlink(&self, parent: u64, name: &str) -> Result<Mutated, MetaError> {
         self.mutate(|now| Op::Unlink { parent, name: name.into(), now }).await
@@ -530,6 +577,11 @@ impl MetaService {
         self.mutate(|_| Op::SegSnapshotDelete { ino, name: name.into() }).await
     }
 
+    /// Set a segment volume's data reduction (see the op).
+    pub async fn seg_set_reduce(&self, ino: u64, reduce: fs::Reduce) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::SetReduce { ino, reduce }).await
+    }
+
     /// Forget an epoch the cleaner emptied (see the op).
     pub async fn epoch_free(&self, ino: u64, epoch: u64) -> Result<Mutated, MetaError> {
         self.mutate(|_| Op::EpochFree { ino, epoch }).await
@@ -628,6 +680,11 @@ pub struct NameReq {
     pub name: String,
     #[serde(default)]
     pub mode: u32,
+    /// `/create` only: erasure-coding layout for the new file (absent: the
+    /// server's default). Older servers ignore it, so clients check the
+    /// layout of the inode they get back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Layout>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -725,6 +782,12 @@ pub struct SegSnapshotReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegReduceReq {
+    pub ino: u64,
+    pub reduce: fs::Reduce,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpochFreeReq {
     pub ino: u64,
     pub epoch: u64,
@@ -813,6 +876,7 @@ impl IntoResponse for MetaError {
             MetaError::Journal(JournalError::Full) => StatusCode::INSUFFICIENT_STORAGE,
             MetaError::NotLeader(_) => StatusCode::MISDIRECTED_REQUEST,
             MetaError::Upgrade(_) => StatusCode::PRECONDITION_FAILED,
+            MetaError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
             MetaError::Journal(e) => {
                 tracing::error!(%e, "journal error");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -824,6 +888,7 @@ impl IntoResponse for MetaError {
             MetaError::Journal(_) => ("EIO".into(), None),
             MetaError::NotLeader(l) => ("ENOTLEADER".into(), l),
             MetaError::Upgrade(m) => (format!("EUPGRADE: {m}"), None),
+            MetaError::Invalid(m) => (format!("EINVAL: {m}"), None),
         };
         (status, Json(ErrorBody { error, leader })).into_response()
     }
@@ -1017,6 +1082,13 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             }),
         )
         .route(
+            "/seg/reduce",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SegReduceReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.seg_set_reduce(r.ino, r.reduce).await?))
+            }),
+        )
+        .route(
             "/seg/snapshot/delete",
             post(|State(s): Svc, c: Caller, Json(r): Json<SnapReq>| async move {
                 s.allow(&c, Write(r.ino)).await?;
@@ -1090,7 +1162,7 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             "/create",
             post(|State(s): Svc, c: Caller, Json(r): Json<NameReq>| async move {
                 s.allow(&c, Write(r.parent)).await?;
-                R::Ok(Json(s.create(r.parent, &r.name, r.mode).await?))
+                R::Ok(Json(s.create_with_layout(r.parent, &r.name, r.mode, r.layout).await?))
             }),
         )
         .route(
@@ -1155,6 +1227,45 @@ mod tests {
     }
     fn engine(p: &std::path::Path) -> IoEngine {
         IoEngine::start(FileDevice::open(p).unwrap(), IoOptions::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn explicit_layouts_need_the_level_and_must_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 4 << 20).unwrap());
+        // A cluster upgraded from before per-file layouts: level just below.
+        let svc = MetaService::start(engine(&p), L, RaftConfig::standalone(), true).await.unwrap();
+        for u in seeds() {
+            svc.add_node(&u).await.unwrap();
+        }
+        svc.raise_level(Some(fs::LEVEL_FILE_LAYOUT - 1)).await.unwrap();
+        let k3m3 = Layout { data: 3, parity: 3, chunk_size: 0 };
+        let layout_of = |m: Mutated| m.inode.unwrap().layout.unwrap();
+        assert!(matches!(svc.create_with_layout(ROOT, "a", 0o644, Some(k3m3)).await, Err(MetaError::Upgrade(_))));
+        // The default, asked for explicitly (with or without a chunk size), is fine.
+        let same = Layout { chunk_size: 0, ..L };
+        assert_eq!(layout_of(svc.create_with_layout(ROOT, "b", 0o644, Some(same)).await.unwrap()), L);
+        assert_eq!(layout_of(svc.create_with_layout(ROOT, "c", 0o644, Some(L)).await.unwrap()), L);
+        assert_eq!(layout_of(svc.create(ROOT, "d", 0o644).await.unwrap()), L);
+
+        svc.raise_level(Some(fs::LEVEL_FILE_LAYOUT)).await.unwrap();
+        // Chunk size 0 takes the default's; an explicit one is kept.
+        assert_eq!(layout_of(svc.create_with_layout(ROOT, "a", 0o644, Some(k3m3)).await.unwrap()), Layout { chunk_size: 65536, ..k3m3 });
+        let small = Layout { data: 3, parity: 2, chunk_size: 16384 };
+        assert_eq!(layout_of(svc.create_with_layout(ROOT, "e", 0o644, Some(small)).await.unwrap()), small);
+        // Wider than the cluster, or outside the limits: refused with a reason.
+        match svc.create_with_layout(ROOT, "f", 0o644, Some(Layout { data: 16, parity: 2, chunk_size: 0 })).await {
+            Err(MetaError::Invalid(m)) => assert!(m.contains("needs 18 chunk servers"), "{m}"),
+            r => panic!("{r:?}"),
+        }
+        for bad in [Layout { data: 17, parity: 2, chunk_size: 0 }, Layout { data: 4, parity: 2, chunk_size: 5000 }] {
+            assert!(matches!(svc.create_with_layout(ROOT, "g", 0o644, Some(bad)).await, Err(MetaError::Invalid(_))), "{bad:?}");
+        }
+        assert!(svc.lookup(ROOT, "f").await.is_err() && svc.lookup(ROOT, "g").await.is_err());
+        // Out nodes don't count.
+        svc.set_node_state(0, NodeState::Out).await.unwrap();
+        assert!(matches!(svc.create_with_layout(ROOT, "h", 0o644, Some(k3m3)).await, Err(MetaError::Invalid(_))));
     }
 
     #[tokio::test]

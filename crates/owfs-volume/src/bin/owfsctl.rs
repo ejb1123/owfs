@@ -236,6 +236,17 @@ enum VolCmd {
         /// faster random writes). Default: the filesystem's volume layout.
         #[arg(long)]
         layout: Option<owfs_volume::volume::VolumeLayout>,
+        #[command(flatten)]
+        ec: EcArgs,
+        #[command(flatten)]
+        reduce: ReduceArgs,
+    },
+    /// Set a segment volume's data reduction for new writes (no flags =
+    /// off). Existing data keeps its form until rewritten or cleaned.
+    Reduce {
+        name: String,
+        #[command(flatten)]
+        reduce: ReduceArgs,
     },
     /// Delete a volume and free its data.
     Delete { name: String },
@@ -264,9 +275,79 @@ enum VolCmd {
         name: String,
         #[arg(long, value_parser = parse_size)]
         size: Option<u64>,
-        #[arg(long, default_value = "stripes")]
-        layout: owfs_volume::volume::VolumeLayout,
+        /// Data layout when creating it. Default: the filesystem's.
+        #[arg(long)]
+        layout: Option<owfs_volume::volume::VolumeLayout>,
+        #[command(flatten)]
+        ec: EcArgs,
     },
+}
+
+/// Erasure coding of a new volume.
+#[derive(clap::Args, Clone, Copy)]
+struct EcArgs {
+    /// Erasure coding DATA+PARITY of its own, e.g. 16+2 or 16+4 (3..=16
+    /// data, 2..=4 parity shards; needs at least DATA+PARITY chunk
+    /// servers). Default: the cluster's layout.
+    #[arg(long)]
+    ec: Option<owfs_meta::fs::Layout>,
+    /// Shard size for --ec (multiple of 4K, up to 1M). Default: the
+    /// cluster's chunk size. 16+2 with 16K keeps 256 KiB stripes.
+    #[arg(long, value_parser = parse_size, requires = "ec")]
+    chunk_size: Option<u64>,
+}
+
+impl EcArgs {
+    fn options(&self, layout: owfs_volume::volume::VolumeLayout) -> owfs_volume::volume::VolumeOptions {
+        let ec = self.ec.map(|mut l| {
+            if let Some(cs) = self.chunk_size {
+                l.chunk_size = cs.min(u32::MAX as u64) as u32;
+            }
+            l
+        });
+        owfs_volume::volume::VolumeOptions { layout, ec }
+    }
+}
+
+/// Data reduction of segment volumes (docs/design-reduce.md).
+#[derive(clap::Args, Debug, Default)]
+struct ReduceArgs {
+    /// Compression: none, lz4, zstd or zstd:LEVEL (1-19, default 3).
+    #[arg(long, value_parser = parse_compress)]
+    compress: Option<owfs_meta::fs::Compress>,
+    /// 4 KiB blocks per compression unit, 1-16 (default 8). Bigger
+    /// compresses better; smaller reads less on random 4 KiB reads.
+    #[arg(long)]
+    unit: Option<u8>,
+    /// Store all-zero blocks as holes.
+    #[arg(long)]
+    zeros: bool,
+    /// Store identical 4 KiB blocks once (within the volume).
+    #[arg(long)]
+    dedup: bool,
+}
+
+impl ReduceArgs {
+    fn given(&self) -> bool {
+        self.compress.is_some() || self.unit.is_some() || self.zeros || self.dedup
+    }
+    fn to_reduce(&self) -> owfs_meta::fs::Reduce {
+        let d = owfs_meta::fs::Reduce::default();
+        owfs_meta::fs::Reduce { compress: self.compress.unwrap_or(d.compress), unit: self.unit.unwrap_or(d.unit), zeros: self.zeros, dedup: self.dedup }
+    }
+}
+
+fn parse_compress(s: &str) -> Result<owfs_meta::fs::Compress, String> {
+    use owfs_meta::fs::Compress;
+    match s {
+        "none" | "off" => Ok(Compress::None),
+        "lz4" => Ok(Compress::Lz4),
+        "zstd" => Ok(Compress::Zstd { level: 3 }),
+        _ => match s.strip_prefix("zstd:").map(str::parse::<i32>) {
+            Some(Ok(level)) if (1..=19).contains(&level) => Ok(Compress::Zstd { level }),
+            _ => Err(format!("{s:?}: expected none, lz4, zstd or zstd:1..19")),
+        },
+    }
 }
 
 #[derive(Subcommand)]
@@ -473,15 +554,28 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         let dom: std::collections::HashMap<u32, String> = cfg.nodes.iter().map(|n| (n.id, n.domain_key())).collect();
         let domains: std::collections::HashSet<&String> =
             cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| &dom[&n.id]).collect();
-        let parity = cfg.layout.parity as usize;
-        let exposed = stripes
-            .iter()
-            .filter(|(_, _, l)| {
-                let live: Vec<u32> = l.nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
-                let lost = l.nodes.len() - live.len();
-                lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > parity
-            })
-            .count();
+        // Each file's own layout (wide 16+2 next to 4+2), looked up once per file.
+        let mut layouts: std::collections::HashMap<u64, owfs_meta::fs::Layout> = std::collections::HashMap::new();
+        for (ino, _, _) in &stripes {
+            if !layouts.contains_key(ino) {
+                let l = meta.inode(*ino).await.ok().and_then(|i| i.layout).unwrap_or(cfg.layout);
+                layouts.insert(*ino, l);
+            }
+        }
+        let placed: Vec<(owfs_meta::fs::Layout, &Vec<u32>)> = stripes.iter().map(|(ino, _, l)| (layouts[ino], &l.nodes)).collect();
+        let mut exposed = 0usize;
+        // Layouts with exposed stripes that have too few domains to ever spread.
+        let mut too_wide: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (layout, nodes) in &placed {
+            let live: Vec<u32> = nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
+            let lost = nodes.len() - live.len();
+            if lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > layout.parity as usize {
+                exposed += 1;
+                if domains.len() < layout.domains_for_domain_loss() {
+                    too_wide.insert(format!("{layout} needs {}", layout.domains_for_domain_loss()));
+                }
+            }
+        }
         // Data transport per chunk server (its /rdma counters; older
         // servers without the endpoint show as unknown).
         let http = owfs_auth::http_builder().timeout(std::time::Duration::from_secs(2)).build().ok();
@@ -527,10 +621,10 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 n => println!(
                     "{} failure domains; {n} stripes would become unreadable if one domain failed{}",
                     domains.len(),
-                    if domains.len() as u64 * cfg.layout.parity as u64 >= (cfg.layout.data + cfg.layout.parity) as u64 {
-                        " (the manager is spreading them)"
+                    if too_wide.is_empty() {
+                        " (the manager is spreading them)".to_string()
                     } else {
-                        " (too few domains for this layout)"
+                        format!(" (too few domains: {})", too_wide.into_iter().collect::<Vec<_>>().join(", "))
                     }
                 ),
             }
@@ -543,12 +637,29 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
     let vols = Volumes::connect_fs(&cli.meta, cli.fs.as_deref()).await?;
     let json = |v: &dyn erased::Json| println!("{}", v.to_json());
     match cli.cmd {
-        Cmd::Volume(VolCmd::Create { name, size, layout }) => {
-            let v = match layout {
-                Some(l) => vols.create_with(&name, size, l).await?,
-                None => vols.create(&name, size).await?,
+        Cmd::Volume(VolCmd::Create { name, size, layout, ec, reduce }) => {
+            let layout = match layout {
+                Some(l) => l,
+                None => vols.default_volume_layout(&name).await?,
             };
-            if cli.json { json(&v) } else { println!("created {} ({})", v.name, human(v.size)) }
+            if reduce.given() && layout != owfs_volume::volume::VolumeLayout::Segments {
+                return Err(VolumeError::Invalid("--compress/--unit/--zeros/--dedup need --layout segments".into()).into());
+            }
+            let mut v = vols.create_opts(&name, size, ec.options(layout)).await?;
+            if reduce.given() {
+                if let Err(e) = vols.set_reduce(&name, reduce.to_reduce()).await {
+                    let _ = vols.delete(&name).await;
+                    return Err(e.into());
+                }
+                v.reduce = Some(reduce.to_reduce());
+            }
+            if cli.json { json(&v) } else { println!("created {} ({}, {})", v.name, human(v.size), ec_text(&v)) }
+        }
+        Cmd::Volume(VolCmd::Reduce { name, reduce }) => {
+            vols.set_reduce(&name, reduce.to_reduce()).await?;
+            if !cli.json {
+                println!("{name}: data reduction {:?} (for new writes)", reduce.to_reduce());
+            }
         }
         Cmd::Volume(VolCmd::Delete { name }) => {
             vols.delete(&name).await?;
@@ -562,13 +673,20 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 json(&list)
             } else {
                 for v in list {
-                    println!("{:<40} {:>12}", v.name, human(v.size));
+                    println!("{:<40} {:>12}  {}", v.name, human(v.size), ec_text(&v));
                 }
             }
         }
         Cmd::Volume(VolCmd::Info { name }) => {
             let v = vols.info(&name).await?;
-            if cli.json { json(&v) } else { println!("{}  {} ({} bytes)", v.name, human(v.size), v.size) }
+            if cli.json {
+                json(&v)
+            } else {
+                println!("{}  {} ({} bytes)  {}", v.name, human(v.size), v.size, ec_text(&v));
+                if let Some(r) = v.reduce {
+                    println!("  reduction: compress {:?}, unit {} blocks, zeros {}, dedup {}", r.compress, r.unit, r.zeros, r.dedup);
+                }
+            }
         }
         Cmd::Volume(VolCmd::Resize { name, size }) => {
             let v = vols.resize(&name, size).await?;
@@ -595,7 +713,13 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
         Cmd::Volume(VolCmd::Export { name }) => export(&vols, &name).await?,
-        Cmd::Volume(VolCmd::Import { name, size, layout }) => import(&vols, &name, size, layout).await?,
+        Cmd::Volume(VolCmd::Import { name, size, layout, ec }) => {
+            let layout = match layout {
+                Some(l) => l,
+                None => vols.default_volume_layout(&name).await?,
+            };
+            import(&vols, &name, size, ec.options(layout)).await?
+        }
         Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami => {
             unreachable!()
         }
@@ -915,11 +1039,23 @@ async fn export(vols: &Volumes, name: &str) -> Result<(), VolumeError> {
     Ok(())
 }
 
-async fn import(vols: &Volumes, name: &str, size: Option<u64>, layout: owfs_volume::volume::VolumeLayout) -> Result<(), VolumeError> {
+/// "stripes, 16+2, 64 KiB chunks"
+fn ec_text(v: &owfs_volume::volume::VolumeInfo) -> String {
+    let kind = match v.layout {
+        owfs_volume::volume::VolumeLayout::Stripes => "stripes",
+        owfs_volume::volume::VolumeLayout::Segments => "segments",
+    };
+    match (&v.ec, v.chunk_size) {
+        (Some(ec), Some(cs)) => format!("{kind}, {ec}, {} chunks", human(cs as u64)),
+        _ => kind.to_string(),
+    }
+}
+
+async fn import(vols: &Volumes, name: &str, size: Option<u64>, opts: owfs_volume::volume::VolumeOptions) -> Result<(), VolumeError> {
     use tokio::io::AsyncReadExt;
     if vols.info(name).await.is_err() {
         let size = size.ok_or_else(|| VolumeError::Invalid(format!("{name} doesn't exist: give --size to create it")))?;
-        vols.create_with(name, size, layout).await?;
+        vols.create_opts(name, size, opts).await?;
     }
     let s = open_session(vols, name).await?;
     let size = s.size().await;

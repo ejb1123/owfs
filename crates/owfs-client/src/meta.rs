@@ -4,7 +4,7 @@ use owfs_meta::access;
 use crate::{ClientError, Node};
 use owfs_core::layout::StripeLayout;
 use owfs_core::NodeId;
-use owfs_meta::fs::{DirEntry, FsError, Inode, NodeInfo, NodeState, SnapshotInfo, StripeLoc, Wal};
+use owfs_meta::fs::{DirEntry, FsError, Inode, Layout, NodeInfo, NodeState, SnapshotInfo, StripeLoc, Wal};
 use owfs_meta::{
     AddNodeReq, CloneReq, ClusterConfig, CommitReq, ErrorBody, LeaseReq, LeaseResp, Mutated, NameReq, NodeStateReq,
     PlacementReq, RenameReq, SetAttrReq, SnapReq, SnapshotMap, WalStartReq,
@@ -129,16 +129,34 @@ impl MetaClient {
         self.get(&format!("/readdir/{ino}")).await
     }
     pub async fn mkdir(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, ClientError> {
-        self.post("/mkdir", &NameReq { parent, name: name.into(), mode }).await
+        self.post("/mkdir", &NameReq { parent, name: name.into(), mode, layout: None }).await
     }
     pub async fn create(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, ClientError> {
-        self.post("/create", &NameReq { parent, name: name.into(), mode }).await
+        self.post("/create", &NameReq { parent, name: name.into(), mode, layout: None }).await
+    }
+    /// Create a file with an erasure-coding layout of its own (chunk size 0
+    /// = the cluster's). Fails, removing the file again, if the server
+    /// ignored the layout (a release without per-file layouts).
+    pub async fn create_with_layout(&self, parent: u64, name: &str, mode: u32, layout: Layout) -> Result<Mutated, ClientError> {
+        let m: Mutated = self.post("/create", &NameReq { parent, name: name.into(), mode, layout: Some(layout) }).await?;
+        let got = m.inode.as_ref().and_then(|i| i.layout);
+        let matches = got.is_some_and(|g| {
+            g.data == layout.data && g.parity == layout.parity && (layout.chunk_size == 0 || g.chunk_size == layout.chunk_size)
+        });
+        if !matches {
+            let _ = self.unlink(parent, name).await;
+            return Err(ClientError::Meta(format!(
+                "the metadata server created {name:?} as {} instead of {layout}: it doesn't support per-file layouts; upgrade it",
+                got.map_or("?".into(), |g| g.to_string())
+            )));
+        }
+        Ok(m)
     }
     pub async fn unlink(&self, parent: u64, name: &str) -> Result<Mutated, ClientError> {
-        self.post("/unlink", &NameReq { parent, name: name.into(), mode: 0 }).await
+        self.post("/unlink", &NameReq { parent, name: name.into(), mode: 0, layout: None }).await
     }
     pub async fn rmdir(&self, parent: u64, name: &str) -> Result<Mutated, ClientError> {
-        self.post("/rmdir", &NameReq { parent, name: name.into(), mode: 0 }).await
+        self.post("/rmdir", &NameReq { parent, name: name.into(), mode: 0, layout: None }).await
     }
     pub async fn rename(&self, parent: u64, name: &str, new_parent: u64, new_name: &str) -> Result<Mutated, ClientError> {
         self.post("/rename", &RenameReq { parent, name: name.into(), new_parent, new_name: new_name.into() }).await
@@ -246,6 +264,10 @@ impl MetaClient {
     pub async fn seg_snapshot_delete(&self, ino: u64, name: &str) -> Result<(), ClientError> {
         let _: Mutated = self.post("/seg/snapshot/delete", &owfs_meta::SnapReq { ino, name: name.into() }).await?;
         Ok(())
+    }
+    /// Set a segment volume's data reduction (cluster level `LEVEL_REDUCE`).
+    pub async fn seg_set_reduce(&self, ino: u64, reduce: owfs_meta::fs::Reduce) -> Result<Mutated, ClientError> {
+        self.post("/seg/reduce", &owfs_meta::SegReduceReq { ino, reduce }).await
     }
     /// Forget a segment epoch the cleaner emptied.
     pub async fn epoch_free(&self, ino: u64, epoch: u64) -> Result<(), ClientError> {
