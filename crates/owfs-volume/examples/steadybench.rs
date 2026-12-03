@@ -14,10 +14,10 @@
 //! Env (all optional):
 //! - `DIR`: drive images (default: a temp dir; use /dev/shm on the server).
 //! - `NODES` (5), `K` (3), `M` (2), `CS` chunk size (65536), `DRIVE_MB` (512).
-//! - `FILLS`: comma list of utilizations (0.5,0.7,0.85): volume size =
-//!   fill × raw capacity × k/(k+m), i.e. the fraction of the drives a fully
-//!   written volume's data and parity take (chunk headers and segment
-//!   summaries come on top and show in `used`).
+//! - `FILLS`: comma list of utilizations (0.5,0.7,0.85): the fraction of
+//!   the drives' capacity a freshly, fully (sequentially) written volume
+//!   takes, everything included (data, parity, segment summaries, one 4 KiB
+//!   chunk header per shard), i.e. "capacity used" as an operator sees it.
 //! - `BSS`: comma list of block sizes for the overwrite phase (4096,65536).
 //! - `QD` (64), `SECS` (overwrite duration, 40), `INTERVAL` (4).
 //! - `HOT`: e.g. `0.9/0.1`: 90% of writes go to the first 10% of the volume
@@ -130,7 +130,12 @@ async fn one(fill: f64, bs: usize) {
     let dir = std::env::var("DIR").map(std::path::PathBuf::from).unwrap_or_else(|_| tmp.path().to_path_buf());
     let (meta, stores) = start_cluster(nodes, k, m, cs, drive, &dir);
     let raw = used(&stores).1;
-    let size = ((raw as f64 * fill * k as f64 / (k + m) as f64) as u64) & !((1 << 20) - 1);
+    // Per data block stored sequentially: (k+m)/k for parity, plus a chunk
+    // header per shard of cs/4K blocks, plus one summary block per segment.
+    let blocks_per_shard = (cs / 4096) as f64;
+    let slots = k as f64 * blocks_per_shard;
+    let per_block = (k + m) as f64 / k as f64 * (blocks_per_shard + 1.0) / blocks_per_shard * slots / (slots - 1.0);
+    let size = ((raw as f64 * fill / per_block) as u64) & !((1 << 20) - 1);
 
     let vols = Volumes::connect(&meta).await.unwrap();
     vols.create_with("cleaner-steady", size, VolumeLayout::Segments).await.unwrap();
@@ -309,6 +314,10 @@ fn print_row(t: f64, r: &Row) {
 }
 
 fn main() {
+    // Logs only when asked (RUST_LOG=owfs_volume=debug,owfs_client=info ...).
+    if std::env::var("RUST_LOG").is_ok() {
+        tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
+    }
     if let (Ok(fill), Ok(bs)) = (std::env::var("STEADY_FILL"), std::env::var("STEADY_BS")) {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(env("CLIENT_THREADS", 4))

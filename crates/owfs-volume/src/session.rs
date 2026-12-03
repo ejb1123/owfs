@@ -323,7 +323,7 @@ impl Session {
     pub async fn write(&self, off: u64, data: &[u8], fua: bool) -> Result<(), ClientError> {
         let op = self.stats.start(crate::metrics::Op::Write);
         // Before any lock: the cleaner may need the exclusive one to free space.
-        self.space.wait().await;
+        self.space.wait(data.len() as u64).await;
         let r = self.write_inner(off, data, fua).await;
         let r = self.fenced_off(r);
         op.done(data.len() as u64, r.is_ok());
@@ -366,6 +366,9 @@ impl Session {
             let mut l = self.lease.lock().await;
             let mut c = self.cache.write().await;
             l.ensure(&mut c).await?;
+            // Just became the writer: the cleaner (and its space watcher)
+            // must run from the first write, not from the next tick.
+            self.ensure_cleaner();
             c.write(off, data).await?;
             if fua {
                 c.flush().await?;
@@ -395,6 +398,7 @@ impl Session {
             let mut l = self.lease.lock().await;
             let mut c = self.cache.write().await;
             l.ensure(&mut c).await?;
+            self.ensure_cleaner();
             c.zero(off, len).await?;
             if fua {
                 c.flush().await?;
@@ -501,7 +505,7 @@ impl Session {
         if let Some(h) = self.cleaner.lock().unwrap().take() {
             h.abort();
         }
-        self.space.set(false);
+        self.space.reset();
     }
 
     /// Write everything back and give up the lease. Buffered writes are only
@@ -535,12 +539,19 @@ impl Session {
     }
 }
 
-/// Segment cleaner: victim epochs per pass.
+/// Segment cleaner: victim epochs per pass, and when space is short (a
+/// pass writes its relocated blocks before anything is freed, so it must
+/// fit in what's left).
 const CLEAN_VICTIMS: usize = 4;
+const CLEAN_VICTIMS_SHORT: usize = 1;
 /// Guest writes wait while less than this fraction of the cluster is free,
 /// until more than `SPACE_GATE_OFF` is (or the cleaner has nothing left).
-const SPACE_GATE_ON: f64 = 0.02;
-const SPACE_GATE_OFF: f64 = 0.04;
+/// (Margin: segments already in flight, and space freed only after the
+/// grace period.)
+const SPACE_GATE_ON: f64 = 0.05;
+const SPACE_GATE_OFF: f64 = 0.08;
+/// How often the cleaner's watcher asks the chunk servers about space.
+const SPACE_POLL: Duration = Duration::from_millis(250);
 
 /// Freed epochs' chunks are deleted after this grace (readers elsewhere
 /// refresh their map within about a second, and before any read once
@@ -571,13 +582,46 @@ pub fn clean_policy(free: f64) -> (f64, Duration) {
 }
 
 /// Holds guest writes while space is critically low.
-#[derive(Default)]
 struct SpaceGate {
     low: AtomicBool,
     freed: tokio::sync::Notify,
+    /// Latest cluster usage (bytes), from the watcher.
+    used: AtomicU64,
+    total: AtomicU64,
+    /// The cleaner has nothing to clean and nothing coming: never hold
+    /// writes then (they'd only wait out the patience and fail anyway).
+    nothing_to_free: AtomicBool,
+    /// Raw bytes guest writes may still use before the gate closes: each
+    /// poll grants (free − `SPACE_GATE_ON` × total), each write charges its
+    /// size × `raw_per_byte`. So writes faster than the polls can't run the
+    /// drives full between two polls (the cleaner's relocations aren't
+    /// charged: the margin is their reserve). i64::MAX until the first poll.
+    budget: std::sync::atomic::AtomicI64,
+    /// Raw bytes per guest byte (parity and chunk headers), in 1/1024ths.
+    raw_per_byte_k: AtomicU64,
+}
+
+impl Default for SpaceGate {
+    fn default() -> Self {
+        Self {
+            low: AtomicBool::new(false),
+            freed: tokio::sync::Notify::new(),
+            used: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            nothing_to_free: AtomicBool::new(false),
+            budget: std::sync::atomic::AtomicI64::new(i64::MAX),
+            raw_per_byte_k: AtomicU64::new(2048),
+        }
+    }
 }
 
 impl SpaceGate {
+    /// No cleaner (lease gone, session closing): no budget, no gate.
+    fn reset(&self) {
+        self.budget.store(i64::MAX, Ordering::Relaxed);
+        self.set(false);
+    }
+
     fn set(&self, low: bool) {
         if low {
             if !self.low.swap(true, Ordering::AcqRel) {
@@ -588,8 +632,45 @@ impl SpaceGate {
         }
     }
 
-    /// Wait (at most the write patience) while space is low.
-    async fn wait(&self) {
+    /// Space watcher: refresh usage every `SPACE_POLL` and open/close the
+    /// gate with hysteresis, whatever the cleaner is busy with.
+    async fn watch(self: Arc<Self>, data: owfs_client::Client) {
+        let l = *data.layout();
+        let (k, n, blocks) = (l.data_shards() as u64, (l.data_shards() + l.parity_shards()) as u64, (l.chunk_size() / 4096).max(1) as u64);
+        // Parity, plus one 4 KiB chunk header per shard of `blocks` blocks.
+        self.raw_per_byte_k.store(1024 * n * (blocks + 1) / (k * blocks), Ordering::Relaxed);
+        loop {
+            let (used, total) = owfs_client::seglog::cluster_usage(&data).await;
+            self.used.store(used, Ordering::Relaxed);
+            self.total.store(total, Ordering::Relaxed);
+            if total == 0 {
+                // Nobody answered: don't guess, don't hold writes.
+                self.budget.store(i64::MAX, Ordering::Relaxed);
+                self.set(false);
+                tokio::time::sleep(SPACE_POLL).await;
+                continue;
+            }
+            let free_bytes = total.saturating_sub(used);
+            let free = free_bytes as f64 / total as f64;
+            let reserve = (SPACE_GATE_ON * total as f64) as u64;
+            self.budget.store(free_bytes.saturating_sub(reserve).min(i64::MAX as u64) as i64, Ordering::Relaxed);
+            if self.nothing_to_free.load(Ordering::Acquire) || free > SPACE_GATE_OFF {
+                self.set(false);
+            } else if free < SPACE_GATE_ON {
+                self.set(true);
+            }
+            tokio::time::sleep(SPACE_POLL).await;
+        }
+    }
+
+    /// Charge a guest write of `len` bytes; wait (at most the write
+    /// patience) while space is low or the budget is spent.
+    async fn wait(&self, len: u64) {
+        let raw = (len.saturating_mul(self.raw_per_byte_k.load(Ordering::Relaxed)) / 1024).min(i64::MAX as u64) as i64;
+        let left = self.budget.fetch_sub(raw, Ordering::AcqRel).saturating_sub(raw);
+        if left < 0 && !self.nothing_to_free.load(Ordering::Acquire) {
+            self.set(true);
+        }
         if !self.low.load(Ordering::Acquire) {
             return;
         }
@@ -628,25 +709,45 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
             }
         }};
     }
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    // However the cleaner ends (returns, or aborted with the session), the
+    // gate must not stay closed.
+    struct ResetOnDrop(Arc<SpaceGate>);
+    impl Drop for ResetOnDrop {
+        fn drop(&mut self) {
+            self.0.reset();
+        }
+    }
+    // (Declared before the watcher: dropped after it, once it's aborted.)
+    let _reset = ResetOnDrop(space.clone());
+    let _watcher = AbortOnDrop(tokio::spawn(space.clone().watch(data.clone())));
     let mut failing = false;
     loop {
-        let (used, total) = owfs_client::seglog::cluster_usage(&data).await;
+        // First usage reading (the watcher's first poll) before deciding.
+        if space.total.load(Ordering::Relaxed) == 0 {
+            let (used, total) = owfs_client::seglog::cluster_usage(&data).await;
+            space.used.store(used, Ordering::Relaxed);
+            space.total.store(total, Ordering::Relaxed);
+        }
+        let (used, total) = (space.used.load(Ordering::Relaxed), space.total.load(Ordering::Relaxed));
         let Some((reclaim, (waiting, waiting_bytes), map_bytes)) = with_vol!(|v| (v.reclaimable_bytes(), v.cleaned_waiting(), v.map_bytes())) else {
-            space.set(false);
+            space.reset();
             return;
         };
-        let free_now = if total > 0 { total.saturating_sub(used) as f64 / total as f64 } else { 1.0 };
         let free = if total > 0 { (total.saturating_sub(used) + reclaim).min(total) as f64 / total as f64 } else { 1.0 };
-        if free_now < SPACE_GATE_ON {
-            space.set(true);
-        } else if free_now > SPACE_GATE_OFF {
-            space.set(false);
-        }
         let (max_live, pause) = clean_policy(free);
+        let victims = if free < 0.15 { CLEAN_VICTIMS_SHORT } else { CLEAN_VICTIMS };
+        tracing::debug!(ino, used, total, reclaim, free, max_live, gate = space.low.load(Ordering::Relaxed), "segment cleaner step");
         let mut idle = false;
-        match with_vol!(|v| v.clean_plan(max_live, owfs_client::seglog::RELEASED_MAX_LIVE.min(max_live), CLEAN_VICTIMS).await) {
+        match with_vol!(|v| v.clean_plan(max_live, owfs_client::seglog::RELEASED_MAX_LIVE.min(max_live), victims).await) {
             None => return,
             Some(Ok(Some(mut pass))) => {
+                space.nothing_to_free.store(false, Ordering::Release);
                 let mut ok = true;
                 while ok && !pass.done() {
                     match with_vol!(|v| v.clean_batch(&mut pass, owfs_client::seglog::CLEAN_BATCH_SEGS).await) {
@@ -670,9 +771,7 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
             Some(Ok(None)) => {
                 idle = true;
                 // Nothing to clean and nothing coming: don't hold writes.
-                if reclaim == 0 {
-                    space.set(false);
-                }
+                space.nothing_to_free.store(reclaim == 0, Ordering::Release);
             }
             Some(Err(e)) => {
                 tracing::warn!(ino, error = %e, "segment cleaner failed; will retry");
@@ -834,5 +933,55 @@ impl WriteLease {
             let _ = self.meta.lease_release(self.ino, &self.holder).await;
             self.set_holding(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_policy_tightens_as_space_runs_out() {
+        assert_eq!(clean_policy(0.5), (0.5, Duration::from_secs(1)));
+        assert_eq!(clean_policy(0.05).0, 0.98);
+        assert_eq!(clean_policy(0.01).1, Duration::ZERO);
+        let (a, b) = (clean_policy(0.25).0, clean_policy(0.10).0);
+        assert!(0.5 < a && a < b && b < 0.98, "{a} {b}");
+    }
+
+    /// Writes spend the budget a poll granted; once it's gone they wait
+    /// (until freed, or the patience), unless the cleaner has nothing to
+    /// free; a reset (no cleaner) opens the gate.
+    #[tokio::test]
+    async fn space_gate_budget() {
+        owfs_client::set_write_patience(Duration::from_millis(200));
+        let g = Arc::new(SpaceGate::default());
+        g.raw_per_byte_k.store(1024, Ordering::Relaxed);
+        g.budget.store(10_000, Ordering::Relaxed);
+        g.wait(4096).await;
+        g.wait(4096).await;
+        assert!(!g.low.load(Ordering::Relaxed));
+        let t = Instant::now();
+        g.wait(4096).await; // over budget: closes, waits out the patience
+        assert!(g.low.load(Ordering::Relaxed));
+        assert!(t.elapsed() >= Duration::from_millis(150), "{:?}", t.elapsed());
+        // Opened while waiting: the waiter goes at once.
+        let w = {
+            let g = g.clone();
+            tokio::spawn(async move {
+                let t = Instant::now();
+                g.wait(1).await;
+                t.elapsed()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        g.reset();
+        assert!(w.await.unwrap() < Duration::from_millis(150));
+        assert_eq!(g.budget.load(Ordering::Relaxed), i64::MAX);
+        // Nothing to free: spending the budget doesn't close the gate.
+        g.budget.store(0, Ordering::Relaxed);
+        g.nothing_to_free.store(true, Ordering::Relaxed);
+        g.wait(4096).await;
+        assert!(!g.low.load(Ordering::Relaxed));
     }
 }

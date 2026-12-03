@@ -374,9 +374,19 @@ from the design above, and why:
   **Pacing** from the cluster's free fraction (chunk servers' `/usage`,
   counting space already reclaimed but not yet deleted): ≥ 30% free, only
   epochs under 50% live, a pass a second; below that, continuous, with the
-  victim limit rising to 98% live at 5% free. Under 2% actually free,
-  guest writes wait (before taking any lock) until 4% is free or the
-  cleaner has nothing left. Freed chunks are deleted after 10 s
+  victim limit rising to 98% live at 5% free, one victim per pass under
+  15% free (a pass writes its relocations before anything is freed). A
+  watcher polls the chunk servers every 250 ms; under 5% actually free,
+  guest writes wait (before taking any lock) until 8% is free or the
+  cleaner has nothing left. Each poll also grants a **write budget** (free
+  bytes above the 5% reserve) that every guest write charges with its raw
+  size (parity and chunk headers included), so writes faster than the
+  polls close the gate on time instead of running the drives full (found
+  on a small test cluster: 15% of free space went in under a second, and a
+  full cluster wedged: relocations need space too, and lease-tick flushes
+  held the exclusive lock waiting for it). Relocations aren't charged: the
+  reserve is theirs. The cleaner starts with the lease, not at the next
+  tick. Freed chunks are deleted after 10 s
   (`OWFS_CLEAN_GRACE_MS`; readers elsewhere refresh within ~1 s, and before
   any read once that's due). While victims are emptied, dedup never
   references them (`cleaning`). Released (object-tier) epochs: background
