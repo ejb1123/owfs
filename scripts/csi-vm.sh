@@ -153,20 +153,20 @@ cmd_owfs() {
     sudo chmod 600 /etc/owfs/token
     echo OWFS_META=http://$ip:7000 | sudo tee /etc/owfs/owfs.env >/dev/null
     for i in 1 2 3 4 5 6; do
-      printf '[Service]\nExecStart=/usr/local/bin/owfs-chunkserver --listen $ip:720\$i --device /var/lib/owfs/cs\$i.img --create-size 4G\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n' | sudo tee /etc/systemd/system/owfs-cs\$i.service >/dev/null
+      printf \"[Service]\\nExecStart=/usr/local/bin/owfs-chunkserver --listen $ip:720\$i --device /var/lib/owfs/cs\$i.img --create-size 4G\\nRestart=on-failure\\n[Install]\\nWantedBy=multi-user.target\\n\" | sudo tee /etc/systemd/system/owfs-cs\$i.service >/dev/null
     done
     CS=''; for i in 1 2 3 4 5 6; do CS=\"\$CS --chunkserver http://$ip:720\$i\"; done
     FMT=''; [ -f /var/lib/owfs/meta.img ] || { sudo truncate -s 512M /var/lib/owfs/meta.img; FMT=--format; }
     printf \"[Service]\nExecStart=/usr/local/bin/owfs-meta --listen $ip:7000 --device /var/lib/owfs/meta.img \$CS --layout 4+2\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n\" | sudo tee /etc/systemd/system/owfs-meta.service >/dev/null
     printf '[Service]\nExecStart=/usr/local/bin/owfs-manager --meta http://$ip:7000\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n' | sudo tee /etc/systemd/system/owfs-manager.service >/dev/null
     sudo systemctl daemon-reload
-    for i in 1 2 3 4 5 6; do sudo systemctl enable -q --now owfs-cs\$i; sudo systemctl restart owfs-cs\$i; done
+    for i in 1 2 3 4 5 6; do sudo systemctl enable -q owfs-cs\$i; sudo systemctl restart owfs-cs\$i; done
     for i in 1 2 3 4 5 6; do curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null http://$ip:720\$i/health; done
     if [ -n \"\$FMT\" ]; then
       sudo /usr/local/bin/owfs-meta --listen $ip:7000 --device /var/lib/owfs/meta.img \$CS --layout 4+2 --format &
       P=\$!; curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null http://$ip:7000/health; sudo kill \$P; wait \$P || true
     fi
-    sudo systemctl enable -q --now owfs-meta owfs-manager; sudo systemctl restart owfs-meta owfs-manager
+    sudo systemctl enable -q owfs-meta owfs-manager; sudo systemctl restart owfs-meta owfs-manager
     curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null http://$ip:7000/health
     sudo owfsctl status"
   # The token for k2 (and the Kubernetes secret).
