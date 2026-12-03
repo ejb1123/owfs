@@ -15,9 +15,15 @@ check() {  # $1 step name
   if [ -n "$d" ]; then echo "STOP after $1: D-state threads:"; echo "$d"; exit 2; fi
   echo "after $1: no D-state threads; ublk devices: $(ls /dev/ublkb* 2>/dev/null | tr '\n' ' ')"
 }
-echo "$(date -u +%T) waiting for the dev lock (exclusive, max 2 h)"
+echo "$(date -u +%T) waiting for the dev lock (exclusive, max ${LOCK_WAIT:-14400} s)"
 exec 9>/tmp/owfs-dev.lock
-flock -w 7200 -x 9 || { echo "lock wait timed out: nothing run"; exit 1; }
+# Register an exclusive intent like server-lock.sh does, so new shared runs
+# queue behind us instead of starving the exclusive request.
+want=/tmp/owfs-dev.excl
+mkdir -p $want 2>/dev/null; : > $want/$$
+trap 'rm -f $want/$$' EXIT
+flock -w "${LOCK_WAIT:-14400}" -x 9 || { echo "lock wait timed out: nothing run"; exit 1; }
+rm -f $want/$$
 run() { ( exec 9>&-; "$@" ); }
 echo "$(date -u +%T) lock taken"
 run cargo build --release -q || { echo "build failed"; exit 1; }
