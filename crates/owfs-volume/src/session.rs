@@ -52,6 +52,7 @@ pub fn errno(e: &ClientError) -> i32 {
 pub struct Session {
     name: String,
     ino: u64,
+    meta: MetaClient,
     read_only: bool,
     cache: RwLock<Data>,
     lease: Mutex<WriteLease>,
@@ -75,6 +76,12 @@ impl Data {
         match self {
             Data::Stripes(c) => c.size(),
             Data::Segments(v) => v.size(),
+        }
+    }
+    fn adopt_size(&mut self, size: u64) {
+        match self {
+            Data::Stripes(c) => c.adopt_size(size),
+            Data::Segments(v) => v.adopt_size(size),
         }
     }
     async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
@@ -161,7 +168,7 @@ impl Session {
             })?;
             let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
             let read_only = v.read_only();
-            return Ok(Self { name: export.to_string(), ino: vol.ino, read_only, cache: RwLock::new(Data::Segments(v)), lease: Mutex::new(lease) });
+            return Ok(Self { name: export.to_string(), ino: vol.ino, meta: vols.meta().clone(), read_only, cache: RwLock::new(Data::Segments(v)), lease: Mutex::new(lease) });
         }
         let cache = match snap {
             Some(s) => StripeCache::open_snapshot(meta, data, vol.ino, s).await,
@@ -175,7 +182,7 @@ impl Session {
             e => OpenError::Invalid(e.to_string()),
         })?;
         let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
-        Ok(Self { name: export.to_string(), ino: vol.ino, read_only: cache.read_only(), cache: RwLock::new(Data::Stripes(cache)), lease: Mutex::new(lease) })
+        Ok(Self { name: export.to_string(), ino: vol.ino, meta: vols.meta().clone(), read_only: cache.read_only(), cache: RwLock::new(Data::Stripes(cache)), lease: Mutex::new(lease) })
     }
 
     pub fn name(&self) -> &str {
@@ -189,6 +196,19 @@ impl Session {
     }
     pub async fn size(&self) -> u64 {
         self.cache.read().await.size()
+    }
+
+    /// Pick up a size change made elsewhere (`owfsctl volume resize` while
+    /// attached). Volumes only grow. Returns the new size if it changed.
+    pub async fn refresh_size(&self) -> Result<Option<u64>, ClientError> {
+        if self.read_only {
+            return Ok(None);
+        }
+        let meta_size = self.meta.inode(self.ino).await?.size;
+        let mut c = self.cache.write().await;
+        let before = c.size();
+        c.adopt_size(meta_size);
+        Ok((c.size() != before).then(|| c.size()))
     }
 
     /// Readers that aren't the writer refresh their view about once a

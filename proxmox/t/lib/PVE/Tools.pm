@@ -11,6 +11,22 @@ our @EXPORT_OK = qw(run_command file_get_contents file_set_contents mkdir_p);
 
 sub run_command {
     my ($cmd, %param) = @_;
+    # Like the real one: input => '<&FD' / output => '>&FD' redirect the
+    # child's stdin/stdout to an open file descriptor.
+    if (($param{input} // '') =~ /^<&(\d+)$/ || ($param{output} // '') =~ /^>&(\d+)$/) {
+        my $pid = fork() // die "fork: $!";
+        if (!$pid) {
+            if (($param{input} // '') =~ /^<&(\d+)$/) { open(STDIN, '<&=', $1) or die "stdin: $!"; }
+            if (($param{output} // '') =~ /^>&(\d+)$/) { open(STDOUT, '>&=', $1) or die "stdout: $!"; }
+            exec(@$cmd) or die "exec: $!";
+        }
+        waitpid($pid, 0);
+        if ($? != 0) {
+            my $msg = $param{errmsg} // "command '@$cmd' failed";
+            die "$msg: exit code " . ($? >> 8) . "\n";
+        }
+        return 0;
+    }
     my $err = gensym;
     my $pid = open3(my $in, my $out, $err, @$cmd);
     close $in;

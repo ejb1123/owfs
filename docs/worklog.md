@@ -130,3 +130,12 @@ cluster). All 51 plugin checks pass against the live server cluster.
 epochs' shards for failure domains and load; scrub keeps segment chunks only
 on their placement node. Test: epochs written on 6 nodes spread over 9 nodes
 in 3 domains, a planted stale copy is collected, a whole server can die.
+
+**Proxmox plugin completed (API 10–17):** volume_snapshot_info,
+volume_qemu_snapshot_method, rename_snapshot (refused), check_connection,
+`raw+size` export/import (`owfsctl volume export/import`), rootdir content,
+guest_volume_vtype for API 17, volume_resize with $snapname/$running: online
+resize via ublk UPDATE_SIZE (owfs-ublk grows the device when the volume
+grows; Session::refresh_size). Tests against the live dev cluster: plugin.t,
+plugin-api.t, plugin-segments.t, plugin-ublk.t (107 checks). Real-Proxmox
+validation lab in progress (pvelab agent).

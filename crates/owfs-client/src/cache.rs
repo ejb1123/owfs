@@ -360,6 +360,14 @@ impl StripeCache {
         }
     }
 
+    /// The volume grew elsewhere (online resize): take the larger size, unless
+    /// this cache has a size change of its own pending.
+    pub fn adopt_size(&mut self, size: u64) {
+        if size > self.size && !self.size_dirty {
+            self.size = size;
+        }
+    }
+
     /// Shard bytes this cache's data client has read from chunk servers.
     pub fn data_client_bytes(&self) -> u64 {
         self.data.shard_bytes_read()

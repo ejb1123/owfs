@@ -89,6 +89,12 @@ VM disks attach to QEMU as `nbd+unix:///vm-<id>-disk-<n>?socket=/run/owfs/nbd.so
 Or, on Linux 6.0+ with `owfs-attach ublk` in the storage entry, disks are mapped
 to `/dev/ublkbN` by `owfs-ublk` on activation and QEMU opens `/dev/owfs/<volume>`
 (faster for large I/O; see docs/benchmarks.md).
+Implemented storage API (Proxmox VE 9, API up to 17): disks and container
+volumes (`rootdir`), snapshots (incl. `volume_snapshot_info`), templates and
+linked clones (stripes), rename, `raw+size` export/import (move-volume,
+`pvesm export/import`), offline resize everywhere and **online resize with
+`owfs-attach ublk`** (QEMU's NBD client can't grow a disk; the ublk device
+grows live).
 With `owfs-layout segments`, new disks use the segment-log layout (4 KiB
 redirect-on-write: ~50× faster random writes; snapshots and rollback work,
 linked clones are not offered yet, so Proxmox makes full clones).
