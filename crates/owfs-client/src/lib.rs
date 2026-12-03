@@ -21,6 +21,7 @@ mod degraded;
 pub mod layouts;
 pub mod load;
 pub mod meta;
+pub mod obs;
 pub mod reduce;
 pub mod seglog;
 pub mod tier;
