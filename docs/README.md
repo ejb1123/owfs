@@ -7,6 +7,7 @@ Project notes, kept in the repo so they change with the code.
 | [weka-gap.md](weka-gap.md) | What WEKA has that owfs doesn't yet, by area, and why each gap matters |
 | [roadmap.md](roadmap.md) | Gap analysis against WEKA, what's done, what's next, in priority order |
 | [design-4k-placement.md](design-4k-placement.md) | Proposed: 4 KiB redirect-on-write placement (chunk store v3, volume segment log, cleaner) |
+| [design-rdma.md](design-rdma.md) | Proposed: RDMA (RoCE v2) transport for the data protocol |
 | [architecture.md](architecture.md) | How owfs works: components, write/read paths, metadata, healing |
 | [on-disk-formats.md](on-disk-formats.md) | Every persisted and wire format, versions, and the compatibility rules |
 | [decisions.md](decisions.md) | Why things are the way they are (dated decision log) |
