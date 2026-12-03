@@ -69,6 +69,7 @@ then a cluster) it's much shorter.
 
 1. Commit to git. *(Done: `d61f3cc`.)*
 2. On-disk format versioning, so data survives upgrades. *(Done.)*
+   ublk client *(done)*: see benchmarks.md.
 3. Failure domains. On one server each drive is its own domain; this matters
    once a second server is added. *(Done.)*
 4. Validate on the NVMe server: real numbers, plus the Proxmox plugin against real VMs.

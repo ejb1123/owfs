@@ -23,7 +23,8 @@ Notable integration tests:
 | Command | Script | What it does |
 |---|---|---|
 | `scripts/vm.sh e2e` | `e2e-fuse.sh` | 6 chunk servers + metadata + FUSE mount; file ops, crash of metadata, loss of 2 nodes |
-| `scripts/vm.sh volumes` | `e2e-volumes.sh` | NBD volumes: ext4 on `/dev/nbd0`, Proxmox plugin calls, `qemu-img`/`qemu-io` |
+| `scripts/vm.sh volumes` | `e2e-volumes.sh` | NBD volumes: ext4 on `/dev/nbd0`, Proxmox plugin calls, `qemu-img`/`qemu-io`; ublk: ext4 on `/dev/ublkbN`, discard, remap, NBD cross-check, read-only snapshot device |
+| `scripts/vm.sh bench-ublk` | `bench-ublk-vs-nbd.sh` | fio and qemu-img bench, same volume via kernel NBD, ublk, QEMU NBD |
 | `scripts/vm.sh heal` | `e2e-heal.sh` | kill nodes under a running manager; rebuild, then rebalance onto a new node |
 | `scripts/vm.sh ha` | `e2e-ha.sh` | 3 Raft metadata servers; kill leaders under load, catch-up from snapshot, no split brain |
 

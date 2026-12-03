@@ -111,6 +111,19 @@ metadata server runs the new release, `owfsctl cluster upgrade` enables
 features that need it (not reversible). `owfs-chunkserver --device X --inspect`
 shows a drive's format.
 
+## ublk block devices (Linux 6.0+)
+
+```sh
+sudo modprobe ublk_drv
+sudo owfs-ublk map vm-100-disk-0      # prints /dev/ublkbN; serves in the background
+sudo owfs-ublk map vm-100-disk-0@s1   # read-only snapshot
+sudo owfs-ublk list
+sudo owfs-ublk unmap /dev/ublkb0      # writes back, releases the lease
+```
+
+Faster than the kernel NBD client (see docs/benchmarks.md). Building needs
+libclang (`apt install libclang-dev`).
+
 ## Failure domains
 
 Label nodes with the server (or rack) they're in:

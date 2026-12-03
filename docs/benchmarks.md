@@ -33,3 +33,30 @@ Synced writes are bound by the VM's virtual disk flush latency.
 - First write right after a fresh cluster's leader election: 43 MiB/s before
   the lease-grace fix, 210 MiB/s after (the grace window was being applied to
   clusters that never had an earlier leader).
+
+## ublk vs NBD (2026-12-03)
+
+`scripts/vm.sh bench-ublk`: one 1 GiB volume, 6 chunk servers on files in
+`~/fake-nvme` (VM virtual disk, not RAM), 4+2, fio with `direct=1`,
+`ioengine=io_uring`.
+
+| Job | kernel NBD (`/dev/nbd0`) | ublk (`/dev/ublkbN`) |
+|---|---|---|
+| Sequential write 1M qd16 | 57.5 MiB/s | **316 MiB/s** |
+| Sequential read 1M qd16 | 694 MiB/s | **1367 MiB/s** |
+| Random read 4k qd32 | 6.5k IOPS | 6.3k IOPS |
+| Random write 4k qd32 | 859 IOPS | 869 IOPS |
+| 4k write + fsync qd1 | 485 IOPS | 488 IOPS |
+
+What a VM sees (`qemu-img bench`):
+
+| Job | QEMU's NBD client | QEMU on `/dev/ublkbN` (io_uring, no cache) |
+|---|---|---|
+| Sequential write 1M qd16 | 291 MiB/s | 344 MiB/s |
+| Sequential read 1M qd16 | 974 MiB/s | 1448 MiB/s |
+| 4k writes qd16 | 3.3 MiB/s | 3.7 MiB/s |
+
+Reading: the transport matters for large I/O. Small random I/O is the same
+on every path, so the limit there is owfs itself: a 4 KiB read fetches whole
+64 KiB chunks, and random 4 KiB writes rewrite whole stripes. Fixes: partial
+chunk reads, then 4 KiB redirect-on-write placement (roadmap #7).

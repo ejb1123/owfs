@@ -53,3 +53,10 @@ killed), heal e2e kills a 2-drive "server".
   as if they sat in separate safe domains, so it said "survives losing a
   domain" for stripes that were already degraded. Exposure now counts shards
   on non-Up nodes as lost.
+
+**ublk (done):** `owfs-ublk map|unmap|list`; NBD and ublk share `Session`.
+e2e: ext4 on ublk, discard, remap, NBD cross-check, read-only snapshot device.
+Benchmark (`vm.sh bench-ublk`): 2× sequential read, 5.5× sequential write vs
+kernel NBD; QEMU on ublk beats QEMU's NBD client by 18% (write) / 49% (read).
+Small random I/O identical on every path: the limit is owfs's own read/write
+amplification, which sets the next priorities.

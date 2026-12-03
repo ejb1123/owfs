@@ -9,6 +9,7 @@
 #   scripts/vm.sh volumes  # NBD volumes, ext4 on /dev/nbd0, Proxmox plugin + QEMU tools
 #   scripts/vm.sh heal     # self-healing: kill nodes, manager rebuilds + rebalances
 #   scripts/vm.sh ha       # 3 metadata servers (Raft): kill leaders under load
+#   scripts/vm.sh bench-ublk  # fio: same volume via kernel NBD vs ublk
 #   scripts/vm.sh shell    # shell in the VM's copy of the repo
 #
 # The repo is copied to the VM's own disk before building: building on the
@@ -32,7 +33,7 @@ create)
   limactl start "$VM" --tty=false
   ;;
 setup)
-  in_vm "sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential rsync fuse3 qemu-utils nbd-client libjson-perl >/dev/null"
+  in_vm "sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential rsync fuse3 qemu-utils nbd-client libjson-perl libclang-dev clang >/dev/null"
   in_vm "command -v cargo >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal >/dev/null"
   # Dev VM only: let the unprivileged user own the scratch disk.
   in_vm "sudo chown \$(id -u) $DEV"
@@ -64,11 +65,16 @@ ha)
   in_vm "rsync -a --delete --exclude target '$REPO/' ~/owfs/"
   in_vm "cd ~/owfs && cargo build -q --release && scripts/e2e-ha.sh"
   ;;
+bench-ublk)
+  in_vm "rsync -a --delete --exclude target '$REPO/' ~/owfs/"
+  in_vm "sudo chown \$(id -u) $DEV"
+  in_vm "cd ~/owfs && cargo build -q --release && scripts/bench-ublk-vs-nbd.sh $DEV"
+  ;;
 shell)
   limactl shell --workdir / "$VM" -- bash -lc "cd ~/owfs && exec bash"
   ;;
 *)
-  echo "usage: $0 {create|setup|test|e2e|volumes|heal|ha|shell}" >&2
+  echo "usage: $0 {create|setup|test|e2e|volumes|heal|ha|bench-ublk|shell}" >&2
   exit 2
   ;;
 esac

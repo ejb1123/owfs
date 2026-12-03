@@ -4,6 +4,7 @@
 #   - the Proxmox plugin (with stand-in PVE modules) driving real volumes,
 #     and QEMU's tools opening the exact path it returns
 #   - a kernel /dev/nbd0 with ext4 on it, remounted after reconnect
+#   - /dev/ublkbN (owfs-ublk) with ext4: remap, NBD cross-check, snapshot device
 #   - reads with 2 of 6 chunk servers dead
 #
 #   scripts/e2e-volumes.sh [META_DEVICE]   (default /dev/vdb; DESTROYS IT)
@@ -28,8 +29,10 @@ eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1: got [$2], want [$3]"; 
 wait_http() { curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null "$1"; }
 ctl() { $BIN/owfsctl --meta http://127.0.0.1:7000 "$@"; }
 
+UBLK() { sudo env OWFS_TOKEN="$OWFS_TOKEN" $BIN/owfs-ublk --meta http://127.0.0.1:7000 "$@"; }
 cleanup() {
   sudo umount $W/mnt 2>/dev/null || true
+  for d in ${UB:-} ${UBS:-}; do UBLK unmap $d >/dev/null 2>&1 || true; done
   sudo nbd-client -d $NBD >/dev/null 2>&1 || true
   for p in "${PIDS[@]}" ${META_PID:-} ${NBD_PID:-}; do kill "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
@@ -86,6 +89,45 @@ sudo fstrim -v $W/mnt >/dev/null && pass "fstrim (NBD TRIM) accepted"
 sudo umount $W/mnt
 sudo nbd-client -d $NBD >/dev/null
 pass "ext4 written, unmounted, disconnected"
+
+say "ublk block device: /dev/ublkbN + ext4"
+sudo modprobe ublk_drv
+ctl volume create vm-301-disk-0 --size 1G >/dev/null
+UB=$(UBLK map vm-301-disk-0) || fail "owfs-ublk map"
+pass "mapped vm-301-disk-0 at $UB"
+eq "ublk device size" "$(sudo blockdev --getsize64 $UB)" 1073741824
+sudo mkfs.ext4 -q $UB   # with discard: exercises DISCARD/WRITE_ZEROES
+sudo mount $UB $W/mnt
+sudo cp $W/blob $W/mnt/blob
+sudo dd if=/dev/urandom of=$W/mnt/small bs=4k count=2000 oflag=direct status=none
+sudo dd if=$W/mnt/small of=$W/small.copy bs=4k iflag=direct status=none
+SMALL=$(md5sum < $W/small.copy)
+sync
+sudo fstrim $W/mnt && pass "fstrim (ublk DISCARD) accepted"
+sudo umount $W/mnt
+UBLK unmap $UB && pass "unmapped (written back, lease released)"
+UB=$(UBLK map vm-301-disk-0) || fail "owfs-ublk remap"
+check "fsck clean after remap" sudo fsck.ext4 -n -f $UB
+sudo mount $UB $W/mnt
+eq "64 MiB file intact through ublk" "$(md5sum < $W/mnt/blob)" "$SUM"
+eq "4k direct writes intact" "$(sudo md5sum < $W/mnt/small)" "$SMALL"
+sudo umount $W/mnt
+UBLK unmap $UB; UB=
+# Same volume through NBD: identical bytes.
+sudo nbd-client -unix $SOCK -N vm-301-disk-0 $NBD >/dev/null
+sudo mount -o ro $NBD $W/mnt
+eq "same data seen through NBD" "$(md5sum < $W/mnt/blob)" "$SUM"
+sudo umount $W/mnt
+sudo nbd-client -d $NBD >/dev/null
+# Snapshot as a read-only ublk device.
+ctl volume snapshot create vm-301-disk-0 s1
+UBS=$(UBLK map vm-301-disk-0@s1) || fail "map snapshot"
+eq "snapshot device is read-only" "$(sudo blockdev --getro $UBS)" 1
+sudo mount -o ro,noload $UBS $W/mnt
+eq "snapshot contents" "$(md5sum < $W/mnt/blob)" "$SUM"
+sudo umount $W/mnt
+UBLK unmap $UBS; UBS=
+pass "$(echo "ublk: map/unmap/remap, ext4, discard, snapshot device")"
 
 say "crash: kill -9 owfs-nbd and the metadata service, restart"
 kill -9 $NBD_PID $META_PID; wait $NBD_PID $META_PID 2>/dev/null || true

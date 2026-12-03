@@ -2,6 +2,7 @@
 
 ```
  QEMU / Proxmox ──NBD──▶ owfs-nbd ─┐
+ /dev/ublkbN ──io_uring──▶ owfs-ublk ┤
  apps ──FUSE──▶ owfs-fuse ─────────┼─▶ owfs-client ──OWD1 (binary)──▶ owfs-chunkserver × N ──▶ raw NVMe
                                    │        │                                (one per drive)
                                    │        └──HTTP/JSON──▶ owfs-meta × 3 (Raft) ──▶ raw journal device
@@ -16,6 +17,7 @@
 | `owfs-meta` | The namespace: inodes, directories, stripe maps, snapshots, node registry, write-ahead-log epochs. A deterministic state machine replicated with Raft, journaled on a raw device. |
 | `owfs-manager` | Background healer: marks nodes up/down/out, rebuilds missing shards, rebalances, scrubs checksums, collects orphans. |
 | `owfs-nbd` | NBD server: each volume is a file in the namespace. Holds a cluster write lease per volume. |
+| `owfs-ublk` | Maps a volume to `/dev/ublkbN` through the kernel's ublk driver (io_uring between kernel and owfs). |
 | `owfs-fuse` | POSIX mount (Linux). |
 | `owfsctl` | CLI for volumes, snapshots, clones, nodes, health. |
 
@@ -94,3 +96,14 @@ A volume has one writer at a time. Leases live in the metadata leader's
 memory with a 10 s TTL. A new leader waits one TTL before granting (unless the
 cluster never had an earlier leader). Handover is cooperative: the holder
 writes back and releases when another client asks (live migration).
+
+## Volume front ends
+
+`owfs-nbd` and `owfs-ublk` share `owfs-volume::session::Session`: the stripe
+cache, write-ahead log, write lease, refresh for non-writers, write-back on
+close. Front ends only translate requests.
+
+`owfs-ublk` runs one thread per ublk queue (libublk's io_uring loop, one task
+per tag). Each request goes to a tokio runtime that owns the session; the
+reply is signalled on a per-tag eventfd that the tag's task reads through the
+queue's own io_uring, so neither side blocks on or polls the other.

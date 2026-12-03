@@ -13,7 +13,7 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 # ---- owfs: binaries + systemd units
 P=$OUT/owfs
 install -d $P/DEBIAN $P/usr/bin $P/lib/systemd/system $P/etc/owfs $P/usr/share/doc/owfs
-for b in owfs-chunkserver owfs-meta owfs-manager owfs-nbd owfs-fuse owfsctl; do
+for b in owfs-chunkserver owfs-meta owfs-manager owfs-nbd owfs-ublk owfs-fuse owfsctl; do
   install -m 0755 $BIN/$b $P/usr/bin/
 done
 install -m 0644 packaging/systemd/*.service $P/lib/systemd/system/

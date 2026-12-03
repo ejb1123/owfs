@@ -15,16 +15,12 @@
 //! cooperatively) ensures one writer at a time. That's what VM live
 //! migration needs: the target connects before the source stops writing.
 
-use crate::volume::{VolumeError, Volumes};
-use owfs_client::cache::StripeCache;
+use crate::session::{OpenError, Session, RENEW_EVERY};
+use crate::volume::Volumes;
 use owfs_client::ClientError;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use owfs_client::meta::MetaClient;
-use owfs_meta::fs::FsError;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
 // Handshake
@@ -69,10 +65,7 @@ const TF_SEND_TRIM: u16 = 1 << 5;
 const TF_SEND_WRITE_ZEROES: u16 = 1 << 6;
 const TRANSMISSION_FLAGS: u16 = TF_HAS_FLAGS | TF_SEND_FLUSH | TF_SEND_FUA | TF_SEND_TRIM | TF_SEND_WRITE_ZEROES;
 
-const EPERM: u32 = 1;
-const EIO: u32 = 5;
 const EINVAL: u32 = 22;
-const ENOSPC: u32 = 28;
 
 /// Largest single request accepted (and advertised).
 pub const MAX_REQUEST: u32 = 32 << 20;
@@ -87,20 +80,12 @@ fn proto(msg: impl Into<String>) -> io::Error {
 }
 
 fn errno(e: &ClientError) -> u32 {
-    match e {
-        ClientError::OutOfRange { .. } => EINVAL,
-        ClientError::ReadOnly(_) => EPERM,
-        ClientError::WriteQuorum { .. } => ENOSPC,
-        other => {
-            tracing::error!(error = %other, "nbd I/O error");
-            EIO
-        }
-    }
+    crate::session::errno(e) as u32
 }
 
 enum Opened {
     Abort,
-    Go(String, StripeCache),
+    Go(Session),
 }
 
 impl NbdServer {
@@ -135,10 +120,11 @@ impl NbdServer {
         let (r, w) = tokio::io::split(s);
         let (mut r, mut w) = (BufReader::new(r), BufWriter::new(w));
         match self.handshake(&mut r, &mut w).await {
-            Ok(Opened::Go(name, cache)) => {
-                tracing::info!(volume = %name, size = cache.size(), "nbd export opened");
-                let wl = WriteLease::new(self.vols.meta().clone(), cache.ino(), &name);
-                if let Err(e) = transmission(&mut r, &mut w, cache, wl).await {
+            Ok(Opened::Go(session)) => {
+                let name = session.name().to_string();
+                let size = session.size().await;
+                tracing::info!(volume = %name, size, "nbd export opened");
+                if let Err(e) = transmission(&mut r, &mut w, Arc::new(session)).await {
                     tracing::warn!(volume = %name, error = %e, "nbd connection ended with error");
                 }
                 tracing::info!(volume = %name, "nbd export closed");
@@ -149,29 +135,11 @@ impl NbdServer {
     }
 
     /// Export names: `volume` (read-write) or `volume@snapshot` (read-only).
-    async fn open(&self, export: &str) -> Result<StripeCache, (u32, String)> {
-        let (name, snap) = match export.split_once('@') {
-            Some((v, s)) => (v, Some(s)),
-            None => (export, None),
-        };
-        let vol = match self.vols.get(name).await {
-            Ok(v) => v,
-            Err(e @ (VolumeError::NotFound(_) | VolumeError::BadName(_))) => return Err((REP_ERR_UNKNOWN, e.to_string())),
-            Err(e) => return Err((REP_ERR_INVALID, e.to_string())),
-        };
-        let (meta, data) = (self.vols.meta().clone(), self.vols.data().clone());
-        let cache = match snap {
-            Some(s) => StripeCache::open_snapshot(meta, data, vol.ino, s).await,
-            None => StripeCache::open(meta, data, vol.ino, false, self.max_dirty).await.map(|mut c| {
-                c.enable_wal();
-                c
-            }),
-        }
-        .map_err(|e| match e {
-            ClientError::Fs(owfs_meta::fs::FsError::NotFound) => (REP_ERR_UNKNOWN, format!("no snapshot {export}")),
-            e => (REP_ERR_INVALID, e.to_string()),
-        })?;
-        Ok(cache)
+    async fn open(&self, export: &str) -> Result<Session, (u32, String)> {
+        Session::open(&self.vols, export, self.max_dirty).await.map_err(|e| match e {
+            OpenError::Unknown(m) => (REP_ERR_UNKNOWN, m),
+            OpenError::Invalid(m) => (REP_ERR_INVALID, m),
+        })
     }
 
     async fn handshake<R, W>(&self, r: &mut R, w: &mut W) -> io::Result<Opened>
@@ -205,14 +173,14 @@ impl NbdServer {
                 OPT_EXPORT_NAME => {
                     // Old-style selection: no way to report errors, just hang up.
                     let name = String::from_utf8_lossy(&data).into_owned();
-                    let cache = self.open(&name).await.map_err(|(_, m)| proto(m))?;
-                    w.write_u64(cache.size()).await?;
-                    w.write_u16(flags_for(cache.read_only())).await?;
+                    let session = self.open(&name).await.map_err(|(_, m)| proto(m))?;
+                    w.write_u64(session.size().await).await?;
+                    w.write_u16(flags_for(session.read_only())).await?;
                     if !no_zeroes {
                         w.write_all(&[0u8; 124]).await?;
                     }
                     w.flush().await?;
-                    return Ok(Opened::Go(name, cache));
+                    return Ok(Opened::Go(session));
                 }
                 OPT_ABORT => {
                     reply(w, opt, REP_ACK, &[]).await?;
@@ -240,7 +208,7 @@ impl NbdServer {
                     let read_only = name.contains('@');
                     let opened = if opt == OPT_GO {
                         match self.open(&name).await {
-                            Ok(c) => Some((c.size(), Some(c))),
+                            Ok(c) => Some((c.size().await, Some(c))),
                             Err((code, msg)) => {
                                 reply(w, opt, code, msg.as_bytes()).await?;
                                 continue;
@@ -269,8 +237,8 @@ impl NbdServer {
                         reply(w, opt, REP_INFO, &d).await?;
                     }
                     reply(w, opt, REP_ACK, &[]).await?;
-                    if let Some(cache) = open {
-                        return Ok(Opened::Go(name, cache));
+                    if let Some(session) = open {
+                        return Ok(Opened::Go(session));
                     }
                 }
                 _ => reply(w, opt, REP_ERR_UNSUP, &[]).await?,
@@ -312,105 +280,6 @@ async fn reply<W: AsyncWrite + Unpin>(w: &mut W, opt: u32, typ: u32, data: &[u8]
 }
 
 
-/// The cluster-wide write lease for one NBD connection. Taken lazily on the
-/// first write (so a live-migration target can connect early), renewed in
-/// the background, and handed over cooperatively when another client asks.
-struct WriteLease {
-    meta: MetaClient,
-    ino: u64,
-    holder: String,
-    holding: bool,
-    last_reload: Instant,
-}
-
-/// How often a holder renews (and checks for handover requests).
-const RENEW_EVERY: Duration = Duration::from_millis(owfs_meta::LEASE_TTL.as_millis() as u64 / 3);
-/// How long a would-be writer waits for the current holder to hand over.
-const ACQUIRE_WAIT: Duration = Duration::from_secs(30);
-
-impl WriteLease {
-    fn new(meta: MetaClient, ino: u64, export: &str) -> Self {
-        static CONN: AtomicU64 = AtomicU64::new(0);
-        let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .map(|h| h.trim().to_string())
-            .unwrap_or_else(|_| "host".into());
-        let holder = format!("{host}:{}:{}:{export}", std::process::id(), CONN.fetch_add(1, Ordering::Relaxed));
-        Self { meta, ino, holder, holding: false, last_reload: Instant::now() }
-    }
-
-    /// Become the writer, waiting for a current holder to hand over.
-    async fn ensure(&mut self, cache: &mut StripeCache) -> Result<(), ClientError> {
-        if self.holding || cache.read_only() {
-            return Ok(());
-        }
-        let deadline = Instant::now() + ACQUIRE_WAIT;
-        loop {
-            match self.meta.lease_acquire(self.ino, &self.holder, false).await {
-                Ok(_) => break,
-                Err(ClientError::Fs(FsError::Busy)) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        self.holding = true;
-        // The previous writer may have changed stripes since we loaded, or
-        // crashed with acknowledged writes only in its log: take them over.
-        cache.reload(true).await
-    }
-
-    /// Periodic: renew; hand over if asked and nothing is buffered.
-    async fn tick(&mut self, cache: &mut StripeCache) {
-        if !self.holding {
-            return;
-        }
-        match self.meta.lease_acquire(self.ino, &self.holder, true).await {
-            Ok(r) if r.release_requested => {
-                // Hand over with everything in stripes (not just the log).
-                if cache.destage().await.is_ok() {
-                    let _ = self.meta.lease_release(self.ino, &self.holder).await;
-                    self.holding = false;
-                    tracing::info!(holder = %self.holder, "write lease handed over");
-                }
-            }
-            Ok(_) => {
-                // Idle-ish: fold logged writes into stripes so logs stay short.
-                if cache.dirty_stripes() > 0 {
-                    if let Err(e) = cache.destage().await {
-                        tracing::warn!(error = %e, "background write-back failed; will retry");
-                    }
-                }
-            }
-            Err(ClientError::Fs(FsError::Busy)) => {
-                tracing::error!(holder = %self.holder, dirty = cache.dirty_stripes(), "write lease lost (renewal missed)");
-                self.holding = false;
-            }
-            Err(e) => tracing::warn!(error = %e, "lease renewal failed; retrying"),
-        }
-    }
-
-    /// Is a periodic refresh of a non-writer's view due?
-    fn reload_due(&self) -> bool {
-        !self.holding && self.last_reload.elapsed() > Duration::from_secs(1)
-    }
-
-    /// Readers that aren't the writer refresh their view periodically, so
-    /// they see another writer's changes.
-    async fn before_read(&mut self, cache: &mut StripeCache) {
-        if !self.holding && !cache.read_only() && self.last_reload.elapsed() > Duration::from_secs(1) {
-            let _ = cache.reload(false).await;
-            self.last_reload = Instant::now();
-        }
-    }
-
-    async fn release(&mut self) {
-        if self.holding {
-            let _ = self.meta.lease_release(self.ino, &self.holder).await;
-            self.holding = false;
-        }
-    }
-}
-
 /// Reads served concurrently per connection.
 const READ_CONCURRENCY: usize = 64;
 
@@ -419,12 +288,11 @@ const READ_CONCURRENCY: usize = 64;
 /// TRIM, FLUSH and lease work are applied in arrival order under the
 /// exclusive lock. Replies go out as they complete, in any order, which NBD
 /// allows (matched by handle).
-async fn transmission<R, W>(r: &mut R, w: &mut W, cache: StripeCache, mut lease: WriteLease) -> io::Result<()>
+async fn transmission<R, W>(r: &mut R, w: &mut W, session: Arc<Session>) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let cache = Arc::new(tokio::sync::RwLock::new(cache));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(u32, u64, Vec<u8>)>(256);
 
     let writer = async {
@@ -461,7 +329,7 @@ where
                         }
                     }
                     _ = tokio::time::sleep_until(next_renew) => {
-                        lease.tick(&mut *cache.write().await).await;
+                        session.tick().await;
                         next_renew = tokio::time::Instant::now() + RENEW_EVERY;
                         continue;
                     }
@@ -482,14 +350,11 @@ where
 
                 match typ {
                     CMD_READ => {
-                        if lease.reload_due() {
-                            lease.before_read(&mut *cache.write().await).await;
-                        }
+                        session.refresh_if_due().await;
                         let permit = limit.clone().acquire_owned().await.expect("semaphore open");
-                        let (cache, tx) = (cache.clone(), tx.clone());
+                        let (session, tx) = (session.clone(), tx.clone());
                         reads.spawn(async move {
-                            let res = cache.read().await.read(off, len as u64).await;
-                            let msg = match res {
+                            let msg = match session.read(off, len as u64).await {
                                 Ok(d) => (0, handle, d),
                                 Err(e) => (errno(&e), handle, Vec::new()),
                             };
@@ -500,32 +365,14 @@ where
                     CMD_WRITE => {
                         let mut data = vec![0u8; len as usize];
                         r.read_exact(&mut data).await?;
-                        let mut c = cache.write().await;
-                        let mut res = lease.ensure(&mut c).await;
-                        if res.is_ok() {
-                            res = c.write(off, &data).await;
-                        }
-                        if res.is_ok() && fua {
-                            res = c.flush().await;
-                        }
-                        drop(c);
+                        let res = session.write(off, &data, fua).await;
                         let _ = tx.send(reply(res, handle)).await;
                     }
                     CMD_FLUSH => {
-                        let res = cache.write().await.flush().await;
-                        let _ = tx.send(reply(res, handle)).await;
+                        let _ = tx.send(reply(session.flush().await, handle)).await;
                     }
                     CMD_TRIM | CMD_WRITE_ZEROES => {
-                        let mut c = cache.write().await;
-                        let mut res = lease.ensure(&mut c).await;
-                        if res.is_ok() {
-                            res = c.zero(off, len as u64).await;
-                        }
-                        if res.is_ok() && fua {
-                            res = c.flush().await;
-                        }
-                        drop(c);
-                        let _ = tx.send(reply(res, handle)).await;
+                        let _ = tx.send(reply(session.zero(off, len as u64, fua).await, handle)).await;
                     }
                     CMD_DISC => return Ok(()),
                     _ => {
@@ -537,19 +384,7 @@ where
         .await;
 
         while reads.join_next().await.is_some() {}
-        // Write back whatever is buffered, whether the client disconnected
-        // cleanly or not (it's only *promised* durable after FLUSH, but
-        // there's no reason to throw it away).
-        let mut c = cache.write().await;
-        if c.dirty_stripes() > 0 {
-            // Write everything back (the log alone would leave the next
-            // writer a replay to do).
-            if let Err(e) = c.destage().await {
-                tracing::error!(error = %e, "failed to write back on disconnect");
-            }
-        }
-        drop(c);
-        lease.release().await;
+        session.close().await;
         result
     };
 

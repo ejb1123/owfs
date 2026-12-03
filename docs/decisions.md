@@ -62,3 +62,11 @@ Hierarchies (rack/host) can be expressed as labels like `rack1/host3` later.
 Setting a domain is a new op, so it is gated on cluster feature level 2:
 the first real use of the upgrade mechanism. Freshly formatted clusters start
 at the highest level their binaries support.
+
+### 2026-12-03 — ublk via libublk, bridged to tokio with eventfds
+libublk (by the ublk driver's author) runs each queue on its own io_uring with
+a local executor; the storage stack is tokio. Requests cross over a channel,
+replies come back through a per-tag eventfd read on the queue's ring. No
+cross-thread wakers, no polling timeouts. NBD stays for QEMU on hosts without
+ublk and for remote clients. Front-end logic moved into a shared `Session`.
+Building needs libclang (libublk's bindgen); the binary needs only `ublk_drv`.

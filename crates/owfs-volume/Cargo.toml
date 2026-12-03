@@ -23,3 +23,10 @@ owfs-chunkserver = { path = "../owfs-chunkserver" }
 owfs-blockio = { path = "../owfs-blockio" }
 axum = "0.8"
 tempfile = "3"
+
+# owfs-ublk (Linux only). Building libublk needs libclang (bindgen).
+[target.'cfg(target_os = "linux")'.dependencies]
+libublk = "0.4.8"
+io-uring = "0.7"
+smol = "2"
+libc = "0.2"

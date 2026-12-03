@@ -23,6 +23,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | Features | Snapshots, rollback, linked clones (refcounted stripes) | |
 | Features | Cluster-wide write leases with handover | live migration |
 | Clients | NBD server (QEMU + kernel), FUSE mount (Linux) | |
+| Clients | ublk block devices: `owfs-ublk map/unmap/list` | Linux 6.0+, `ublk_drv` |
 | Clients | Proxmox storage plugin (API 10–12) | tested with stand-in PVE modules |
 | Ops | `.deb` packages, systemd units, single-node setup script | |
 | Security | Cluster token auth on every API | no encryption yet |
@@ -38,8 +39,9 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 3 | done | Data | Failure domains (drive / server / rack) | placement spreads, manager re-spreads, `owfsctl health` reports exposure |
 | 4 | next | Validation | Run on the NVMe server: real numbers, real Proxmox | everything so far ran in a VM on RAM-backed files |
 | 5 | next | Data | RDMA (RoCE v2) transport for the wire protocol | ConnectX-5, biggest network win |
-| 6 | next | Clients | `ublk` block device instead of NBD | io_uring between kernel and owfs; far less per-I/O overhead |
-| 7 | later | Data | 4 KiB redirect-on-write placement + allocator + GC | no read-modify-write on random writes (WEKA's core trick) |
+| 6 | done | Clients | `ublk` block device (`owfs-ublk`) | 2× sequential read, 5× sequential write vs kernel NBD |
+| 7 | next | Data | 4 KiB redirect-on-write placement + allocator + GC | no read-modify-write on random writes (WEKA's core trick); benchmarks show small random I/O is now the bottleneck |
+| 7a | next | Data | Partial-chunk reads (range GET on the wire protocol) | a 4 KiB read currently fetches whole 64 KiB chunks |
 | 8 | later | Data | SPDK userspace NVMe backend, core pinning | remove the kernel from the drive path |
 | 9 | later | Security | TLS between nodes | token auth doesn't encrypt |
 | 10 | later | Data | Wider stripes (16+2, 16+4), per-filesystem layout | capacity efficiency at scale |
