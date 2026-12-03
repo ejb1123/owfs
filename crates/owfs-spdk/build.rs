@@ -1,6 +1,7 @@
 //! With feature `spdk`: compile the C shim against SPDK's headers and link
-//! SPDK's NVMe driver + DPDK env (shared libraries from an SPDK build tree,
-//! found with pkg-config in $SPDK_DIR/build/lib/pkgconfig).
+//! SPDK's NVMe driver + DPDK env statically from an SPDK build tree (libs
+//! found with pkg-config in $SPDK_DIR/build/lib/pkgconfig). Static, so the
+//! binaries need no SPDK at run time and no rpath.
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -16,7 +17,7 @@ fn main() {
     let pc = dir.join("build/lib/pkgconfig");
     let out = Command::new("pkg-config")
         .env("PKG_CONFIG_PATH", &pc)
-        .args(["--libs", "spdk_nvme", "spdk_env_dpdk", "spdk_syslibs"])
+        .args(["--static", "--libs", "spdk_nvme", "spdk_env_dpdk", "spdk_syslibs"])
         .output()
         .expect("run pkg-config (install pkg-config)");
     if !out.status.success() {
@@ -33,20 +34,16 @@ fn main() {
             libdirs.push(d.to_string());
         } else if let Some(l) = flag.strip_prefix("-l") {
             // SPDK's transports and DPDK's drivers register themselves from
-            // library constructors, with no symbol we reference: keep them
-            // even under --as-needed.
+            // constructors no symbol of ours references: whole archives, as
+            // SPDK's docs prescribe for static linking.
             if l.starts_with("spdk_") || l.starts_with("rte_") {
-                println!("cargo:rustc-link-lib=dylib:-as-needed={l}");
+                println!("cargo:rustc-link-lib=static:+whole-archive,-bundle={l}");
+            } else if l == "isal" {
+                println!("cargo:rustc-link-lib=static:-bundle={l}");
             } else {
                 println!("cargo:rustc-link-lib={l}");
             }
         }
-    }
-    // Run from the build tree without installing: rpath for this crate's own
-    // tests; dependents read DEP_SPDK_LIBDIRS and add the same (see
-    // owfs-chunkserver/build.rs).
-    for d in &libdirs {
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{d}");
     }
     println!("cargo:libdirs={}", libdirs.join(":"));
     cc::Build::new()

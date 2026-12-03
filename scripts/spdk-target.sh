@@ -37,7 +37,7 @@ start() {
   rm -f "$SOCK"
   # sudo: the target needs to lock its memory; it never probes PCI (--no-pci).
   sudo -b env LD_LIBRARY_PATH="$LIBS" "$SPDK_DIR/build/bin/nvmf_tgt" -m "[$CORE]" "${mode[@]}" "${mem[@]}" --no-pci \
-    -r "$SOCK" --shm-id -1 >"$RUN/log" 2>&1
+    -r "$SOCK" --shm-id -1 --disable-cpumask-locks >"$RUN/log" 2>&1
   for _ in $(seq 100); do [ -S "$SOCK" ] && break; sleep 0.1; done
   sudo chown "$(id -u)" "$SOCK"
   pgrep -f "nvmf_tgt .*-r $SOCK" | head -1 >"$RUN/pid"

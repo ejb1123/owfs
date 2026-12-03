@@ -21,7 +21,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -91,6 +91,41 @@ fn free_hugepages_mb() -> u64 {
 
 static ENV: OnceLock<Result<EnvState, String>> = OnceLock::new();
 
+// Exit barrier. DPDK's destructor (rte_eal_cleanup) unmaps SPDK's memory
+// when the process exits, while admin pollers and engine driver threads may
+// still be inside SPDK. Every SPDK call holds an `Active` guard; at exit
+// (atexit runs before library destructors) new calls are refused and running
+// ones are waited for.
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct Active;
+
+impl Active {
+    fn enter() -> Option<Active> {
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Active)
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn at_exit() {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    let t = std::time::Instant::now();
+    while ACTIVE.load(Ordering::SeqCst) != 0 && t.elapsed() < Duration::from_secs(2) {
+        std::thread::yield_now();
+    }
+}
+
 #[derive(Debug)]
 struct EnvState {
     no_pci: bool,
@@ -127,6 +162,8 @@ fn env_init(spec: &Spec) -> io::Result<()> {
         if rc != 0 {
             return Err(format!("spdk_env_init failed: {}", io::Error::from_raw_os_error(-rc)));
         }
+        // SAFETY: registering a plain extern "C" fn.
+        unsafe { libc::atexit(at_exit) };
         tracing::info!(mem_mb = cfg.mem_mb, no_huge, pci = ?pci, "SPDK environment up");
         Ok(EnvState { no_pci: pci.is_none(), pci_allow: pci })
     });
@@ -192,7 +229,9 @@ struct RawPtr(NonNull<c_void>);
 // SAFETY: see SpdkDevice.
 unsafe impl Send for RawPtr {}
 
-static DEVICES: Mutex<Option<HashMap<(String, u32), Weak<SpdkDevice>>>> = Mutex::new(None);
+/// Attached namespaces by (trid, nsid), so queues share one controller.
+type Registry = HashMap<(String, u32), Weak<SpdkDevice>>;
+static DEVICES: Mutex<Option<Registry>> = Mutex::new(None);
 
 /// Attach (or reuse the attachment of) the controller and namespace `spec`
 /// names. Window/qd in `spec` don't matter here.
@@ -234,11 +273,13 @@ pub fn open(spec: &Spec) -> io::Result<Arc<SpdkDevice>> {
         std::thread::Builder::new().name("owfs-spdk-admin".into()).spawn(move || {
             let p = p;
             while !stop.load(Ordering::Relaxed) {
+                let Some(_a) = Active::enter() else { break };
                 // SAFETY: the device outlives this thread (joined in Drop).
                 if unsafe { owfs_spdk_admin_poll(p.0.as_ptr()) } < 0 && unsafe { owfs_spdk_failed(p.0.as_ptr()) } != 0 {
                     tracing::error!("SPDK controller failed");
                     break;
                 }
+                drop(_a);
                 std::thread::sleep(Duration::from_millis(20));
             }
         })?
@@ -256,6 +297,7 @@ impl SpdkDevice {
     }
 
     pub fn failed(&self) -> bool {
+        let Some(_a) = Active::enter() else { return true };
         // SAFETY: valid handle.
         unsafe { owfs_spdk_failed(self.raw.as_ptr()) != 0 }
     }
@@ -264,12 +306,13 @@ impl SpdkDevice {
     /// `depth`: queue entries (None: the controller's default).
     pub fn queue(self: &Arc<Self>, off: u64, len: u64, depth: Option<u32>) -> io::Result<SpdkQueue> {
         let sector = self.info.sector as u64;
-        if off % sector != 0 || len % sector != 0 || len == 0 || off.checked_add(len).is_none_or(|e| e > self.info.ns_bytes) {
+        if !off.is_multiple_of(sector) || !len.is_multiple_of(sector) || len == 0 || off.checked_add(len).is_none_or(|e| e > self.info.ns_bytes) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("window {off}+{len} doesn't fit a namespace of {} bytes in {sector}-byte sectors", self.info.ns_bytes),
             ));
         }
+        let _a = Active::enter().ok_or_else(|| io::Error::other("process exiting"))?;
         // SAFETY: valid handle.
         let depth = unsafe { owfs_spdk_qpair_depth(self.raw.as_ptr(), depth.unwrap_or(0)) }.max(2);
         // Request objects: big ops split into max_xfer pieces, each needing one.
@@ -307,8 +350,10 @@ impl Drop for SpdkDevice {
                 reg.remove(&self.key);
             }
         }
-        // SAFETY: last reference; every qpair (each holds an Arc) is freed.
-        unsafe { owfs_spdk_detach(self.raw.as_ptr()) };
+        if let Some(_a) = Active::enter() {
+            // SAFETY: last reference; every qpair (each holds an Arc) is freed.
+            unsafe { owfs_spdk_detach(self.raw.as_ptr()) };
+        }
     }
 }
 
@@ -332,8 +377,10 @@ struct DmaBuf {
 
 impl Drop for DmaBuf {
     fn drop(&mut self) {
-        // SAFETY: allocated by spdk_dma_malloc, freed once.
-        unsafe { owfs_spdk_dma_free(self.ptr.as_ptr().cast()) };
+        if let Some(_a) = Active::enter() {
+            // SAFETY: allocated by spdk_dma_malloc, freed once.
+            unsafe { owfs_spdk_dma_free(self.ptr.as_ptr().cast()) };
+        }
     }
 }
 
@@ -361,6 +408,7 @@ impl DmaPool {
             return Some(b);
         }
         let cap = 4096usize << c;
+        let _a = Active::enter()?;
         // SAFETY: plain allocation; null on exhaustion.
         let p = unsafe { owfs_spdk_dma_alloc(cap) };
         NonNull::new(p.cast()).map(|ptr| DmaBuf { ptr, cap })
@@ -481,9 +529,11 @@ impl SpdkQueue {
         let buf = slot.dma.as_ref().map_or(std::ptr::null_mut(), |d| d.ptr.as_ptr().cast());
         let lba = self.base_lba + slot.off / self.sector;
         let count = (nbytes as u64 / self.sector) as u32;
+        let active = Active::enter();
         // SAFETY: the DMA buffer stays in the slot until the completion; the
         // ticket is freed by the callback (or below if never submitted).
-        let rc = unsafe { owfs_spdk_submit(self.dev.raw.as_ptr(), self.qp.as_ptr(), op, buf, lba, count, ticket.cast()) };
+        let rc = if active.is_none() { -libc::ENXIO } else { unsafe { owfs_spdk_submit(self.dev.raw.as_ptr(), self.qp.as_ptr(), op, buf, lba, count, ticket.cast()) } };
+        drop(active);
         if rc == 0 {
             return true;
         }
@@ -564,7 +614,7 @@ impl IoQueue for SpdkQueue {
         self.slots[idx] = Some(Slot { tag, kind, off, user, dma: None, seq: 0 });
         if let Some(u) = &self.slots[idx].as_ref().unwrap().user {
             let n = u.len() as u64;
-            if n == 0 || off % self.sector != 0 || n % self.sector != 0 || off.checked_add(n).is_none_or(|e| e > self.len) {
+            if n == 0 || !off.is_multiple_of(self.sector) || !n.is_multiple_of(self.sector) || off.checked_add(n).is_none_or(|e| e > self.len) {
                 self.early.push((
                     idx,
                     io::Error::new(io::ErrorKind::InvalidInput, format!("I/O {off}+{n} outside the device or not sector-aligned")),
@@ -585,8 +635,10 @@ impl IoQueue for SpdkQueue {
         loop {
             self.retry_pending();
             if !self.failed {
+                let active = Active::enter();
                 // SAFETY: the qpair is ours and used only from this thread.
-                let rc = unsafe { owfs_spdk_poll(self.qp.as_ptr(), 0) };
+                let rc = if active.is_none() { -libc::ENXIO } else { unsafe { owfs_spdk_poll(self.qp.as_ptr(), 0) } };
+                drop(active);
                 if rc < 0 {
                     tracing::error!(rc, "SPDK queue pair failed; failing all I/O on it");
                     self.failed = true;
@@ -622,7 +674,9 @@ impl Drop for SpdkQueue {
     fn drop(&mut self) {
         // Frees outstanding requests (their callbacks may run now and push to
         // `reaped`, which is still alive), then the slots' buffers drop.
-        // SAFETY: the qpair is ours; freed once.
-        unsafe { owfs_spdk_qpair_free(self.qp.as_ptr()) };
+        if let Some(_a) = Active::enter() {
+            // SAFETY: the qpair is ours; freed once.
+            unsafe { owfs_spdk_qpair_free(self.qp.as_ptr()) };
+        }
     }
 }

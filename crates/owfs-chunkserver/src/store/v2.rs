@@ -515,7 +515,7 @@ impl SlotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use owfs_blockio::ioq::{Backend, PollMode};
+    use owfs_blockio::ioq::Backend;
     use std::path::PathBuf;
 
     const SLOT: usize = 8192;
@@ -525,15 +525,11 @@ mod tests {
     }
 
     fn backends() -> Vec<Backend> {
-        let mut v = vec![Backend::Threads];
-        if cfg!(target_os = "linux") {
-            v.push(Backend::IoUring);
-        }
-        v
+        super::super::testdev::backends()
     }
 
     fn engine(p: &PathBuf, b: Backend) -> IoEngine {
-        IoEngine::start(FileDevice::open(p).unwrap(), IoOptions { backend: b, poll: PollMode::Adaptive }).unwrap()
+        super::super::testdev::engine(p, b)
     }
 
     async fn fresh(dir: &tempfile::TempDir, size: u64, b: Backend) -> (SlotStore, PathBuf) {
@@ -705,9 +701,9 @@ mod tests {
             s.put_inner(&c, b"torn new data", false).await.unwrap(); // both entries on disk
             let off = s.device_offset(&c) as usize;
             drop(s);
-            let mut raw = std::fs::read(&p).unwrap();
+            let mut raw = super::super::testdev::raw_read(&p);
             raw[off] ^= 0xFF; // the newer payload is garbage
-            std::fs::write(&p, raw).unwrap();
+            super::super::testdev::raw_write(&p, &raw);
 
             let s = reopen(&p, b).await;
             assert_eq!(s.get(&c).await.unwrap(), b"good old data");
@@ -725,9 +721,9 @@ mod tests {
 
             // Flip one bit on the "drive" behind the store's back.
             let off = s.device_offset(&c) + 100;
-            let mut raw = std::fs::read(&p).unwrap();
+            let mut raw = super::super::testdev::raw_read(&p);
             raw[off as usize] ^= 0x01;
-            std::fs::write(&p, raw).unwrap();
+            super::super::testdev::raw_write(&p, &raw);
 
             assert!(matches!(s.get(&c).await, Err(StoreError::Corrupt("checksum mismatch"))));
             assert_eq!(s.verify_all().await, vec![c], "scrub finds and removes it");

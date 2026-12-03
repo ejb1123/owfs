@@ -2021,6 +2021,7 @@ dependencies = [
  "owfs-blockio",
  "owfs-core",
  "owfs-metrics",
+ "owfs-spdk",
  "owfs-wire",
  "serde",
  "serde_json",
@@ -2287,6 +2288,18 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "owfs-spdk"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+ "owfs-blockio",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

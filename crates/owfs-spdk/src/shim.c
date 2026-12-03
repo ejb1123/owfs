@@ -37,7 +37,7 @@ struct owfs_spdk_dev {
 	struct spdk_nvme_ns *ns;
 };
 
-static void copy_trimmed(char *dst, const uint8_t *src, size_t n)
+static void copy_trimmed(char *dst, const void *src, size_t n)
 {
 	memcpy(dst, src, n);
 	dst[n] = 0;
@@ -58,7 +58,6 @@ int owfs_spdk_env_init(const char *name, int mem_mb, int no_huge, int no_pci, co
 	opts.mem_size = mem_mb;
 	opts.no_huge = no_huge != 0;
 	opts.no_pci = no_pci != 0;
-	opts.env_context = (void *)"--no-telemetry";
 	if (!opts.no_pci && pci_allow && pci_allow[0]) {
 		/* Probe nothing but the one controller we were given. */
 		if (spdk_pci_addr_parse(&allow, pci_allow) != 0) {

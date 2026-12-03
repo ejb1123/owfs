@@ -12,6 +12,8 @@
 //! Both share the superblock prefix: magic "OWBDEV01" at 0, version u32 at 8,
 //! block size u32 at 12, feature masks at 44..68, `created_by` at 68..100.
 
+#[cfg(test)]
+mod testdev;
 mod v2;
 mod v3;
 

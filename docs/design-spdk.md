@@ -1,6 +1,9 @@
 # Design: SPDK userspace NVMe backend
 
-Status: **proposed** (2026-12-03), roadmap item #8. Nothing here is built.
+Status: **implemented, NVMe/TCP-tested** (2026-12-03, K2, agent spdk);
+design by resil. Steps 1–3 below are built (crate `owfs-spdk`, feature
+`spdk`); see [Implementation](#implementation-k2) for what differs from the
+proposal. Real-drive measurements (step 5) wait for a drained drive.
 Includes how to test it on the dev server without unbinding the cluster's
 drives.
 
@@ -194,3 +197,76 @@ above without throughput loss.
 4. DMA arena for `AlignedBuf` and the wire receive buffers (zero copy).
 5. Measure on real hardware; decide spin vs adaptive defaults with the
    `poll` work.
+
+## Implementation (K2)
+
+What was built, and where it departs from the proposal above.
+
+**Crate `owfs-spdk`** (pure Rust without its feature, so it is a normal
+workspace member and default builds/CI/macOS need no SPDK):
+
+- `Spec`: `spdk:` device specs (`trtype=PCIe,traddr=…` or NVMe-oF keys,
+  plus owfs keys `ns=`, `off=`/`len=` byte window, `qd=`).
+- `SpdkQueue` (feature `spdk`): the `IoQueue` above, one NVMe I/O qpair per
+  engine driver thread, pooled DMA bounce buffers by power-of-two class
+  (`OWFS_SPDK_POOL_MB`, 32 MiB cached), local backlog for `-ENOMEM` (no
+  request objects or DMA memory), sector/window checks, NVMe status mapped
+  to `io::Error`. A failed qpair (`-ENXIO`: transport or controller lost)
+  fails every op on it, in flight or later, with an error: nothing hangs
+  (tested by killing the target mid-run).
+- `SpdkDevice`: one attached controller per (trid, nsid), shared by every
+  queue on it, with an admin-queue poller thread (NVMe-oF keep-alive,
+  async events, failure detection). PCIe probing is restricted to the one
+  allowed BDF (`pci_allowed`), so the process can't touch other drives.
+- `testing`: maps the image paths file-based tests use to zeroed windows of
+  one SPDK namespace (`OWFS_TEST_SPDK`), so existing suites run unchanged.
+
+**Not a device-spec change in owfs-blockio** (the proposal's step 1): the
+only blockio change is `IoEngine::start_queue(Box<dyn IoQueue>, len,
+opts)`, which `start` now calls. The chunk server picks the backend from
+`--device`: `spdk:…` goes to `owfs_spdk::engine`, anything else is a path.
+
+**Bindings: a C shim, not a `-sys` module.** `src/shim.c` is compiled
+against the installed SPDK headers and exposes ~15 functions taking only
+opaque pointers and integers; SPDK's option structs (`spdk_env_opts`,
+`spdk_nvme_ctrlr_opts`, `spdk_nvme_transport_id`) never cross into Rust, so
+their layouts can change between SPDK releases without breaking us. No
+bindgen/libclang needed.
+
+**Linking: static, whole-archive.** SPDK transports and DPDK drivers
+register from constructors nothing references; `rustc`'s `as-needed`
+modifier is nightly-only, so SPDK/DPDK archives are linked
+`static:+whole-archive` (SPDK's documented way). Binaries need no SPDK at
+run time. `SPDK_DIR` (default `/var/lib/spdk/src`) is an SPDK build tree;
+on the dev server it is v26.09, configured `--with-shared
+--without-{vhost,virtio,crypto,isal-crypto,nvme-cuse,idxd} --disable-tests
+--disable-unit-tests` (static archives are built too).
+
+**Process-level details:**
+- Environment once per process: `OWFS_SPDK_MEM_MB` (256), private file
+  prefix (`shm_id = -1`), `no_pci` for NVMe-oF. `OWFS_SPDK_NO_HUGE`
+  defaults to on when not enough hugepages are free and no PCIe drive is
+  used: NVMe/TCP needs no device DMA, so tests reserve no hugepages and
+  need no root. PCIe drives require hugepages.
+- DPDK pins the thread that initializes it to its main lcore; init saves and
+  restores the calling thread's affinity (it may be a tokio worker).
+- Exit barrier: DPDK's destructor (`rte_eal_cleanup`) unmaps SPDK memory at
+  exit while admin pollers/driver threads may still be inside SPDK (it
+  segfaulted the test binaries at exit). An `atexit` hook, which runs before
+  library destructors, refuses new SPDK calls and waits for running ones.
+
+**Polling:** no engine changes. With I/O in flight the driver busy-polls
+the qpair (no interrupts exist on this path); with nothing in flight it
+sleeps on its request channel, so an idle SPDK device costs no CPU.
+`--spin` keeps polling while idle too. The proposal's eventfd/bell
+adaptive mode isn't needed for that.
+
+**Tests** (`scripts/spdk-test.sh` on the dev server; targets from
+`scripts/spdk-target.sh`: `nvmf_tgt` in interrupt mode, `--no-huge`,
+malloc bdev, NVMe/TCP on 127.0.0.1, no PCI):
+owfs-spdk engine tests (round trip in each poll mode, refused unaligned and
+out-of-window I/O, reopen keeps data, window isolation, 4 MiB ops split by
+SPDK at the 128 KiB max transfer, 2000 concurrent ops on a 128-entry queue,
+group commit, spec windows, target loss → errors not hangs); the whole
+chunk store suite (v2 + v3, 23 tests) on `SpdkQueue`; the chunk server
+binary formatting, serving and `--inspect`ing an `spdk:` device.
