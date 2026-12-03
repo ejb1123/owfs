@@ -144,6 +144,29 @@ copy but lets the daemon choose the destination, so the session's own
 buffer receives write data and read results go straight out: one userspace
 copy fewer each way (live seq read +16%, CPU per GiB −14%).
 
+### 2026-12-03 — Metrics: our own tiny crate, sharded atomics
+`owfs-metrics` (std only) instead of the `prometheus`/`metrics` crates: no
+dependencies for `owfs-blockio`/`owfs-wire`, `const fn` statics, and a hot
+path that's one or two relaxed `fetch_add`s on a per-thread, cache-line
+padded shard (8 shards), so cores don't bounce one line per I/O. Log2
+histogram buckets (index = bit length) need no search or float math.
+Collectors run at scrape time for anything computed (Raft state, capacity).
+Per-instance registries keep in-process test clusters apart; process-wide
+library metrics go to `global()`.
+
+### 2026-12-03 — Cluster events live in the replicated metadata
+The event log is an `Op::Event` in the Raft log, kept as a bounded ring
+(10 000) in the state machine and snapshot, rather than a separate store:
+it survives failover and restarts for free and every reader sees the same
+sequence numbers. Gated by `LEVEL_EVENTS`. Node state changes and level
+raises are recorded by the metadata service itself (so any caller, manager
+or fsck, produces them); rebuild start/done comes from the manager's
+degraded-stripe count, so it needs no hooks in the repair code.
+
+### 2026-12-03 — The web UI is one embedded page on the manager
+The manager already polls the whole cluster, so it serves the UI and a
+small JSON API from its periodic status sample; the page is plain HTML/JS
+compiled in with `include_str!` (no build step, no CDN, works offline).
 ### 2026-12-03 — Drain by copying under the write lease; fsck never rewrites metadata
 Retiring a drive by marking it Out rebuilds its shards from parity and runs
 degraded meanwhile. Draining instead copies everything off while the node

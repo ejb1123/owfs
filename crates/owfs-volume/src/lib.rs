@@ -4,6 +4,7 @@
 
 /// Filesystem keys (W9): enable, rotate, load.
 pub mod fskeys;
+pub mod metrics;
 pub mod nbd;
 pub mod nodeadmin;
 pub mod session;

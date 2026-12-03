@@ -474,6 +474,25 @@ pub enum NodeState {
     Out,
 }
 
+impl NodeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NodeState::Up => "up",
+            NodeState::Down => "down",
+            NodeState::Out => "out",
+        }
+    }
+}
+
+/// Sizes of the namespace (metrics).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FsCounts {
+    pub inodes: usize,
+    pub files: usize,
+    pub chunks: usize,
+    pub event_seq: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub id: u32,
@@ -654,6 +673,8 @@ pub enum Op {
     },
     /// Drop a segment-volume snapshot (its epochs become cleanable). Level 3.
     SegSnapshotDelete { ino: u64, name: String },
+    /// Append to the cluster event log (`events`). Level `LEVEL_EVENTS`.
+    Event { ev: crate::events::NewEvent },
     /// Start (`drain`) or stop draining a node: it stays readable, new data
     /// avoids it, the manager moves its shards away. Starting is refused
     /// (EBUSY) unless at least `keep` other nodes are Up and not draining
@@ -806,10 +827,10 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries and map checkpoints (`LEVEL_REDUCE`) |
 
 /// | 10    | `SetVolumeKeys`, `Inode.crypt` (encryption at rest; `LEVEL_ENCRYPTION`) |
-/// | 11    | reserved: observe (assigned, merged separately) |
+/// | 11    | `Event`: cluster event log (`events::LEVEL_EVENTS`) |
 /// | 12    | tiering: `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate` (`LEVEL_TIERING`) |
 /// | 13    | `LeaseFence`, `fence` on writer ops (write-lease fencing; `LEVEL_FENCING`) |
-/// | 14*   | `FsSetKeys`, `Filesystem.crypt` (per-filesystem keys; `LEVEL_FS_KEYS`, placeholder) |
+/// | 14    | `FsSetKeys`, `Filesystem.crypt` (per-filesystem keys; `LEVEL_FS_KEYS`) |
 pub const MAX_LEVEL: u32 = LEVEL_FS_KEYS;
 
 /// Cluster level of the tiering ops (docs/design-tiering.md).
@@ -872,6 +893,7 @@ impl Op {
             | Op::EpochFree { .. }
             | Op::SegSnapshot { .. }
             | Op::SegSnapshotDelete { .. } => 3,
+            Op::Event { .. } => crate::events::LEVEL_EVENTS,
             Op::SetNodeDrain { .. } | Op::RemoveNode { .. } | Op::UpdateWalPlacement { .. } => LEVEL_DRAIN,
             Op::MkNode { .. }
             | Op::Link { .. }
@@ -900,6 +922,66 @@ impl Op {
                 LEVEL_TIERING
             }
             _ => 1,
+        }
+    }
+
+    /// Short name of the op kind (metrics labels).
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Op::Mkdir { .. } => "mkdir",
+            Op::Create { .. } => "create",
+            Op::Unlink { .. } => "unlink",
+            Op::Rmdir { .. } => "rmdir",
+            Op::Rename { .. } => "rename",
+            Op::SetAttr { .. } => "setattr",
+            Op::CommitStripes { .. } => "commit_stripes",
+            Op::WalStart { .. } => "wal_start",
+            Op::UpdatePlacement { .. } => "update_placement",
+            Op::AddNode { .. } => "add_node",
+            Op::SetNodeState { .. } => "set_node_state",
+            Op::Snapshot { .. } => "snapshot",
+            Op::DeleteSnapshot { .. } => "delete_snapshot",
+            Op::Rollback { .. } => "rollback",
+            Op::Clone { .. } => "clone",
+            Op::Noop => "noop",
+            Op::SetLevel { .. } => "set_level",
+            Op::SetNodeDomain { .. } => "set_node_domain",
+            Op::SegInit { .. } => "seg_init",
+            Op::EpochStart { .. } => "epoch_start",
+            Op::MapCheckpoint { .. } => "map_checkpoint",
+            Op::UpdateEpochPlacement { .. } => "update_epoch_placement",
+            Op::EpochFree { .. } => "epoch_free",
+            Op::SegSnapshot { .. } => "seg_snapshot",
+            Op::SegSnapshotDelete { .. } => "seg_snapshot_delete",
+            Op::Event { .. } => "event",
+            Op::FsSetKeys { .. } => "fs_set_keys",
+            Op::TierTargetSet { .. } => "tier_target_set",
+            Op::TierPolicySet { .. } => "tier_policy_set",
+            Op::TierCopied { .. } => "tier_copied",
+            Op::TierRelease { .. } => "tier_release",
+            Op::TierRehydrate { .. } => "tier_rehydrate",
+            Op::LeaseFence { .. } => "lease_fence",
+            Op::SetVolumeKeys { .. } => "set_volume_keys",
+            Op::TenantCreate { .. } => "tenant_create",
+            Op::TenantUpdate { .. } => "tenant_update",
+            Op::TenantDelete { .. } => "tenant_delete",
+            Op::FsCreate { .. } => "fs_create",
+            Op::FsUpdate { .. } => "fs_update",
+            Op::FsDelete { .. } => "fs_delete",
+            Op::CredCreate { .. } => "cred_create",
+            Op::CredDelete { .. } => "cred_delete",
+            Op::SetReduce { .. } => "set_reduce",
+            Op::SetNodeDrain { .. } => "set_node_drain",
+            Op::RemoveNode { .. } => "remove_node",
+            Op::UpdateWalPlacement { .. } => "update_wal_placement",
+            Op::MkNode { .. } => "mk_node",
+            Op::Link { .. } => "link",
+            Op::SetAttrs { .. } => "set_attrs",
+            Op::SetXattr { .. } => "set_xattr",
+            Op::RemoveXattr { .. } => "remove_xattr",
+            Op::Rename2 { .. } => "rename2",
+            Op::Orphan { .. } => "orphan",
+            Op::Reap { .. } => "reap",
         }
     }
 }
@@ -1025,6 +1107,10 @@ pub struct Fs {
     nodes: BTreeMap<u32, NodeInfo>,
     next_ino: u64,
     level: u32,
+    /// Cluster event log, oldest first, at most `events::EVENT_CAP`.
+    events: std::collections::VecDeque<crate::events::Event>,
+    /// Sequence number of the newest event ever appended.
+    event_seq: u64,
     /// Node ids below this were handed out before (some since removed):
     /// never reuse them.
     node_floor: u32,
@@ -1051,6 +1137,11 @@ pub struct FsSnapshot {
     /// Cluster feature level (absent in snapshots from before levels: 1).
     #[serde(default = "level_one")]
     level: u32,
+    /// Event log (absent before `LEVEL_EVENTS`: empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<crate::events::Event>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    event_seq: u64,
     /// Lowest node id never handed out (only set once a node was removed).
     #[serde(default, skip_serializing_if = "is_zero")]
     node_floor: u32,
@@ -1066,6 +1157,7 @@ pub struct FsSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tiered: Vec<(u64, u64, u64, TierRef)>,
 }
+
 
 impl Fs {
     /// Capture the whole state machine (for log compaction / InstallSnapshot).
@@ -1084,6 +1176,8 @@ impl Fs {
             nodes: self.nodes.values().cloned().collect(),
             next_ino: self.next_ino,
             level: self.level,
+            events: self.events.iter().cloned().collect(),
+            event_seq: self.event_seq,
             node_floor: self.node_floor,
             tenancy: self.tenancy.state(),
             fs_next: self.fs_next.iter().map(|(&f, &n)| (f, n)).collect(),
@@ -1125,6 +1219,8 @@ impl Fs {
             nodes: s.nodes.into_iter().map(|n| (n.id, n)).collect(),
             next_ino: s.next_ino,
             level: s.level,
+            events: s.events.into(),
+            event_seq: s.event_seq,
             node_floor: s.node_floor,
             tenancy: Tenancy::restore(s.tenancy),
             fs_next: s.fs_next.into_iter().collect(),
@@ -1204,6 +1300,8 @@ impl Fs {
             next_ino: ROOT + 1,
             level: 1,
             tier_targets: BTreeMap::new(),
+            events: Default::default(),
+            event_seq: 0,
             node_floor: 0,
             tenancy: Tenancy::default(),
             fs_next: BTreeMap::new(),
@@ -1256,6 +1354,29 @@ impl Fs {
     /// Current cluster feature level.
     pub fn level(&self) -> u32 {
         self.level
+    }
+
+    pub fn counts(&self) -> FsCounts {
+        FsCounts {
+            inodes: self.inodes.len(),
+            files: self.inodes.values().filter(|i| i.kind == Kind::File).count(),
+            chunks: self.chunks.len(),
+            event_seq: self.event_seq,
+        }
+    }
+
+    /// Up to `limit` events with `seq > since`, oldest first, and the newest seq.
+    pub fn events(&self, since: u64, limit: usize) -> (Vec<crate::events::Event>, u64) {
+        // seqs are contiguous: the first kept event is event_seq - len + 1.
+        let first = self.event_seq + 1 - self.events.len() as u64;
+        let skip = since.saturating_add(1).saturating_sub(first) as usize;
+        (self.events.iter().skip(skip).take(limit).cloned().collect(), self.event_seq)
+    }
+
+    /// The newest `limit` events, oldest first.
+    pub fn recent_events(&self, limit: usize) -> Vec<crate::events::Event> {
+        let skip = self.events.len().saturating_sub(limit);
+        self.events.iter().skip(skip).cloned().collect()
     }
 
     /// The inode number the next Mkdir/Create should use.
@@ -1694,6 +1815,11 @@ impl Fs {
             | Op::Orphan { .. }
             | Op::Reap { .. } => return self.check_posix(op),
             Op::Noop => {}
+            Op::Event { ev } => {
+                if !ev.valid() {
+                    return Err(FsError::Invalid);
+                }
+            }
             // Deterministic on every replica: only monotonic. Whether servers
             // *support* the level is checked by the leader before proposing.
             Op::SetLevel { level } => {
@@ -2196,6 +2322,13 @@ impl Fs {
             | Op::Reap { .. } => return self.apply_posix(op),
             Op::Noop => {}
             Op::SetLevel { level } => self.level = level,
+            Op::Event { ev } => {
+                self.event_seq += 1;
+                self.events.push_back(crate::events::Event { seq: self.event_seq, ev });
+                while self.events.len() > crate::events::EVENT_CAP {
+                    self.events.pop_front();
+                }
+            }
             Op::Mkdir { parent, name, ino, mode, now } => {
                 self.inodes.insert(
                     ino,
@@ -2684,6 +2817,55 @@ mod tests {
     fn run(fs: &mut Fs, op: Op) -> FsResult<Vec<FreedStripe>> {
         fs.check(&op)?;
         Ok(fs.apply(&op))
+    }
+
+    fn ev(kind: &str, msg: &str) -> Op {
+        Op::Event { ev: crate::events::NewEvent::new(crate::events::Severity::Warning, kind, "test", msg).node(3) }
+    }
+
+    #[test]
+    fn event_log_needs_its_level() {
+        let mut fs = Fs::new();
+        assert_eq!(run(&mut fs, ev("node_down", "x")), Err(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: crate::events::LEVEL_EVENTS }).unwrap();
+        run(&mut fs, ev("node_down", "x")).unwrap();
+        assert_eq!(fs.events(0, 10).1, 1);
+        // Size limits are checked deterministically at apply time.
+        assert_eq!(run(&mut fs, ev("", "x")), Err(FsError::Invalid));
+        assert_eq!(run(&mut fs, ev("k", &"m".repeat(crate::events::MAX_MESSAGE + 1))), Err(FsError::Invalid));
+        assert_eq!(Op::Event { ev: crate::events::NewEvent::new(Default::default(), "k", "s", "") }.kind_name(), "event");
+    }
+
+    #[test]
+    fn event_log_is_bounded_paged_and_snapshotted() {
+        use crate::events::EVENT_CAP;
+        let mut fs = Fs::new();
+        run(&mut fs, Op::SetLevel { level: crate::events::LEVEL_EVENTS }).unwrap();
+        for i in 0..EVENT_CAP + 5 {
+            run(&mut fs, ev("tick", &i.to_string())).unwrap();
+        }
+        let (all, last) = fs.events(0, usize::MAX);
+        assert_eq!(last, EVENT_CAP as u64 + 5);
+        assert_eq!(all.len(), EVENT_CAP);
+        assert_eq!(all[0].seq, 6, "the 5 oldest were dropped");
+        assert_eq!(all[0].ev.message, "5");
+        assert!(all.windows(2).all(|w| w[1].seq == w[0].seq + 1));
+        let (page, _) = fs.events(100, 3);
+        assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![101, 102, 103]);
+        assert!(fs.events(last, 10).0.is_empty());
+        assert!(fs.events(u64::MAX, 10).0.is_empty());
+        assert_eq!(fs.recent_events(2).iter().map(|e| e.seq).collect::<Vec<_>>(), vec![last - 1, last]);
+        // Snapshot round trip keeps the log and the sequence.
+        let snap = fs.snapshot();
+        let mut back = Fs::restore(serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap());
+        assert_eq!(back.events(0, usize::MAX), fs.events(0, usize::MAX));
+        run(&mut back, ev("after", "restore")).unwrap();
+        assert_eq!(back.events(last, 10).0[0].seq, last + 1);
+        // A snapshot from before the event log has no `events` keys.
+        let old = serde_json::to_value(Fs::new().snapshot()).unwrap();
+        assert!(old.get("events").is_none() && old.get("event_seq").is_none());
+        let restored = Fs::restore(serde_json::from_value(old).unwrap());
+        assert_eq!(restored.events(0, 10), (vec![], 0));
     }
     fn mkdir(fs: &mut Fs, parent: u64, name: &str) -> FsResult<u64> {
         let ino = fs.next_ino();
