@@ -49,7 +49,9 @@ case "$cmd" in
 esac
 # -tt only when we have a terminal (colors, Ctrl-C reaches the remote side).
 TT=; [ -t 1 ] && TT=-tt
-LOCKED="exec 9>/tmp/owfs-dev.lock; flock -n $LOCK 9 || { echo '[remote.sh] waiting for the server lock (another agent is benchmarking or testing)' >&2; flock $LOCK 9; }"
+# Lock: see scripts/server-lock.sh (exclusive requests have priority; a
+# waiter whose caller went away gives up).
+LOCKED="cd $DEST && . scripts/server-lock.sh $LOCK && cd"
 # Builds: no debug info and no incremental cache by default (22 worktrees'
 # target dirs filled the server's root fs; backtraces keep function names).
 # Override per call, e.g. CARGO_PROFILE_DEV_DEBUG=1 in the command. Tests
