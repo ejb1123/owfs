@@ -360,3 +360,22 @@ the parent's snapshot is still the same one (creation time recorded).
 Reads go through the volume session, so backups work for both layouts and
 need no cluster level. Rejected: shipping raw chunk-server shards (ties
 the backup to the layout and node set: useless for DR into another cluster).
+
+### 2026-12-03 — Segment cleaner: concurrent relocation, frees behind checkpoints, space-driven pacing
+The v1 cleaner ran inside the lease tick with the cache locked
+exclusively, one epoch per 3.3 s tick (~15 MiB/s of log at 3+2 / 64 KiB),
+so sustained random writes outran it and guest I/O stalled during every
+pass. It now runs as its own task, holding the cache lock shared and only
+per batch. Relocation is made safe against concurrent writes by a check at
+insertion (map still points at the copy read, nothing newer pending, cut or
+zeroed) instead of by excluding writers; relocated blocks get segments of
+their own, so log order still puts later guest writes after them.
+Rejected: skipping the checkpoint before `EpochFree` (looked safe for data
+blocks since replay ends at the newest copy, but TRIM holes exist only in
+the map: replaying from an older checkpoint past a freed hole segment
+resurrects the data under it). Frees wait for a checkpoint instead, and
+checkpoints are paced by map size, not by segment count. Pacing reads
+cluster free space from the chunk servers, not a per-volume budget: space
+is shared, and the cleaner should cost nothing while there's plenty.
+Victim choice is LFS cost-benefit; age is measured in epochs (a log
+position), not wall time, so it needs no new metadata.

@@ -351,16 +351,37 @@ from the design above, and why:
   Rollback makes the snapshot's map current and checkpoints it. Linked
   clones of segment volumes are still refused (they need maps that point
   into another volume's log).
-- **Cleaner (v1).** `SegVolume::clean`, run by the writer's session once per
-  tick (3 s): picks the emptiest sealed epoch under 50% live (live blocks
-  from the map, capacity = segments × slots, so epochs of small flushed
-  segments count as emptier), never the newest, current or checkpoint epoch;
-  re-writes its live blocks in LBA order through the normal write path;
-  checkpoints the map (so replay never needs the victim again); then
-  `EpochFree` in metadata and, 30 s later (readers elsewhere refresh within
-  ~1 s; a reader whose map points into a freed epoch re-replays), deletes the
-  victim's chunks. Scrub collects leftovers. Simple victim policy, no
-  cost-benefit by age yet, and one epoch per tick under the session lock.
+- **Cleaner (v2, 2026-12-03).** Four steps on `SegVolume`, driven by a
+  background task per writer session (`session::cleaner_loop`), not by the
+  lease tick: `clean_plan` picks up to 4 sealed victims by **cost-benefit**
+  `(1-u)·age/(1+u)` (`u` = physical live fraction from the map, capacity =
+  segments × slots; age = epochs since it was opened), never the newest,
+  current, checkpoint or snapshot-pinned epoch; `clean_batch` reads 16
+  victim segments at a time (whole data shards; compressed units and
+  released epochs through the read path) and queues the live blocks in
+  **segments of their own**, in LBA order, behind everything already cut.
+  It holds the session's cache lock only *shared*, batch by batch, so guest
+  I/O continues: a block is relocated only if, at that moment, the map
+  still points at the copy read and no newer pending, cut or hole write
+  exists (otherwise the newer write wins anyway). `clean_finish` flushes;
+  victims now without live blocks wait for a **checkpoint** before
+  `free_cleaned` frees them (`EpochFree`): the checkpoint is not optional,
+  because a TRIM hole lives only in the map once its segment's entry is
+  gone, and replay from an older checkpoint would bring back the data under
+  it. Frees are batched (emptied capacity ≥ 2× the map size, space short, or
+  the cleaner idle) because a checkpoint is a full map dump; periodic
+  checkpoints likewise wait until the log has grown 8× the map size.
+  **Pacing** from the cluster's free fraction (chunk servers' `/usage`,
+  counting space already reclaimed but not yet deleted): ≥ 30% free, only
+  epochs under 50% live, a pass a second; below that, continuous, with the
+  victim limit rising to 98% live at 5% free. Under 2% actually free,
+  guest writes wait (before taking any lock) until 4% is free or the
+  cleaner has nothing left. Freed chunks are deleted after 10 s
+  (`OWFS_CLEAN_GRACE_MS`; readers elsewhere refresh within ~1 s, and before
+  any read once that's due). While victims are emptied, dedup never
+  references them (`cleaning`). Released (object-tier) epochs: background
+  cleaning only under 10% live. `clean()` runs all four steps at once
+  (tests, tools).
 - **Sealed epochs.** When a writer leaves an epoch, the next `EpochStart`
   records `(epoch, last segment)` as sealed (a new writer seals its
   predecessor's newest epoch at what replay could read). Replay then knows

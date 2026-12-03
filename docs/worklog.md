@@ -2,6 +2,22 @@
 
 ## 2026-12-03
 
+**Segment cleaner v2 + steady-state benchmark (cleaner agent):** new
+`examples/steadybench` (fill a segment volume to 50/70/85% of raw, overwrite
+at random, report throughput, write amplification, cleaner rate, space and
+CPU per interval) and counters (`SegVolume::stats`, `Session::seg_stats`).
+The v1 cleaner ran in the lease tick under the exclusive cache lock, one
+48 MiB epoch per 3.3 s, a full map checkpoint per pass, and read live
+blocks one run at a time: it can't keep up with random writes and stalls
+I/O. v2: background task, relocation under the shared lock with a
+per-block staleness check, cost-benefit victims, whole-shard victim reads,
+cleaner-only segments, frees batched behind (map-size-paced) checkpoints,
+pacing from cluster free space, a write gate under 2% free. Reading the
+code found that freeing without a checkpoint would resurrect TRIMmed data
+on replay (holes live only in the map). New test: cleaner steps
+interleaved with writes/zeroes against a model, replay checked every round
+(10 seeds). Numbers: docs/benchmarks.md once exclusive runs are allowed.
+
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
 the leader (read shared, write exclusive), revokes delivered by long poll,
 FUSE keep_cache while granted + inval_inode on revoke, cached after close
