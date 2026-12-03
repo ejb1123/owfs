@@ -65,8 +65,9 @@ step() {
 # ---------------------------------------------------------------- helpers run inside steps
 
 wait_guest() {  # ip [timeout]
-  local ip=$1 t=0; until gssh "$ip" true 2>/dev/null; do sleep 5; t=$((t+5)); [ $t -lt ${2:-420} ] || { echo "guest $ip: no ssh after ${t}s"; return 1; }; done
-  echo "guest $ip up after ${t}s"
+  local ip=$1 t0=$SECONDS; until gssh "$ip" true 2>/dev/null; do
+    sleep 5; [ $((SECONDS - t0)) -lt ${2:-420} ] || { echo "guest $ip: no ssh after $((SECONDS - t0))s"; return 1; }; done
+  echo "guest $ip up after $((SECONDS - t0))s"
 }
 guest_io() {  # ip: write 64 MiB with fsync, drop caches, read back, compare
   gssh "$1" 'set -e; sudo dd if=/dev/urandom of=/var/tmp/owfs-t bs=1M count=64 conv=fsync status=none
@@ -84,8 +85,8 @@ create_vm() {  # id storage
   nssh "${NODES[0]}" "qm create $id --name owfs-t$id --memory 1024 --cores 2 --cpu host \
     --net0 virtio,bridge=vmbr0 --scsihw virtio-scsi-single --serial0 socket --vga serial0 \
     --scsi0 $s:0,import-from=$IMG,discard=on --ide2 $s:cloudinit --boot order=scsi0 \
-    --ciuser debian --sshkeys /root/pvelab.pub --ipconfig0 ip=$ip/24,gw=$NET_PREFIX.1 --nameserver $NET_PREFIX.1"
-  nssh "${NODES[0]}" "qm config $id"
+    --ciuser debian --sshkeys /root/pvelab.pub --ipconfig0 ip=$ip/24,gw=$NET_PREFIX.1 --nameserver $NET_PREFIX.1" || return 1
+  nssh "${NODES[0]}" "qm config $id" || return 1
   echo "RESULT created $id ($(disk_of "$id"))"
 }
 
@@ -178,7 +179,7 @@ destroy_vms() {
 
 suite_lxc() {  # storage id
   local S=$1 id=$2 t
-  t=$(nssh "${NODES[0]}" "pveam update >/dev/null 2>&1; pveam available --section system | awk '/debian-13-standard/ {print \$2}' | tail -1")
+  t=$(nssh "${NODES[0]}" "pveam update >/dev/null 2>&1; pveam available --section system | awk '/debian-13-standard.*amd64/ {print \$2}' | tail -1")
   nssh "${NODES[0]}" "test -e /var/lib/vz/template/cache/$t || pveam download local $t" >/dev/null
   step "lxc-$S-create" "$S: LXC container $id with rootfs on $S (4G)" \
     "nssh ${NODES[0]} 'pct create $id local:vztmpl/$t --rootfs $S:4 --hostname owfs-ct$id --memory 512 --net0 name=eth0,bridge=vmbr0,ip=$(guest_ip "$id")/24,gw=$NET_PREFIX.1 --unprivileged 1' && on $id 'pct config $id | grep rootfs'" || return
