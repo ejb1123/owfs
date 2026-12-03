@@ -80,7 +80,11 @@ pub const READDIR_PAGE: usize = 1024;
 impl MetaService {
     /// Commit one POSIX metadata op.
     pub async fn posix(&self, req: PosixReq) -> Result<Mutated, MetaError> {
-        let layout = self.layout;
+        // The filesystem's default layout for new files, else the server's (tenancy).
+        let layout = match &req {
+            PosixReq::MkNode { parent, .. } => self.fs_layout(*parent).await,
+            _ => self.layout,
+        };
         // Removing the last name of an open file keeps it as an orphan
         // (decided here, where the open references are known).
         let req = match req {
@@ -150,11 +154,17 @@ pub(crate) fn routes() -> Router<Arc<MetaService>> {
     Router::new()
         .route(
             "/posix",
-            post(|State(s): State<Arc<MetaService>>, Json(r): Json<PosixReq>| async move { s.posix(r).await.map(Json) }),
+            post(|State(s): State<Arc<MetaService>>, c: crate::Caller, Json(r): Json<PosixReq>| async move {
+                for ino in r.inodes() {
+                    s.allow(&c, crate::access::Access::Write(ino)).await?;
+                }
+                s.posix(r).await.map(Json)
+            }),
         )
         .route(
             "/posix/readdir/{ino}",
-            get(|State(s): State<Arc<MetaService>>, Path(ino): Path<u64>, Query(q): Query<ReaddirQuery>| async move {
+            get(|State(s): State<Arc<MetaService>>, c: crate::Caller, Path(ino): Path<u64>, Query(q): Query<ReaddirQuery>| async move {
+                s.allow(&c, crate::access::Access::Read(ino)).await?;
                 s.readdir_plus(ino, q.after, q.limit.unwrap_or(READDIR_PAGE)).await.map(Json)
             }),
         )

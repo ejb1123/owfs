@@ -416,9 +416,14 @@ impl MetaService {
     pub async fn mkdir(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
         self.mutate(|now| Op::Mkdir { parent, name: name.into(), ino: ALLOCATE, mode, now }).await
     }
+    /// Layout for a new file in directory `parent`: its filesystem's
+    /// default, else the server's.
+    pub(crate) async fn fs_layout(&self, parent: u64) -> Layout {
+        self.fs.lock().await.tenancy().filesystem(tenancy::fs_of(parent)).ok().and_then(|f| f.layout).unwrap_or(self.layout)
+    }
+
     pub async fn create(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
-        // The filesystem's default layout, else the cluster's.
-        let layout = self.fs.lock().await.tenancy().filesystem(tenancy::fs_of(parent)).ok().and_then(|f| f.layout).unwrap_or(self.layout);
+        let layout = self.fs_layout(parent).await;
         self.mutate(|now| Op::Create { parent, name: name.into(), ino: ALLOCATE, mode, now, layout }).await
     }
     pub async fn unlink(&self, parent: u64, name: &str) -> Result<Mutated, MetaError> {
@@ -891,22 +896,33 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         )
         .route(
             "/nodes/drain",
-            post(|State(s): Svc, Json(r): Json<NodeDrainReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeDrainReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.set_node_drain(r.id, r.drain).await?;
                 R::Ok(Json(()))
             }),
         )
         .route(
             "/nodes/remove",
-            post(|State(s): Svc, Json(r): Json<NodeIdReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeIdReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.remove_node(r.id).await?;
                 R::Ok(Json(()))
             }),
         )
-        .route("/nodes/refs", get(|State(s): Svc| async move { R::Ok(Json(s.node_refs().await?)) }))
+        .route(
+            "/nodes/refs",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.node_refs().await?))
+            }),
+        )
         .route(
             "/wal/placement",
-            post(|State(s): Svc, Json(r): Json<WalPlacementReq>| async move { R::Ok(Json(s.update_wal_placement(r).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<WalPlacementReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.update_wal_placement(r).await?))
+            }),
         )
         .route(
             "/nodes/domain",

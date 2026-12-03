@@ -11,6 +11,8 @@
 //! - Blocking requests (`wait`) wait here up to `MAX_WAIT`, then report the
 //!   conflict and the client asks again.
 
+use crate::access::Access::Read;
+use crate::Caller;
 use crate::fs::FsError;
 use crate::locks::{would_deadlock, Lock, LockKind, LockTable, LockType, Owner, EOF};
 use crate::{MetaError, MetaService, LEASE_TTL};
@@ -32,6 +34,9 @@ struct Inner {
     term: u64,
     /// session id -> expiry.
     sessions: HashMap<u64, Instant>,
+    /// session id -> tenant, for sessions opened with a tenant token
+    /// (tenancy): only that tenant may use them.
+    tenants: HashMap<u64, u32>,
     locks: LockTable,
     /// Owners blocked in a waiting request -> owners they wait for.
     waiting: HashMap<Owner, Vec<Owner>>,
@@ -150,6 +155,7 @@ impl LockService {
         let mut woke = false;
         for id in dead {
             s.sessions.remove(&id);
+            s.tenants.remove(&id);
             woke |= !s.locks.remove_session(id).is_empty();
             s.drop_opens(id);
         }
@@ -265,11 +271,35 @@ impl MetaService {
         Ok(SessionResp { id, renew_ms: (LEASE_TTL / 3).as_millis() as u64, term, grace })
     }
 
+    /// Refuse (EACCES) a tenant using a session another tenant (or the
+    /// cluster) opened. Unknown sessions pass: the request itself reports
+    /// them (ESTALE).
+    pub fn session_allowed(&self, c: &Caller, session: u64) -> Result<(), MetaError> {
+        let Some(me) = c.0.tenant() else { return Ok(()) };
+        let (term, _) = self.lock_term_grace()?;
+        let s = self.locks.state(term);
+        if !s.sessions.contains_key(&session) || s.tenants.get(&session) == Some(&me) {
+            Ok(())
+        } else {
+            Err(FsError::Access.into())
+        }
+    }
+
+    /// Record which tenant a session belongs to (on first renewal).
+    fn tag_session(&self, c: &Caller, session: u64) -> Result<(), MetaError> {
+        if let Some(me) = c.0.tenant() {
+            let (term, _) = self.lock_term_grace()?;
+            self.locks.state(term).tenants.entry(session).or_insert(me);
+        }
+        Ok(())
+    }
+
     pub async fn session_close(&self, req: &SessionReq) -> Result<(), MetaError> {
         let (term, _) = self.lock_term_grace()?;
         {
             let mut s = self.locks.state(term);
             s.sessions.remove(&req.id);
+            s.tenants.remove(&req.id);
             s.drop_opens(req.id);
             if !s.locks.remove_session(req.id).is_empty() {
                 self.locks.changed.notify_waiters();
@@ -375,13 +405,64 @@ type Svc = State<Arc<MetaService>>;
 
 pub(crate) fn routes() -> Router<Arc<MetaService>> {
     Router::new()
-        .route("/session", post(|State(s): Svc, Json(r): Json<SessionReq>| async move { s.session_renew(&r).await.map(Json) }))
-        .route("/session/close", post(|State(s): Svc, Json(r): Json<SessionReq>| async move { s.session_close(&r).await.map(Json) }))
-        .route("/open", post(|State(s): Svc, Json(r): Json<OpenReq>| async move { s.open_ref(&r).await.map(Json) }))
-        .route("/close", post(|State(s): Svc, Json(r): Json<OpenReq>| async move { s.close_ref(&r).await.map(Json) }))
-        .route("/lock", post(|State(s): Svc, Json(r): Json<LockReq>| async move { s.lock(&r).await.map(Json) }))
-        .route("/lock/test", post(|State(s): Svc, Json(r): Json<LockReq>| async move { s.lock_test(&r).map(Json) }))
-        .route("/unlock", post(|State(s): Svc, Json(r): Json<UnlockReq>| async move { s.unlock(&r).map(Json) }))
+        .route(
+            "/session",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SessionReq>| async move {
+                s.session_allowed(&c, r.id)?;
+                let resp = s.session_renew(&r).await?;
+                s.tag_session(&c, resp.id)?;
+                Ok::<_, MetaError>(Json(resp))
+            }),
+        )
+        .route(
+            "/session/close",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SessionReq>| async move {
+                s.session_allowed(&c, r.id)?;
+                s.session_close(&r).await.map(Json)
+            }),
+        )
+        // Sessions are random 63-bit ids (bearer-like); everything naming an
+        // inode is checked against the caller's tenant.
+        .route(
+            "/open",
+            post(|State(s): Svc, c: Caller, Json(r): Json<OpenReq>| async move {
+                s.allow(&c, Read(r.ino)).await?;
+                s.session_allowed(&c, r.session)?;
+                s.open_ref(&r).await.map(Json)
+            }),
+        )
+        .route(
+            "/close",
+            post(|State(s): Svc, c: Caller, Json(r): Json<OpenReq>| async move {
+                s.allow(&c, Read(r.ino)).await?;
+                s.session_allowed(&c, r.session)?;
+                s.close_ref(&r).await.map(Json)
+            }),
+        )
+        .route(
+            "/lock",
+            post(|State(s): Svc, c: Caller, Json(r): Json<LockReq>| async move {
+                s.allow(&c, Read(r.ino)).await?;
+                s.session_allowed(&c, r.owner.session)?;
+                s.lock(&r).await.map(Json)
+            }),
+        )
+        .route(
+            "/lock/test",
+            post(|State(s): Svc, c: Caller, Json(r): Json<LockReq>| async move {
+                s.allow(&c, Read(r.ino)).await?;
+                s.session_allowed(&c, r.owner.session)?;
+                s.lock_test(&r).map(Json)
+            }),
+        )
+        .route(
+            "/unlock",
+            post(|State(s): Svc, c: Caller, Json(r): Json<UnlockReq>| async move {
+                s.allow(&c, Read(r.ino)).await?;
+                s.session_allowed(&c, r.owner.session)?;
+                s.unlock(&r).map(Json)
+            }),
+        )
 }
 
 #[cfg(test)]
