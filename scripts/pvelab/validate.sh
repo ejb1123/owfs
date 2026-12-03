@@ -76,8 +76,12 @@ guest_io() {  # ip: write 64 MiB with fsync, drop caches, read back, compare
 }
 marker() { gssh "$1" "echo $2 | sudo tee /var/tmp/marker >/dev/null && sync"; }
 check_marker() { local got; got=$(gssh "$1" 'cat /var/tmp/marker'); echo "marker=$got want=$2"; [ "$got" = "$2" ]; }
-vm_stop() { on "$1" "qm status $1 | grep -q stopped || qm stop $1 --timeout 60"; }
-vm_start() { on "$1" "qm start $1"; wait_guest "$(guest_ip "$1")"; }
+# Wait until nothing holds the VM's config lock. After a rollback with RAM
+# state, qmeventd runs 'qm cleanup' for the old QEMU process; it holds the
+# lock for up to 30 s ("VM is still running after 30 seconds").
+settle() { on "$1" "for i in \$(seq 60); do fuser /var/lock/qemu-server/lock-$1.conf >/dev/null 2>&1 || exit 0; sleep 1; done; echo 'lock-$1 still held'"; }
+vm_stop() { settle "$1"; on "$1" "qm status $1 | grep -q stopped || qm stop $1 --timeout 60"; }
+vm_start() { settle "$1"; on "$1" "qm start $1"; wait_guest "$(guest_ip "$1")"; }
 disk_of() { on "$1" "qm config $1 | sed -n 's/^scsi0: \([^,]*\).*/\1/p'"; }
 
 create_vm() {  # id storage
@@ -135,9 +139,9 @@ suite_vm() {  # storage base-id
   step "$S-boot" "$S: boot, guest write/fsync/read" "vm_start $B && guest_io $ip" || return
   step "$S-snap" "$S: snapshot without RAM (s1)" "marker $ip before-s1 && on $B 'qm snapshot $B s1' && marker $ip after-s1 && echo RESULT ok"
   step "$S-snap-ram" "$S: snapshot with RAM (s2, --vmstate 1)" "marker $ip at-s2 && on $B 'qm snapshot $B s2 --vmstate 1' && on $B 'qm config $B --snapshot s2 | grep vmstate' && marker $ip after-s2 && echo RESULT ok"
-  step "$S-rollback-ram" "$S: rollback to s2 (RAM): VM resumes running" "on $B 'qm rollback $B s2 --start 1' && sleep 5 && on $B 'qm status $B' | grep -q running && check_marker $ip at-s2 && echo RESULT running, marker at-s2"
+  step "$S-rollback-ram" "$S: rollback to s2 (RAM): VM resumes running" "on $B 'qm rollback $B s2 --start 1' && sleep 5 && on $B 'qm status $B' | grep -q running && check_marker $ip at-s2 && settle $B && echo RESULT running, marker at-s2"
   step "$S-rollback" "$S: rollback to s1 (disk only), boot" "vm_stop $B && on $B 'qm rollback $B s1' && vm_start $B && check_marker $ip before-s1 && echo RESULT marker before-s1"
-  step "$S-delsnap" "$S: delete snapshots s1, s2" "on $B 'qm delsnapshot $B s2 && qm delsnapshot $B s1 && ! qm listsnapshot $B | grep -E \"s1|s2\"' && echo RESULT ok"
+  step "$S-delsnap" "$S: delete snapshots s1, s2" "settle $B && on $B 'qm delsnapshot $B s2 && qm delsnapshot $B s1 && ! qm listsnapshot $B | grep -E \"s1|s2\"' && echo RESULT ok"
   step "$S-migrate-live" "$S: live migration ${NODES[0]}->${NODES[1]} while the guest writes" \
     "writer_start $ip && sleep 3 && on $B 'qm migrate $B ${NODES[1]} --online' && [ \$(where $B) = ${NODES[1]} ] && writer_check $ip"
   step "$S-migrate-offline" "$S: offline migration back to ${NODES[0]}" \
@@ -164,6 +168,17 @@ suite_vm() {  # storage base-id
     "on $C 'qm clone $C $L --name owfs-t$L' && on $L 'qm config $L | grep ^scsi0' && on $L 'qm set $L --ipconfig0 ip=$(guest_ip "$L")/24,gw=$NET_PREFIX.1' && vm_start $L && guest_io $(guest_ip "$L")"
   step "$S-status" "$S: pvesm status / list" "on $B 'pvesm status --storage $S && pvesm list $S' && echo RESULT \$(on $B 'pvesm list $S | tail -n +2 | wc -l') volumes"
   step "$S-destroy" "$S: destroy $L $R $C $B, volumes gone" "destroy_vms $L $R $C $B && ! nssh ${NODES[0]} 'pvesm list $S' | grep -E 'vm-($B|$L|$C|$R)-' && echo RESULT ok"
+  step "$S-leaks" "$S: no nbd/ublk devices or volumes left on any node" "no_leaks $S"
+}
+
+no_leaks() {  # storage: no host block devices or lab volumes left behind
+  local bad=0
+  for n in "${NODES[@]}"; do
+    nssh "$n" 'owfs-ublk list; for d in /sys/block/nbd*; do [ -e $d/pid ] && echo "$(basename $d) connected (pid $(cat $d/pid))"; done; true' > /tmp/leaks.$$ 2>&1
+    [ -s /tmp/leaks.$$ ] && { echo "$n:"; cat /tmp/leaks.$$; bad=1; }
+  done; rm -f /tmp/leaks.$$
+  nssh "${NODES[0]}" "pvesm list $1" | grep -E 'vm-9[1-3][0-9]{2}-' && bad=1
+  [ $bad = 0 ] && echo "RESULT no devices or volumes left"
 }
 
 destroy_vms() {
@@ -191,6 +206,7 @@ suite_lxc() {  # storage id
   step "lxc-$S-migrate" "$S: container restart-migration to ${NODES[1]} and back" \
     "on $id 'pct migrate $id ${NODES[1]} --restart 1' && [ \$(where $id) = ${NODES[1]} ] && on $id 'pct migrate $id ${NODES[0]} --restart 1' && on $id 'pct exec $id -- cat /root/m' && echo RESULT ok"
   step "lxc-$S-destroy" "$S: destroy container" "destroy_vms $id && ! nssh ${NODES[0]} 'pvesm list $S' | grep -q 'vm-$id-' && echo RESULT ok"
+  step "lxc-$S-leaks" "$S: no nbd/ublk devices or volumes left on any node" "no_leaks $S"
 }
 
 suite_storage() {
