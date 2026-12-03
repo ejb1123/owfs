@@ -18,5 +18,10 @@ if virsh net-info "$NET_NAME" >/dev/null 2>&1; then
   virsh net-destroy "$NET_NAME" >/dev/null 2>&1 || true
   virsh net-undefine "$NET_NAME" >/dev/null && log "network $NET_NAME removed"
 fi
+if [ "${1:-}" = --all ]; then
+  systemctl disable --now pvelab-stop.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/pvelab-stop.service /usr/local/sbin/pvelab-stop
+  systemctl daemon-reload
+fi
 [ "${1:-}" = --all ] && rm -rf "$LAB_DIR" && log "$LAB_DIR removed"
 exit 0

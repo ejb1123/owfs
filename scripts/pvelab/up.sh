@@ -44,6 +44,37 @@ host() {
     install -o "$SUDO_USER" -m 0600 "$SSH_KEY" "$(getent passwd "$SUDO_USER" | cut -d: -f6)/.ssh/pvelab_ed25519"
   fi
 
+  # Host shutdown must never hang on the lab: ACPI shutdown, wait up to 60 s,
+  # then destroy. Stops before libvirtd (ordered after it).
+  cat > /usr/local/sbin/pvelab-stop <<SH
+#!/bin/sh
+for n in ${NODES[*]}; do virsh domstate \$n 2>/dev/null | grep -q running && virsh shutdown \$n >/dev/null 2>&1; done
+for i in \$(seq 60); do
+  up=0; for n in ${NODES[*]}; do virsh domstate \$n 2>/dev/null | grep -q running && up=1; done
+  [ \$up = 0 ] && exit 0; sleep 1
+done
+for n in ${NODES[*]}; do virsh destroy \$n >/dev/null 2>&1; done
+exit 0
+SH
+  chmod 755 /usr/local/sbin/pvelab-stop
+  cat > /etc/systemd/system/pvelab-stop.service <<UNIT
+[Unit]
+Description=Stop the Proxmox lab VMs quickly at host shutdown (scripts/pvelab)
+After=libvirtd.service virtqemud.service libvirt-guests.service network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/pvelab-stop
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now pvelab-stop.service >/dev/null 2>&1
+
   if ! virsh net-info "$NET_NAME" >/dev/null 2>&1; then
     log "libvirt network $NET_NAME ($NET_PREFIX.0/24, NAT)"
     cat > "$LAB_DIR/net.xml" <<XML
