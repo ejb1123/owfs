@@ -296,6 +296,19 @@ impl MetaService {
     }
 }
 
+impl crate::posix_api::PosixReq {
+    /// Every inode this request changes (all need write access).
+    pub fn inodes(&self) -> Vec<u64> {
+        use crate::posix_api::PosixReq::*;
+        match self {
+            MkNode { parent, .. } | Unlink { parent, .. } => vec![*parent],
+            Link { ino, parent, .. } => vec![*ino, *parent],
+            SetAttrs { ino, .. } | SetXattr { ino, .. } | RemoveXattr { ino, .. } => vec![*ino],
+            Rename { parent, new_parent, .. } => vec![*parent, *new_parent],
+        }
+    }
+}
+
 /// Directories tooling creates in a filesystem root (volumes, CSI).
 pub const RESERVED_DIRS: &[&str] = &[".volumes", ".csi"];
 
@@ -595,5 +608,79 @@ mod tests {
         // The cluster token still sees everything.
         assert_eq!(api.ok(CLUSTER, "GET", "/fs", Value::Null).await.as_array().unwrap().len(), 3);
         api.ok(CLUSTER, "GET", &format!("/readdir/{root_a}"), Value::Null).await;
+    }
+
+    /// Every POSIX and lock route refuses another tenant's inodes (ENOENT,
+    /// as for the namespace routes) and sessions (EACCES).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn posix_and_lock_routes_are_isolated() {
+        let (api, _dir) = start().await;
+        let mut who = Vec::new();
+        for name in ["acme", "beta"] {
+            let t = api.ok(CLUSTER, "POST", "/tenants", json!({"name": name})).await["id"].as_u64().unwrap();
+            let f = api.ok(CLUSTER, "POST", "/fs", json!({"tenant": t, "name": "home", "quota": {"inodes": 4}})).await;
+            let tok = api.ok(CLUSTER, "POST", "/creds", json!({"tenant": t, "name": "u", "role": "user"})).await["token"].as_str().unwrap().to_string();
+            who.push((tok, f["root"].as_u64().unwrap(), f["id"].as_u64().unwrap()));
+        }
+        let ((a, root_a, fs_a), (b, root_b, _)) = (who[0].clone(), who[1].clone());
+        let mknode = |parent: u64, name: &str, kind: &str| {
+            json!({"req": "mk_node", "parent": parent, "name": name, "kind": kind, "mode": 0o644, "uid": 1, "gid": 1})
+        };
+        // Tenant a works in its own filesystem; inode numbers are its own.
+        let f = api.ok(&a, "POST", "/posix", mknode(root_a, "f", "file")).await["inode"]["ino"].as_u64().unwrap();
+        let d = api.ok(&a, "POST", "/posix", mknode(root_a, "d", "dir")).await["inode"]["ino"].as_u64().unwrap();
+        assert_eq!((f >> 40, d >> 40), (fs_a, fs_a));
+        api.ok(&a, "POST", "/posix", json!({"req": "link", "ino": f, "parent": d, "name": "f2"})).await;
+        // Quota: root + f + d + one more.
+        api.ok(&a, "POST", "/posix", mknode(d, "l", "fifo")).await;
+        let (s, v) = api.call(&a, "POST", "/posix", mknode(d, "m", "fifo")).await;
+        assert_eq!((s, v["error"].as_str()), (422, Some("EDQUOT")));
+        let g = api.ok(&b, "POST", "/posix", mknode(root_b, "g", "file")).await["inode"]["ino"].as_u64().unwrap();
+        let sid = |tok: String| {
+            let api = &api;
+            async move { api.ok(&tok, "POST", "/session", json!({"id": 0})).await["id"].as_u64().unwrap() }
+        };
+        let (sa, sb) = (sid(a.clone()).await, sid(b.clone()).await);
+        let owner = |s: u64| json!({"session": s, "owner": ""});
+        let lock = |ino: u64, s: u64| json!({"ino": ino, "owner": owner(s), "kind": "posix", "typ": "read", "start": 0, "end": 10});
+        // b against a's inodes: nothing exists.
+        for (m, path, body) in [
+            ("POST", "/posix", mknode(root_a, "x", "file")),
+            ("POST", "/posix", json!({"req": "link", "ino": f, "parent": root_b, "name": "stolen"})),
+            ("POST", "/posix", json!({"req": "set_attrs", "ino": f, "size": 0})),
+            ("POST", "/posix", json!({"req": "remove_xattr", "ino": f, "name": "user.x"})),
+            ("POST", "/posix", json!({"req": "rename", "parent": root_a, "name": "f", "new_parent": root_a, "new_name": "g", "flags": 0})),
+            ("POST", "/posix", json!({"req": "unlink", "parent": root_a, "name": "f"})),
+            ("GET", &*format!("/posix/readdir/{root_a}"), Value::Null),
+            ("POST", "/open", json!({"session": sb, "ino": f})),
+            ("POST", "/close", json!({"session": sb, "ino": f})),
+            ("POST", "/lock", lock(f, sb)),
+            ("POST", "/lock/test", lock(f, sb)),
+            ("POST", "/unlock", json!({"ino": f, "owner": owner(sb), "kind": "posix"})),
+        ]
+        .iter()
+        .map(|(m, p, b)| (*m, p.to_string(), b.clone()))
+        .collect::<Vec<_>>()
+        {
+            let (s, v) = api.call(&b, m, &path, body.clone()).await;
+            assert_eq!((s, v["error"].as_str()), (404, Some("ENOENT")), "{m} {path} {body}");
+        }
+        // ...and a's session isn't b's to use, renew or close.
+        for (path, body) in [
+            ("/open", json!({"session": sa, "ino": g})),
+            ("/lock", lock(g, sa)),
+            ("/session", json!({"id": sa})),
+            ("/session/close", json!({"id": sa})),
+        ] {
+            assert_eq!(api.call(&b, "POST", path, body.clone()).await.0, 403, "{path} {body}");
+        }
+        // Its own session and inode work.
+        api.ok(&b, "POST", "/open", json!({"session": sb, "ino": g})).await;
+        assert_eq!(api.ok(&b, "POST", "/lock", lock(g, sb)).await["granted"], true);
+        // Cluster routes added by other features are cluster-only too.
+        for (m, path) in [("GET", "/nodes/refs"), ("POST", "/nodes/drain"), ("POST", "/nodes/remove"), ("POST", "/wal/placement")] {
+            let body = json!({"id": 0, "drain": true, "ino": g, "epoch": 1, "old": [], "nodes": []});
+            assert_eq!(api.call(&b, m, path, body).await.0, 403, "{m} {path}");
+        }
     }
 }
