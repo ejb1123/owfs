@@ -317,9 +317,20 @@ impl SpdkDevice {
         let depth = unsafe { owfs_spdk_qpair_depth(self.raw.as_ptr(), depth.unwrap_or(0)) }.max(2);
         // Request objects: big ops split into max_xfer pieces, each needing one.
         let split = (4u32 << 20).div_ceil(self.info.max_xfer.max(4096));
-        // SAFETY: valid handle.
-        let qp = unsafe { owfs_spdk_qpair_alloc(self.raw.as_ptr(), depth, depth.saturating_mul(split.max(1)).min(65536)) };
-        let qp = NonNull::new(qp).ok_or_else(|| io::Error::other("cannot allocate an NVMe I/O queue pair"))?;
+        let requests = depth.saturating_mul(split.max(1)).min(65536);
+        // NVMe-oF: a qid freed a moment ago may still be torn down on the
+        // target, which then refuses its reuse (Connect: sct 1, sc 1); SPDK
+        // hands out the lowest free qid, so retry briefly.
+        let mut qp = None;
+        for attempt in 0..50 {
+            // SAFETY: valid handle.
+            qp = NonNull::new(unsafe { owfs_spdk_qpair_alloc(self.raw.as_ptr(), depth, requests) });
+            if qp.is_some() || self.info.pcie || self.failed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2 + attempt));
+        }
+        let qp = qp.ok_or_else(|| io::Error::other("cannot allocate an NVMe I/O queue pair"))?;
         let cap = depth as usize;
         Ok(SpdkQueue {
             dev: self.clone(),
