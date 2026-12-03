@@ -2021,6 +2021,7 @@ dependencies = [
  "owfs-auth",
  "owfs-blockio",
  "owfs-core",
+ "owfs-metrics",
  "owfs-wire",
  "serde",
  "serde_json",
@@ -2050,6 +2051,7 @@ dependencies = [
  "owfs-ec",
  "owfs-fault",
  "owfs-meta",
+ "owfs-metrics",
  "owfs-s3",
  "owfs-wire",
  "reqwest",
@@ -2186,9 +2188,11 @@ dependencies = [
  "owfs-client",
  "owfs-core",
  "owfs-meta",
+ "owfs-metrics",
  "owfs-volume",
  "reqwest",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -2206,6 +2210,7 @@ dependencies = [
  "owfs-auth",
  "owfs-blockio",
  "owfs-core",
+ "owfs-metrics",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -2216,6 +2221,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
 ]
+
+[[package]]
+name = "owfs-metrics"
+version = "0.1.0"
 
 [[package]]
 name = "owfs-nfs"
@@ -2370,6 +2379,7 @@ dependencies = [
  "owfs-client",
  "owfs-core",
  "owfs-meta",
+ "owfs-metrics",
  "owfs-tier",
  "owfs-wire",
  "reqwest",
@@ -2390,6 +2400,7 @@ dependencies = [
  "crc32c",
  "libc",
  "owfs-core",
+ "owfs-metrics",
  "owfs-tls",
  "rdma-mummy-sys",
  "sha2 0.10.9",

@@ -15,6 +15,7 @@ members = [
     "crates/owfs-posix",
     "crates/owfs-volume",
     "crates/owfs-manager",
+    "crates/owfs-metrics",
     "crates/owfs-fsck",
     "crates/owfs-vfs",
     "crates/owfs-nfs",

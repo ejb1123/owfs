@@ -14,6 +14,8 @@ Project notes, kept in the repo so they change with the code.
 | [on-disk-formats.md](on-disk-formats.md) | Every persisted and wire format, versions, and the compatibility rules |
 | [decisions.md](decisions.md) | Why things are the way they are (dated decision log) |
 | [benchmarks.md](benchmarks.md) | Measured numbers, how they were taken, and their caveats |
+| [monitoring.md](monitoring.md) | Metrics endpoints and names, the event log, alert rules, the web UI |
+| [design-observability.md](design-observability.md) | Metrics crate API and conventions, event log and UI design |
 | [testing.md](testing.md) | Test suites, what each end-to-end script proves, how to run them |
 | [hardware.md](hardware.md) | The target NVMe server and Proxmox network, and the deployment plan for it |
 | [weka-research.md](weka-research.md) | What is publicly known about how WEKA works, with sources |
