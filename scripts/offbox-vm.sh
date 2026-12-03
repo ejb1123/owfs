@@ -120,7 +120,7 @@ qemu() {  # $1 = disk image; rest: extra qemu args
   local disk=$1; shift
   local cpus; cpus=$(vm_cpus | paste -sd,)
   local n; n=$(vm_cpus | wc -l)
-  taskset -c "$cpus" qemu-system-x86_64 -name offbox -machine q35,accel=kvm -cpu host \
+  taskset -c "$cpus" qemu-system-x86_64 -name offbox -machine q35,accel=kvm -cpu host,+topoext \
     -smp "$n,sockets=1,cores=$((n / 2)),threads=2" -m "$MEM" \
     -drive file="$disk",if=virtio,cache=none \
     -drive file=$DIR/seed.iso,if=virtio,format=raw,readonly=on \
