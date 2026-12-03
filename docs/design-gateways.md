@@ -19,13 +19,13 @@ lifecycle rules and object lock.
 | NFS v3 + MOUNT + NLM | native Rust (`owfs-nfs`) | NFS is handle-based and maps 1:1 onto owfs inodes (`fh = (fsid, ino, generation)`). v3 is ~22 stateless procedures. Own ONC RPC/XDR shared with v4. No FFI, one async process per gateway with the owfs client in it. |
 | NFS v4.1 / 4.2 | native Rust (`owfs-nfs`) | Same RPC layer and Vfs. nfs-ganesha would give more features, but its FSAL API isn't shipped as a dev package, is version-specific, and puts a C process with its own cache between clients and owfs. The v4.1 subset Linux needs (sessions, OPEN/LOCK state, no delegations, no pNFS) is bounded. v4.0 is not offered: Linux negotiates 4.2 → 4.1 and only falls to v3. |
 | SMB 2/3 | Samba + VFS module `vfs_owfs` (C) over a C ABI `libowfs_gw` (Rust cdylib) | A native SMB server means NTLMSSP/Kerberos, signing, encryption, oplocks/leases, DFS, AD membership, Windows ACL semantics: years. Samba has all of it; WEKA's SMB also is Samba. The module talks to owfs directly (no FUSE in between), like vfs_ceph does with libcephfs. |
-| S3 | native Rust on the `s3s` crate (`owfs-s3`) | `s3s` (Apache-2.0) provides the S3 REST surface: typed requests, SigV4/V2 auth, XML, streaming bodies, as a hyper service. We implement the storage trait over the Vfs. A Go server (MinIO) over a FUSE mount would double-buffer and lose the shared-namespace metadata. |
+| S3 | native Rust on the `s3s` crate (`owfs-s3gw`) | `s3s` (Apache-2.0) provides the S3 REST surface: typed requests, SigV4/V2 auth, XML, streaming bodies, as a hyper service. We implement the storage trait over the Vfs. A Go server (MinIO) over a FUSE mount would double-buffer and lose the shared-namespace metadata. |
 
 ## Layering
 
 ```
- NFS clients ─▶ owfs-nfs ─┐
- S3 clients  ─▶ owfs-s3  ─┼─▶ owfs-vfs::Vfs ─▶ owfs-posix::PosixFs (posixfs) ─▶ owfs-client / owfs-meta
+ NFS clients ─▶ owfs-nfs  ─┐
+ S3 clients  ─▶ owfs-s3gw ─┼─▶ owfs-vfs::Vfs ─▶ owfs-posix::PosixFs (posixfs) ─▶ owfs-client / owfs-meta
  SMB clients ─▶ smbd + vfs_owfs.so ─▶ libowfs_gw (C ABI) ─┘
                                      owfs-vfs::MemFs (tests)
 ```
@@ -249,7 +249,7 @@ The NFS file handle format carries a version byte. If S3 multipart splice
 
 1. `owfs-vfs` trait + `MemFs`; `owfs-nfs` RPC/XDR, MOUNT, NFSv3, Linux
    client tests.
-2. `owfs-s3` on `s3s`; aws cli tests.
+2. `owfs-s3gw` on `s3s`; aws cli tests.
 3. NFSv4.1/4.2 (sessions, state, locks), NLM for v3.
 4. `owfs-capi` + `vfs_owfs` + Samba tests.
 5. Adapter onto `owfs-posix` (when posixfs's round 1 is in phase2); real
