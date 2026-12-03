@@ -37,12 +37,26 @@ modprobe ublk_drv
 CS_PIDS=()
 DEVS=()
 ctl() { $BIN/owfsctl --meta $META "$@"; }
-unmap_all() { for d in "${DEVS[@]}"; do $BIN/owfs-ublk --meta $META unmap "$d" >/dev/null 2>&1 || true; done; DEVS=(); }
+LOGS=/tmp/owfs-bench-poll-logs  # survives the run (tmpfs $W doesn't)
+mkdir -p $LOGS
+# Unmap only idle devices, one at a time: stopping a ublk server with
+# requests in flight wedged devices in the kernel (2026-12-03, see BOARD).
+unmap_all() {
+  pkill -INT -x perf 2>/dev/null || true
+  pkill -TERM -x fio 2>/dev/null || true
+  for _ in $(seq 60); do pgrep -x fio >/dev/null || break; sleep 1; done
+  for d in "${DEVS[@]}"; do
+    local b=/sys/block/$(basename "$d")/inflight
+    for _ in $(seq 60); do [ "$(awk '{print $1+$2}' $b 2>/dev/null || echo 0)" = 0 ] && break; sleep 1; done
+    timeout 180 $BIN/owfs-ublk --meta $META unmap "$d" >/dev/null 2>>$LOGS/unmap.log || echo "   unmap $d failed or slow (rc $?)" >&2
+  done
+  DEVS=()
+}
 stop_cluster() {
   unmap_all
   kill "${CS_PIDS[@]}" ${META_PID:-} 2>/dev/null || true
   wait 2>/dev/null || true
-  mkdir -p /tmp/owfs-bench-poll-logs && cp $W/*.log /tmp/owfs-bench-poll-logs/ 2>/dev/null || true
+  cp $W/*.log $LOGS/ 2>/dev/null || true
   rm -rf $W
   CS_PIDS=(); META_PID=
 }
@@ -80,15 +94,20 @@ measure() {  # $1 label, rest: fio args
     perf record -q -F ${PERF_FREQ:-999} -g -a -o $W/perf.data >/dev/null 2>&1 &
     pf=$!
   fi
-  ${FIO_CPUS:+taskset -c $FIO_CPUS} fio --direct=1 --ioengine=io_uring --group_reporting "$@" "${spec[@]}" --output-format=json --output=$W/fio.json >/dev/null 2>&1 &
-  local fio_pid=$!
-  # fio's own CPU: snapshot its threads while running, then once more at the end.
-  wait $fio_pid
+  local rc=0
+  # Bounded: a job never runs past its runtime plus a minute.
+  timeout -s INT $((RUNTIME + 60)) ${FIO_CPUS:+taskset -c $FIO_CPUS} fio --direct=1 --ioengine=io_uring --group_reporting "$@" "${spec[@]}" \
+    --output-format=json --output=$W/fio.json >/dev/null 2>$W/fio.err || rc=$?
   python3 "$HERE/cpu-snap.py" snap $W/after.json $(pids)
   if [ -n "$pf" ]; then
     kill -INT "$pf"; wait "$pf" 2>/dev/null || true
     perf report -q -i $W/perf.data --no-children -g none --sort comm,dso,sym --percent-limit 0.7 2>/dev/null \
       | grep -v "^$" | head -${PERF_LINES:-40} | sed "s/^/      /" || true
+  fi
+  if [ $rc != 0 ]; then
+    echo "$label: fio failed (rc $rc): $(head -c 400 $W/fio.err)"
+    cp $W/*.log $W/fio.err $LOGS/ 2>/dev/null || true
+    return 1
   fi
   python3 "$HERE/cpu-snap.py" report "$label" $W/before.json $W/after.json $W/fio.json ${THREADS:+--threads}
 }
