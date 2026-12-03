@@ -261,6 +261,10 @@ cleanup() {
 }
 
 [ "${1:-}" = cleanup ] && { cleanup; exit 0; }
+# The node disks are qcow2 files on the server's root fs: if it fills up,
+# libvirt pauses the nodes mid-run (I/O error). Don't start below 10 GiB.
+free_gb=$(( $(df --output=avail -k "$LAB_DIR" | tail -1) / 1048576 ))
+[ "$free_gb" -ge 10 ] || { echo "only ${free_gb} GiB free on $(df --output=target "$LAB_DIR" | tail -1): not starting" >&2; exit 1; }
 suites=("$@"); [ ${#suites[@]} -gt 0 ] || suites=(owfs owfs-seg lxc storage)
 if [ "${suites[*]}" = redeploy ]; then prepare; suite_redeploy; echo; cat "$SUMMARY"; echo; echo "logs: $RUN"; exit 0; fi
 [ -e "$DEPLOY_LOCK" ] || install -m 0666 /dev/null "$DEPLOY_LOCK"
