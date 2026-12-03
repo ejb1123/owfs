@@ -211,6 +211,25 @@ impl Topo {
         self.servers.iter().map(|s| s.chunks.iter().map(|c| by_url[&format!("http://{}", c.addr)]).collect()).collect()
     }
 
+    /// A manager on the witness box: health passes every second (marks
+    /// nodes Down so new writes route around them; nothing goes Out).
+    fn health_loop(&self) -> JoinHandle<()> {
+        let url = self.url();
+        tokio::spawn(async move {
+            let cfg = ManagerConfig { down_out: Duration::from_secs(3600), ..Default::default() };
+            let mut m = loop {
+                if let Ok(m) = Manager::connect(&url, cfg.clone()).await {
+                    break m;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+            loop {
+                let _ = m.health_pass().await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    }
+
     async fn manager(&self) -> Manager {
         let cfg = ManagerConfig { down_out: Duration::from_secs(3600), orphan_grace: Duration::from_secs(3600), max_moves: 10_000, ..Default::default() };
         Manager::connect(&self.url(), cfg).await.unwrap()
@@ -246,8 +265,12 @@ fn block(b: u64, g: u64) -> Vec<u8> {
 
 impl Load {
     async fn open(topo: &Topo, name: &str, blocks: u64) -> Self {
+        Self::open_with(topo, name, blocks, VolumeLayout::Segments).await
+    }
+
+    async fn open_with(topo: &Topo, name: &str, blocks: u64, layout: VolumeLayout) -> Self {
         let vols = Volumes::connect(&topo.url()).await.unwrap();
-        vols.create_with(name, blocks * BS as u64, VolumeLayout::Segments).await.unwrap();
+        vols.create_with(name, blocks * BS as u64, layout).await.unwrap();
         let session = Arc::new(Session::open(&vols, name, 64).await.unwrap());
         let s = session.clone();
         tokio::spawn(async move {
@@ -369,9 +392,14 @@ async fn dump(topo: &Topo) {
 /// lost and writes never fail; bring it back, let the manager re-protect,
 /// then kill the *other* server and check everything is still there.
 async fn lose_a_server(k: u8, m: u8, per: usize) {
+    lose_a_server_with(k, m, per, VolumeLayout::Segments).await
+}
+
+async fn lose_a_server_with(k: u8, m: u8, per: usize, layout: VolumeLayout) {
     owfs_client::set_write_patience(Duration::from_secs(30));
     let mut topo = Topo::start(2, per, k, m).await;
-    let mut load = Load::open(&topo, "resil-small", 2048).await;
+    let health = topo.health_loop();
+    let mut load = Load::open_with(&topo, "resil-small", 2048, layout).await;
     load.start(4);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let e = exposure(&topo).await;
@@ -417,11 +445,29 @@ async fn lose_a_server(k: u8, m: u8, per: usize) {
     topo.kill_server(1).await;
     load.verify().await;
     assert_eq!(load.errors.load(Ordering::Relaxed), 0);
+    health.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn two_servers_and_a_witness_3_plus_3() {
     lose_a_server(3, 3, 4).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn two_servers_and_a_witness_2_plus_2() {
+    lose_a_server(2, 2, 3).await;
+}
+
+/// Stripe volumes (copy-on-write stripes + write-ahead log) the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn two_servers_and_a_witness_2_plus_2_stripes() {
+    lose_a_server_with(2, 2, 4, VolumeLayout::Stripes).await;
+}
+
+/// Mirroring: one data shard and one parity shard, one per server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn two_servers_and_a_witness_1_plus_1() {
+    lose_a_server(1, 1, 2).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
