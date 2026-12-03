@@ -259,7 +259,17 @@ pub unsafe extern "C" fn owfs_gw_mount(spec: *const c_char, err: *mut c_char, er
         }
     };
     let backend = match spec {
-        "mem" => Backend::Mem(Arc::new(MemFs::with_capacity(4 << 30))),
+        "mem" => {
+            // Test backend: a world-writable sticky root, like /tmp, so
+            // unprivileged SMB users can work in it.
+            let m = Arc::new(MemFs::with_capacity(4 << 30));
+            let set = owfs_vfs::SetAttr { mode: Some(0o1777), ..Default::default() };
+            if let Err(e) = rt.block_on(m.setattr(&Caller::root(), m.root(), set)) {
+                report(&format!("mem backend: {e}"));
+                return std::ptr::null_mut();
+            }
+            Backend::Mem(m)
+        }
         s if s.starts_with("owfs:") => {
             report("the owfs cluster backend needs owfs-posix (posixfs); not built into this library yet");
             return std::ptr::null_mut();

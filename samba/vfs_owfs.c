@@ -1433,6 +1433,7 @@ static NTSTATUS vfs_owfs_create_dfs_pathat(struct vfs_handle_struct *handle,
 }
 
 static NTSTATUS vfs_owfs_read_dfs_pathat(struct vfs_handle_struct *handle,
+					 TALLOC_CTX *mem_ctx,
 					 struct files_struct *dirfsp,
 					 struct smb_filename *smb_fname,
 					 struct referral **ppreflist,
