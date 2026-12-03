@@ -98,7 +98,7 @@ users:
     ssh_authorized_keys: ["$(cat $KEY.pub)"]
 ssh_pwauth: false
 package_update: true
-packages: [fio, sysstat, rdma-core, ibverbs-utils, perftest, python3, numactl]
+packages: [fio, sysstat, rdma-core, ibverbs-utils, perftest, python3, numactl, nbd-client]
 runcmd:
   - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq linux-modules-extra-\$(uname -r)
   - printf 'ublk_drv\nmlx5_ib\n' > /etc/modules-load.d/offbox.conf
@@ -224,11 +224,12 @@ cmd_up() {
   [ -n "$ip" ] || die "guest data port got no address"
   # The client side: owfs binaries + cluster config (metadata URLs, token).
   # The token goes file to file, never through a command line or the log.
-  tar -C "$SRC_BIN" -cf - owfs-ublk owfsctl | vm_ssh 'sudo tar -C /usr/local/bin -xf -'
+  tar -C "$SRC_BIN" -cf - owfs-ublk owfs-nbd owfsctl | vm_ssh 'sudo tar -C /usr/local/bin -xf -'
   vm_ssh 'sudo install -d -m 755 /etc/owfs'
   vm_ssh 'sudo tee /etc/owfs/owfs.env >/dev/null' < /etc/owfs/owfs.env
   vm_ssh 'sudo install -m 600 /dev/stdin /etc/owfs/token' < /etc/owfs/token
-  vm_ssh 'sudo modprobe ublk_drv && sudo modprobe mlx5_ib'
+  vm_ssh 'command -v nbd-client >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nbd-client >/dev/null'
+  vm_ssh 'sudo modprobe ublk_drv && sudo modprobe nbd && sudo modprobe mlx5_ib'
   log "up in $((SECONDS - t0)) s: $(vm_cpus | wc -l) vCPUs on host CPUs $(vm_cpus | paste -sd,), $MEM, data port $ip ($(vm_ssh 'ls /sys/class/infiniband | paste -sd,'))"
 }
 

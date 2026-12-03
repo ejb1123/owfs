@@ -13,8 +13,8 @@ W=$(mktemp -d /tmp/bench-agg.XXXX)
 DEVS=()
 cleanup() {
   for d in "${DEVS[@]}"; do client_unmap "$d"; done
-  for i in $(seq "$N"); do owfsctl volume delete "agg$i" >/dev/null 2>&1 || true; done
   clients_done
+  for i in $(seq "$N"); do owfsctl volume delete "agg$i" >/dev/null 2>&1 || true; done
   rm -rf "$W"
 }
 trap cleanup EXIT

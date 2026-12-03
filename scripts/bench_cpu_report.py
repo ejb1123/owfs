@@ -42,7 +42,11 @@ def kind(cmd):
     if cmd.startswith("owfs-meta"):
         return "metadata"
     if cmd.startswith("owfs-"):
-        return "owfs-ublk" if cmd.startswith("owfs-ublk") else "other owfs"
+        if cmd.startswith("owfs-ublk"):
+            return "owfs-ublk"
+        # owfs-nbd: the benchmark's private NBD server is a client (the
+        # cluster's own owfs-nbd service sits idle during a run).
+        return "owfs-nbd" if cmd.startswith("owfs-nbd") else "other owfs"
     if cmd == "fio":
         return "fio"
     if cmd.startswith("qemu-system"):
@@ -75,13 +79,13 @@ def main():
     if remote:
         # Everything on the storage host except a client VM is storage's cost.
         storage["kernel threads"] = here["kernel threads"]
-        storage["other"] = here["other"] + here["fio"] + here["owfs-ublk"]
+        storage["other"] = here["other"] + here["fio"] + here["owfs-ublk"] + here["owfs-nbd"]
         clients = collections.Counter({k: v for k, v in there.items()})
         vm = here["client VM"]
         client_total = vm if vm else sum(clients.values())
         shared = collections.Counter()
     else:
-        clients = collections.Counter({k: here[k] for k in ("owfs-ublk", "fio")})
+        clients = collections.Counter({k: here[k] for k in ("owfs-ublk", "owfs-nbd", "fio")})
         client_total = sum(clients.values())
         shared = collections.Counter({k: here[k] for k in ("kernel threads", "other")})
         vm = 0
@@ -138,6 +142,9 @@ def self_test():
     # Second machine: client side is everything sampled there
     out = run([("owfs-chunkserv", 400), ("owfs-meta", 20)], [("owfs-ublk", 200), ("fio", 40), ("kworker/1:0", 20)], True)
     assert "storage 2.10" in out and "clients 1.30" in out and "total 3.40" in out, out
+    # NBD clients on the same host count as clients
+    out = run([("owfs-chunkserv", 400), ("owfs-nbd", 200), ("fio", 100)], [], False)
+    assert "storage 2.00" in out and "clients 1.50 (owfs-nbd 1.00, fio 0.50)" in out, out
     print("bench_cpu_report self-test: ok")
 
 

@@ -1,4 +1,4 @@
-# Where benchmark clients (owfs-ublk + fio) run. Sourced by bench-cpu.sh and
+# Where benchmark clients (owfs-ublk or owfs-nbd, + fio) run. Sourced by bench-cpu.sh and
 # bench-aggregate.sh, which run as root on the storage server. Volumes are
 # always created and deleted here with owfsctl; only the block devices, fio
 # and the client-side CPU sampling move.
@@ -8,6 +8,9 @@
 #   CLIENT_NETNS=offbox     clients on this host inside a network namespace (scripts/offbox-netns.sh:
 #                           macvlan on the other port, so traffic crosses the switch); combine
 #                           with CLIENT_CPUS
+#   CLIENT_DRIVER=nbd       block devices through kernel NBD instead of ublk: a private
+#                           owfs-nbd per run (on the client side, so its CPU is the client's)
+#                           and nbd-client on free /dev/nbd* (highest first). Default ublk.
 #   STORAGE_CPUS=0-7,16-23  the running owfs-* services confined to these CPUs for the
 #                           run (systemd runtime property; undone on exit)
 #   CLIENT_HOST=user@host   clients on another host over ssh. That host needs: owfs-ublk
@@ -26,6 +29,7 @@ CLIENT_HOST=${CLIENT_HOST:-}
 CLIENT_SSH_OPTS=${CLIENT_SSH_OPTS:-}
 CLIENT_CPUS=${CLIENT_CPUS:-}
 CLIENT_NETNS=${CLIENT_NETNS:-}
+CLIENT_DRIVER=${CLIENT_DRIVER:-ublk}
 STORAGE_CPUS=${STORAGE_CPUS:-}
 CLIENT_VM_PID=
 CT=/tmp/owfs-bench-client   # scratch dir on the client host
@@ -42,15 +46,24 @@ clients_init() {
   fi
   if [ -n "$CLIENT_HOST" ]; then
     [ -z "$CLIENT_CPUS$CLIENT_NETNS" ] || { echo "CLIENT_CPUS / CLIENT_NETNS are for clients on this host" >&2; exit 1; }
-    on_client "command -v owfs-ublk fio pidstat >/dev/null && modprobe ublk_drv && mkdir -p $CT" \
-      || { echo "client host $CLIENT_HOST: needs owfs-ublk, fio, pidstat, sudo, ublk_drv" >&2; exit 1; }
+    on_client "command -v owfs-$CLIENT_DRIVER fio pidstat >/dev/null && mkdir -p $CT" \
+      || { echo "client host $CLIENT_HOST: needs owfs-$CLIENT_DRIVER, fio, pidstat, sudo" >&2; exit 1; }
   else
     [ -z "$CLIENT_NETNS" ] || ip netns list | grep -qw "$CLIENT_NETNS" \
       || { echo "no network namespace $CLIENT_NETNS (scripts/offbox-netns.sh up)" >&2; exit 1; }
     command -v pidstat >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sysstat >/dev/null
-    modprobe ublk_drv
     mkdir -p $CT
   fi
+  case $CLIENT_DRIVER in
+    ublk) on_client "modprobe ublk_drv" ;;
+    nbd)
+      on_client "command -v nbd-client >/dev/null && modprobe nbd" || { echo "client: needs nbd-client and the nbd module" >&2; exit 1; }
+      on_client "rm -f $CT/nbd.sock; nohup owfs-nbd --socket $CT/nbd.sock > $CT/nbd.log 2>&1 & echo \$! > $CT/nbd.pid"
+      on_client "for _ in \$(seq 100); do [ -S $CT/nbd.sock ] && exit 0; sleep 0.1; done; tail -5 $CT/nbd.log; exit 1" \
+        || { echo "owfs-nbd did not start" >&2; exit 1; }
+      ;;
+    *) echo "CLIENT_DRIVER must be ublk or nbd" >&2; exit 1 ;;
+  esac
   if [ -n "$STORAGE_CPUS" ]; then
     local u
     for u in $(systemctl list-units --plain --no-legend --state=running 'owfs-*.service' | awk '{print $1}'); do
@@ -58,11 +71,12 @@ clients_init() {
       PINNED_UNITS+=("$u")
     done
   fi
-  echo "clients: ${CLIENT_HOST:-this host}${CLIENT_NETNS:+, netns $CLIENT_NETNS}${CLIENT_CPUS:+, CPUs $CLIENT_CPUS}${CLIENT_VM_PID:+ (VM, qemu pid $CLIENT_VM_PID)}; storage: ${STORAGE_CPUS:+CPUs $STORAGE_CPUS}${STORAGE_CPUS:-all CPUs}"
+  echo "clients ($CLIENT_DRIVER): ${CLIENT_HOST:-this host}${CLIENT_NETNS:+, netns $CLIENT_NETNS}${CLIENT_CPUS:+, CPUs $CLIENT_CPUS}${CLIENT_VM_PID:+ (VM, qemu pid $CLIENT_VM_PID)}; storage: ${STORAGE_CPUS:+CPUs $STORAGE_CPUS}${STORAGE_CPUS:-all CPUs}"
 }
 
-clients_done() {  # undo the storage pinning (call from the EXIT trap)
+clients_done() {  # stop the client daemon, undo the storage pinning (EXIT trap, after unmapping)
   local u
+  [ "$CLIENT_DRIVER" != nbd ] || on_client "[ -f $CT/nbd.pid ] && kill \$(cat $CT/nbd.pid) && for _ in \$(seq 50); do kill -0 \$(cat $CT/nbd.pid) 2>/dev/null || break; sleep 0.1; done; rm -f $CT/nbd.pid" 2>/dev/null || true
   for u in "${PINNED_UNITS[@]}"; do
     systemctl set-property --runtime "$u" AllowedCPUs= 2>/dev/null || true
     rm -f "/run/systemd/system.control/$u.d/50-AllowedCPUs.conf"
@@ -83,8 +97,21 @@ on_client() {
   fi
 }
 
-client_map() { on_client "owfs-ublk map $(printf %q "$1")"; }       # prints the device
-client_unmap() { on_client "owfs-ublk unmap $(printf %q "$1")" >/dev/null 2>&1 || true; }
+client_map() {  # <volume>: prints the block device
+  case $CLIENT_DRIVER in
+    ublk) on_client "owfs-ublk map $(printf %q "$1")" ;;
+    nbd) on_client "for i in \$(seq 15 -1 0); do
+           [ -e /dev/nbd\$i ] && [ ! -e /sys/block/nbd\$i/pid ] || continue
+           nbd-client -unix $CT/nbd.sock -N $(printf %q "$1") /dev/nbd\$i >/dev/null 2>&1 && { echo /dev/nbd\$i; exit 0; }
+         done; echo 'no free /dev/nbd*' >&2; exit 1" ;;
+  esac
+}
+client_unmap() {
+  case $CLIENT_DRIVER in
+    ublk) on_client "owfs-ublk unmap $(printf %q "$1")" >/dev/null 2>&1 || true ;;
+    nbd) on_client "nbd-client -d $(printf %q "$1")" >/dev/null 2>&1 || true ;;
+  esac
+}
 
 # client_fio <local json out> <fio args...>: fio on the client, JSON copied back.
 client_fio() {

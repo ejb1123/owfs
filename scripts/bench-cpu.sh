@@ -7,7 +7,8 @@
 # scripts/bench-clients.sh, e.g.
 #   scripts/remote.sh bench 'sudo scripts/offbox-vm.sh up && sudo CLIENT_HOST=offbox-vm scripts/bench-cpu.sh 8; sudo scripts/offbox-vm.sh down'
 # SIZE (default 6G) per volume, RUNTIME (default 15) for random jobs, JOBS
-# (default "seqwrite seqread randwrite"; also randread).
+# (default "seqwrite seqread randwrite"; also randread). CLIENT_DRIVER=nbd: kernel NBD
+# instead of ublk.
 set -euo pipefail
 N=${1:-8}
 LAYOUT=${2:-segments}
@@ -19,8 +20,8 @@ W=$(mktemp -d /tmp/bench-cpu.XXXX)
 DEVS=()
 cleanup() {
   for d in "${DEVS[@]}"; do client_unmap "$d"; done
-  for i in $(seq "$N"); do owfsctl volume delete "cpu$i" >/dev/null 2>&1 || true; done
   clients_done
+  for i in $(seq "$N"); do owfsctl volume delete "cpu$i" >/dev/null 2>&1 || true; done
   rm -rf "$W"
 }
 trap cleanup EXIT
