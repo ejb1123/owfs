@@ -9,6 +9,7 @@
 //!   GET    /health
 //!   GET    /format                            on-disk format of the device, supported versions
 //!   GET    /usage                             {used_bytes, total_bytes}
+//!   GET    /drive/latency                     device latency histograms, I/O errors, checksum mismatches (drive health)
 //!   GET    /rdma                              RDMA endpoint and this process's RDMA counters
 //!   GET    /heat[?drain=1]                    tiering units read recently (see `heat`)
 //!   GET    /metrics                           Prometheus metrics (see `metrics`)
@@ -113,6 +114,13 @@ pub fn router_with(store: ChunkStore, rdma: Option<String>) -> Router {
                 let (used, total) = store.usage();
                 axum::Json(serde_json::json!({ "used_bytes": used, "total_bytes": total }))
             }),
+        )
+        .route(
+            "/drive/latency",
+            // Drive health as the store sees it (D1): device latency per op
+            // kind (cumulative log2-us histograms + p50/p99), failed I/Os,
+            // checksum mismatches. Diff two snapshots for a window.
+            get(|State(store): State<ChunkStore>| async move { axum::Json(store.health()) }),
         )
         .route(
             "/chunks/{inode}/{stripe}/{version}/{index}",

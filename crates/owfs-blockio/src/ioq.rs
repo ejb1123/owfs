@@ -345,7 +345,7 @@ mod direct {
     struct Ring {
         ring: IoUring,
         /// Buffer (owned until the kernel is done with it) and waiter per slot.
-        slots: Vec<Option<(AlignedBuf, usize, Waiter)>>,
+        slots: Vec<Option<(AlignedBuf, usize, Waiter, Instant)>>,
         free: Vec<usize>,
     }
 
@@ -377,13 +377,14 @@ mod direct {
         ring_fd: i32,
         /// Wakes the reaper at shutdown.
         stop: tokio::sync::Notify,
+        stats: Arc<IoStats>,
         limit: tokio::sync::Semaphore,
         reaper: std::sync::OnceLock<()>,
         closed: std::sync::atomic::AtomicBool,
     }
 
     impl DirectReads {
-        pub fn new(dev: Arc<FileDevice>, depth: u32) -> io::Result<Arc<Self>> {
+        pub fn new(dev: Arc<FileDevice>, depth: u32, stats: Arc<IoStats>) -> io::Result<Arc<Self>> {
             let ring = IoUring::new(depth)?;
             let ring_fd = ring.as_raw_fd();
             let n = depth as usize;
@@ -393,6 +394,7 @@ mod direct {
                 dev: std::sync::Mutex::new(Some(dev)),
                 ring_fd,
                 stop: tokio::sync::Notify::new(),
+                stats,
                 limit: tokio::sync::Semaphore::new(n),
                 reaper: std::sync::OnceLock::new(),
                 closed: Default::default(),
@@ -413,7 +415,7 @@ mod direct {
                 let len = buf.len();
                 // The buffer's heap memory doesn't move with the struct, so
                 // the pointer stays valid while the slot owns it.
-                r.slots[idx] = Some((buf, len, tx));
+                r.slots[idx] = Some((buf, len, tx, Instant::now()));
                 // SAFETY: the buffer is owned by slots[idx] until its
                 // completion is reaped (or the ring is torn down).
                 unsafe {
@@ -438,9 +440,13 @@ mod direct {
             let cqes: Vec<(u64, i32)> = r.ring.completion().map(|c| (c.user_data(), c.result())).collect();
             for (idx, res) in cqes {
                 let idx = idx as usize;
-                let Some((buf, len, tx)) = r.slots[idx].take() else { continue };
+                let Some((buf, len, tx, t0)) = r.slots[idx].take() else { continue };
                 r.free.push(idx);
                 n += 1;
+                self.stats.read_latency.record(t0.elapsed());
+                if res < 0 || res as usize != len {
+                    self.stats.read_errors.fetch_add(1, Ordering::Relaxed);
+                }
                 let out = if res < 0 {
                     Err(io::Error::from_raw_os_error(-res))
                 } else if res as usize != len {
@@ -532,6 +538,60 @@ impl Default for IoOptions {
 pub struct IoStats {
     pub flush_requests: AtomicU64,
     pub device_flushes: AtomicU64,
+    /// Device latency, handed to the device -> completed (not queueing in
+    /// owfs): per op kind. For spotting a slow drive against its peers.
+    pub read_latency: LatencyHist,
+    pub write_latency: LatencyHist,
+    pub flush_latency: LatencyHist,
+    /// Failed I/Os by kind, and reads/writes that moved fewer bytes than asked.
+    pub read_errors: AtomicU64,
+    pub write_errors: AtomicU64,
+    pub flush_errors: AtomicU64,
+}
+
+/// Buckets of a `LatencyHist`: bucket `i` counts latencies below 2^i us
+/// (bucket 0: under 1 us), the last one everything from ~16 s up.
+pub const LAT_BUCKETS: usize = 26;
+
+/// A latency histogram with log2 microsecond buckets: lock-free, no
+/// allocation, cheap enough for every I/O. Counters are cumulative; diff
+/// two snapshots for a window.
+#[derive(Debug, Default)]
+pub struct LatencyHist {
+    buckets: [AtomicU64; LAT_BUCKETS],
+    /// Sum of all recorded latencies, in microseconds.
+    sum_us: AtomicU64,
+}
+
+impl LatencyHist {
+    pub fn record(&self, d: Duration) {
+        let us = d.as_micros().min(u64::MAX as u128) as u64;
+        let i = ((u64::BITS - us.leading_zeros()) as usize).min(LAT_BUCKETS - 1);
+        self.buckets[i].fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    /// (bucket counts, sum of latencies in us).
+    pub fn snapshot(&self) -> ([u64; LAT_BUCKETS], u64) {
+        (std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)), self.sum_us.load(Ordering::Relaxed))
+    }
+
+    /// Upper bound (us) of the bucket holding quantile `q` of `counts`.
+    pub fn quantile_us(counts: &[u64; LAT_BUCKETS], q: f64) -> Option<u64> {
+        let total: u64 = counts.iter().sum();
+        if total == 0 {
+            return None;
+        }
+        let want = ((total as f64) * q).ceil().max(1.0) as u64;
+        let mut seen = 0;
+        for (i, &c) in counts.iter().enumerate() {
+            seen += c;
+            if seen >= want {
+                return Some(1u64 << i);
+            }
+        }
+        None
+    }
 }
 
 enum Req {
@@ -541,8 +601,8 @@ enum Req {
 }
 
 enum Waiter {
-    Buf(oneshot::Sender<(io::Result<()>, AlignedBuf)>),
-    Flush(Vec<oneshot::Sender<io::Result<()>>>),
+    Buf(oneshot::Sender<(io::Result<()>, AlignedBuf)>, bool /* write */, Instant),
+    Flush(Vec<oneshot::Sender<io::Result<()>>>, Instant),
 }
 
 /// Async handle to a device driven by a dedicated I/O thread. Cheap to clone.
@@ -658,7 +718,7 @@ impl IoEngine {
         // to a second ring and a reaper task on its runtime completes them.
         #[cfg(target_os = "linux")]
         let direct = if opts.poll == PollMode::Adaptive && backend == "io_uring" && std::env::var_os("OWFS_DIRECT_READS").is_none_or(|v| v != "0") {
-            match direct::DirectReads::new(read_dev, DIRECT_DEPTH) {
+            match direct::DirectReads::new(read_dev, DIRECT_DEPTH, stats.clone()) {
                 Ok(d) => Some(d),
                 Err(e) => {
                     tracing::warn!(%e, "direct reads unavailable; reads go through the driver");
@@ -774,12 +834,12 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
                 Req::Read { off, buf, tx } => {
                     next_tag += 1;
                     q.submit(next_tag, Op::Read { off, buf })?;
-                    waiters.insert(next_tag, Waiter::Buf(tx));
+                    waiters.insert(next_tag, Waiter::Buf(tx, false, Instant::now()));
                 }
                 Req::Write { off, buf, tx } => {
                     next_tag += 1;
                     q.submit(next_tag, Op::Write { off, buf })?;
-                    waiters.insert(next_tag, Waiter::Buf(tx));
+                    waiters.insert(next_tag, Waiter::Buf(tx, true, Instant::now()));
                 }
                 // Group commit: collect flush requests; one device flush
                 // answers all of them.
@@ -792,7 +852,7 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
             next_tag += 1;
             q.submit(next_tag, Op::Flush)?;
             stats.device_flushes.fetch_add(1, Ordering::Relaxed);
-            waiters.insert(next_tag, Waiter::Flush(std::mem::take(&mut flush_next)));
+            waiters.insert(next_tag, Waiter::Flush(std::mem::take(&mut flush_next), Instant::now()));
             flush_inflight = true;
         }
 
@@ -853,10 +913,19 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
 
         for c in done.drain(..) {
             match waiters.remove(&c.tag) {
-                Some(Waiter::Buf(tx)) => {
+                Some(Waiter::Buf(tx, write, t0)) => {
+                    let (lat, errs) = if write { (&stats.write_latency, &stats.write_errors) } else { (&stats.read_latency, &stats.read_errors) };
+                    lat.record(t0.elapsed());
+                    if c.result.is_err() {
+                        errs.fetch_add(1, Ordering::Relaxed);
+                    }
                     let _ = tx.send((c.result, c.buf.expect("read/write returns its buffer")));
                 }
-                Some(Waiter::Flush(txs)) => {
+                Some(Waiter::Flush(txs, t0)) => {
+                    stats.flush_latency.record(t0.elapsed());
+                    if c.result.is_err() {
+                        stats.flush_errors.fetch_add(1, Ordering::Relaxed);
+                    }
                     flush_inflight = false;
                     for tx in txs {
                         let r = match &c.result {
@@ -940,6 +1009,43 @@ mod tests {
             r.unwrap();
         }
         drop(io); // waits for anything still in flight before freeing buffers
+    }
+
+    #[test]
+    fn latency_histogram_buckets_and_quantiles() {
+        let h = LatencyHist::default();
+        for _ in 0..98 {
+            h.record(Duration::from_micros(100)); // bucket 7 (64..128 us)
+        }
+        h.record(Duration::from_millis(30)); // bucket 15 (16..32 ms)
+        h.record(Duration::from_secs(100)); // the last bucket
+        let (b, sum) = h.snapshot();
+        assert_eq!(b.iter().sum::<u64>(), 100);
+        assert_eq!((b[7], b[15], b[LAT_BUCKETS - 1]), (98, 1, 1));
+        assert_eq!(sum, 98 * 100 + 30_000 + 100_000_000);
+        assert_eq!(LatencyHist::quantile_us(&b, 0.5), Some(128));
+        assert_eq!(LatencyHist::quantile_us(&b, 0.99), Some(1 << 15), "the slow outlier");
+        assert_eq!(LatencyHist::quantile_us(&[0; LAT_BUCKETS], 0.5), None);
+        h.record(Duration::ZERO);
+        assert_eq!(h.snapshot().0[0], 1, "under 1 us");
+    }
+
+    /// Every device op is timed, by kind, on every backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn engine_times_reads_writes_and_flushes() {
+        for b in backends() {
+            let dir = tempfile::tempdir().unwrap();
+            let io = IoEngine::start(FileDevice::create_image(dir.path().join("img"), 1 << 20).unwrap(), IoOptions { backend: b, poll: PollMode::Adaptive }).unwrap();
+            for i in 0..10u64 {
+                io.write(i * 4096, AlignedBuf::zeroed(4096)).await.unwrap();
+                io.read(i * 4096, 4096).await.unwrap();
+            }
+            io.flush().await.unwrap();
+            let st = io.stats();
+            let n = |h: &LatencyHist| h.snapshot().0.iter().sum::<u64>();
+            assert_eq!((n(&st.write_latency), n(&st.read_latency), n(&st.flush_latency)), (10, 10, 1), "{b:?}");
+            assert_eq!(st.read_errors.load(Ordering::Relaxed) + st.write_errors.load(Ordering::Relaxed), 0, "{b:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
