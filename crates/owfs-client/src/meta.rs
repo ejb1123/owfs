@@ -333,6 +333,38 @@ impl MetaClient {
     pub async fn seglogs(&self) -> Result<Vec<(u64, owfs_meta::fs::SegLog)>, ClientError> {
         self.get("/seglogs").await
     }
+
+    // Tiering (docs/design-tiering.md).
+    pub async fn tier_targets(&self) -> Result<Vec<(String, owfs_meta::fs::TierTarget)>, ClientError> {
+        self.get("/tier/targets").await
+    }
+    /// Add/replace (Some) or remove (None) a tier target.
+    pub async fn tier_target_set(&self, name: &str, target: Option<owfs_meta::fs::TierTarget>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/targets", &owfs_meta::TierTargetReq { name: name.into(), target }).await?;
+        Ok(())
+    }
+    pub async fn tier_policy_set(&self, ino: u64, policy: Option<owfs_meta::fs::TierPolicy>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/policy", &owfs_meta::TierPolicyReq { ino, policy }).await?;
+        Ok(())
+    }
+    /// Record units copied to an object (ESTALE unless their current ref's key is `old`).
+    pub async fn tier_copied(&self, units: Vec<(owfs_meta::fs::TierUnit, owfs_meta::fs::TierRef)>, old: Option<String>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/copied", &owfs_meta::TierCopiedReq { units, old }).await?;
+        Ok(())
+    }
+    /// Drop the SSD copies (ESTALE unless each unit's nodes are still these).
+    pub async fn tier_release(&self, units: Vec<(owfs_meta::fs::TierUnit, Vec<u32>)>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/release", &owfs_meta::TierNodesReq { units }).await?;
+        Ok(())
+    }
+    /// Released units are on these nodes again (ESTALE unless still released).
+    pub async fn tier_rehydrate(&self, units: Vec<(owfs_meta::fs::TierUnit, Vec<u32>)>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/rehydrate", &owfs_meta::TierNodesReq { units }).await?;
+        Ok(())
+    }
+    pub async fn tier_view(&self) -> Result<owfs_meta::fs::TierView, ClientError> {
+        self.get("/tier/view").await
+    }
     /// Cluster feature level and what every metadata server supports.
     pub async fn level(&self) -> Result<owfs_meta::LevelInfo, ClientError> {
         self.get("/cluster/level").await
@@ -430,6 +462,10 @@ impl MetaClient {
     }
     pub async fn fs_delete(&self, id: u32) -> Result<(), ClientError> {
         self.post(&format!("/fs/{id}/delete"), &()).await
+    }
+    /// Replace a filesystem's keys (W9), conditional on `expect_gens`.
+    pub async fn fs_set_keys(&self, id: u32, req: &access::FsKeysReq) -> Result<access::FsInfo, ClientError> {
+        self.post(&format!("/fs/{id}/keys"), req).await
     }
     pub async fn fs_usage(&self, id: u32) -> Result<access::FsUsage, ClientError> {
         self.get(&format!("/fs/{id}/usage")).await

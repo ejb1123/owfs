@@ -3,6 +3,9 @@
 //! so every command can emit JSON.
 
 use clap::{Parser, Subcommand};
+
+#[path = "../owfsctl_tier.rs"]
+mod tiercmd;
 use owfs_volume::nodeadmin;
 use owfs_client::meta::MetaClient;
 use owfs_volume::volume::{VolumeError, Volumes};
@@ -43,6 +46,16 @@ enum Cmd {
     /// Data protection: how many stripes are degraded (a shard on a node
     /// that isn't Up, or not placed). The manager repairs them.
     Health,
+    /// Tiering cold data to object storage.
+    #[command(subcommand)]
+    Tier(tiercmd::TierCmd),
+    /// Snapshot-to-object backups (push, restore, prune).
+    Backup {
+        #[command(flatten)]
+        to: tiercmd::Where,
+        #[command(subcommand)]
+        cmd: tiercmd::BackupCmd,
+    },
     /// Cluster event log: node up/down, rebuilds, leader changes...
     Events {
         /// Only events after this sequence number.
@@ -442,8 +455,8 @@ enum VolCmd {
 /// Erasure coding of a new volume.
 #[derive(clap::Args, Clone, Copy)]
 struct EcArgs {
-    /// Erasure coding DATA+PARITY of its own, e.g. 16+2 or 16+4 (3..=16
-    /// data, 2..=4 parity shards; needs at least DATA+PARITY chunk
+    /// Erasure coding DATA+PARITY of its own, e.g. 16+2 or 16+4 (1..=16
+    /// data, 1..=4 parity shards; needs at least DATA+PARITY chunk
     /// servers). Default: the cluster's layout.
     #[arg(long)]
     ec: Option<owfs_meta::fs::Layout>,
@@ -586,6 +599,11 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<(), VolumeError> {
     let meta = owfs_client::meta::MetaClient::new(&cli.meta)?;
+    match cli.cmd {
+        Cmd::Tier(cmd) => return tiercmd::tier(cmd, &meta, &cli.meta, cli.json).await,
+        Cmd::Backup { to, cmd } => return tiercmd::backup(cmd, &to, &meta, &cli.meta, cli.json).await,
+        _ => {}
+    }
     if let Cmd::Node(cmd) = &cli.cmd {
         use owfs_meta::fs::NodeState;
         match cmd {
@@ -957,7 +975,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             import(&vols, &name, size, ec.options(layout, false)).await?
         }
         Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami
-        | Cmd::Tls(_) | Cmd::Kms(_) | Cmd::Events { .. } => {
+        | Cmd::Tls(_) | Cmd::Kms(_) | Cmd::Tier(_) | Cmd::Backup { .. } | Cmd::Events { .. } => {
             unreachable!()
         }
         Cmd::Status => {

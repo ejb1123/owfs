@@ -578,6 +578,12 @@ struct Conn {
     alive: Arc<AtomicBool>,
     /// Under TLS: how much this connection's keys have encrypted.
     budget: Option<TlsBudget>,
+    /// The handshake token (the RDMA connect must present the same one).
+    token: Option<String>,
+    /// A capability connection takes no new requests from here on (3/4 of
+    /// the capability's remaining life at connect), so it's replaced well
+    /// before the server closes it at expiry; in-flight requests finish.
+    retire_at: Option<std::time::Instant>,
 }
 
 /// TLS 1.3 with AES-GCM must not encrypt more than 2^24.5 records under
@@ -616,9 +622,12 @@ impl TlsBudget {
 }
 
 impl Conn {
-    /// Takes new requests: alive and, under TLS, within its key budget.
+    /// Takes new requests: alive, under TLS within its key budget, and
+    /// with a tenant capability before its retirement time.
     fn usable(&self) -> bool {
-        self.alive.load(Ordering::Relaxed) && !self.budget.as_ref().is_some_and(|b| b.spent())
+        self.alive.load(Ordering::Relaxed)
+            && !self.budget.as_ref().is_some_and(|b| b.spent())
+            && self.retire_at.is_none_or(|t| std::time::Instant::now() < t)
     }
     fn charge_tx(&self, bytes: usize) {
         if let Some(b) = &self.budget {
@@ -738,7 +747,8 @@ impl Conn {
             rx: AtomicU64::new(0),
             born: std::time::Instant::now(),
         });
-        Ok(Self { version, rdma, sink, pending, alive, budget })
+        let retire_at = limits::retire_at(token);
+        Ok(Self { version, rdma, sink, pending, alive, budget, token: token.map(String::from), retire_at })
     }
 }
 
@@ -855,7 +865,7 @@ impl WireClient {
 
     async fn conn(&self) -> io::Result<Arc<Conn>> {
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % POOL;
-        // A retired TLS connection counts as dead here: new requests dial a
+        // A retired connection (TLS budget, capability age) counts as dead here: new requests dial a
         // fresh one while the old one's in-flight requests finish.
         let live = |conns: &Vec<Option<Arc<Conn>>>| conns[slot].as_ref().filter(|c| c.usable()).cloned();
         if let Some(c) = live(&self.conns.read().unwrap()) {
@@ -908,10 +918,13 @@ impl WireClient {
                 RdmaState::Idle(_) => None,
             }
         };
+        // A TCP handshake first, every time: a restarted chunk server learns
+        // a capability (by digest) only from one, and the RDMA connect must
+        // present the very token that handshake used.
+        let tcp = self.conn().await?;
         let target = match target {
             Some(t) => t,
             None => {
-                let tcp = self.conn().await?;
                 let resolved = match &tcp.rdma {
                     None => Err(io::Error::new(io::ErrorKind::Unsupported, "chunk server offers no RDMA endpoint")),
                     Some(ep) => ep.resolve(&self.addr).await,
@@ -925,7 +938,7 @@ impl WireClient {
                 }
             }
         };
-        let token = (self.token)();
+        let token = tcp.token.clone();
         match rdma::ClientConn::connect(target, token.as_deref(), &self.rdma_cfg).await {
             Ok(c) => {
                 let c = Arc::new(c);
@@ -1205,6 +1218,95 @@ mod tests {
 
     fn cid(i: u64) -> ChunkId {
         ChunkId { stripe: StripeId { inode: 7, stripe: i }, version: 3, index: (i % 6) as u8 }
+    }
+
+    /// A chunk of filesystem `fs` (inode numbers carry it in the top 24 bits).
+    fn fs_cid(fs: u64, i: u64) -> ChunkId {
+        ChunkId { stripe: StripeId { inode: (fs << 40) | 7, stripe: i }, version: 3, index: 1 }
+    }
+
+    #[tokio::test]
+    async fn capability_connections_are_confined() {
+        crate::limits::test_caps::install();
+        let (addr, _h) = server(Some("secret")).await;
+        let rw = WireClient::new(addr.clone(), Some(crate::limits::test_caps::token(3, false, 60)));
+        assert_eq!(rw.put(&fs_cid(3, 1), vec![7; 100]).await.unwrap(), Status::Ok);
+        assert_eq!(rw.get(&fs_cid(3, 1)).await.unwrap(), Ok(vec![7; 100]));
+        assert_eq!(rw.get(&cid(1)).await.unwrap(), Err(Status::Denied), "filesystem 0");
+        assert_eq!(rw.put(&fs_cid(4, 1), vec![1]).await.unwrap(), Status::Denied, "another filesystem");
+        assert_eq!(rw.delete(&fs_cid(4, 1)).await.unwrap(), Status::Denied);
+        let ro = WireClient::new(addr.clone(), Some(crate::limits::test_caps::token(3, true, 60)));
+        assert_eq!(ro.get(&fs_cid(3, 1)).await.unwrap(), Ok(vec![7; 100]));
+        assert_eq!(ro.put(&fs_cid(3, 2), vec![1]).await.unwrap(), Status::Denied, "read-only");
+        assert_eq!(ro.delete(&fs_cid(3, 1)).await.unwrap(), Status::Denied, "read-only");
+        // Expired, or not a capability at all: refused at the handshake.
+        let old = format!("{}1.3.0.{}.x", crate::limits::CAPABILITY_PREFIX, 1);
+        assert!(WireClient::new(addr.clone(), Some(old)).get(&fs_cid(3, 1)).await.is_err());
+        assert!(WireClient::new(addr.clone(), Some("bogus".into())).get(&fs_cid(3, 1)).await.is_err());
+        // The cluster token is unlimited, as before.
+        assert_eq!(WireClient::new(addr, Some("secret".into())).get(&cid(1)).await.unwrap(), Err(Status::NotFound));
+    }
+
+    /// The client replaces a capability connection (fresh token from its
+    /// source) before the server would close it: no request ever fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn capability_connections_retire_before_expiry() {
+        crate::limits::test_caps::install();
+        let (addr, _h) = server(Some("secret")).await;
+        let issued = Arc::new(AtomicUsize::new(0));
+        let n = issued.clone();
+        let src: TokenSource = Arc::new(move || {
+            n.fetch_add(1, Ordering::Relaxed);
+            Some(crate::limits::test_caps::token(3, false, 2))
+        });
+        let c = WireClient::new(addr, None).with_token_source(src);
+        let end = std::time::Instant::now() + Duration::from_millis(4500);
+        let mut i = 0u64;
+        while std::time::Instant::now() < end {
+            assert_eq!(c.put(&fs_cid(3, i), vec![i as u8; 64]).await.unwrap(), Status::Ok, "put {i}");
+            assert_eq!(c.get(&fs_cid(3, i)).await.unwrap(), Ok(vec![i as u8; 64]), "get {i}");
+            i += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(issued.load(Ordering::Relaxed) >= 2 * POOL, "connections were replaced: {} tokens", issued.load(Ordering::Relaxed));
+    }
+
+    /// Server side: requests in flight when the capability expires finish;
+    /// the next one ends the connection; the token gets no new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_capability_connections_finish_in_flight_then_close() {
+        #[derive(Clone)]
+        struct Slow;
+        impl Backend for Slow {
+            async fn put(&self, _: ChunkId, _: Vec<u8>) -> Status {
+                Status::Ok
+            }
+            async fn get(&self, _: ChunkId) -> Result<Vec<u8>, Status> {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                Ok(vec![5; 10])
+            }
+            async fn delete(&self, _: ChunkId) -> Status {
+                Status::Ok
+            }
+        }
+        crate::limits::test_caps::install();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(serve_conn(s, Slow, Some(Arc::new("secret".into())), 1 << 20));
+            }
+        });
+        let token = crate::limits::test_caps::token(3, false, 2);
+        let w = WireClient::new(addr.clone(), None);
+        let conn = Conn::connect(&addr, Some(&token)).await.unwrap();
+        let chunk = fs_cid(3, 1);
+        let slow = w.call_on(&conn, Op::Get, &chunk, vec![]);
+        let (got, _) = tokio::join!(slow, tokio::time::sleep(Duration::from_millis(2200)));
+        assert_eq!(got.unwrap(), (Status::Ok, vec![5; 10]), "in flight at expiry: completed");
+        assert!(w.call_on(&conn, Op::Put, &fs_cid(3, 2), vec![1]).await.is_err(), "past expiry: connection ended");
+        assert!(Conn::connect(&addr, Some(&token)).await.is_err(), "expired token: no new connection");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

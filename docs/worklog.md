@@ -10,6 +10,14 @@ run caught a real bug: the grant was given back at close, so a later write
 revoked nobody and the next open reused stale kernel pages; grants now
 outlive the open. pjdfstest still 8798/8798, two-mount checks pass, 254
 workspace tests green.
+**Tenancy, round 4 (data path) + integration:** chunk servers accept
+tenant capabilities on TCP and RDMA as limited connections (own
+filesystems only, read-only honoured, closed at expiry); clients retire
+capability connections early and reconnect with refreshed ones. POSIX and
+lock routes authorize like the rest (a tenant token could reach other
+tenants' files through them), MkNode/Link/Rename2/SetAttrs/Reap follow
+filesystems and quotas, fsck understands filesystems and checks tenancy
+state.
 
 **Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
 servers can be drained (`owfsctl node drain ID --wait --remove`): new data
@@ -408,3 +416,14 @@ a write done" assumption with its test. First findings: a writer frozen
 past its lease TTL could still commit an old stripe write-back over the
 new writer's flushed data (open; fencing proposal in design-fencing.md), and
 `Session::close()` wrote a stale cache back after the lease was lost (fixed).
+**Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
+new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
+in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
+chunk servers' new `/heat`, age state file, copy of sealed epochs and stripe
+groups into one object each, release = empty node list, compaction of
+mostly-dead stripe-group objects, GC of unreferenced objects, rehydrate;
+`owfs-tier` daemon; backups: content-addressed 4 MiB chunks, manifests,
+incremental from metadata diffs, restore, verify, prune). Cluster level 12
+ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
+Clients read released data straight from S3 (`owfs_client::tier`, LRU
+cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.

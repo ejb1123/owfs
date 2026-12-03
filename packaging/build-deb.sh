@@ -15,7 +15,8 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 # ---- owfs: binaries + systemd units
 P=$OUT/owfs
 install -d $P/DEBIAN $P/usr/bin $P/lib/systemd/system $P/etc/owfs $P/usr/share/doc/owfs
-for b in owfs-chunkserver owfs-meta owfs-manager owfs-nbd owfs-ublk owfs-fuse owfsctl; do
+install -d -m 0700 $P/etc/owfs/s3   # S3 credentials per tier target (owfsctl tier target add)
+for b in owfs-chunkserver owfs-meta owfs-manager owfs-tier owfs-nbd owfs-ublk owfs-fuse owfsctl; do
   install -m 0755 $BIN/$b $P/usr/bin/
 done
 install -m 0644 packaging/systemd/*.service $P/lib/systemd/system/
@@ -56,7 +57,7 @@ cat > $P/DEBIAN/prerm <<'SH'
 #!/bin/sh
 set -e
 if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
-  systemctl stop owfs-nbd owfs-manager owfs-meta 'owfs-chunkserver@*' 2>/dev/null || true
+  systemctl stop owfs-nbd owfs-tier owfs-manager owfs-meta 'owfs-chunkserver@*' 2>/dev/null || true
 fi
 SH
 chmod 0755 $P/DEBIAN/postinst $P/DEBIAN/prerm

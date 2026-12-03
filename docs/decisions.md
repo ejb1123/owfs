@@ -324,3 +324,39 @@ writer onto the same nodes and loses rendezvous' spread and rebuild
 parallelism); a background-only rebalancer (fills full nodes first, then
 moves data, doubling the writes). Quantizing free space keeps placement
 identical to plain rendezvous on an even cluster.
+
+### 2026-12-03 — Layout limits widened to 1..=16 data, 1..=4 parity
+For two-server clusters (resil's small-cluster task) no server may hold
+more than `parity` shards of a stripe, so k <= m: 1+1 (mirroring) and 2+2
+are the natural layouts and WEKA's 3+2 minimum excludes them. Reed-Solomon
+handles k, m >= 1. This changes what `Create` accepts at LEVEL_FILE_LAYOUT
+(8), done before any cluster was raised to 8. A parity of 1 has no
+redundancy left after one failure; owfsctl documents the range, the
+choice stays the operator's.
+### 2026-12-03 — Tiering: copy, then release, by immutable unit
+Cold data moves to S3 in units that never change once written: sealed
+segment epochs, and groups of 256 stripes' versions (copy-on-write, so
+versions are immutable too). A unit is first copied (metadata records the
+object, SSD copy kept), then released: its node list becomes empty, so
+repair, rebalance and scrub skip it with no change and its chunks become
+orphans. Every step is a conditional metadata op, so the mover keeps no
+state that matters and races with the cleaner, repair or a second mover
+end in ESTALE, never in lost data. Objects hold decoded data only (no
+parity: the object store is the redundancy) plus a per-block CRC index.
+Rejected: tiering individual 4 KiB blocks or stripes (millions of tiny
+objects), and per-read metadata updates for heat (a Raft op per read).
+Heat comes from chunk servers instead (a drained in-memory map per
+process), and the mover's own state file only records when it first saw
+each unit, so a lost or moved mover tiers later, never earlier. Clients
+read S3 directly with local credentials (never stored in metadata).
+
+### 2026-12-03 — Backups: content-addressed 4 MiB chunks, self-contained manifests
+A push stores each non-zero 4 MiB chunk once under its SHA-256 and writes
+a manifest listing every chunk, so any manifest restores alone (no chain
+to replay), deleting a backup is deleting one manifest, and dedup works
+across pushes and volumes for free. Incrementals skip reading chunks that
+metadata proves unchanged (stripe versions, block-map locations), only if
+the parent's snapshot is still the same one (creation time recorded).
+Reads go through the volume session, so backups work for both layouts and
+need no cluster level. Rejected: shipping raw chunk-server shards (ties
+the backup to the layout and node set: useless for DR into another cluster).
