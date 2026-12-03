@@ -96,7 +96,8 @@ async fn vfs_semantics_on_a_cluster() {
         cookie = p.entries.last().unwrap().cookie;
     }
     assert_eq!(names.len(), 21);
-    // xattrs and symlinks.
+    // xattrs (user.* needs write permission: restore it) and symlinks.
+    v.setattr(&alice(), f.ino, SetAttr { mode: Some(0o644), ..Default::default() }).await.unwrap();
     v.setxattr(&alice(), f.ino, "user.s3.etag", b"x", XattrFlag::Create).await.unwrap();
     assert_eq!(v.getxattr(&alice(), f.ino, "user.s3.etag").await.unwrap(), b"x");
     let l = v.symlink(&alice(), tmp.ino, "l", "f").await.unwrap();
