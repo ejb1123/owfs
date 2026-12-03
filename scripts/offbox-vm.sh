@@ -7,6 +7,7 @@
 # (CLIENT_HOST, see scripts/bench-clients.sh).
 #
 #   sudo scripts/offbox-vm.sh image     # once: download + provision the guest image
+#   sudo scripts/offbox-vm.sh check     # boot the image without a device: modules, tools, pinning
 #   sudo scripts/offbox-vm.sh up        # port -> VM, boot, push client binaries + cluster config
 #   sudo scripts/offbox-vm.sh ssh [cmd] # shell / command in the guest (as root via sudo)
 #   sudo scripts/offbox-vm.sh wirecheck # ib_write_bw guest -> cluster port (the wire's ceiling)
@@ -21,7 +22,9 @@
 # Env (defaults fit dev-server, docs/hardware.md):
 #   OFFBOX_DIR=/var/lib/offbox      images, keys, logs
 #   OFFBOX_PCI                      the device to pass through: an SR-IOV VF of a ConnectX port
-#                                   (required; see docs/hardware.md: card 1 has SR-IOV off in firmware)
+#                                   (required; see docs/hardware.md: card 1 has SR-IOV off in firmware).
+#                                   `none`: no device; clients reach the cluster over the slirp
+#                                   NIC's NAT (TCP, no RDMA): for testing the multi-host path only
 #   OFFBOX_CORES=8-15               physical cores for the VM; their SMT siblings come along,
 #                                   one vCPU pinned per host thread (16 vCPUs, 8 cores x 2)
 #   OFFBOX_MEM=16G                  guest RAM (VFIO pins all of it)
@@ -205,23 +208,29 @@ guest_data_ip() {  # IPv4 of the guest's mlx5 port
 }
 
 cmd_up() {
-  [ -n "$PCI" ] || die "set OFFBOX_PCI to an SR-IOV VF (e.g. 0000:41:00.2)"
+  [ -n "$PCI" ] || die "set OFFBOX_PCI to an SR-IOV VF (e.g. 0000:41:00.2), or none"
   [ -f $DIR/base.qcow2 ] || die "no image: run 'image' first"
   running && { log "already running"; return 0; }
-  to_vfio
+  local dev=()
+  if [ "$PCI" != none ]; then
+    to_vfio
+    dev=(-device pcie-root-port,id=rp1,chassis=1,slot=1 -device vfio-pci,host=$PCI,bus=rp1)
+  fi
   rm -f $DIR/run.qcow2 $DIR/console.log
   qemu-img create -q -f qcow2 -F qcow2 -b $DIR/base.qcow2 $DIR/run.qcow2
-  qemu $DIR/run.qcow2 -device pcie-root-port,id=rp1,chassis=1,slot=1 -device vfio-pci,host=$PCI,bus=rp1 -daemonize \
-    || { to_host; die "qemu failed"; }
+  qemu $DIR/run.qcow2 "${dev[@]}" -daemonize || { [ "$PCI" = none ] || to_host; die "qemu failed"; }
   pin_vcpus
   local t0=$SECONDS
   until vm_ssh true 2>/dev/null; do
     [ $((SECONDS - t0)) -lt 180 ] || { tail -20 $DIR/console.log; die "guest ssh not up after 180 s"; }
     sleep 1
   done
-  local ip=
-  for _ in $(seq 60); do ip=$(guest_data_ip || true); [ -n "$ip" ] && break; sleep 1; done
-  [ -n "$ip" ] || die "guest data port got no address"
+  local ip="none (slirp NAT, TCP)"
+  if [ "$PCI" != none ]; then
+    ip=
+    for _ in $(seq 60); do ip=$(guest_data_ip || true); [ -n "$ip" ] && break; sleep 1; done
+    [ -n "$ip" ] || die "guest data port got no address"
+  fi
   # The client side: owfs binaries + cluster config (metadata URLs, token).
   # The token goes file to file, never through a command line or the log.
   tar -C "$SRC_BIN" -cf - owfs-ublk owfs-nbd owfsctl | vm_ssh 'sudo tar -C /usr/local/bin -xf -'
@@ -236,13 +245,42 @@ cmd_up() {
 cmd_down() {
   [ -n "$PCI" ] || die "set OFFBOX_PCI"
   if running; then
+    vm_ssh 'for d in $(ls /sys/block | grep ^nbd); do [ -e /sys/block/$d/pid ] && sudo nbd-client -d /dev/$d; done' 2>/dev/null || true
     vm_ssh 'for d in $(ls /dev/ublkb* 2>/dev/null); do sudo owfs-ublk unmap $d; done' 2>/dev/null || true
     qmp system_powerdown >/dev/null 2>&1 || true
     for _ in $(seq 60); do running || break; sleep 1; done
     if running; then qmp quit >/dev/null 2>&1 || kill "$(cat $DIR/qemu.pid)"; sleep 2; fi
   fi
   rm -f $DIR/qemu.pid
-  to_host
+  [ "$PCI" = none ] || to_host
+}
+
+cmd_check() {  # the image works as a client host (no device passed through)
+  [ -f $DIR/base.qcow2 ] || die "no image: run 'image' first"
+  running && die "VM is running"
+  rm -f $DIR/check.qcow2 $DIR/console.log
+  qemu-img create -q -f qcow2 -F qcow2 -b $DIR/base.qcow2 $DIR/check.qcow2
+  qemu $DIR/check.qcow2 -daemonize
+  pin_vcpus
+  local t0=$SECONDS ok=1
+  until vm_ssh true 2>/dev/null; do
+    [ $((SECONDS - t0)) -lt 180 ] || { tail -20 $DIR/console.log; qmp quit >/dev/null; die "guest ssh not up"; }
+    sleep 1
+  done
+  log "ssh up after $((SECONDS - t0)) s"
+  vm_ssh 'for m in ublk_drv nbd mlx5_core mlx5_ib; do modinfo -n $m >/dev/null 2>&1 && echo "module $m: ok" || echo "module $m: MISSING"; done
+          for t in fio pidstat nbd-client ib_write_bw rdma; do command -v $t >/dev/null && echo "tool $t: ok" || echo "tool $t: MISSING"; done
+          echo "guest: $(nproc) CPUs, $(lscpu | awk "/Thread\(s\) per core/ {print \$NF}") threads/core, $(free -g | awk "/Mem:/ {print \$2}") GiB, kernel $(uname -r)"' | tee $DIR/check.txt
+  grep -q MISSING $DIR/check.txt && ok=0
+  local pinned; pinned=$(qmp query-cpus-fast | python3 -c '
+import json, sys, os
+print(" ".join(str(sorted(os.sched_getaffinity(c["thread-id"]))) for c in json.load(sys.stdin)["return"]))')
+  log "vCPU affinity: $pinned"
+  qmp system_powerdown >/dev/null; for _ in $(seq 60); do running || break; sleep 1; done
+  running && qmp quit >/dev/null
+  rm -f $DIR/check.qcow2 $DIR/qemu.pid
+  [ $ok = 1 ] || die "image is missing pieces (above)"
+  log "image ok"
 }
 
 cmd_wirecheck() {  # RDMA write bandwidth guest -> the cluster's port, over the switch
@@ -259,6 +297,7 @@ cmd_wirecheck() {  # RDMA write bandwidth guest -> the cluster's port, over the 
 
 case "${1:-status}" in
   image) cmd_image ;;
+  check) cmd_check ;;
   up) cmd_up ;;
   down) cmd_down ;;
   ssh) shift; if [ $# -gt 0 ]; then vm_ssh "$@"; else exec ssh -t $SSH_OPTS offbox@127.0.0.1; fi ;;

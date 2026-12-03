@@ -12,7 +12,8 @@
 #                           owfs-nbd per run (on the client side, so its CPU is the client's)
 #                           and nbd-client on free /dev/nbd* (highest first). Default ublk.
 #   STORAGE_CPUS=0-7,16-23  the running owfs-* services confined to these CPUs for the
-#                           run (systemd runtime property; undone on exit)
+#                           run (systemd runtime property; undone on exit). `none`: don't
+#                           (also overrides the offbox-vm default)
 #   CLIENT_HOST=user@host   clients on another host over ssh. That host needs: owfs-ublk
 #                           on PATH, fio, sysstat (pidstat), passwordless sudo, ublk_drv,
 #                           /etc/owfs/owfs.env + /etc/owfs/token from this cluster, and a
@@ -64,6 +65,7 @@ clients_init() {
       ;;
     *) echo "CLIENT_DRIVER must be ublk or nbd" >&2; exit 1 ;;
   esac
+  [ "$STORAGE_CPUS" != none ] || STORAGE_CPUS=
   if [ -n "$STORAGE_CPUS" ]; then
     local u
     for u in $(systemctl list-units --plain --no-legend --state=running 'owfs-*.service' | awk '{print $1}'); do

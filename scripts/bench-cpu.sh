@@ -15,20 +15,21 @@ LAYOUT=${2:-segments}
 SIZE=${SIZE:-6G}
 RUNTIME=${RUNTIME:-15}
 export LC_ALL=C.UTF-8
+P=${VOL_PREFIX:-cpu}   # volume names: $P1..$PN
 source "$(dirname "$0")/bench-clients.sh"
 W=$(mktemp -d /tmp/bench-cpu.XXXX)
 DEVS=()
 cleanup() {
   for d in "${DEVS[@]}"; do client_unmap "$d"; done
   clients_done
-  for i in $(seq "$N"); do owfsctl volume delete "cpu$i" >/dev/null 2>&1 || true; done
+  for i in $(seq "$N"); do owfsctl volume delete "$P$i" >/dev/null 2>&1 || true; done
   rm -rf "$W"
 }
 trap cleanup EXIT
 clients_init
 for i in $(seq "$N"); do
-  owfsctl volume create "cpu$i" --size 8G --layout "$LAYOUT" >/dev/null
-  DEVS+=("$(client_map "cpu$i")")
+  owfsctl volume create "$P$i" --size 8G --layout "$LAYOUT" >/dev/null
+  DEVS+=("$(client_map "$P$i")")
 done
 spec=()
 for d in "${DEVS[@]}"; do spec+=(--name="$(basename "$d")" --filename="$d"); done
