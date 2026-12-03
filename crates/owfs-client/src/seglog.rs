@@ -666,6 +666,14 @@ impl SegVolume {
         self.sh.st.lock().unwrap()
     }
 
+    /// The volume grew (online resize): new blocks read as zeros.
+    pub fn adopt_size(&mut self, size: u64) {
+        let mut st = self.st();
+        if st.snapshot.is_none() && size > st.size {
+            st.size = size;
+        }
+    }
+
     pub fn ino(&self) -> u64 {
         self.sh.ino
     }

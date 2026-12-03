@@ -9,8 +9,17 @@
   IOPS and 2.8 GB/s each. All links negotiate PCIe Gen3 x4, not Gen4 (slot or
   riser), which caps each drive near 3 GB/s.
 - Boot: 2 × Micron 9300 3.84 TB in md RAID1 + LVM (never used by owfs).
-- Network: ConnectX-5 ×2 (mlx5_0..3); ens3f0np0/ens3f1np1 up at 100G on
-  172.16.1.12/.20 (RoCE capable), ens2f* down. Also Broadcom 25G and 1G.
+- Network: 2 × ConnectX-5 dual-port 100G (user: all four ports cabled).
+  - Card 1 (PCIe 41:00.x): ens3f0np0 / ens3f1np1 = mlx5_0 / mlx5_1, link up
+    at 100G over QSFP28 DAC (100G Base-CR4), 172.16.1.12 / .20 by DHCP,
+    RoCE v2 works (ib_write_bw between the two ports: 111 Gb/s).
+  - Card 2 (PCIe c4:00.x): ens2f0np0 / ens2f1np1 = mlx5_2 / mlx5_3 report
+    **"No cable"**: no module detected in either QSFP cage (2026-12-03).
+    Physical: reseat or swap the cables.
+  - Each card is in a PCIe Gen3 x16 slot: 126 Gb/s per card, so one
+    dual-port card can't run both ports at 100G at once. ~200G+ of traffic
+    needs both cards.
+  - Also Broadcom BCM57414 25G and BCM5720 1G ports.
 - Deployed (2026-12-03): `owfs-setup-single-node`, 5 drives, 3+2, address
   172.16.1.12. Select drives by model (`/dev/disk/by-id`), never by index.
 

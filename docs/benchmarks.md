@@ -38,6 +38,19 @@ segments'`, nothing else running):
 | Random read 4k qd64 | 254k IOPS | 3.42M |
 | Random write 4k qd64 | 225k IOPS | 3.27M |
 
+Where the CPU goes (`scripts/bench-cpu.sh`, pidstat per process, same 8
+volumes):
+
+| Job | GiB/s | CPU-s per GiB | ublk clients | chunk servers | fio |
+|---|---|---|---|---|---|
+| Sequential write 1M | 1.25 | 11.2 | 5.5 | 5.4 | 0.16 |
+| Sequential read 1M | 4.26 | 6.5 | 3.7 | 2.6 | 0.16 |
+| Random write 4k | 0.87 | 19.5 | 11.0 | 6.4 | 1.9 |
+
+Reads use ~28 cores (saturated). One 100G port (~11 GiB/s) on ~24 cores
+needs ≤ 2 CPU-s/GiB end to end: 3–5× better. Writes use only ~14 cores, so
+they're also limited by latency/serialization, not just CPU.
+
 Load average 36 on 32 cores during the run: **CPU-bound** (clients, ublk
 daemons and chunk servers share the box). The next limit is CPU per byte,
 not the drives or the layout.

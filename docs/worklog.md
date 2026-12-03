@@ -159,3 +159,12 @@ CPU-seconds per GiB by thread group); numbers in benchmarks.md.
 - Not fixed yet: random 4k reads still cost ~85 CPU-µs per I/O (per-message
   syscalls and wakeups; see PERF_REPORT notes); `owfs-ublk map` defaults to
   one queue.
+
+**Proxmox plugin completed (API 10–17):** volume_snapshot_info,
+volume_qemu_snapshot_method, rename_snapshot (refused), check_connection,
+`raw+size` export/import (`owfsctl volume export/import`), rootdir content,
+guest_volume_vtype for API 17, volume_resize with $snapname/$running: online
+resize via ublk UPDATE_SIZE (owfs-ublk grows the device when the volume
+grows; Session::refresh_size). Tests against the live dev cluster: plugin.t,
+plugin-api.t, plugin-segments.t, plugin-ublk.t (107 checks). Real-Proxmox
+validation lab in progress (pvelab agent).

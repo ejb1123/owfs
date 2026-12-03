@@ -10,7 +10,7 @@ owfs-auth = { path = "../owfs-auth" }
 owfs-client = { path = "../owfs-client" }
 owfs-meta = { path = "../owfs-meta" }
 thiserror.workspace = true
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "signal", "sync", "fs", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "io-std", "signal", "sync", "fs", "time"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

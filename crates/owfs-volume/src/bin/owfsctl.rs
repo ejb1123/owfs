@@ -102,6 +102,17 @@ enum VolCmd {
     Clone { src: String, snapshot: String, dst: String },
     /// Rename a volume.
     Rename { from: String, to: String },
+    /// Write a volume's (or `volume@snapshot`'s) contents to stdout, raw.
+    Export { name: String },
+    /// Read raw contents from stdin into a volume: created with `--size` if
+    /// it doesn't exist (all-zero chunks are skipped, so it stays sparse).
+    Import {
+        name: String,
+        #[arg(long, value_parser = parse_size)]
+        size: Option<u64>,
+        #[arg(long, default_value = "stripes")]
+        layout: owfs_volume::volume::VolumeLayout,
+    },
 }
 
 #[derive(Subcommand)]
@@ -299,6 +310,8 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             if cli.json { json(&v) } else { println!("cloned {src}@{snapshot} -> {} ({})", v.name, human(v.size)) }
         }
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
+        Cmd::Volume(VolCmd::Export { name }) => export(&vols, &name).await?,
+        Cmd::Volume(VolCmd::Import { name, size, layout }) => import(&vols, &name, size, layout).await?,
         Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) => unreachable!(),
         Cmd::Status => {
             let c = vols.capacity().await?;
@@ -328,4 +341,72 @@ mod erased {
             serde_json::to_string(self).expect("serializable")
         }
     }
+}
+
+/// Chunk size for export/import streaming.
+const STREAM_CHUNK: u64 = 4 << 20;
+
+async fn open_session(vols: &Volumes, export: &str) -> Result<owfs_volume::session::Session, VolumeError> {
+    owfs_volume::session::Session::open(vols, export, 64).await.map_err(|e| match e {
+        owfs_volume::session::OpenError::Unknown(m) => VolumeError::NotFound(m),
+        owfs_volume::session::OpenError::Invalid(m) => VolumeError::Invalid(m),
+    })
+}
+
+async fn export(vols: &Volumes, name: &str) -> Result<(), VolumeError> {
+    use tokio::io::AsyncWriteExt;
+    let s = open_session(vols, name).await?;
+    let size = s.size().await;
+    let mut out = tokio::io::stdout();
+    let mut off = 0;
+    while off < size {
+        let n = STREAM_CHUNK.min(size - off);
+        let data = s.read(off, n).await?;
+        out.write_all(&data).await.map_err(|e| VolumeError::Invalid(format!("stdout: {e}")))?;
+        off += n;
+    }
+    out.flush().await.map_err(|e| VolumeError::Invalid(format!("stdout: {e}")))?;
+    s.close().await;
+    Ok(())
+}
+
+async fn import(vols: &Volumes, name: &str, size: Option<u64>, layout: owfs_volume::volume::VolumeLayout) -> Result<(), VolumeError> {
+    use tokio::io::AsyncReadExt;
+    if vols.info(name).await.is_err() {
+        let size = size.ok_or_else(|| VolumeError::Invalid(format!("{name} doesn't exist: give --size to create it")))?;
+        vols.create_with(name, size, layout).await?;
+    }
+    let s = open_session(vols, name).await?;
+    let size = s.size().await;
+    let mut inp = tokio::io::stdin();
+    let mut buf = vec![0u8; STREAM_CHUNK as usize];
+    let mut off = 0u64;
+    loop {
+        // Fill a whole chunk (stdin may deliver less per read).
+        let mut got = 0;
+        while got < buf.len() {
+            let n = inp.read(&mut buf[got..]).await.map_err(|e| VolumeError::Invalid(format!("stdin: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        if got == 0 {
+            break;
+        }
+        if off + got as u64 > size {
+            s.close().await;
+            return Err(VolumeError::Invalid(format!("input is larger than {name} ({size} bytes)")));
+        }
+        if buf[..got].iter().any(|&b| b != 0) {
+            s.write(off, &buf[..got], false).await?;
+        }
+        off += got as u64;
+        if got < buf.len() {
+            break;
+        }
+    }
+    s.flush().await?;
+    s.close().await;
+    Ok(())
 }

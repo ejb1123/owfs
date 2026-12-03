@@ -44,7 +44,11 @@ our $DEV_DIR = '/dev/owfs';
 # Storage plugin API version. Proxmox refuses plugins outside
 # [APIVER - APIAGE, APIVER]; report the host's version when it's one we've
 # checked this plugin against.
-my @TESTED_APIVER = (10 .. 12);
+# 10: volume_snapshot_info, rename_volume. 12: qemu_blockdev_options (the
+# base class handles our nbd+unix:// and /dev paths), volume_qemu_snapshot_method.
+# 13: $hints on activate/map_volume. 15: $snapname on volume_resize.
+# 17: vm-vol/ct-vol volume types (parse_volname uses guest_volume_vtype).
+my @TESTED_APIVER = (10 .. 17);
 
 sub api {
     my $host = eval { PVE::Storage::APIVER() };
@@ -56,7 +60,9 @@ sub type { return 'owfs'; }
 
 sub plugindata {
     return {
-        content => [ { images => 1 }, { images => 1 } ],
+        # VM disks; container root/mount-point volumes are mapped to a host
+        # block device (map_volume) and formatted by Proxmox.
+        content => [ { images => 1, rootdir => 1 }, { images => 1 } ],
         format => [ { raw => 1 }, 'raw' ],
     };
 }
@@ -165,7 +171,9 @@ sub ublk_unmap {
 sub parse_volname {
     my ($class, $volname) = @_;
     if ($volname =~ m!^((base-(\d+)-[A-Za-z0-9._-]+)/)?((base)?(vm)?-(\d+)-[A-Za-z0-9._-]+)$!) {
-        return ('images', $4, $7, $2, $3, $5, 'raw');
+        # API 17+ distinguishes vm-vol / vm-state / ct-vol; older: 'images'.
+        my $vtype = $class->can('guest_volume_vtype') ? $class->guest_volume_vtype('raw', $4) : 'images';
+        return ($vtype, $4, $7, $2, $3, $5, 'raw');
     }
     die "unable to parse owfs volume name '$volname'\n";
 }
@@ -236,12 +244,107 @@ sub volume_size_info {
 }
 
 sub volume_resize {
-    my ($class, $scfg, $storeid, $volname, $size, $running) = @_;
+    my ($class, $scfg, $storeid, $volname, $size, $running, $snapname) = @_;
+    die "owfs: resizing a snapshot is not supported\n" if defined($snapname);
     my (undef, $name) = $class->parse_volname($volname);
-    # A running VM's NBD connection keeps the old size until it reconnects;
-    # QEMU's block_resize is issued by qemu-server after this returns.
+    # Online: qemu-server issues QEMU's block_resize after this returns.
+    # QEMU's NBD client can't grow a disk; a ublk device can (owfs-ublk
+    # grows it live), so wait until the kernel sees the new size.
+    if ($running && !use_ublk($scfg)) {
+        die "owfs: online resize needs 'owfs-attach ublk' (QEMU's NBD client can't grow a disk); "
+            . "shut the VM down to resize it\n";
+    }
     owfsctl($scfg, 'volume', 'resize', $name, '--size', $size);
+    if ($running) {
+        my $link = "$DEV_DIR/" . $class->export_name($volname);
+        my $dev = readlink($link) // die "owfs: $volname is not mapped\n";
+        my ($blk) = $dev =~ m!/dev/(ublkb\d+)$! or die "owfs: unexpected device $dev\n";
+        for (1 .. 150) {
+            my $sectors = eval { PVE::Tools::file_get_contents("/sys/block/$blk/size") } // 0;
+            return undef if $sectors * 512 >= $size;
+            select(undef, undef, undef, 0.1);
+        }
+        die "owfs: $dev did not grow to $size bytes (kernel without ublk UPDATE_SIZE?)\n";
+    }
     return undef;
+}
+
+# Snapshots for replication/UI: name -> { id, timestamp }.
+sub volume_snapshot_info {
+    my ($class, $scfg, $storeid, $volname) = @_;
+    my (undef, $name) = $class->parse_volname($volname);
+    my $list = owfsctl($scfg, 'volume', 'snapshot', 'list', $name) // [];
+    my $info = {};
+    my $id = 0;
+    for my $s (sort { $a->{created_ns} <=> $b->{created_ns} } @$list) {
+        $info->{ $s->{name} } = {
+            id => ++$id,
+            timestamp => int($s->{created_ns} / 1_000_000_000),
+            'virtual-size' => $s->{size},
+        };
+    }
+    return $info;
+}
+
+# Raw disks: snapshots are taken by the storage, not QEMU.
+sub volume_qemu_snapshot_method { return 'storage'; }
+
+sub rename_snapshot {
+    die "owfs: renaming snapshots is not supported\n";
+}
+
+sub check_connection {
+    my ($class, $storeid, $scfg) = @_;
+    return eval { owfsctl($scfg, 'status'); 1 } ? 1 : 0;
+}
+
+# ----------------------------------------------- export / import
+
+# 'raw+size': an 8-byte little-endian size, then the raw contents (the
+# format Proxmox uses between storages: move-volume, pvesm export/import).
+sub volume_export_formats {
+    my ($class, $scfg, $storeid, $volname, $snapshot, $base_snapshot, $with_snapshots) = @_;
+    return () if defined($base_snapshot) || $with_snapshots;
+    return ('raw+size');
+}
+
+sub volume_import_formats {
+    my ($class, $scfg, $storeid, $volname, $snapshot, $base_snapshot, $with_snapshots) = @_;
+    return () if defined($base_snapshot) || $with_snapshots;
+    return ('raw+size');
+}
+
+sub volume_export {
+    my ($class, $scfg, $storeid, $fh, $volname, $format, $snapshot, $base_snapshot, $with_snapshots) = @_;
+    die "owfs: unsupported export format '$format'\n" if $format ne 'raw+size';
+    die "owfs: incremental/with-snapshots export not supported\n" if defined($base_snapshot) || $with_snapshots;
+    my $export = $class->export_name($volname, $snapshot);
+    my (undef, $name) = $class->parse_volname($volname);
+    my $size = owfsctl($scfg, 'volume', 'info', $name)->{size};
+    syswrite($fh, pack('Q<', $size), 8) == 8 or die "owfs: export header write failed: $!\n";
+    my $meta = $scfg->{'owfs-meta'};
+    run_command([ $OWFSCTL, '--meta', $meta, 'volume', 'export', $export ],
+        output => '>&' . fileno($fh), errmsg => "owfs: export of $export failed");
+    return;
+}
+
+sub volume_import {
+    my ($class, $scfg, $storeid, $fh, $volname, $format, $snapshot, $base_snapshot, $with_snapshots, $allow_rename) = @_;
+    die "owfs: unsupported import format '$format'\n" if $format ne 'raw+size';
+    die "owfs: incremental/with-snapshots import not supported\n" if defined($base_snapshot) || $with_snapshots;
+    my (undef, $name, $vmid) = $class->parse_volname($volname);
+    my $hdr = '';
+    sysread($fh, $hdr, 8) == 8 or die "owfs: import header read failed\n";
+    my $size = unpack('Q<', $hdr);
+    if (eval { owfsctl($scfg, 'volume', 'info', $name) }) {
+        die "owfs: volume $name already exists\n" if !$allow_rename;
+        $name = $class->find_free_diskname($storeid, $scfg, $vmid, 'raw');
+    }
+    my @layout = $scfg->{'owfs-layout'} ? ('--layout', $scfg->{'owfs-layout'}) : ();
+    my $meta = $scfg->{'owfs-meta'};
+    run_command([ $OWFSCTL, '--meta', $meta, 'volume', 'import', $name, '--size', $size, @layout ],
+        input => '<&' . fileno($fh), errmsg => "owfs: import into $name failed");
+    return "$storeid:$name";
 }
 
 # Same feature model as Proxmox's RBD plugin: snapshots are instant and
