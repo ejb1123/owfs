@@ -40,6 +40,14 @@ struct Args {
     /// (the chunk server for that device must be stopped).
     #[arg(long, conflicts_with = "format")]
     inspect: bool,
+    /// Print the drive's identity and health (SMART, classified error log)
+    /// as JSON, then exit. Read-only: the device is not opened as a chunk
+    /// store, so it works on any drive, including ones owfs doesn't use.
+    #[arg(long, conflicts_with_all = ["format", "inspect"])]
+    drive_info: bool,
+    /// Seconds between drive health readings (SMART, error log).
+    #[arg(long, default_value_t = 60)]
+    drive_poll_secs: u64,
 }
 
 fn parse_backend(s: &str) -> Result<Backend, String> {
@@ -103,6 +111,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    if args.drive_info {
+        let d = owfs_chunkserver::drive::DriveState::open(Default::default(), &args.device);
+        let h = d.poll();
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "drive": d.info, "health": h }))?);
+        return Ok(());
+    }
     owfs_auth::tls::init().await?; // OWFS_TLS: fail now on a bad configuration
 
     if args.inspect && !args.device.exists() {
@@ -158,8 +172,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "chunk server up"
     );
     owfs_chunkserver::accept_capabilities(owfs_auth::token());
+    let drive = owfs_chunkserver::drive::DriveState::open(Default::default(), &args.device);
+    tracing::info!(kind = %drive.info.kind, model = ?drive.info.model, serial = ?drive.info.serial, slot = ?drive.info.slot, led = drive.info.locate_led, "drive");
+    drive.spawn_poller(std::time::Duration::from_secs(args.drive_poll_secs.max(1)));
     tokio::select! {
-        r = owfs_chunkserver::serve_with_rdma(listener, store, owfs_auth::token(), rdma) => r?,
+        r = owfs_chunkserver::serve_full(listener, store, owfs_auth::token(), rdma, Some(drive)) => r?,
         _ = tokio::signal::ctrl_c() => {}
     }
     Ok(())

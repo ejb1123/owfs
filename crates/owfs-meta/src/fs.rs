@@ -488,6 +488,58 @@ pub struct NodeInfo {
     /// there and the manager moves everything it holds elsewhere.
     #[serde(default, skip_serializing_if = "is_false")]
     pub draining: bool,
+    /// The physical drive behind it, as last reported (`LEVEL_DRIVE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveIdent>,
+    /// Being (or was) ejected: drained because of its health, or by an
+    /// operator (`LEVEL_DRIVE`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eject: Option<EjectInfo>,
+    /// Never auto-eject this node (operator hold, `LEVEL_DRIVE`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hold: bool,
+}
+
+/// Identity of a physical drive (what an operator needs to find and
+/// replace it). Fields the system doesn't expose are absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveIdent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wwid: Option<String>,
+    /// PCIe slot / bay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EjectInfo {
+    /// Why (e.g. "media errors +3", "operator").
+    pub reason: String,
+    /// When it started (unix ns).
+    pub since: i64,
+}
+
+/// Cluster-wide auto-eject switches (`LEVEL_DRIVE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EjectPolicy {
+    /// Auto-eject drives that report failure (SMART, media/I/O/checksum errors).
+    pub faulty: bool,
+    /// Auto-eject drives persistently slower than their peers.
+    pub slow: bool,
+}
+
+impl Default for EjectPolicy {
+    fn default() -> Self {
+        Self { faulty: true, slow: false }
+    }
+}
+
+fn is_default_policy(p: &EjectPolicy) -> bool {
+    *p == EjectPolicy::default()
 }
 
 fn is_false(b: &bool) -> bool {
@@ -667,6 +719,16 @@ pub enum Op {
     /// refused with ESTALE unless the log is still at `epoch` on `old`.
     /// `LEVEL_DRAIN`.
     UpdateWalPlacement { ino: u64, epoch: u64, old: Vec<u32>, nodes: Vec<u32> },
+    /// Record the physical drive behind a node (None: forget it). `LEVEL_DRIVE`.
+    SetNodeDrive { id: u32, drive: Option<DriveIdent> },
+    /// Start ejecting a node (`reason`: drain it, recording why; same
+    /// `keep` rule as `SetNodeDrain`), or stop (None: undrain, clear the
+    /// reason). `LEVEL_DRIVE`.
+    EjectNode { id: u32, reason: Option<String>, keep: u32, now: i64 },
+    /// Hold a node: never auto-eject it. `LEVEL_DRIVE`.
+    SetNodeHold { id: u32, hold: bool },
+    /// Cluster auto-eject switches. `LEVEL_DRIVE`.
+    SetEjectPolicy { policy: EjectPolicy },
     /// Create an inode of any kind with an owner. Inherits the parent's
     /// default ACL (else applies `umask`) and setgid group. `LEVEL_POSIX`.
     MkNode {
@@ -810,7 +872,12 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 12    | tiering: `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate` (`LEVEL_TIERING`) |
 /// | 13    | `LeaseFence`, `fence` on writer ops (write-lease fencing; `LEVEL_FENCING`) |
 /// | 14*   | `FsSetKeys`, `Filesystem.crypt` (per-filesystem keys; `LEVEL_FS_KEYS`, placeholder) |
-pub const MAX_LEVEL: u32 = LEVEL_FS_KEYS;
+/// | 15*   | `SetNodeDrive`, `EjectNode`, `SetNodeHold`, `SetEjectPolicy`; `NodeInfo.drive/eject/hold` (drive health, auto-eject; `LEVEL_DRIVE`, placeholder) |
+pub const MAX_LEVEL: u32 = LEVEL_DRIVE;
+
+/// Drive awareness and auto-eject (docs/design-drive-health.md).
+/// Placeholder: the main session assigns the real number at merge.
+pub const LEVEL_DRIVE: u32 = 15;
 
 /// Cluster level of the tiering ops (docs/design-tiering.md).
 pub const LEVEL_TIERING: u32 = 12;
@@ -873,6 +940,7 @@ impl Op {
             | Op::SegSnapshot { .. }
             | Op::SegSnapshotDelete { .. } => 3,
             Op::SetNodeDrain { .. } | Op::RemoveNode { .. } | Op::UpdateWalPlacement { .. } => LEVEL_DRAIN,
+            Op::SetNodeDrive { .. } | Op::EjectNode { .. } | Op::SetNodeHold { .. } | Op::SetEjectPolicy { .. } => LEVEL_DRIVE,
             Op::MkNode { .. }
             | Op::Link { .. }
             | Op::SetAttrs { .. }
@@ -1028,6 +1096,8 @@ pub struct Fs {
     /// Node ids below this were handed out before (some since removed):
     /// never reuse them.
     node_floor: u32,
+    /// Auto-eject switches (`LEVEL_DRIVE`).
+    eject_policy: EjectPolicy,
     /// Tenants, filesystems, credentials, quotas (+ derived usage).
     tenancy: Tenancy,
     /// Next local inode number per filesystem other than 0 (filesystem 0
@@ -1054,6 +1124,9 @@ pub struct FsSnapshot {
     /// Lowest node id never handed out (only set once a node was removed).
     #[serde(default, skip_serializing_if = "is_zero")]
     node_floor: u32,
+    /// Auto-eject switches (absent: the defaults).
+    #[serde(default, skip_serializing_if = "is_default_policy")]
+    eject_policy: EjectPolicy,
     /// Absent in snapshots from before filesystems: only the defaults.
     #[serde(default)]
     tenancy: TenancyState,
@@ -1085,6 +1158,7 @@ impl Fs {
             next_ino: self.next_ino,
             level: self.level,
             node_floor: self.node_floor,
+            eject_policy: self.eject_policy,
             tenancy: self.tenancy.state(),
             fs_next: self.fs_next.iter().map(|(&f, &n)| (f, n)).collect(),
             tier_targets: self.tier_targets.iter().map(|(n, t)| (n.clone(), t.clone())).collect(),
@@ -1126,6 +1200,7 @@ impl Fs {
             next_ino: s.next_ino,
             level: s.level,
             node_floor: s.node_floor,
+            eject_policy: s.eject_policy,
             tenancy: Tenancy::restore(s.tenancy),
             fs_next: s.fs_next.into_iter().collect(),
             tier_targets: s.tier_targets.into_iter().collect(),
@@ -1205,6 +1280,7 @@ impl Fs {
             level: 1,
             tier_targets: BTreeMap::new(),
             node_floor: 0,
+            eject_policy: EjectPolicy::default(),
             tenancy: Tenancy::default(),
             fs_next: BTreeMap::new(),
         }
@@ -1369,6 +1445,11 @@ impl Fs {
 
     pub fn nodes(&self) -> Vec<NodeInfo> {
         self.nodes.values().cloned().collect()
+    }
+
+    /// Cluster auto-eject switches.
+    pub fn eject_policy(&self) -> EjectPolicy {
+        self.eject_policy
     }
 
     pub fn next_node_id(&self) -> u32 {
@@ -1936,6 +2017,24 @@ impl Fs {
                     return Err(FsError::Busy);
                 }
             }
+            Op::SetNodeDrive { id, .. } | Op::SetNodeHold { id, .. } => {
+                if !self.nodes.contains_key(id) {
+                    return Err(FsError::NotFound);
+                }
+            }
+            Op::EjectNode { id, reason, keep, .. } => {
+                if !self.nodes.contains_key(id) {
+                    return Err(FsError::NotFound);
+                }
+                let others = self.nodes.values().filter(|n| n.id != *id && n.placeable()).count();
+                if reason.as_ref().is_some_and(|r| r.is_empty() || r.len() > 256) {
+                    return Err(FsError::Invalid);
+                }
+                if reason.is_some() && others < *keep as usize {
+                    return Err(FsError::Busy);
+                }
+            }
+            Op::SetEjectPolicy { .. } => {}
             Op::RemoveNode { id } => {
                 let n = self.nodes.get(id).ok_or(FsError::NotFound)?;
                 if !n.draining && n.state != NodeState::Out {
@@ -2427,7 +2526,7 @@ impl Fs {
                 self.note_ino(ino);
             }
             Op::AddNode { id, url } => {
-                self.nodes.insert(id, NodeInfo { id, url, state: NodeState::Up, domain: String::new(), draining: false });
+                self.nodes.insert(id, NodeInfo { id, url, state: NodeState::Up, domain: String::new(), draining: false, drive: None, eject: None, hold: false });
             }
             Op::LeaseFence { ino, holder } => {
                 let i = self.inodes.get_mut(&ino).unwrap();
@@ -2446,6 +2545,18 @@ impl Fs {
             Op::SetNodeDrain { id, drain, .. } => {
                 self.nodes.get_mut(&id).unwrap().draining = drain;
             }
+            Op::SetNodeDrive { id, drive } => {
+                self.nodes.get_mut(&id).unwrap().drive = drive;
+            }
+            Op::EjectNode { id, reason, now, .. } => {
+                let n = self.nodes.get_mut(&id).unwrap();
+                n.draining = reason.is_some();
+                n.eject = reason.map(|reason| EjectInfo { reason, since: now });
+            }
+            Op::SetNodeHold { id, hold } => {
+                self.nodes.get_mut(&id).unwrap().hold = hold;
+            }
+            Op::SetEjectPolicy { policy } => self.eject_policy = policy,
             Op::RemoveNode { id } => {
                 self.nodes.remove(&id);
                 self.node_floor = self.node_floor.max(id + 1);
@@ -3397,6 +3508,7 @@ mod tests {
         // draining must keep enough nodes for it too.
         assert_eq!(fs.widest_layout(), 6);
         let wide = Layout { data: 8, parity: 3, chunk_size: 65536 };
+        run(&mut fs, Op::SetLevel { level: LEVEL_FILE_LAYOUT }).unwrap();
         exec(&mut fs, Op::FsCreate { id: ALLOCATE_ID, tenant: t, name: "wide".into(), layout: Some(wide), volume_layout: VolumeLayout::Stripes, quota: Quota::default(), now: 1 }).unwrap();
         assert_eq!(fs.widest_layout(), 11);
 
