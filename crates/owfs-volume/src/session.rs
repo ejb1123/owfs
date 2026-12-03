@@ -77,7 +77,7 @@ impl Data {
     fn read_only(&self) -> bool {
         match self {
             Data::Stripes(c) => c.read_only(),
-            Data::Segments(_) => false,
+            Data::Segments(v) => v.read_only(),
         }
     }
     fn size(&self) -> u64 {
@@ -138,6 +138,13 @@ impl Data {
             Data::Stripes(_) => None,
         }
     }
+    /// Background space reclaim (segment volumes: one cleaner step).
+    async fn maintain(&mut self) -> Result<(), ClientError> {
+        match self {
+            Data::Stripes(_) => Ok(()),
+            Data::Segments(v) => v.clean(CLEAN_EPOCHS_PER_TICK, CLEAN_BELOW, CLEAN_GRACE).await.map(|_| ()),
+        }
+    }
     fn dirty(&self) -> bool {
         match self {
             Data::Stripes(c) => c.dirty_stripes() > 0,
@@ -160,16 +167,21 @@ impl Session {
         };
         let (meta, data) = (vols.meta().clone(), vols.data().clone());
         if vol.seg.is_some() {
-            if snap.is_some() {
-                return Err(OpenError::Invalid(format!("{export}: snapshots are not supported yet for segment volumes")));
+            let v = match snap {
+                Some(s) => SegVolume::open_snapshot(meta, data, vol.ino, s).await,
+                None => SegVolume::open(meta, data, vol.ino).await,
             }
-            let v = SegVolume::open(meta, data, vol.ino).await.map_err(|e| OpenError::Invalid(e.to_string()))?;
+            .map_err(|e| match e {
+                ClientError::Fs(FsError::NotFound) => OpenError::Unknown(format!("no snapshot {export}")),
+                e => OpenError::Invalid(e.to_string()),
+            })?;
             let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
             let holding = lease.holding.clone();
+            let read_only = v.read_only();
             return Ok(Self {
                 name: export.to_string(),
                 ino: vol.ino,
-                read_only: false,
+                read_only,
                 cache: RwLock::new(Data::Segments(v)),
                 lease: Mutex::new(lease),
                 holding,
@@ -305,6 +317,13 @@ impl Session {
     }
 }
 
+/// Segment cleaner, per tick: at most this many epochs, only epochs less
+/// than this fraction live, and freed epochs' chunks deleted after this
+/// grace (readers elsewhere refresh within about a second).
+const CLEAN_EPOCHS_PER_TICK: usize = 1;
+const CLEAN_BELOW: f64 = 0.5;
+const CLEAN_GRACE: Duration = Duration::from_secs(30);
+
 /// How often `Session::tick` should run.
 pub const RENEW_EVERY: Duration = Duration::from_millis(owfs_meta::LEASE_TTL.as_millis() as u64 / 3);
 /// How long a would-be writer waits for the current holder to hand over.
@@ -382,6 +401,9 @@ impl WriteLease {
                     if let Err(e) = cache.idle_writeback().await {
                         tracing::warn!(error = %e, "background write-back failed; will retry");
                     }
+                }
+                if let Err(e) = cache.maintain().await {
+                    tracing::warn!(error = %e, "segment cleaner failed; will retry");
                 }
             }
             Err(ClientError::Fs(FsError::Busy)) => {

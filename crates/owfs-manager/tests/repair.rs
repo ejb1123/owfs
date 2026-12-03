@@ -381,7 +381,7 @@ async fn rebuilds_segment_volume_epochs() {
     w.checkpoint().await.unwrap();
     drop(w);
     let b = sample(1 << 20);
-    let mut w = open(true).await;
+    let w = open(true).await;
     w.write(5 << 20, &b).await.unwrap();
     w.flush().await.unwrap();
     drop(w);

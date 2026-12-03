@@ -88,3 +88,35 @@ caught. Not yet: cleaner, snapshots/clones, manager repair of segments.
 `seglog::rebuild_shard`, manager `repair_segment_volumes`. Test: a drive of
 a sealed epoch goes out, the manager moves it, then two more of the epoch's
 original drives die and the volume still reads back exactly.
+
+**Bugs found on the NVMe server (2026-12-03):**
+- Chunk store v3 replay had a quadratic overlap check: a 7 TB drive with
+  ~10^5 chunks took minutes to open (100% CPU). Now O(log n) per record;
+  `replay_scales` test (450k records).
+- Segment writer, all nodes refusing (during that startup window): it
+  re-tried them at once in a new epoch per attempt, 850 epochs (Raft ops) in
+  seconds. Now: recently failed nodes stay out, backoff, no epoch without
+  k+1 usable nodes.
+- Segment volumes stopped writing when one node of a 5-node 3+2 cluster was
+  down (needed all k+m). Now: k+1 write quorum and degraded epochs.
+- First real benchmark of segment volumes: random 4 KiB write 58k IOPS vs 1.1k
+  for stripes (53x).
+- Lost segments read as zeros (found while writing the degraded test):
+  epochs are now sealed at their last segment when the writer moves on, and
+  replay reports an undecodable segment inside a sealed epoch as data loss.
+- Confirmed on the server: chunk servers with ~370k chunks start in 0.9 s
+  (were 80+ s).
+
+**Segment cleaner (v1):** `EpochFree` op, `SegVolume::clean` (relocate live
+blocks in LBA order, checkpoint, free, delete chunks after a grace),
+`epoch_usage`, readers re-replay when an epoch they mapped is freed, run
+from the session tick. The randomized crash/replay model test now
+interleaves cleaner passes (20–60 epochs cleaned per run). Bug caught by it
+in the test's own assumptions: `clean` returned without flushing when there
+was nothing to clean; now it always flushes first.
+
+**Segment snapshots + rollback:** `SegSnapshot`/`SegSnapshotDelete` (level 3),
+snapshot = pinned map checkpoint taken by briefly becoming the writer via
+lease handover; `vol@snap` exports; cleaner pins snapshot epochs; rollback.
+Tests: snapshot survives overwrite + cleaning, rollback, delete then reclaim;
+NBD: snapshot taken while a client is writing.

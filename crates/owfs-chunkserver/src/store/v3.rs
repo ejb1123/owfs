@@ -266,6 +266,49 @@ fn check_header(b: &[u8], k: &Key, loc: &Loc) -> Result<Vec<u32>, StoreError> {
     Ok((0..n).map(|i| u32_at(b, 64 + 4 * i)).collect())
 }
 
+// ------------------------------------------------------------ replay
+
+/// Index log replay state: candidate copies per chunk and the extents they
+/// occupy.
+#[derive(Default)]
+struct Replay {
+    cands: BTreeMap<Key, Vec<Loc>>,
+    /// start -> (end, key, seq). Live extents never overlap each other.
+    extents: BTreeMap<u64, (u64, Key, u64)>,
+}
+
+impl Replay {
+    fn apply(&mut self, r: &Record) {
+        match r.kind {
+            PUT => {
+                let (s, e) = (r.loc.start, r.loc.start + r.loc.blocks());
+                // Earlier chunks whose space this put reused are gone. Since
+                // live extents don't overlap, only the one starting just
+                // before `s` and those starting inside [s, e) can: O(log n).
+                let mut overlapping: Vec<u64> = self.extents.range(s..e).map(|(&st, _)| st).collect();
+                if let Some((&st, (end, _, _))) = self.extents.range(..s).next_back() {
+                    if *end > s {
+                        overlapping.push(st);
+                    }
+                }
+                for st in overlapping {
+                    let (_, k, seq) = self.extents.remove(&st).unwrap();
+                    if let Some(v) = self.cands.get_mut(&k) {
+                        v.retain(|l| l.seq != seq);
+                    }
+                }
+                self.extents.insert(s, (e, r.key, r.seq));
+                self.cands.entry(r.key).or_default().push(r.loc);
+            }
+            _ => {
+                for l in self.cands.remove(&r.key).unwrap_or_default() {
+                    self.extents.remove(&l.start);
+                }
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------ allocator
 
 /// Free extents by start block; next-fit from a cursor, so writes sweep the
@@ -420,8 +463,7 @@ impl ExtentStore {
         let mut chain = seed(gen);
         let mut pos = 0u64;
         let mut next_seq = 1u64;
-        let mut cands: BTreeMap<Key, Vec<Loc>> = BTreeMap::new();
-        let mut extents: BTreeMap<u64, (u64, Key, u64)> = BTreeMap::new(); // start -> (end, key, seq)
+        let mut replay = Replay::default();
         let off = geo.region_off(region);
         const READ: u64 = 1 << 20;
         'replay: for base in (0..geo.region_len).step_by(READ as usize) {
@@ -436,37 +478,14 @@ impl ExtentStore {
                 chain = own;
                 pos += 1;
                 next_seq = r.seq + 1;
-                match r.kind {
-                    PUT => {
-                        let (s, e) = (r.loc.start, r.loc.start + r.loc.blocks());
-                        // Earlier chunks whose space this put reused are gone.
-                        let overlapping: Vec<u64> = extents
-                            .range(..e)
-                            .filter(|(_, (end, _, _))| *end > s)
-                            .map(|(&st, _)| st)
-                            .collect();
-                        for st in overlapping {
-                            let (_, k, seq) = extents.remove(&st).unwrap();
-                            if let Some(v) = cands.get_mut(&k) {
-                                v.retain(|l| l.seq != seq);
-                            }
-                        }
-                        extents.insert(s, (e, r.key, r.seq));
-                        cands.entry(r.key).or_default().push(r.loc);
-                    }
-                    _ => {
-                        for l in cands.remove(&r.key).unwrap_or_default() {
-                            extents.remove(&l.start);
-                        }
-                    }
-                }
+                replay.apply(&r);
             }
         }
 
         // One winner per chunk: the newest copy (verified only if contested).
         let mut map = BTreeMap::new();
         let mut contested = 0usize;
-        for (k, mut locs) in cands {
+        for (k, mut locs) in replay.cands {
             if locs.is_empty() {
                 continue;
             }
@@ -1180,6 +1199,28 @@ mod tests {
             }
             eprintln!("real device OK (v3) via {backend}");
         }
+    }
+
+    /// Replay must stay near-linear in the number of records (a quadratic
+    /// overlap check once made a 7 TB drive take minutes to open).
+    #[test]
+    fn replay_scales() {
+        let n = 300_000u64;
+        let t = std::time::Instant::now();
+        let mut r = Replay::default();
+        for i in 0..n {
+            let loc = Loc { start: 1000 + i * 2, len: 100, hcrc: 0, seq: i + 1 };
+            r.apply(&Record { kind: PUT, key: (1, i, 1, 0), seq: i + 1, loc });
+        }
+        // Reuse half the space: those older chunks must drop out.
+        for i in 0..n / 2 {
+            let loc = Loc { start: 1000 + i * 2, len: 100, hcrc: 0, seq: n + i + 1 };
+            r.apply(&Record { kind: PUT, key: (2, i, 1, 0), seq: n + i + 1, loc });
+        }
+        let took = t.elapsed();
+        let live = r.cands.values().filter(|v| !v.is_empty()).count() as u64;
+        assert_eq!(live, n, "half the originals replaced by new chunks");
+        assert!(took < std::time::Duration::from_secs(5), "replay of {} records took {took:?}", n + n / 2);
     }
 
     #[test]

@@ -330,8 +330,44 @@ from the design above, and why:
   has at most one segment in flight.
 - **Checkpoints are full map dumps** (as the design's v1 said), taken on
   handover/close and every 64 segments during idle write-back.
-- **Writers always open a new epoch**; a failed shard write abandons the
-  epoch and rewrites the segment in a new one (≤ 4 attempts).
+- **Writers always open a new epoch.** A segment counts as written once
+  `k + 1` shards are durable (all `k + m` when every node is up). A shard
+  failure above that quorum closes the epoch; below it, the segment is
+  retried in a new epoch that avoids the failed nodes (backoff, ≤ 4
+  attempts). With fewer than `k + m` usable nodes the writer opens a
+  **degraded epoch** (`NO_NODE` in the missing positions) and leaves it as
+  soon as a full node set is usable again; repair fills it once sealed. With
+  fewer than `k + 1` usable nodes writes fail without opening epochs.
+  (Found on real hardware: retrying failed nodes at once burned 850 epochs,
+  i.e. Raft ops, in seconds while chunk servers were starting.)
+- **Snapshots and rollback (v1).** A snapshot pins a map checkpoint
+  (`SegSnapshot`, `SegLog.snapshots`). The map lives in the writer, so
+  `Volumes::snapshot` becomes the writer for a moment: it takes the write
+  lease (a running writer hands over within a tick, exactly as for live
+  migration; a VM's writes pause a few seconds), checkpoints, pins, and
+  releases. Snapshot exports (`vol@snap`) load the pinned map read-only.
+  The cleaner leaves every epoch a snapshot's map points into (and its
+  checkpoint epoch) alone; deleting the snapshot makes them cleanable.
+  Rollback makes the snapshot's map current and checkpoints it. Linked
+  clones of segment volumes are still refused (they need maps that point
+  into another volume's log).
+- **Cleaner (v1).** `SegVolume::clean`, run by the writer's session once per
+  tick (3 s): picks the emptiest sealed epoch under 50% live (live blocks
+  from the map, capacity = segments × slots, so epochs of small flushed
+  segments count as emptier), never the newest, current or checkpoint epoch;
+  re-writes its live blocks in LBA order through the normal write path;
+  checkpoints the map (so replay never needs the victim again); then
+  `EpochFree` in metadata and, 30 s later (readers elsewhere refresh within
+  ~1 s; a reader whose map points into a freed epoch re-replays), deletes the
+  victim's chunks. Scrub collects leftovers. Simple victim policy, no
+  cost-benefit by age yet, and one epoch per tick under the session lock.
+- **Sealed epochs.** When a writer leaves an epoch, the next `EpochStart`
+  records `(epoch, last segment)` as sealed (a new writer seals its
+  predecessor's newest epoch at what replay could read). Replay then knows
+  exactly how many segments a sealed epoch has: one that won't decode is
+  **data loss and an error**, not a silent end of the epoch that would make
+  its blocks read as zeros. Only the open epoch's tail stays ambiguous, which
+  is exactly the unacknowledged-write case.
 - **Not yet for segment volumes:** snapshots, rollback, clones (refused
   with EOPNOTSUPP), shrinking (refused), cleaner (no space is reclaimed;
   overwritten blocks stay in their segments), rebalance of epochs. Scrub

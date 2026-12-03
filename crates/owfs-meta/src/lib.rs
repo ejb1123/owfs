@@ -148,6 +148,9 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::SegInit { ino }
         | Op::EpochStart { ino, .. }
         | Op::UpdateEpochPlacement { ino, .. }
+        | Op::EpochFree { ino, .. }
+        | Op::SegSnapshot { ino, .. }
+        | Op::SegSnapshotDelete { ino, .. }
         | Op::MapCheckpoint { ino, .. } => Some(*ino),
         Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
         Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
@@ -454,8 +457,21 @@ impl MetaService {
     }
 
     /// Open the next segment epoch of a volume on `nodes`.
-    pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>) -> Result<Mutated, MetaError> {
-        self.mutate(|_| Op::EpochStart { ino, nodes }).await
+    pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>, seal: Option<(u64, u64)>) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::EpochStart { ino, nodes, seal }).await
+    }
+
+    /// Pin a just-written map checkpoint as a segment-volume snapshot.
+    pub async fn seg_snapshot(&self, r: SegSnapshotReq) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::SegSnapshot { ino: r.ino, name: r.name, ckpt: r.ckpt, size: r.size, now }).await
+    }
+    pub async fn seg_snapshot_delete(&self, ino: u64, name: &str) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::SegSnapshotDelete { ino, name: name.into() }).await
+    }
+
+    /// Forget an epoch the cleaner emptied (see the op).
+    pub async fn epoch_free(&self, ino: u64, epoch: u64) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::EpochFree { ino, epoch }).await
     }
 
     /// Move a segment epoch's shards (conditional, see the op).
@@ -592,6 +608,14 @@ pub struct CheckpointReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpochStartReq {
+    pub ino: u64,
+    pub nodes: Vec<u32>,
+    #[serde(default)]
+    pub seal: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalStartReq {
     pub ino: u64,
     pub nodes: Vec<u32>,
@@ -629,6 +653,20 @@ pub struct CloneReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddNodeReq {
     pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegSnapshotReq {
+    pub ino: u64,
+    pub name: String,
+    pub ckpt: fs::MapCheckpoint,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpochFreeReq {
+    pub ino: u64,
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -776,10 +814,19 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         .route("/wal/start", post(|State(s): Svc, Json(r): Json<WalStartReq>| async move { R::Ok(Json(s.wal_start(r.ino, r.nodes).await?)) }))
         .route("/wals", get(|State(s): Svc| async move { R::Ok(Json(s.wals().await?)) }))
         .route("/seg/init", post(|State(s): Svc, Json(r): Json<SegInitReq>| async move { R::Ok(Json(s.seg_init(r.ino).await?)) }))
-        .route("/seg/epoch", post(|State(s): Svc, Json(r): Json<WalStartReq>| async move { R::Ok(Json(s.epoch_start(r.ino, r.nodes).await?)) }))
+        .route("/seg/epoch", post(|State(s): Svc, Json(r): Json<EpochStartReq>| async move { R::Ok(Json(s.epoch_start(r.ino, r.nodes, r.seal).await?)) }))
         .route(
             "/seg/checkpoint",
             post(|State(s): Svc, Json(r): Json<CheckpointReq>| async move { R::Ok(Json(s.map_checkpoint(r.ino, r.ckpt).await?)) }),
+        )
+        .route("/seg/snapshot", post(|State(s): Svc, Json(r): Json<SegSnapshotReq>| async move { R::Ok(Json(s.seg_snapshot(r).await?)) }))
+        .route(
+            "/seg/snapshot/delete",
+            post(|State(s): Svc, Json(r): Json<SnapReq>| async move { R::Ok(Json(s.seg_snapshot_delete(r.ino, &r.name).await?)) }),
+        )
+        .route(
+            "/seg/epoch/free",
+            post(|State(s): Svc, Json(r): Json<EpochFreeReq>| async move { R::Ok(Json(s.epoch_free(r.ino, r.epoch).await?)) }),
         )
         .route(
             "/seg/epoch/placement",

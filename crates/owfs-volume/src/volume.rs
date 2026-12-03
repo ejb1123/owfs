@@ -201,15 +201,25 @@ impl Volumes {
 
     // ------------------------------------------------------- snapshots
 
-    /// Instant, space-free snapshot (copy-on-write).
+    /// Instant, space-free snapshot (copy-on-write). For a segment volume
+    /// this briefly becomes the writer (asking a running one to hand over,
+    /// as live migration does), so a VM's writes pause for a few seconds.
     pub async fn snapshot(&self, name: &str, snap: &str) -> Result<(), VolumeError> {
         let i = self.get(name).await?;
-        self.meta.snapshot(i.ino, snap).await.map_err(|e| map_err(&format!("{name}@{snap}"), e))?;
+        let what = format!("{name}@{snap}");
+        if i.seg.is_some() {
+            return self.as_seg_writer(i.ino, |mut v| async move { v.snapshot(snap).await }).await.map_err(|e| map_err(&what, e));
+        }
+        self.meta.snapshot(i.ino, snap).await.map_err(|e| map_err(&what, e))?;
         Ok(())
     }
 
     pub async fn delete_snapshot(&self, name: &str, snap: &str) -> Result<(), VolumeError> {
         let i = self.get(name).await?;
+        if i.seg.is_some() {
+            // Its blocks are reclaimed by the writer's cleaner.
+            return self.meta.seg_snapshot_delete(i.ino, snap).await.map_err(|e| map_err(&format!("{name}@{snap}"), e));
+        }
         let m = self.meta.delete_snapshot(i.ino, snap).await.map_err(|e| map_err(&format!("{name}@{snap}"), e))?;
         self.data.delete_freed(&m.freed).await?;
         Ok(())
@@ -218,9 +228,43 @@ impl Volumes {
     /// Revert the volume to a snapshot. The volume must not be in use.
     pub async fn rollback(&self, name: &str, snap: &str) -> Result<(), VolumeError> {
         let i = self.get(name).await?;
-        let m = self.meta.rollback(i.ino, snap).await.map_err(|e| map_err(&format!("{name}@{snap}"), e))?;
+        let what = format!("{name}@{snap}");
+        if i.seg.is_some() {
+            return self.as_seg_writer(i.ino, |mut v| async move { v.rollback(snap).await }).await.map_err(|e| map_err(&what, e));
+        }
+        let m = self.meta.rollback(i.ino, snap).await.map_err(|e| map_err(&what, e))?;
         self.data.delete_freed(&m.freed).await?;
         Ok(())
+    }
+
+    /// Run `f` as a segment volume's writer: take the write lease (a
+    /// running writer is asked to hand over and does so within a tick),
+    /// replay, run, release.
+    async fn as_seg_writer<F, Fut>(&self, ino: u64, f: F) -> Result<(), ClientError>
+    where
+        F: FnOnce(owfs_client::seglog::SegVolume) -> Fut,
+        Fut: std::future::Future<Output = Result<(), ClientError>>,
+    {
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_else(|_| "host".into());
+        let holder = format!("{host}:{}:admin", std::process::id());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match self.meta.lease_acquire(ino, &holder, false).await {
+                Ok(_) => break,
+                Err(ClientError::Fs(FsError::Busy)) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let result = async {
+            let mut v = owfs_client::seglog::SegVolume::open(self.meta.clone(), self.data.clone(), ino).await?;
+            v.reload(true).await?;
+            f(v).await
+        }
+        .await;
+        let _ = self.meta.lease_release(ino, &holder).await;
+        result
     }
 
     pub async fn snapshots(&self, name: &str) -> Result<Vec<SnapshotInfo>, VolumeError> {

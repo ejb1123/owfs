@@ -67,6 +67,9 @@ impl Cluster {
     }
 
     async fn kill(&mut self, i: usize) {
+        if self.servers[i].is_finished() {
+            return; // already dead (a JoinHandle can't be awaited twice)
+        }
         self.servers[i].abort();
         // (Polling a finished handle panics: a node may be killed twice.)
         while !self.servers[i].is_finished() {
@@ -186,7 +189,7 @@ async fn randomized_crash_replay_matches_the_model() {
         x ^= x << 17;
         x % n
     };
-    let (mut crashes, mut killed, mut checkpoints) = (0, 0, 0);
+    let (mut crashes, mut killed, mut checkpoints, mut cleaned) = (0, 0, 0, 0);
     for step in 0..400u64 {
         match rnd(100) {
             0..=59 => {
@@ -213,17 +216,26 @@ async fn randomized_crash_replay_matches_the_model() {
                 durable.clone_from(&cur);
                 since.clear();
             }
-            80..=83 => {
+            80..=81 => {
                 v.destage(true).await.unwrap();
                 durable.clone_from(&cur);
                 since.clear();
                 checkpoints += 1;
             }
+            82..=83 => {
+                // Cleaner pass (flushes first), freeing chunks immediately.
+                let (freed, _) = v.clean(8, 0.9, std::time::Duration::ZERO).await.unwrap();
+                cleaned += freed;
+                durable.clone_from(&cur);
+                since.clear();
+            }
             84..=85 if killed < 2 => {
                 // A chunk server dies (at most m = 2 over the run).
                 let i = (step as usize * 3 + killed) % 8;
-                c.kill(i).await;
-                killed += 1;
+                if !c.servers[i].is_finished() {
+                    c.kill(i).await;
+                    killed += 1;
+                }
             }
             _ => {
                 // Crash: drop the writer without flushing; a new one replays.
@@ -249,8 +261,8 @@ async fn randomized_crash_replay_matches_the_model() {
     v.flush().await.unwrap();
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), cur, "final replay");
     let seg = c.meta().inode(ino).await.unwrap().seg.unwrap();
-    eprintln!("model test: {crashes} crashes, {checkpoints} checkpoints, {killed} nodes killed, {} epochs", seg.epochs.len());
-    assert!(crashes > 3 && checkpoints > 3);
+    eprintln!("model test: {crashes} crashes, {checkpoints} checkpoints, {cleaned} epochs cleaned, {killed} nodes killed, {} epochs", seg.epochs.len());
+    assert!(crashes > 3 && checkpoints + cleaned > 3); // a cleaner pass that frees also checkpoints
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -266,4 +278,192 @@ async fn unsupported_operations_are_refused() {
     // A segment volume never takes stripes or a write-ahead log.
     assert!(matches!(meta.wal_start(ino, vec![0, 1, 2]).await, Err(ClientError::Fs(FsError::Invalid))));
     assert!(matches!(meta.seg_init(ino).await, Err(ClientError::Fs(FsError::Exists))));
+}
+
+/// Fewer healthy nodes than k+m: writes continue in a degraded epoch (k+1
+/// shards each), and data reads back. Fewer than k+1: writes fail fast
+/// without opening epochs (no Raft-op storm), and earlier data still reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn degraded_epochs_and_no_epoch_storm() {
+    use owfs_meta::fs::NO_NODE;
+    let mut c = Cluster::start(7).await;
+    let size = 2 << 20;
+    let ino = c.volume("v", size).await;
+    let mut image = vec![0u8; size as usize];
+    let v = c.open(ino, true).await;
+    let first = pattern(300_000, 1);
+    v.write(0, &first).await.unwrap();
+    v.flush().await.unwrap();
+    image[..first.len()].copy_from_slice(&first);
+
+    // Two nodes die: 5 left for a 4+2 layout (width 6).
+    let used = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().1.clone();
+    c.kill(used[0] as usize).await;
+    c.kill(used[1] as usize).await;
+    let second = pattern(200_000, 2);
+    v.write(500_000, &second).await.unwrap();
+    v.flush().await.unwrap();
+    image[500_000..700_000].copy_from_slice(&second);
+    let seg = c.meta().inode(ino).await.unwrap().seg.unwrap();
+    let last = &seg.epochs.last().unwrap().1;
+    assert_eq!(last.iter().filter(|&&n| n == NO_NODE).count(), 1, "degraded epoch: {last:?}");
+    assert!(!last.contains(&used[0]) && !last.contains(&used[1]));
+    assert_eq!(v.read(0, size).await.unwrap(), image);
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image, "replay of a degraded epoch");
+
+    // A third dies: 4 left, below the k+1 = 5 write quorum. Writes fail
+    // quickly and don't spin up epochs.
+    let epochs = seg.epochs.len();
+    // The one node epoch 1 doesn't use, so no epoch loses more than m.
+    let victim = *last.iter().find(|&&n| n != NO_NODE && !used.contains(&n)).unwrap();
+    c.kill(victim as usize).await;
+    let t = std::time::Instant::now();
+    for i in 0..5u64 {
+        v.write(1_000_000 + i * 4096, &pattern(4096, 9)).await.unwrap();
+        assert!(v.flush().await.is_err(), "too few nodes to write safely");
+    }
+    assert!(t.elapsed() < std::time::Duration::from_secs(10), "failing writes must not hang: {:?}", t.elapsed());
+    let after = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.len();
+    assert!(after <= epochs + 1, "no epoch storm: {epochs} -> {after}");
+    // Acknowledged data is all still there (4 of 6 shards = k).
+    assert_eq!(c.open(ino, false).await.read(0, 700_000).await.unwrap(), &image[..700_000]);
+}
+
+/// Epochs a writer moved on from are sealed at their last segment, so losing
+/// more than m shards of an acknowledged segment is reported as data loss
+/// instead of its blocks silently reading as zeros.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_segments_in_sealed_epochs_are_errors_not_zeros() {
+    let mut c = Cluster::start(9).await;
+    let size = 2 << 20;
+    let ino = c.volume("v", size).await;
+    let v = c.open(ino, true).await;
+    v.write(0, &pattern(400_000, 3)).await.unwrap();
+    v.flush().await.unwrap();
+    drop(v);
+    // A second writer seals the first one's epoch.
+    let v = c.open(ino, true).await;
+    v.write(1_000_000, &pattern(100_000, 4)).await.unwrap();
+    v.flush().await.unwrap();
+    drop(v);
+    let seg = c.meta().inode(ino).await.unwrap().seg.unwrap();
+    let (e1, nodes) = seg.epochs[0].clone();
+    let last = seg.sealed(e1).expect("first epoch sealed by the second writer");
+    assert!(last >= 1, "sealed at its last segment: {last}");
+    assert_eq!(c.open(ino, false).await.read(0, 400_000).await.unwrap(), pattern(400_000, 3));
+
+    // Three of epoch 1's six nodes die (m = 2): its segments are gone.
+    for &n in nodes.iter().take(3) {
+        c.kill(n as usize).await;
+    }
+    let meta = c.meta();
+    let dc = owfs_client::meta::data_client(&meta.config().await.unwrap()).unwrap();
+    match owfs_client::seglog::SegVolume::open(meta, dc, ino).await {
+        Err(ClientError::Meta(m)) => assert!(m.contains("data loss"), "{m}"),
+        Err(e) => panic!("unexpected error {e}"),
+        Ok(_) => panic!("must not open as if the lost blocks were zeros"),
+    }
+}
+
+/// Cleaner: epochs whose blocks were mostly overwritten are emptied (live
+/// blocks relocated), checkpointed past, and freed; data is unchanged for
+/// the writer, a fresh replay, and a reader that had mapped the old epochs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleaner_frees_dead_epochs_without_changing_data() {
+    let c = Cluster::start(8).await;
+    let size: u64 = 2 << 20;
+    let ino = c.volume("v", size).await;
+    let mut image = vec![0u8; size as usize];
+
+    // Writer 1 fills the volume; writers 2 and 3 overwrite most of it.
+    for (round, frac) in [(1u64, 1.0f64), (2, 0.9), (3, 0.3)] {
+        let v = c.open(ino, true).await;
+        let n = (size as f64 * frac) as usize / 4096 * 4096;
+        let d = pattern(n, round);
+        v.write(0, &d).await.unwrap();
+        v.flush().await.unwrap();
+        image[..n].copy_from_slice(&d);
+    }
+    let mut stale_reader = c.open(ino, false).await;
+    assert_eq!(stale_reader.read(0, size).await.unwrap(), image);
+
+    let mut w = c.open(ino, true).await;
+    let before = c.meta().inode(ino).await.unwrap().seg.unwrap();
+    let usage = w.epoch_usage();
+    assert!(usage.iter().any(|&(_, live, cap, _)| cap > 0 && live * 2 < cap), "some epoch mostly dead: {usage:?}");
+    let (freed, moved) = w.clean(8, 0.5, std::time::Duration::ZERO).await.unwrap();
+    assert!(freed >= 1, "freed {freed}, moved {moved}");
+    let after = c.meta().inode(ino).await.unwrap().seg.unwrap();
+    assert!(after.epochs.len() < before.epochs.len() + 2, "{} -> {}", before.epochs.len(), after.epochs.len());
+    for (e, _) in &before.epochs {
+        if after.nodes(*e).is_none() {
+            assert!(after.sealed(*e).is_none(), "freed epoch {e} fully forgotten");
+        }
+    }
+    assert_eq!(w.read(0, size).await.unwrap(), image, "writer sees the same data");
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image, "fresh replay after cleaning");
+    // A reader that had the freed epochs mapped notices and re-replays.
+    stale_reader.reload(false).await.unwrap();
+    assert_eq!(stale_reader.read(0, size).await.unwrap(), image, "stale reader after refresh");
+    // Nothing left to clean right away (already compact).
+    assert_eq!(w.clean(8, 0.5, std::time::Duration::ZERO).await.unwrap().0, 0);
+    // Writes keep working after cleaning.
+    w.write(4096, &pattern(8192, 9)).await.unwrap();
+    w.flush().await.unwrap();
+    image[4096..4096 + 8192].copy_from_slice(&pattern(8192, 9));
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image);
+}
+
+/// Snapshots pin a map checkpoint: the snapshot keeps reading its data while
+/// the volume is overwritten, the cleaner leaves its epochs alone until it is
+/// deleted, and rollback brings its contents back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshots_pin_data_survive_cleaning_and_roll_back() {
+    let c = Cluster::start(8).await;
+    let size: u64 = 1 << 20;
+    let ino = c.volume("v", size).await;
+    let snap_data = pattern(size as usize, 1);
+    let mut w = c.open(ino, true).await;
+    w.write(0, &snap_data).await.unwrap();
+    w.snapshot("s1").await.unwrap();
+    drop(w);
+    // Overwrite everything twice (two writers: two more sealed epochs).
+    for r in [2u64, 3] {
+        let w = c.open(ino, true).await;
+        w.write(0, &pattern(size as usize, r)).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    let open_snap = || async {
+        let meta = c.meta();
+        let dc = owfs_client::meta::data_client(&meta.config().await.unwrap()).unwrap();
+        owfs_client::seglog::SegVolume::open_snapshot(meta, dc, ino, "s1").await.unwrap()
+    };
+    let snap = open_snap().await;
+    assert!(snap.read_only());
+    assert_eq!(snap.read(0, size).await.unwrap(), snap_data);
+    assert!(matches!(snap.write(0, b"x").await, Err(ClientError::ReadOnly(_))));
+
+    // The cleaner may not free what the snapshot needs.
+    let mut w = c.open(ino, true).await;
+    w.clean(16, 1.01, std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(open_snap().await.read(0, size).await.unwrap(), snap_data, "snapshot intact after cleaning");
+    assert_eq!(w.read(0, size).await.unwrap(), pattern(size as usize, 3));
+
+    // Rollback, then the volume reads the snapshot's data (and replays so).
+    w.rollback("s1").await.unwrap();
+    assert_eq!(w.read(0, size).await.unwrap(), snap_data);
+    drop(w);
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), snap_data, "rollback survives replay");
+
+    // Snapshot listing, then deletion makes its epochs cleanable.
+    let snaps = c.meta().snapshots(ino).await.unwrap();
+    assert_eq!(snaps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["s1"]);
+    c.meta().seg_snapshot_delete(ino, "s1").await.unwrap();
+    let mut w = c.open(ino, true).await;
+    w.write(0, &pattern(size as usize, 4)).await.unwrap();
+    w.flush().await.unwrap();
+    let before = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.len();
+    let (freed, _) = w.clean(16, 0.9, std::time::Duration::ZERO).await.unwrap();
+    assert!(freed > 0, "epochs held only by the deleted snapshot are reclaimed ({before} epochs)");
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), pattern(size as usize, 4));
 }

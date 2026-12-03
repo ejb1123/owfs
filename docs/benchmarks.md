@@ -17,6 +17,19 @@ metadata servers. Client on the same host. `scripts/bench-raw-nvme.sh`,
 | 4k write + fsync, qd1 | 38k IOPS (p99 15 µs) | | 886 IOPS (p50 494 µs) | 891 IOPS |
 | Random read 64k qd16×2 | | | 966 MiB/s | 882 MiB/s |
 
+Segment layout (phase 2, `--layout segments`, after the server bug fixes):
+
+| Job | stripes via ublk | segments via ublk | segments via NBD |
+|---|---|---|---|
+| Sequential write 1M | 379 MiB/s | 318 MiB/s | 151 MiB/s |
+| Sequential read 1M | 2.17 GB/s | 2.43 GB/s | 2.17 GB/s |
+| Random read 4k | 81k IOPS | 79k IOPS | 93k IOPS |
+| **Random write 4k** | **1.1k IOPS** | **54k IOPS** | **48k IOPS** |
+| 4k write + fsync, qd1 | 886 IOPS | 2.7k IOPS | 2.8k IOPS |
+
+Degraded: stopping one of the five chunk servers in the middle of a random
+4k write run (segments, ublk): 57.7k IOPS, no errors; everything read back.
+
 Reading: the drives are idle; owfs software is the limit everywhere. Random
 writes are the stripe read-modify-write problem (phase 2 of the 4 KiB design).
 The rest (one volume session, per-volume locks, client CPU per request) needs

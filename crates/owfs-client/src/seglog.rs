@@ -45,7 +45,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_core::layout::StripeLayout;
 use owfs_core::{ChunkId, StripeId};
 use owfs_ec::{decode_stripe, encode_stripe};
-use owfs_meta::fs::{FsError, MapCheckpoint, SegLog, SEG_STRIPE};
+use owfs_meta::fs::{FsError, MapCheckpoint, SegLog, NO_NODE, SEG_STRIPE};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -66,7 +66,7 @@ const CKPT_AFTER_SEGS: u64 = 64;
 /// Attempts (each in a fresh epoch) to write one segment.
 const WRITE_ATTEMPTS: usize = 4;
 /// Nodes that failed a segment write are skipped for new epochs this long.
-const AVOID: Duration = Duration::from_secs(60);
+const AVOID: Duration = Duration::from_secs(15);
 /// Block runs read concurrently.
 const READ_PARALLELISM: usize = 32;
 
@@ -518,6 +518,20 @@ struct State {
     /// Zeroed but not yet cut (always disjoint from `pend`).
     pend_holes: ExtentMap,
     avoid: HashMap<u32, Instant>,
+    /// Opened as a read-only view of this snapshot.
+    snapshot: Option<String>,
+    /// Sealed epochs (epoch, last segment), from metadata.
+    sealed: Vec<(u64, u64)>,
+    /// An epoch this writer has left (or the previous writer's, when we
+    /// just took over) and its last segment, recorded as sealed when the
+    /// next epoch starts.
+    to_seal: Option<(u64, u64)>,
+    /// A segment was written degraded: the next one starts a new epoch.
+    close_requested: bool,
+    /// Epochs the cleaner freed in metadata, waiting out a grace period
+    /// before their chunks are deleted (readers elsewhere may still have
+    /// them mapped until they refresh): (freed at, epoch, last seg, nodes).
+    doomed: Vec<(Instant, u64, u64, Vec<u32>)>,
     segs_since_ckpt: u64,
     checkpoint: Option<MapCheckpoint>,
     /// Cut, not yet in the map, in log order (`seq` = `applied`, +1, ...).
@@ -545,6 +559,8 @@ struct Shared {
     kick: Notify,
     /// The log writer applied segments or failed.
     progress: Notify,
+    /// Epochs each snapshot's map points into (snapshots never change).
+    pin_cache: Mutex<HashMap<(String, u64, u64), HashSet<u64>>>,
 }
 
 /// A segment-log volume: open as a reader (replayed map, refreshed from the
@@ -560,10 +576,14 @@ struct Shared {
 /// stops at an epoch's first incomplete segment, never skips an
 /// acknowledged one.
 ///
-/// If a segment write fails, the log writer lets everything in flight
-/// finish, abandons the epoch, and writes the failed segment *and every
-/// later one* again in a new epoch, in order. (Later segments that did land
-/// in the abandoned epoch only repeat what the new epoch says after them.)
+/// A segment counts as written once `write_quorum` (k + 1) shards are
+/// durable. If one gets fewer, the log writer lets everything in flight
+/// finish, closes the epoch just before it (sealed there when the next
+/// epoch starts, so replay never looks past it), and writes the failed
+/// segment *and every later one* again in a new epoch, in order. Segments
+/// in flight are always in the current epoch: before opening a new one the
+/// log writer waits for them, so an epoch is sealed exactly at its last
+/// durable segment.
 pub struct SegVolume {
     sh: Arc<Shared>,
     driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -596,6 +616,11 @@ impl SegVolume {
             pend: BTreeMap::new(),
             pend_holes: ExtentMap::default(),
             avoid: HashMap::new(),
+            snapshot: None,
+            sealed: vec![],
+            to_seal: None,
+            close_requested: false,
+            doomed: Vec::new(),
             segs_since_ckpt: 0,
             checkpoint: None,
             cuts: VecDeque::new(),
@@ -614,6 +639,7 @@ impl SegVolume {
             st: Mutex::new(st),
             kick: Notify::new(),
             progress: Notify::new(),
+            pin_cache: Mutex::default(),
         };
         let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()) };
         v.replay_all().await?;
@@ -639,6 +665,98 @@ impl SegVolume {
     /// Extents in the block map (memory use; fragmentation).
     pub fn map_extents(&self) -> usize {
         self.st().map.len()
+    }
+
+    /// Open snapshot `name` read-only: the map it pinned, nothing replayed.
+    pub async fn open_snapshot(meta: MetaClient, data: Client, ino: u64, name: &str) -> Result<Self, ClientError> {
+        let v = Self::open(meta, data, ino).await?;
+        let (_, seg) = v.seglog().await?;
+        let snap = seg.snapshot(name).cloned().ok_or(ClientError::Fs(FsError::NotFound))?;
+        let map = v.load_checkpoint(&seg.epochs, &snap.ckpt).await?;
+        {
+            let mut st = v.st();
+            st.map = map;
+            st.size = snap.size;
+            st.snapshot = Some(name.to_string());
+        }
+        Ok(v)
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.st().snapshot.is_some()
+    }
+
+    fn check_writable(&self) -> Result<(), ClientError> {
+        match &self.st().snapshot {
+            Some(s) => Err(ClientError::ReadOnly(s.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn require_writer(&self, what: &str) -> Result<(), ClientError> {
+        self.check_writable()?;
+        if !self.st().is_writer {
+            return Err(ClientError::Meta(format!("{what} needs the writer (hold the write lease)")));
+        }
+        Ok(())
+    }
+
+    /// Take snapshot `name` of everything written so far (writer only):
+    /// flush, checkpoint the map, and pin that checkpoint in metadata.
+    pub async fn snapshot(&mut self, name: &str) -> Result<(), ClientError> {
+        self.require_writer("snapshot")?;
+        self.checkpoint().await?;
+        let (ckpt, size) = {
+            let st = self.st();
+            (st.checkpoint.expect("just checkpointed"), st.size)
+        };
+        self.sh.meta.seg_snapshot(self.sh.ino, name, ckpt, size).await
+    }
+
+    /// Make the volume's contents those of snapshot `name` again (writer
+    /// only). Blocks written since become garbage for the cleaner. Rolling
+    /// back across a shrink isn't supported (volumes only grow).
+    pub async fn rollback(&mut self, name: &str) -> Result<(), ClientError> {
+        self.require_writer("rollback")?;
+        self.flush().await?;
+        let (_, seg) = self.seglog().await?;
+        let snap = seg.snapshot(name).cloned().ok_or(ClientError::Fs(FsError::NotFound))?;
+        if snap.size > self.size() {
+            return Err(ClientError::Meta(format!("volume {}: snapshot {name} is larger than the volume", self.sh.ino)));
+        }
+        let map = self.load_checkpoint(&seg.epochs, &snap.ckpt).await?;
+        self.st().map = map;
+        // Blocks the volume grew by after the snapshot read as zeros.
+        self.checkpoint().await
+    }
+
+    /// Epochs any snapshot still needs: its checkpoint's epoch and every
+    /// epoch its map points into.
+    async fn pinned_epochs(&self) -> Result<HashSet<u64>, ClientError> {
+        let (_, seg) = self.seglog().await?;
+        let mut pinned = HashSet::new();
+        for s in &seg.snapshots {
+            pinned.insert(s.ckpt.epoch);
+            let key = (s.name.clone(), s.ckpt.epoch, s.ckpt.first_seg);
+            let cached = self.sh.pin_cache.lock().unwrap().get(&key).cloned();
+            let epochs = match cached {
+                Some(e) => e,
+                None => {
+                    let m = self.load_checkpoint(&seg.epochs, &s.ckpt).await?;
+                    let e: HashSet<u64> = m
+                        .iter()
+                        .filter_map(|(_, _, t)| match t {
+                            Target::At { epoch, .. } => Some(epoch),
+                            Target::Hole => None,
+                        })
+                        .collect();
+                    self.sh.pin_cache.lock().unwrap().insert(key, e.clone());
+                    e
+                }
+            };
+            pinned.extend(epochs);
+        }
+        Ok(pinned)
     }
 
     fn check_range(&self, off: u64, len: u64) -> Result<(), ClientError> {
@@ -670,6 +788,7 @@ impl SegVolume {
             let mut st = self.st();
             st.size = size;
             st.epochs = seg.epochs;
+            st.sealed = seg.sealed;
             st.checkpoint = seg.checkpoint;
             st.map = map;
             st.cursor = cursor;
@@ -677,39 +796,63 @@ impl SegVolume {
         self.replay_forward().await
     }
 
-    /// Apply every segment from the cursor on. Returns the **suspect**
-    /// segments: data segments within the last `WINDOW` positions replayed
-    /// in their epoch that lack some shards. Those may have been in flight
-    /// when their writer died (a put cut short, not a node lost later): they
-    /// decode, but with less redundancy than the layout promises.
+    /// Apply every segment from the cursor on. A sealed epoch is replayed
+    /// exactly to its last segment, and one that won't decode there is data
+    /// loss (an error, not zeros); an open epoch ends at its first segment
+    /// that won't decode (an unacknowledged tail).
+    ///
+    /// Returns the **suspect** segments: in open epochs, data segments
+    /// within the last `WINDOW` positions replayed that lack shards their
+    /// epoch placed. Those may have been in flight when their writer died (a
+    /// put cut short): they decode, but with less redundancy than promised.
     async fn replay_forward(&self) -> Result<Vec<(u64, u64)>, ClientError> {
-        let (cursor, epochs) = {
+        let (cursor, epochs, sealed) = {
             let st = self.st();
-            (st.cursor, st.epochs.iter().filter(|e| e.0 >= st.cursor.0).cloned().collect::<Vec<_>>())
+            (st.cursor, st.epochs.iter().filter(|e| e.0 >= st.cursor.0).cloned().collect::<Vec<_>>(), st.sealed.clone())
         };
-        let width = self.sh.k + self.sh.m;
         let mut map = std::mem::take(&mut self.st().map);
         let mut cur = cursor;
         let mut suspects = Vec::new();
-        for (e, nodes) in epochs {
+        let mut result = Ok(());
+        'epochs: for (e, nodes) in epochs {
             let mut s = if e == cursor.0 { cursor.1 } else { 1 };
-            let mut partial: VecDeque<u64> = VecDeque::new();
-            while let Some(d) = self.sh.fetch_segment_on(e, s, &nodes).await {
-                if d.summary.kind == KIND_DATA {
-                    apply_summary(&mut map, &d.summary);
-                    if d.present < width {
-                        partial.push_back(s);
-                    }
+            let last = sealed.iter().find(|(x, _)| *x == e).map(|(_, n)| *n);
+            let placed = nodes.iter().filter(|&&n| n != NO_NODE).count();
+            let mut partial: Vec<u64> = Vec::new();
+            loop {
+                if last.is_some_and(|n| s > n) {
+                    break; // a sealed epoch ends exactly here
                 }
-                s += 1;
+                match self.sh.fetch_segment_on(e, s, &nodes).await {
+                    Some(d) => {
+                        if d.summary.kind == KIND_DATA {
+                            apply_summary(&mut map, &d.summary);
+                            if d.present < placed {
+                                partial.push(s);
+                            }
+                        }
+                        s += 1;
+                    }
+                    None if last.is_some() => {
+                        result = Err(ClientError::Meta(format!(
+                            "volume {}: epoch {e} segment {s} is unreadable (more than {} shards lost); data loss",
+                            self.sh.ino, self.sh.m
+                        )));
+                        cur = (e, s);
+                        break 'epochs;
+                    }
+                    None => break,
+                }
             }
-            suspects.extend(partial.into_iter().filter(|&p| p + WINDOW as u64 >= s).map(|p| (e, p)));
+            if last.is_none() {
+                suspects.extend(partial.into_iter().filter(|&p| p + WINDOW as u64 >= s).map(|p| (e, p)));
+            }
             cur = (e, s);
         }
         let mut st = self.st();
         st.map = map;
         st.cursor = cur;
-        Ok(suspects)
+        result.map(|()| suspects)
     }
 
     async fn load_checkpoint(&self, epochs: &[(u64, Vec<u32>)], c: &MapCheckpoint) -> Result<ExtentMap, ClientError> {
@@ -736,18 +879,19 @@ impl SegVolume {
     /// Re-read the volume's state: as the writer, everything from the latest
     /// checkpoint (and future writes start a new epoch); as a reader, just
     /// segments written since the last look (everything, if there is a newer
-    /// checkpoint). Does nothing while writes are buffered or in flight.
+    /// checkpoint or the cleaner freed an epoch). Does nothing while writes
+    /// are buffered or in flight, or for a snapshot.
     ///
-    /// Becoming the writer ends with a checkpoint: a **fence**. A previous
-    /// writer that crashed may have had segments in flight whose shards
-    /// still arrive after our replay stopped at the gap they left. A later
-    /// replay that started before our epoch would apply them, and blocks
-    /// we never wrote would change. Replays start at the newest checkpoint,
-    /// so after the fence they never look at those epochs again.
+    /// Becoming the writer seals the previous writer's last epoch where our
+    /// replay stopped, right away (by opening our first epoch): that is a
+    /// **fence**. A writer that died may have had segments in flight whose
+    /// shards still arrive after our replay; a later replay must never pick
+    /// them up, or blocks we never wrote would change. Before that, blocks
+    /// in segments the dead writer left short of shards are written again.
     pub async fn reload(&mut self, as_writer: bool) -> Result<(), ClientError> {
         {
             let st = self.st();
-            if !st.pend.is_empty() || !st.pend_holes.is_empty() || !st.cuts.is_empty() {
+            if st.snapshot.is_some() || !st.pend.is_empty() || !st.pend_holes.is_empty() || !st.cuts.is_empty() {
                 return Ok(());
             }
         }
@@ -756,19 +900,34 @@ impl SegVolume {
             {
                 let mut st = self.st();
                 st.writer = None;
+                st.close_requested = false;
+                // The previous writer's epoch ends at what replay could read.
+                st.to_seal = st
+                    .epochs
+                    .last()
+                    .filter(|(e, _)| st.sealed.iter().all(|(x, _)| x != e))
+                    .map(|(e, _)| (*e, if st.cursor.0 == *e { st.cursor.1 - 1 } else { 0 }));
                 st.is_writer = true;
+                st.segs_since_ckpt = 0;
             }
             self.rewrite(&suspects).await?;
-            self.checkpoint().await?;
+            if self.st().to_seal.is_some() {
+                self.sh.open_epoch().await?;
+            }
         } else {
             let (size, seg) = self.seglog().await?;
-            if seg.checkpoint != self.st().checkpoint {
+            let restart = {
+                let st = self.st();
+                seg.checkpoint != st.checkpoint || st.epochs.iter().any(|(e, _)| seg.nodes(*e).is_none())
+            };
+            if restart {
                 return self.replay_all().await.map(|_| ());
             }
             {
                 let mut st = self.st();
                 st.size = size;
                 st.epochs = seg.epochs;
+                st.sealed = seg.sealed;
             }
             self.replay_forward().await?;
         }
@@ -893,6 +1052,7 @@ impl SegVolume {
     // ------------------------------------------------------------- writes
 
     pub async fn write(&self, off: u64, data: &[u8]) -> Result<(), ClientError> {
+        self.check_writable()?;
         self.check_range(off, data.len() as u64)?;
         if data.is_empty() {
             return Ok(());
@@ -929,6 +1089,7 @@ impl SegVolume {
     /// Zero a range: whole blocks become holes (no data written), partial
     /// edge blocks are rewritten with zeros.
     pub async fn zero(&self, off: u64, len: u64) -> Result<(), ClientError> {
+        self.check_writable()?;
         self.check_range(off, len)?;
         if len == 0 {
             return Ok(());
@@ -993,11 +1154,13 @@ impl SegVolume {
             n.as_mut().enable();
             {
                 let st = self.st();
-                if let Some(e) = &st.error {
-                    return Err(e.clone().into());
-                }
                 if st.cuts.len() <= MAX_CUTS {
                     return Ok(());
+                }
+                // Too far behind and the log writer has stopped: only a
+                // flush retries, so report it instead of waiting forever.
+                if let Some(e) = &st.error {
+                    return Err(e.clone().into());
                 }
             }
             n.await;
@@ -1080,6 +1243,139 @@ impl SegVolume {
             return Ok(());
         }
         Err(ClientError::Meta(format!("volume {}: could not write a map checkpoint", sh.ino)))
+    }
+
+    /// Space accounting per sealed epoch: (epoch, live blocks, capacity in
+    /// blocks, last segment). Capacity counts every segment as full, so
+    /// epochs of small flushed segments look emptier, which is what the
+    /// cleaner wants (they waste the most).
+    pub fn epoch_usage(&self) -> Vec<(u64, u64, u64, u64)> {
+        let st = self.st();
+        let mut live: HashMap<u64, u64> = HashMap::new();
+        for (_, len, t) in st.map.iter() {
+            if let Target::At { epoch, .. } = t {
+                *live.entry(epoch).or_default() += len;
+            }
+        }
+        let per_seg = self.sh.max_slots as u64;
+        st.sealed.iter().map(|&(e, last)| (e, live.get(&e).copied().unwrap_or(0), last * per_seg, last)).collect()
+    }
+
+    /// Cleaner: relocate the live blocks of up to `max_victims` sealed
+    /// epochs whose live fraction is below `below`, emptiest first, then
+    /// checkpoint the map and free them. Their chunks are deleted on a later
+    /// call once `grace` has passed. Flushes first. Writer only. Returns
+    /// (epochs freed, blocks moved). Live blocks go through the ordinary
+    /// write path (pending blocks, cut segments, the log writer).
+    pub async fn clean(&mut self, max_victims: usize, below: f64, grace: Duration) -> Result<(usize, u64), ClientError> {
+        if !self.st().is_writer {
+            return Ok((0, 0));
+        }
+        // Always a flush point, whether or not there is anything to clean.
+        self.flush().await?;
+        self.purge(grace).await;
+        let (newest, ckpt, current) = {
+            let st = self.st();
+            (st.epochs.last().map(|e| e.0), st.checkpoint.map(|c| c.epoch), st.writer.as_ref().map(|w| w.epoch))
+        };
+        let pinned = self.pinned_epochs().await?;
+        let mut victims: Vec<(f64, u64, u64)> = self
+            .epoch_usage()
+            .into_iter()
+            .filter(|&(e, _, _, _)| Some(e) != newest && Some(e) != ckpt && Some(e) != current && !pinned.contains(&e))
+            .filter_map(|(e, live, cap, last)| {
+                let frac = if cap == 0 { 0.0 } else { live as f64 / cap as f64 };
+                (frac < below).then_some((frac, e, last))
+            })
+            .collect();
+        if victims.is_empty() {
+            return Ok((0, 0));
+        }
+        victims.sort_by(|a, b| a.0.total_cmp(&b.0));
+        victims.truncate(max_victims);
+
+        // Relocate, in LBA order (fragmentation heals as data is cleaned).
+        let mut moved = 0u64;
+        for &(_, e, _) in &victims {
+            let runs: Vec<(u64, u64)> = self
+                .st()
+                .map
+                .iter()
+                .filter(|(_, _, t)| matches!(t, Target::At { epoch, .. } if *epoch == e))
+                .map(|(lba, len, _)| (lba, len))
+                .collect();
+            for (lba, len) in runs {
+                let mut at = 0u64;
+                while at < len {
+                    let n = (len - at).min(256);
+                    let bytes = self.read_blocks(lba + at, n).await?;
+                    {
+                        let mut st = self.st();
+                        for i in 0..n {
+                            let o = (i as usize) * BLOCK;
+                            st.pend.entry(lba + at + i).or_insert_with(|| bytes[o..o + BLOCK].to_vec());
+                        }
+                    }
+                    self.cut_now(false);
+                    self.throttle().await?;
+                    moved += n;
+                    at += n;
+                }
+            }
+        }
+        self.flush().await?;
+        // The map no longer points into the victims; make that durable
+        // before forgetting them, so replay never needs them again.
+        let usage = self.epoch_usage();
+        let left: Vec<u64> = victims.iter().map(|v| v.1).filter(|e| usage.iter().any(|u| u.0 == *e && u.1 > 0)).collect();
+        if !left.is_empty() {
+            return Err(ClientError::Meta(format!("volume {}: cleaner left live blocks in epochs {left:?}", self.sh.ino)));
+        }
+        self.checkpoint().await?;
+        let mut freed = 0;
+        for &(_, e, last) in &victims {
+            let nodes = self.st().epochs.iter().find(|x| x.0 == e).map(|x| x.1.clone()).unwrap_or_default();
+            match self.sh.meta.epoch_free(self.sh.ino, e).await {
+                Ok(()) => {
+                    let mut st = self.st();
+                    st.epochs.retain(|(x, _)| *x != e);
+                    st.sealed.retain(|(x, _)| *x != e);
+                    st.doomed.push((Instant::now(), e, last, nodes));
+                    freed += 1;
+                }
+                Err(ClientError::Fs(FsError::Busy)) => {} // became the checkpoint/newest: next time
+                Err(err) => return Err(err),
+            }
+        }
+        tracing::info!(ino = self.sh.ino, freed, moved, "segment cleaner pass");
+        self.purge(grace).await;
+        Ok((freed, moved))
+    }
+
+    /// Delete the chunks of freed epochs whose grace period is over (best
+    /// effort; scrub collects anything left as orphans).
+    async fn purge(&self, grace: Duration) {
+        let due: Vec<(Instant, u64, u64, Vec<u32>)> = {
+            let mut st = self.st();
+            let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.doomed).into_iter().partition(|d| d.0.elapsed() >= grace);
+            st.doomed = keep;
+            due
+        };
+        for (_, e, last, nodes) in due {
+            let (data, ino) = (&self.sh.data, self.sh.ino);
+            let mut dels = FuturesUnordered::new();
+            for seg in 1..=last {
+                for (i, &n) in nodes.iter().enumerate() {
+                    if n != NO_NODE {
+                        dels.push(async move { data.delete_shard(n, &seg_chunk(ino, e, seg, i)).await });
+                    }
+                    while dels.len() >= 64 {
+                        dels.next().await;
+                    }
+                }
+            }
+            while dels.next().await.is_some() {}
+        }
     }
 
     /// Distinct nodes holding this volume's segments (diagnostics, tests).
@@ -1193,57 +1489,102 @@ impl Shared {
         Cut { seq, entries, lbas, payload, holes }
     }
 
-    /// Where the next segment goes (reserving it): the current epoch, or a
-    /// new one.
-    async fn next_position(&self) -> Result<(u64, u64, Vec<u32>), ClientError> {
-        {
-            let mut st = self.st.lock().unwrap();
-            if let Some(w) = st.writer.as_mut() {
-                if w.next_seg <= SEGS_PER_EPOCH {
-                    w.next_seg += 1;
-                    return Ok((w.epoch, w.next_seg - 1, w.nodes.clone()));
-                }
+    /// Shards that must be durable before a segment counts as written: `k`
+    /// to decode it plus one more, so it still survives another failure.
+    /// (With every node up all `k + m` are written; fewer only while nodes
+    /// are failing, and repair restores the rest.)
+    fn write_quorum(&self) -> usize {
+        (self.k + 1).min(self.k + self.m)
+    }
+
+    /// Up nodes not recently failed, in placement order for `epoch`.
+    fn usable_nodes(&self, avoid: &HashMap<u32, Instant>, epoch: u64) -> Vec<u32> {
+        let sid = StripeId { inode: self.ino, stripe: SEG_STRIPE | epoch };
+        self.data.up_candidates(sid).into_iter().filter(|n| avoid.get(n).is_none_or(|t| t.elapsed() >= AVOID)).collect()
+    }
+
+    /// Does the next segment need a new epoch? (None yet, this one is full
+    /// or was closed, or it is degraded and a full node set is usable.)
+    fn needs_epoch(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        match &st.writer {
+            None => true,
+            Some(w) => {
+                w.next_seg > SEGS_PER_EPOCH
+                    || st.close_requested
+                    || (w.nodes.contains(&NO_NODE) && self.usable_nodes(&st.avoid, w.epoch + 1).len() >= self.k + self.m)
             }
         }
-        self.open_epoch().await?;
+    }
+
+    /// Where the next segment goes (reserving it): the current epoch, or a
+    /// new one. Nothing may be in flight when a new epoch is needed.
+    async fn next_position(&self) -> Result<(u64, u64, Vec<u32>), ClientError> {
+        if self.needs_epoch() {
+            self.open_epoch().await?;
+        }
         let mut st = self.st.lock().unwrap();
-        let w = st.writer.as_mut().expect("epoch just opened");
+        let w = st.writer.as_mut().expect("epoch open");
         w.next_seg += 1;
         Ok((w.epoch, w.next_seg - 1, w.nodes.clone()))
     }
 
+    /// Stop writing in the current epoch after segment `last`; it is sealed
+    /// there when the next epoch starts.
+    fn close_epoch(&self, last: Option<u64>) {
+        let mut st = self.st.lock().unwrap();
+        if let Some(w) = st.writer.take() {
+            st.to_seal = Some((w.epoch, last.unwrap_or(w.next_seg - 1)));
+        }
+        st.close_requested = false;
+    }
+
+    /// Start a new epoch, sealing the one we're leaving (the current
+    /// writer's, one closed after a failure, or the previous writer's when
+    /// we just took over).
     async fn open_epoch(&self) -> Result<(), ClientError> {
         let width = self.k + self.m;
-        let (guess, avoid) = {
+        let quorum = self.write_quorum();
+        let (mut nodes, to_seal) = {
             let mut st = self.st.lock().unwrap();
             st.avoid.retain(|_, t| t.elapsed() < AVOID);
-            (st.epochs.last().map_or(1, |e| e.0 + 1), st.avoid.keys().copied().collect::<HashSet<u32>>())
+            let guess = st.epochs.last().map_or(1, |e| e.0 + 1);
+            // Recently failed nodes stay out: re-trying them at once is what
+            // made a cluster-wide outage burn hundreds of epochs a second.
+            let nodes = self.usable_nodes(&st.avoid, guess);
+            if let Some(w) = &st.writer {
+                st.to_seal = Some((w.epoch, w.next_seg - 1));
+            }
+            (nodes, st.to_seal)
         };
-        let sid = StripeId { inode: self.ino, stripe: SEG_STRIPE | guess };
-        let mut nodes: Vec<u32> = self.data.up_candidates(sid).into_iter().filter(|n| !avoid.contains(n)).collect();
-        if nodes.len() < width {
-            // Not enough unblemished nodes: allow recently failed ones again.
-            nodes = self.data.up_candidates(sid);
-        }
-        if nodes.len() < width {
-            return Err(ClientError::WriteQuorum { stripe: SEG_STRIPE, acked: nodes.len(), needed: width });
+        if nodes.len() < quorum {
+            return Err(ClientError::WriteQuorum { stripe: SEG_STRIPE, acked: nodes.len(), needed: quorum });
         }
         nodes.truncate(width);
-        let inode = self.meta.epoch_start(self.ino, nodes.clone()).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
+        if nodes.len() < width {
+            // Degraded epoch: the missing (parity-end) positions get no node.
+            tracing::warn!(ino = self.ino, up = nodes.len(), width, "opening a degraded segment epoch");
+            nodes.resize(width, NO_NODE);
+        }
+        let inode = self.meta.epoch_start(self.ino, nodes.clone(), to_seal).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
         let seg = inode.seg.ok_or(ClientError::Fs(FsError::Invalid))?;
         let (epoch, recorded) = seg.epochs.last().cloned().ok_or(ClientError::Fs(FsError::Invalid))?;
         if recorded != nodes {
             return Err(ClientError::Meta("epoch raced with another writer".into()));
         }
         let mut st = self.st.lock().unwrap();
+        st.to_seal = None;
+        st.close_requested = false;
         st.epochs = seg.epochs;
+        st.sealed = seg.sealed;
         st.writer = Some(Writer { epoch, nodes, next_seg: 1 });
         Ok(())
     }
 
-    /// Store one segment's shards at (epoch, seg) on `nodes`. Err: the
-    /// nodes that failed.
-    async fn put_segment(&self, nodes: &[u32], epoch: u64, seg: u64, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> Result<(), Vec<u32>> {
+    /// Store one segment's shards at (epoch, seg) on `nodes` (positions
+    /// without a node are skipped). Returns (shards acked, nodes failed).
+    #[allow(clippy::too_many_arguments)]
+    async fn put_segment(&self, nodes: &[u32], epoch: u64, seg: u64, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> (usize, Vec<u32>) {
         let sum_blocks = summary_blocks(entries.len());
         let summary = Summary {
             kind,
@@ -1256,51 +1597,52 @@ impl Shared {
         };
         let mut slots = encode_summary(self.ino, &summary);
         slots.extend_from_slice(payload);
-        let shards = encode_segment(self.k, self.m, &slots).map_err(|_| nodes.to_vec())?;
-        let puts = futures::future::join_all(shards.into_iter().enumerate().map(|(i, sh)| {
+        let Ok(shards) = encode_segment(self.k, self.m, &slots) else {
+            return (0, nodes.iter().copied().filter(|&n| n != NO_NODE).collect());
+        };
+        let puts = futures::future::join_all(shards.into_iter().enumerate().filter(|(i, _)| nodes[*i] != NO_NODE).map(|(i, sh)| {
             let c = seg_chunk(self.ino, epoch, seg, i);
             let node = nodes[i];
             async move { (node, self.data.put_shard(node, &c, sh).await) }
         }))
         .await;
         let failed: Vec<u32> = puts.iter().filter(|(_, ok)| !ok).map(|(n, _)| *n).collect();
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(failed)
-        }
+        (puts.len() - failed.len(), failed)
     }
 
-    /// Write one segment directly (map checkpoints, with the log writer
-    /// idle), retrying in a fresh epoch if any shard write fails.
-    async fn write_segment(&self, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> Result<(u64, u64), ClientError> {
-        let mut last_err = None;
-        for _ in 0..WRITE_ATTEMPTS {
-            let (epoch, seg, nodes) = self.next_position().await?;
-            match self.put_segment(&nodes, epoch, seg, kind, entries, payload, map_bytes).await {
-                Ok(()) => return Ok((epoch, seg)),
-                Err(failed) => {
-                    tracing::warn!(ino = self.ino, epoch, seg, ?failed, "segment write failed; moving to a new epoch");
-                    last_err = Some(self.abandon_epoch(epoch, &failed));
-                }
-            }
-        }
-        Err(last_err.expect("at least one attempt"))
-    }
-
-    /// A segment write in `epoch` failed on `failed`: avoid those nodes for
-    /// a while and start a new epoch for the next segment.
-    fn abandon_epoch(&self, epoch: u64, failed: &[u32]) -> ClientError {
+    fn avoid_nodes(&self, failed: &[u32]) {
         let mut st = self.st.lock().unwrap();
         let now = Instant::now();
         for n in failed {
             st.avoid.insert(*n, now);
         }
-        if st.writer.as_ref().is_some_and(|w| w.epoch == epoch) {
-            st.writer = None;
+    }
+
+    /// Write one segment directly (map checkpoints, with the log writer
+    /// idle). Succeeds once `write_quorum` shards are durable; a shard
+    /// failure also closes the epoch so the next segment goes to healthy
+    /// nodes. Below the quorum it retries in a new epoch, with a backoff.
+    async fn write_segment(&self, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> Result<(u64, u64), ClientError> {
+        let mut last_err = None;
+        for attempt in 0..WRITE_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+            }
+            let (epoch, seg, nodes) = self.next_position().await?;
+            let (acked, failed) = self.put_segment(&nodes, epoch, seg, kind, entries, payload, map_bytes).await;
+            self.avoid_nodes(&failed);
+            if acked >= self.write_quorum() {
+                if !failed.is_empty() {
+                    tracing::warn!(ino = self.ino, epoch, seg, ?failed, acked, "segment written degraded; closing the epoch");
+                    self.close_epoch(None);
+                }
+                return Ok((epoch, seg));
+            }
+            tracing::warn!(ino = self.ino, epoch, seg, ?failed, acked, "segment write failed; retrying in a new epoch");
+            self.close_epoch(Some(seg - 1));
+            last_err = Some(ClientError::WriteQuorum { stripe: SEG_STRIPE | epoch, acked, needed: self.write_quorum() });
         }
-        let width = self.k + self.m;
-        ClientError::WriteQuorum { stripe: SEG_STRIPE | epoch, acked: width.saturating_sub(failed.len()), needed: width }
+        Err(last_err.expect("at least one attempt"))
     }
 
     /// Move durable cuts into the map, in log order, as far as they go.
@@ -1338,14 +1680,16 @@ impl Shared {
 }
 
 /// The log writer: writes cut segments in order, up to `WINDOW` at once
-/// (each shard put runs on its own task, so encoding runs in parallel too),
-/// and applies them to the map in order. See `SegVolume`.
+/// (each segment on its own task, so encoding runs in parallel too), and
+/// applies them to the map in order. See `SegVolume`.
 async fn log_writer(sh: Arc<Shared>) {
-    let mut inflight: tokio::task::JoinSet<(u64, u64, u64, Result<(), Vec<u32>>)> = tokio::task::JoinSet::new();
+    type Done = (u64, u64, u64, usize, Vec<u32>); // seq, epoch, seg, acked, failed
+    let mut inflight: tokio::task::JoinSet<Done> = tokio::task::JoinSet::new();
     // Durable but waiting for an earlier cut: seq -> (epoch, segment).
     let mut done: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     let mut next_issue: Option<u64> = None;
     let mut attempts: HashMap<u64, usize> = HashMap::new();
+    let quorum = sh.write_quorum();
     loop {
         // Issue cuts in order while there's room in the window.
         while inflight.len() < WINDOW {
@@ -1358,22 +1702,24 @@ async fn log_writer(sh: Arc<Shared>) {
                 st.cuts.get((ni - st.applied) as usize).cloned()
             };
             let Some(cut) = cut else { break };
+            // An epoch is sealed at its last durable segment: let the ones
+            // in flight land before leaving it.
+            if !inflight.is_empty() && sh.needs_epoch() {
+                break;
+            }
             match sh.next_position().await {
                 Ok((epoch, seg, nodes)) => {
                     let sh = sh.clone();
                     next_issue = Some(cut.seq + 1);
                     inflight.spawn(async move {
-                        let r = sh.put_segment(&nodes, epoch, seg, KIND_DATA, &cut.entries, &cut.payload, 0).await;
-                        (cut.seq, epoch, seg, r)
+                        let (acked, failed) = sh.put_segment(&nodes, epoch, seg, KIND_DATA, &cut.entries, &cut.payload, 0).await;
+                        (cut.seq, epoch, seg, acked, failed)
                     });
                 }
                 Err(e) => {
                     tracing::warn!(ino = sh.ino, error = %e, "segment log: cannot open an epoch");
-                    // Retry from this cut when the error is cleared.
-                    next_issue = Some(cut.seq);
-                    if inflight.is_empty() {
-                        sh.fail(e.into());
-                    }
+                    next_issue = Some(cut.seq); // retry from here once the error is cleared
+                    sh.fail(e.into());
                     break;
                 }
             }
@@ -1392,48 +1738,49 @@ async fn log_writer(sh: Arc<Shared>) {
             }
             continue;
         }
-        let Some(Ok((seq, epoch, seg, r))) = inflight.join_next().await else {
+        let Some(Ok((seq, epoch, seg, acked, failed))) = inflight.join_next().await else {
             sh.fail(LogError::Other("segment write task failed".into()));
             return;
         };
-        let failed = match r {
-            Ok(()) => {
-                done.insert(seq, (epoch, seg));
-                sh.apply_done(&mut done);
-                continue;
+        sh.avoid_nodes(&failed);
+        if acked >= quorum {
+            if !failed.is_empty() {
+                // Written, but short of shards: later segments go to a new
+                // epoch on healthy nodes; repair fills this one in.
+                tracing::warn!(ino = sh.ino, epoch, seg, ?failed, acked, "segment written degraded; closing the epoch");
+                sh.st.lock().unwrap().close_requested = true;
             }
-            Err(f) => f,
-        };
-        // A segment failed: let the rest finish, keep what precedes the
-        // first failure, and write that one and everything after it again
-        // in a new epoch.
-        let (mut first_fail, mut fail_epoch, mut nodes_failed) = (seq, epoch, failed);
+            done.insert(seq, (epoch, seg));
+            sh.apply_done(&mut done);
+            continue;
+        }
+        // Not durable enough: let the rest finish, keep what precedes the
+        // first failure, close the epoch just before it, and write that
+        // segment and everything after it again in a new epoch.
+        let (mut first_fail, mut fail_seg, mut nodes_failed) = (seq, seg, failed);
         while let Some(j) = inflight.join_next().await {
-            let Ok((s, e, g, r)) = j else { continue };
-            match r {
-                Ok(()) => {
-                    done.insert(s, (e, g));
-                }
-                Err(f) => {
-                    if s < first_fail {
-                        (first_fail, fail_epoch) = (s, e);
-                    }
-                    nodes_failed.extend(f);
-                }
+            let Ok((s, e, g, a, f)) = j else { continue };
+            debug_assert_eq!(e, epoch, "segments in flight share one epoch");
+            sh.avoid_nodes(&f);
+            if a >= quorum {
+                done.insert(s, (e, g));
+            } else if s < first_fail {
+                (first_fail, fail_seg) = (s, g);
             }
+            nodes_failed.extend(f);
         }
         done.retain(|&s, _| s < first_fail);
         sh.apply_done(&mut done);
-        tracing::warn!(ino = sh.ino, epoch = fail_epoch, seq = first_fail, failed = ?nodes_failed, "segment write failed; rewriting from it in a new epoch");
-        let err = sh.abandon_epoch(fail_epoch, &nodes_failed);
-        // Positions past the failure in any epoch are abandoned too.
-        sh.st.lock().unwrap().writer = None;
+        tracing::warn!(ino = sh.ino, epoch, seg = fail_seg, failed = ?nodes_failed, "segment write failed; rewriting from it in a new epoch");
+        sh.close_epoch(Some(fail_seg - 1));
         next_issue = Some(first_fail);
         let a = attempts.entry(first_fail).or_insert(0);
         *a += 1;
         if *a >= WRITE_ATTEMPTS {
             attempts.remove(&first_fail);
-            sh.fail(err.into());
+            sh.fail(LogError::Quorum { stripe: SEG_STRIPE | epoch, acked, needed: quorum });
+        } else {
+            tokio::time::sleep(Duration::from_millis(50 << *a)).await;
         }
     }
 }

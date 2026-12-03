@@ -61,9 +61,35 @@ pub struct SegLog {
     /// (epoch, nodes: one per shard, k data then m parity), ascending.
     pub epochs: Vec<(u64, Vec<u32>)>,
     pub checkpoint: Option<MapCheckpoint>,
+    /// (epoch, last segment) of epochs a writer has moved on from: every
+    /// segment up to that number was written, so replay failing to decode
+    /// one of them is data loss, not an unacknowledged tail.
+    #[serde(default)]
+    pub sealed: Vec<(u64, u64)>,
+    /// Snapshots: each pins a map checkpoint (and every epoch its map
+    /// points into, which the cleaner then leaves alone).
+    #[serde(default)]
+    pub snapshots: Vec<SegSnap>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegSnap {
+    pub name: String,
+    pub ckpt: MapCheckpoint,
+    pub size: u64,
+    pub created: i64,
 }
 
 impl SegLog {
+    pub fn snapshot(&self, name: &str) -> Option<&SegSnap> {
+        self.snapshots.iter().find(|s| s.name == name)
+    }
+
+    /// Last segment of a sealed epoch.
+    pub fn sealed(&self, epoch: u64) -> Option<u64> {
+        self.sealed.iter().find(|(e, _)| *e == epoch).map(|(_, n)| *n)
+    }
+
     pub fn nodes(&self, epoch: u64) -> Option<&[u32]> {
         self.epochs.iter().find(|(e, _)| *e == epoch).map(|(_, n)| n.as_slice())
     }
@@ -245,13 +271,27 @@ pub enum Op {
     /// Make an empty file a segment-log volume. Level 3.
     SegInit { ino: u64 },
     /// Open the next segment epoch on `nodes` (epoch assigned at apply:
-    /// previous + 1). Level 3.
-    EpochStart { ino: u64, nodes: Vec<u32> },
+    /// previous + 1), sealing the writer's previous epoch at its last
+    /// segment (`seal`: (epoch, last segment)). Level 3.
+    EpochStart {
+        ino: u64,
+        nodes: Vec<u32>,
+        #[serde(default)]
+        seal: Option<(u64, u64)>,
+    },
     /// Record a block-map checkpoint written into the log. Level 3.
     MapCheckpoint { ino: u64, ckpt: MapCheckpoint },
     /// Move shards of a segment epoch (repair/rebalance). Conditional:
     /// refused with ESTALE unless the epoch's nodes are still `old`. Level 3.
     UpdateEpochPlacement { ino: u64, epoch: u64, old: Vec<u32>, nodes: Vec<u32> },
+    /// The cleaner moved every live block out of a sealed epoch: forget it
+    /// (its chunks are then garbage). Never the newest epoch, nor the one
+    /// holding the current map checkpoint. Level 3.
+    EpochFree { ino: u64, epoch: u64 },
+    /// Pin a map checkpoint the writer just took as snapshot `name`. Level 3.
+    SegSnapshot { ino: u64, name: String, ckpt: MapCheckpoint, size: u64, now: i64 },
+    /// Drop a segment-volume snapshot (its epochs become cleanable). Level 3.
+    SegSnapshotDelete { ino: u64, name: String },
 }
 
 /// Highest cluster feature level this build understands.
@@ -267,7 +307,7 @@ pub enum Op {
 /// |-------|------|
 /// | 1     | everything up to and including `SetLevel` (the baseline) |
 /// | 2     | `SetNodeDomain` (failure domains) |
-/// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement` (segment-log volumes) |
+/// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`, `SegSnapshot`, `SegSnapshotDelete` (segment-log volumes) |
 pub const MAX_LEVEL: u32 = 3;
 
 impl Op {
@@ -275,7 +315,10 @@ impl Op {
     pub fn min_level(&self) -> u32 {
         match self {
             Op::SetNodeDomain { .. } => 2,
-            Op::SegInit { .. } | Op::EpochStart { .. } | Op::MapCheckpoint { .. } | Op::UpdateEpochPlacement { .. } => 3,
+            Op::SegInit { .. } | Op::EpochStart { .. } | Op::MapCheckpoint { .. } | Op::UpdateEpochPlacement { .. }
+            | Op::EpochFree { .. }
+            | Op::SegSnapshot { .. }
+            | Op::SegSnapshotDelete { .. } => 3,
             _ => 1,
         }
     }
@@ -544,7 +587,9 @@ impl Fs {
     }
 
     pub fn snapshots(&self, ino: u64) -> FsResult<Vec<SnapshotInfo>> {
-        self.get(ino)?;
+        if let Some(seg) = &self.get(ino)?.seg {
+            return Ok(seg.snapshots.iter().map(|s| SnapshotInfo { name: s.name.clone(), size: s.size, created_ns: s.created }).collect());
+        }
         Ok(self
             .snaps
             .get(&ino)
@@ -857,14 +902,47 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
             }
-            Op::EpochStart { ino, nodes } => {
-                if self.get(*ino)?.seg.is_none() {
+            Op::EpochStart { ino, nodes, seal } => {
+                let log = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                // Sealing twice with the same end is harmless (a retried
+                // request); a different end for a sealed epoch is not.
+                if let Some((e, n)) = seal {
+                    if log.nodes(*e).is_none() || log.sealed(*e).is_some_and(|m| m != *n) {
+                        return Err(FsError::Invalid);
+                    }
+                }
+                // NO_NODE marks a shard position with no node (a degraded
+                // epoch, written while too few nodes were up).
+                let real: Vec<&u32> = nodes.iter().filter(|&&n| n != NO_NODE).collect();
+                let distinct: std::collections::HashSet<_> = real.iter().collect();
+                if real.is_empty() || distinct.len() != real.len() || real.iter().any(|n| !self.nodes.contains_key(n)) {
                     return Err(FsError::Invalid);
                 }
-                let distinct: std::collections::HashSet<_> = nodes.iter().collect();
-                if nodes.is_empty() || distinct.len() != nodes.len() || nodes.iter().any(|n| !self.nodes.contains_key(n)) {
+            }
+            Op::EpochFree { ino, epoch } => {
+                let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                seg.nodes(*epoch).ok_or(FsError::NotFound)?;
+                if seg.sealed(*epoch).is_none()
+                    || seg.epochs.last().is_some_and(|(e, _)| e == epoch)
+                    || seg.checkpoint.is_some_and(|c| c.epoch == *epoch)
+                    || seg.snapshots.iter().any(|s| s.ckpt.epoch == *epoch)
+                {
+                    return Err(FsError::Busy);
+                }
+            }
+            Op::SegSnapshot { ino, name, ckpt, .. } => {
+                check_snap_name(name)?;
+                let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                if seg.snapshot(name).is_some() {
+                    return Err(FsError::Exists);
+                }
+                if seg.nodes(ckpt.epoch).is_none() || ckpt.nsegs == 0 {
                     return Err(FsError::Invalid);
                 }
+            }
+            Op::SegSnapshotDelete { ino, name } => {
+                let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                seg.snapshot(name).ok_or(FsError::NotFound)?;
             }
             Op::UpdateEpochPlacement { ino, epoch, old, nodes } => {
                 let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
@@ -872,8 +950,9 @@ impl Fs {
                 if cur != old.as_slice() {
                     return Err(FsError::Stale);
                 }
-                let distinct: std::collections::HashSet<_> = nodes.iter().collect();
-                if nodes.len() != old.len() || distinct.len() != nodes.len() || nodes.iter().any(|n| !self.nodes.contains_key(n)) {
+                let real: Vec<&u32> = nodes.iter().filter(|&&n| n != NO_NODE).collect();
+                let distinct: std::collections::HashSet<_> = real.iter().collect();
+                if nodes.len() != old.len() || distinct.len() != real.len() || real.iter().any(|n| !self.nodes.contains_key(n)) {
                     return Err(FsError::Invalid);
                 }
             }
@@ -1095,13 +1174,31 @@ impl Fs {
             Op::SegInit { ino } => {
                 self.inodes.get_mut(&ino).unwrap().seg = Some(SegLog::default());
             }
-            Op::EpochStart { ino, nodes } => {
+            Op::EpochStart { ino, nodes, seal } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
+                if let Some(s) = seal {
+                    if !seg.sealed.contains(&s) {
+                        seg.sealed.push(s);
+                    }
+                }
                 let epoch = seg.epochs.last().map_or(1, |(e, _)| e + 1);
                 seg.epochs.push((epoch, nodes));
             }
             Op::MapCheckpoint { ino, ckpt } => {
                 self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().checkpoint = Some(ckpt);
+            }
+            Op::SegSnapshot { ino, name, ckpt, size, now } => {
+                let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
+                seg.snapshots.push(SegSnap { name, ckpt, size, created: now });
+            }
+            Op::SegSnapshotDelete { ino, name } => {
+                let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
+                seg.snapshots.retain(|s| s.name != name);
+            }
+            Op::EpochFree { ino, epoch } => {
+                let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
+                seg.epochs.retain(|(e, _)| *e != epoch);
+                seg.sealed.retain(|(e, _)| *e != epoch);
             }
             Op::UpdateEpochPlacement { ino, epoch, nodes, .. } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();

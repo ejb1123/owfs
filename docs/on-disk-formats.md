@@ -134,7 +134,7 @@ leader, and reports why.
 |---|---|
 | 1 | baseline: every op up to and including `SetLevel` |
 | 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
-| 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement` (segment-log volumes); `Inode.seg` |
+| 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
