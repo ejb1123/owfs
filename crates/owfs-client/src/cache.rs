@@ -737,34 +737,46 @@ impl StripeCache {
             }
             self.last_refresh = Instant::now();
         }
-        let dirty = std::mem::take(&mut self.dirty);
+        let taken = std::mem::take(&mut self.dirty);
         let (sb, size, ino, data) = (self.sb(), self.size, self.ino, &self.data);
 
         // 1. New versions for every dirty data stripe (holes need no data),
-        //    up to FLUSH_PARALLELISM at a time.
-        let mut written = Vec::with_capacity(dirty.len());
-        let mut pending = dirty.iter();
-        let mut inflight = FuturesUnordered::new();
+        //    up to FLUSH_PARALLELISM at a time, each on its own task so
+        //    encoding runs on several cores. Buffers travel with the task
+        //    and come back with its result.
+        let mut written = Vec::with_capacity(taken.len());
+        let mut dirty: BTreeMap<u64, Slot> = BTreeMap::new();
+        let mut pending = taken.into_iter();
+        let mut inflight = tokio::task::JoinSet::new();
         let mut failure = None;
         loop {
-            while inflight.len() < FLUSH_PARALLELISM {
-                let Some((&stripe, slot)) = pending.next() else { break };
-                inflight.push(write_slot(data, ino, stripe, slot, size, sb));
+            while failure.is_none() && inflight.len() < FLUSH_PARALLELISM {
+                let Some((stripe, slot)) = pending.next() else { break };
+                let data = data.clone();
+                inflight.spawn(async move {
+                    let r = write_slot(&data, ino, stripe, &slot, size, sb).await;
+                    (stripe, slot, r)
+                });
             }
-            match inflight.next().await {
-                Some(Ok(w)) => written.push(w),
-                Some(Err(e)) => {
-                    failure = Some(e);
-                    break;
+            // After a failure, still collect the rest: their buffers are
+            // the only copy of that data.
+            match inflight.join_next().await {
+                Some(Ok((stripe, slot, r))) => {
+                    dirty.insert(stripe, slot);
+                    match r {
+                        Ok(w) => written.push(w),
+                        Err(e) => failure = failure.or(Some(e)),
+                    }
                 }
+                Some(Err(e)) => std::panic::resume_unwind(e.into_panic()),
                 None => break,
             }
         }
-        drop(inflight);
         if let Some(e) = failure {
             // Nothing committed: the previous versions are intact. Keep the
             // dirty data so a retry can succeed. (Versions that did get
             // written before the failure are orphans for scrub.)
+            dirty.extend(pending);
             self.dirty = dirty;
             return Err(e);
         }

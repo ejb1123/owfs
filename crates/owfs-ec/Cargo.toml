@@ -7,4 +7,4 @@ license.workspace = true
 [dependencies]
 owfs-core.workspace = true
 thiserror.workspace = true
-reed-solomon-erasure = "6"
+reed-solomon-erasure = { version = "6", features = ["simd-accel"] }

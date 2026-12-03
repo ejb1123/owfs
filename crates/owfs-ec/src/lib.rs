@@ -129,3 +129,26 @@ mod tests {
         assert!(decode_stripe(&l, opt, 100).is_err());
     }
 }
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// Encode throughput. Ignored by default:
+    /// `cargo test --release -p owfs-ec encode_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn encode_throughput() {
+        for (k, m) in [(3u8, 2u8), (4, 2)] {
+            let l = StripeLayout::new(k, m, 64 * 1024).unwrap();
+            let data = vec![7u8; l.stripe_bytes()];
+            let n = 2000;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(encode_stripe(&l, &data).unwrap());
+            }
+            let s = t.elapsed().as_secs_f64();
+            eprintln!("{k}+{m} 64 KiB chunks: {:.0} MiB/s of data per core", (n * l.stripe_bytes()) as f64 / s / (1 << 20) as f64);
+        }
+    }
+}
