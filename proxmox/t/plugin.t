@@ -10,8 +10,8 @@ use PVE::Storage;
 use PVE::Storage::Custom::OwfsPlugin;
 
 my $P = 'PVE::Storage::Custom::OwfsPlugin';
-my $meta = $ENV{OWFS_META} or plan skip_all => 'set OWFS_META';
-my $scfg = { 'owfs-meta' => $meta, 'owfs-nbd-socket' => $ENV{OWFS_NBD_SOCKET} // '/run/owfs/nbd.sock' };
+my ($meta) = ($ENV{OWFS_META} // '') =~ /^(.+)$/ or plan skip_all => 'set OWFS_META';
+my $scfg = { 'owfs-meta' => $meta, 'owfs-nbd-socket' => (($ENV{OWFS_NBD_SOCKET} // '/run/owfs/nbd.sock') =~ /^(.+)$/)[0] };
 my $sid = 'owfs';
 
 sub qemu {   # run a QEMU tool, return (exit code, output)

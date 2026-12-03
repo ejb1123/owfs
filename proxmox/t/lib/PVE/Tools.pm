@@ -7,6 +7,11 @@ use IPC::Open3;
 use Symbol 'gensym';
 use File::Path ();
 use base 'Exporter';
+# Like Proxmox's own (taint-mode) tools: a clean PATH for exec.
+BEGIN {
+    $ENV{PATH} = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+    delete @ENV{qw(IFS CDPATH ENV BASH_ENV)};
+}
 our @EXPORT_OK = qw(run_command file_get_contents file_set_contents);
 
 sub run_command {

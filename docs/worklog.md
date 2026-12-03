@@ -207,3 +207,13 @@ existing mapping, and `free_image` disconnects NBD/ublk devices still
 serving the volume. Regression tests in plugin-ublk.t / plugin-api.t.
 Stripes + NBD storage passed the whole real-PVE VM matrix (live migration
 under fsync load, snapshots with RAM, vzdump/restore, move-disk, clones).
+
+**Integration:** perf + rdma + Proxmox fixes merged into phase2 (131 tests).
+**Proxmox round 2 fixes:** taint mode (`pct` runs `perl -T`): everything from
+command output, files, readlink or glob is validated before exec/unlink;
+owfs-meta validated; plugin tests now run with `prove -T`. Rollback detaches
+this node's NBD/ublk mapping first (stale page cache) or refuses if in use.
+Two storage entries on one cluster: each lists only its layout's volumes;
+disk names are chosen cluster-wide. owfs-ublk: kill_dev ran on a tokio
+worker; with today's 4-worker default an unmap right after map could hang in
+del_gendisk (1 in 8); now spawn_blocking (0 in 56).

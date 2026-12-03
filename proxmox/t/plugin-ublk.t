@@ -12,9 +12,9 @@ use PVE::Storage;
 use PVE::Storage::Custom::OwfsPlugin;
 
 my $P = 'PVE::Storage::Custom::OwfsPlugin';
-my $meta = $ENV{OWFS_META} or plan skip_all => 'set OWFS_META';
+my ($meta) = ($ENV{OWFS_META} // '') =~ /^(.+)$/ or plan skip_all => 'set OWFS_META';
 $ENV{OWFS_UBLK} or plan skip_all => 'set OWFS_UBLK (owfs-ublk command, as root)';
-@PVE::Storage::Custom::OwfsPlugin::UBLK = split ' ', $ENV{OWFS_UBLK};
+@PVE::Storage::Custom::OwfsPlugin::UBLK = map { /^(.+)$/ } split ' ', $ENV{OWFS_UBLK};
 $PVE::Storage::Custom::OwfsPlugin::DEV_DIR = tempdir(CLEANUP => 1);
 my $dir = $PVE::Storage::Custom::OwfsPlugin::DEV_DIR;
 my $scfg = { 'owfs-meta' => $meta, 'owfs-attach' => 'ublk' };

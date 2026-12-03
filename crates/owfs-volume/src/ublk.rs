@@ -276,9 +276,15 @@ fn serve(o: MapOpts) -> i32 {
             _ = tokio::signal::ctrl_c() => {}
         }
         tracing::info!("stopping device");
-        if let Ok(c) = UblkCtrl::new_simple(id) {
-            let _ = c.kill_dev();
-        }
+        // kill_dev blocks until the kernel has drained the device, which
+        // needs in-flight requests answered by this runtime: never block a
+        // worker on it.
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(c) = UblkCtrl::new_simple(id) {
+                let _ = c.kill_dev();
+            }
+        })
+        .await;
     });
     let result = ctrl.run_target(tgt_init, q_fn, on_ready);
     drop(ctrl); // deletes the device
