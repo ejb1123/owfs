@@ -418,7 +418,10 @@ fn fail_all(p: &Mutex<HashMap<u64, oneshot::Sender<Reply>>>) {
 pub struct WireClient {
     addr: String,
     token: Option<String>,
-    conns: tokio::sync::Mutex<Vec<Option<Arc<Conn>>>>,
+    /// Live connections; requests only read-lock this.
+    conns: std::sync::RwLock<Vec<Option<Arc<Conn>>>>,
+    /// Held while (re)connecting, so concurrent requests don't all dial.
+    connecting: tokio::sync::Mutex<()>,
     next: AtomicUsize,
     ids: AtomicU64,
     timeout: Duration,
@@ -433,7 +436,8 @@ impl WireClient {
         Self {
             addr: addr.into(),
             token,
-            conns: tokio::sync::Mutex::new((0..POOL).map(|_| None).collect()),
+            conns: std::sync::RwLock::new((0..POOL).map(|_| None).collect()),
+            connecting: tokio::sync::Mutex::new(()),
             next: AtomicUsize::new(0),
             ids: AtomicU64::new(1),
             timeout: Duration::from_secs(10),
@@ -448,14 +452,16 @@ impl WireClient {
 
     async fn conn(&self) -> io::Result<Arc<Conn>> {
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % POOL;
-        let mut conns = self.conns.lock().await;
-        if let Some(c) = &conns[slot] {
-            if c.alive.load(Ordering::Relaxed) {
-                return Ok(c.clone());
-            }
+        let live = |conns: &Vec<Option<Arc<Conn>>>| conns[slot].as_ref().filter(|c| c.alive.load(Ordering::Relaxed)).cloned();
+        if let Some(c) = live(&self.conns.read().unwrap()) {
+            return Ok(c);
+        }
+        let _dialing = self.connecting.lock().await;
+        if let Some(c) = live(&self.conns.read().unwrap()) {
+            return Ok(c); // someone else just connected it
         }
         let c = Arc::new(Conn::connect(&self.addr, self.token.as_deref()).await?);
-        conns[slot] = Some(c.clone());
+        self.conns.write().unwrap()[slot] = Some(c.clone());
         Ok(c)
     }
 

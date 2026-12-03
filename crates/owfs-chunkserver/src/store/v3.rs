@@ -415,7 +415,8 @@ struct Inner {
     io: IoEngine,
     geo: Geometry,
     info: FormatInfo,
-    state: Mutex<State>,
+    /// Lookups (every read) share it; puts and deletes take it briefly.
+    state: std::sync::RwLock<State>,
     tail: tokio::sync::Mutex<Tail>,
     /// Records queued for the next log write (group append).
     queued: Mutex<Vec<PendingRec>>,
@@ -522,7 +523,7 @@ impl ExtentStore {
                 io,
                 geo,
                 info,
-                state: Mutex::new(State { map, alloc }),
+                state: std::sync::RwLock::new(State { map, alloc }),
                 tail: tokio::sync::Mutex::new(Tail { region, gen, pos, next_seq, chain, image, index, hs_counter: counter }),
                 queued: Mutex::new(Vec::new()),
             }),
@@ -542,13 +543,13 @@ impl ExtentStore {
     }
 
     pub fn usage(&self) -> (u64, u64) {
-        let st = self.inner.state.lock().unwrap();
+        let st = self.inner.state.read().unwrap();
         let total = (self.inner.geo.data_end - self.inner.geo.data_off) / BLOCK as u64;
         ((total - st.alloc.free_blocks) * BLOCK as u64, total * BLOCK as u64)
     }
 
     pub fn chunks(&self) -> usize {
-        self.inner.state.lock().unwrap().map.len()
+        self.inner.state.read().unwrap().map.len()
     }
 
     fn writable(&self) -> Result<(), StoreError> {
@@ -721,7 +722,7 @@ impl ExtentStore {
         let _ = full;
         // Committed puts keep their place; the seq numbers changed, update them.
         {
-            let mut st = self.inner.state.lock().unwrap();
+            let mut st = self.inner.state.write().unwrap();
             for (k, l) in st.map.iter_mut() {
                 if let Some(n) = index.get(k) {
                     if n.start == l.start {
@@ -744,7 +745,7 @@ impl ExtentStore {
         let k = key(id);
         let len = payload.len() as u32;
         let nblocks = blocks_for(len);
-        let start = self.inner.state.lock().unwrap().alloc.alloc(1 + nblocks).ok_or(StoreError::NoSpace)?;
+        let start = self.inner.state.write().unwrap().alloc.alloc(1 + nblocks).ok_or(StoreError::NoSpace)?;
 
         let mut buf = AlignedBuf::with_data((1 + nblocks as usize) * BLOCK, BLOCK, payload);
         let hcrc = encode_header(&k, len, &block_crcs(payload), &mut buf);
@@ -764,12 +765,12 @@ impl ExtentStore {
                 // Never acknowledged. If the record made it to the log, a
                 // delete record keeps replay from resurrecting it.
                 let _ = self.append(DEL, k, None).await;
-                self.inner.state.lock().unwrap().alloc.release(start, 1 + nblocks);
+                self.inner.state.write().unwrap().alloc.release(start, 1 + nblocks);
                 return Err(e);
             }
         };
         let loc = Loc { seq, ..loc };
-        let mut st = self.inner.state.lock().unwrap();
+        let mut st = self.inner.state.write().unwrap();
         let freed = match st.map.get(&k) {
             Some(cur) if cur.seq > seq => Some(loc), // a racing newer put won
             _ => st.map.insert(k, loc),
@@ -781,7 +782,7 @@ impl ExtentStore {
     }
 
     fn lookup(&self, k: &Key) -> Option<Loc> {
-        self.inner.state.lock().unwrap().map.get(k).copied()
+        self.inner.state.read().unwrap().map.get(k).copied()
     }
 
     pub async fn get(&self, id: &ChunkId) -> Result<Vec<u8>, StoreError> {
@@ -845,22 +846,22 @@ impl ExtentStore {
     pub async fn delete(&self, id: &ChunkId) -> Result<(), StoreError> {
         self.writable()?;
         let k = key(id);
-        let loc = self.inner.state.lock().unwrap().map.remove(&k).ok_or(StoreError::NotFound)?;
+        let loc = self.inner.state.write().unwrap().map.remove(&k).ok_or(StoreError::NotFound)?;
         let done = async {
             self.append(DEL, k, None).await?;
             self.inner.io.flush().await?; // a delete must not resurrect after a crash
             Ok::<(), StoreError>(())
         };
         if let Err(e) = done.await {
-            self.inner.state.lock().unwrap().map.entry(k).or_insert(loc);
+            self.inner.state.write().unwrap().map.entry(k).or_insert(loc);
             return Err(e);
         }
-        self.inner.state.lock().unwrap().alloc.release(loc.start, loc.blocks());
+        self.inner.state.write().unwrap().alloc.release(loc.start, loc.blocks());
         Ok(())
     }
 
     pub fn list_stripe(&self, stripe: &StripeId) -> Result<Vec<(u64, u8)>, StoreError> {
-        let st = self.inner.state.lock().unwrap();
+        let st = self.inner.state.read().unwrap();
         let lo = (stripe.inode, stripe.stripe, 0, 0);
         let hi = (stripe.inode, stripe.stripe, u64::MAX, u8::MAX);
         Ok(st.map.range(lo..=hi).map(|(k, _)| (k.2, k.3)).collect())
@@ -879,7 +880,7 @@ impl ExtentStore {
     }
 
     pub fn inventory(&self) -> Vec<ChunkId> {
-        self.inner.state.lock().unwrap().map.keys().map(chunk_id).collect()
+        self.inner.state.read().unwrap().map.keys().map(chunk_id).collect()
     }
 
     #[cfg(test)]

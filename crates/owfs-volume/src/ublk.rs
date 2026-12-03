@@ -152,7 +152,11 @@ struct Req {
 }
 
 fn serve(o: MapOpts) -> i32 {
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(owfs_core::worker_threads(4)) // one process per volume
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
     let opened = rt.block_on(async {
         let vols = Volumes::connect(&o.meta).await.map_err(|e| e.to_string())?;
         let s = Session::open(&vols, &o.export, o.max_dirty).await.map_err(|e| e.to_string())?;

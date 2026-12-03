@@ -124,7 +124,7 @@ pub struct Client {
     nodes: Arc<RwLock<NodeTable>>,
     /// Binary data-protocol connection pools, per node (keyed with its URL
     /// so a node that moves gets a fresh pool).
-    wire: Arc<std::sync::Mutex<HashMap<u32, (String, Arc<owfs_wire::WireClient>)>>>,
+    wire: Arc<RwLock<HashMap<u32, (String, Arc<owfs_wire::WireClient>)>>>,
     layout: StripeLayout,
     quorum: WriteQuorum,
     http: reqwest::Client,
@@ -206,8 +206,19 @@ impl Client {
 
     /// The binary-protocol client for a node.
     fn wire(&self, node: u32) -> Option<Arc<owfs_wire::WireClient>> {
-        let url = self.nodes.read().unwrap().urls.get(&node)?.clone();
-        let mut pools = self.wire.lock().unwrap();
+        // Every shard request comes through here: shared locks only, no
+        // allocation, unless the node is new or moved.
+        let url = {
+            let t = self.nodes.read().unwrap();
+            let url = t.urls.get(&node)?;
+            if let Some((u, w)) = self.wire.read().unwrap().get(&node) {
+                if u == url {
+                    return Some(w.clone());
+                }
+            }
+            url.clone()
+        };
+        let mut pools = self.wire.write().unwrap();
         match pools.get(&node) {
             Some((u, w)) if *u == url => Some(w.clone()),
             _ => {
