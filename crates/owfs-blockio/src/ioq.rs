@@ -185,9 +185,34 @@ mod uring {
         /// A read of the doorbell eventfd is outstanding (into `bell_buf`).
         bell_armed: bool,
         bell_buf: Box<[u8; 8]>,
+        /// IORING_SETUP_IOPOLL: completions are only found by entering the
+        /// kernel, and the doorbell can't live on this ring.
+        iopoll: bool,
     }
 
     /// `OWFS_IO_SQPOLL=<idle ms>`: use SQPOLL rings (off by default).
+    /// `OWFS_IO_IOPOLL=1`: polled completions (IORING_SETUP_IOPOLL), only
+    /// for a block device whose queue has polling enabled (NVMe needs
+    /// `nvme.poll_queues` > 0); otherwise a warning and interrupts.
+    fn iopoll_wanted(fd: RawFd) -> bool {
+        if !matches!(std::env::var("OWFS_IO_IOPOLL").as_deref().map(str::trim), Ok("1" | "on" | "true")) {
+            return false;
+        }
+        // SAFETY: fstat on a valid fd into a zeroed struct.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_mode & libc::S_IFMT != libc::S_IFBLK {
+            tracing::warn!("OWFS_IO_IOPOLL ignored: not a block device");
+            return false;
+        }
+        let (maj, min) = (libc::major(st.st_rdev), libc::minor(st.st_rdev));
+        let poll = std::fs::read_to_string(format!("/sys/dev/block/{maj}:{min}/queue/io_poll")).unwrap_or_default();
+        if poll.trim() != "1" {
+            tracing::warn!(maj, min, "OWFS_IO_IOPOLL ignored: the device has no polled queues (nvme.poll_queues=0?)");
+            return false;
+        }
+        true
+    }
+
     fn sqpoll_idle() -> Option<u32> {
         std::env::var("OWFS_IO_SQPOLL").ok().and_then(|v| v.trim().parse().ok()).filter(|&ms: &u32| ms > 0)
     }
@@ -197,13 +222,19 @@ mod uring {
         /// (old kernels, some container seccomp profiles).
         pub fn new(dev: Arc<FileDevice>, depth: u32) -> io::Result<Self> {
             // One extra entry for the doorbell read.
-            let ring = match sqpoll_idle() {
+            let fd = dev.as_raw_fd();
+            let iopoll = iopoll_wanted(fd);
+            let mut b = IoUring::builder();
+            if let Some(ms) = sqpoll_idle() {
                 // Kernel-side submission polling: a kernel thread picks up
                 // SQEs, so submitting needs no syscall while it's awake.
-                Some(ms) => IoUring::builder().setup_sqpoll(ms).build(depth + 1)?,
-                None => IoUring::new(depth + 1)?,
-            };
-            let fd = dev.as_raw_fd();
+                b.setup_sqpoll(ms);
+            }
+            if iopoll {
+                b.setup_iopoll();
+            }
+            let ring = b.build(depth + 1)?;
+            tracing::info!(sqpoll = ?sqpoll_idle(), iopoll, "io_uring queue");
             let n = depth as usize;
             Ok(Self {
                 ring,
@@ -214,6 +245,7 @@ mod uring {
                 inflight: 0,
                 bell_armed: false,
                 bell_buf: Box::new([0; 8]),
+                iopoll,
             })
         }
     }
@@ -267,7 +299,7 @@ mod uring {
                 let want = min.saturating_sub(got);
                 // Nothing to submit and no need to wait: just read the CQ
                 // (no syscall; what makes spinning cheap).
-                let idle = want == 0 && self.ring.submission().is_empty();
+                let idle = want == 0 && !self.iopoll && self.ring.submission().is_empty();
                 // One syscall both submits pending SQEs and (optionally) waits.
                 match if idle { Ok(0) } else { self.ring.submit_and_wait(want) } {
                     Ok(_) => {}
@@ -301,6 +333,9 @@ mod uring {
         }
 
         fn wait_or_bell(&mut self, out: &mut Vec<Completion>, bell: i32) -> io::Result<bool> {
+            if self.iopoll {
+                return Ok(false); // a polled ring can't wait on the eventfd
+            }
             if !self.bell_armed {
                 let sqe = opcode::Read::new(types::Fd(bell), self.bell_buf.as_mut_ptr(), 8).build().user_data(BELL);
                 // SAFETY: `bell_buf` is heap-allocated, owned by the queue,
@@ -668,7 +703,12 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
                             q.poll(&mut done, 1)?;
                         }
                         Err(mpsc::TryRecvError::Empty) => {
-                            q.wait_or_bell(&mut done, b.fd)?;
+                            if !q.wait_or_bell(&mut done, b.fd)? {
+                                // No doorbell (polled ring): I/O is in flight,
+                                // so reaping polls the device; new requests
+                                // wait at most for the next completion.
+                                q.poll(&mut done, 1)?;
+                            }
                         }
                     }
                     b.sleeping.store(false, Ordering::SeqCst);

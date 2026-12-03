@@ -28,6 +28,12 @@ QDS=${QDS:-1 16 64}
 RUNTIME=${RUNTIME:-8}
 JOBS=${JOBS:-randread randwrite}
 BIN=${BIN:-$PWD/target/release}
+# FRONT=ublk (default) maps every volume with owfs-ublk and drives it with
+# fio; FRONT=direct runs one polldrive process per volume instead (a
+# Session served like owfs-ublk serves it, without the kernel/queue-thread
+# hop; build it with: cargo build --release -p owfs-volume --example polldrive).
+FRONT=${FRONT:-ublk}
+POLLDRIVE=${POLLDRIVE:-$BIN/examples/polldrive}
 W=/dev/shm/owfs-bench-poll
 META=http://127.0.0.1:7500
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -80,6 +86,7 @@ start_cluster() {  # env for the daemons is already exported
   curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null $META/config
   sleep 1
   for i in $(seq "$N"); do ctl volume create "poll$i" --size 8G --layout segments >/dev/null; done
+  [ "$FRONT" = direct ] && return 0  # poll-direct.py opens the volumes itself
   for i in $(seq "$N"); do DEVS+=("$(OWFS_CPUS=$(pick "${UBLK_CPUS:-}" $i) OWFS_RDMA=on $BIN/owfs-ublk --meta $META map "poll$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
 }
 
@@ -119,7 +126,13 @@ for cfg in ${CONFIGS:-base}; do
     IFS=+ ; for e in $envs; do export "$e"; done; unset IFS
     trap stop_cluster EXIT
     start_cluster
-    echo "== $name (${envs:-defaults}): $N segment volumes, RDMA, chunk servers on $IP, $(nproc) CPUs"
+    echo "== $name (${envs:-defaults}): $N segment volumes via $FRONT, RDMA, chunk servers on $IP, $(nproc) CPUs"
+    if [ "$FRONT" = direct ]; then
+      W=$W python3 "$HERE/poll-direct.py" "$POLLDRIVE" $META "$N" $(numfmt --from=iec "$SIZE") "$RUNTIME" "$QDS" "$JOBS" "$name" \
+        "${CS_PIDS[@]}" $META_PID || { cp $W/*.log $LOGS/ 2>/dev/null; exit 1; }
+      stop_cluster
+      exit 0
+    fi
     # Prefill so reads hit written blocks (never-written blocks skip network and store).
     fio --direct=1 --ioengine=io_uring --rw=write --bs=1M --iodepth=32 --size="$SIZE" \
       $(for d in "${DEVS[@]}"; do echo --name="$(basename "$d")" --filename="$d"; done) --output-format=terse >/dev/null

@@ -49,6 +49,8 @@ def kind(comm):
         return "ublk"
     if comm.startswith("owfs-meta"):
         return "meta"
+    if comm.startswith("polldrive"):
+        return "client"
     return comm
 
 
@@ -58,10 +60,14 @@ def thread_kind(name):
 
 
 def report(label, b, a, fio, threads):
-    b, a = json.load(open(b)), json.load(open(a))
     j = json.load(open(fio))["jobs"][0]
     s = j["write"] if j["write"]["io_bytes"] > j["read"]["io_bytes"] else j["read"]
-    ios = s["total_ios"] or 1
+    lat = s.get("clat_ns", {}).get("mean", 0) / 1000
+    report_ios(label, json.load(open(b)), json.load(open(a)), s["total_ios"], s["iops"], lat, threads)
+
+
+def report_ios(label, b, a, ios, iops, lat, threads):
+    ios = ios or 1
     secs = a["t"] - b["t"]
     by_kind = collections.Counter()
     by_thread = collections.Counter()
@@ -73,10 +79,9 @@ def report(label, b, a, fio, threads):
     busy = lambda st: sum(st) - st[3] - st[4]
     box = (busy(a["stat"]) - busy(b["stat"])) / HZ
     us = lambda sec: sec * 1e6 / ios
-    lat = s.get("clat_ns", {}).get("mean", 0) / 1000
     own = sum(by_kind.values())
     parts = "  ".join(f"{k} {us(v):.1f}" for k, v in by_kind.most_common())
-    print(f"{label}: {s['iops']:.0f} IOPS, mean {lat:.0f} us | CPU-us/IO box {us(box):.1f} "
+    print(f"{label}: {iops:.0f} IOPS, mean {lat:.0f} us | CPU-us/IO box {us(box):.1f} "
           f"(owfs {us(own):.1f}: {parts}; rest {us(box - own):.1f}) | box cores {box / secs:.1f}")
     if threads:
         for (k, t), v in sorted(by_thread.items(), key=lambda kv: -kv[1]):
