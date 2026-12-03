@@ -55,6 +55,84 @@ Notes from building it:
 
 ## Results
 
+**Latest (round 4, 2026-12-03 19:01, phase2 `3ea2680`): all 52 checks green:
+50 PASS + 2 refusals by design** (online resize in NBD mode; linked clones on
+the segments layout). Both storages, VMs and containers, no leaked devices or
+volumes. The run held the deploy lock: no redeploy under it.
+
+### What real Proxmox found (fixed on phase2)
+
+| # | bug | found | fixed in |
+|---|---|---|---|
+| 1 | `PVE::Tools::mkdir_p` doesn't exist on real PVE (only in the stand-in): every ublk map and NBD `map_volume` (containers) died | round 1 | `961a1d9` |
+| 2 | a map that failed after connecting leaked the kernel NBD device / owfs-ublk daemon | round 1 | `961a1d9` |
+| 3 | `pct` runs Perl in taint mode (`-T`): exec/unlink of values from command output, files, globs died; devices and volumes leaked | round 2 | `46e9425` (plugin tests now run under `perl -T`) |
+| 4 | container rollback with the NBD device still attached on the node returned NUL bytes | round 2 | `46e9425` |
+| 5 | two storage entries on one cluster listed each other's volumes | round 2 | `46e9425` |
+| 6 | offline resize invisible on owfs-seg: `qm resize` activates (maps) the volume at the old size, start reuses that mapping | round 2 | `8319bdb` |
+| 7 | stripes/NBD during a rolling chunk-server restart: write lease lost after a migration handover, write-back on close failed, ENOSPC to QEMU, NBD device left connected after a CT stop (ext4 MMP blocks the other node) | round 3 | `3ea2680` |
+
+PVE behaviour worth knowing: after `qm rollback` to a RAM snapshot, qmeventd's
+`qm cleanup` for the old QEMU process holds the VM lock for up to 30 s
+(`validate.sh` waits for it).
+
+### Round 4: full table
+
+| id | check | result | time | detail |
+|---|---|---|---|---|
+| owfs-create | owfs: create VM 9101, import Debian cloud image to owfs | PASS | 6s | created 9101 (owfs:vm-9101-disk-0) |
+| owfs-boot | owfs: boot, guest write/fsync/read | PASS | 19s | write/fsync/read 64 MiB ok |
+| owfs-snap | owfs: snapshot without RAM (s1) | PASS | 2s | ok |
+| owfs-snap-ram | owfs: snapshot with RAM (s2, --vmstate 1) | PASS | 3s | ok |
+| owfs-rollback-ram | owfs: rollback to s2 (RAM): VM resumes running | PASS | 33s | running, marker at-s2 |
+| owfs-rollback | owfs: rollback to s1 (disk only), boot | PASS | 22s | marker before-s1 |
+| owfs-delsnap | owfs: delete snapshots s1, s2 | PASS | 3s | ok |
+| owfs-migrate-live | owfs: live migration pve1->pve2 while the guest writes | PASS | 15s | writer: 218 -> 257 lines, no gaps |
+| owfs-migrate-offline | owfs: offline migration back to pve1 | PASS | 25s | ok |
+| owfs-resize-offline | owfs: resize +1G while stopped | PASS | 21s | 4G |
+| owfs-resize-online | owfs: resize +1G while running (expected only with ublk) | FAIL (expected) | 1s | TASK ERROR: owfs: online resize needs 'owfs-attach ublk' (QEMU's NBD client can't grow a disk); shut the VM down to resize it |
+| owfs-move-disk | owfs: move-disk (running) owfs -> local-lvm -> owfs | PASS | 16s | owfs:vm-9101-disk-0 |
+| owfs-vzdump | owfs: vzdump (snapshot mode) to local, restore onto owfs as 9104, boot | PASS | 34s | write/fsync/read 64 MiB ok |
+| owfs-clone-full | owfs: full clone 9101 -> 9103, boot | PASS | 27s | write/fsync/read 64 MiB ok |
+| owfs-template | owfs: convert 9103 to a template | PASS | 2s | scsi0: owfs:base-9103-disk-0,discard=on,size=4G |
+| owfs-clone-linked | owfs: linked clone of template 9103 -> 9102, boot (segments: not offered) | PASS | 22s | write/fsync/read 64 MiB ok |
+| owfs-status | owfs: pvesm status / list | PASS | 2s | 8 volumes |
+| owfs-destroy | owfs: destroy 9102 9104 9103 9101, volumes gone | PASS | 20s | ok |
+| owfs-leaks | owfs: no nbd/ublk devices or volumes left on any node | PASS | 2s | no devices or volumes left |
+| owfs-seg-create | owfs-seg: create VM 9201, import Debian cloud image to owfs-seg | PASS | 8s | created 9201 (owfs-seg:vm-9201-disk-0) |
+| owfs-seg-boot | owfs-seg: boot, guest write/fsync/read | PASS | 20s | write/fsync/read 64 MiB ok |
+| owfs-seg-snap | owfs-seg: snapshot without RAM (s1) | PASS | 5s | ok |
+| owfs-seg-snap-ram | owfs-seg: snapshot with RAM (s2, --vmstate 1) | PASS | 4s | ok |
+| owfs-seg-rollback-ram | owfs-seg: rollback to s2 (RAM): VM resumes running | PASS | 33s | running, marker at-s2 |
+| owfs-seg-rollback | owfs-seg: rollback to s1 (disk only), boot | PASS | 27s | marker before-s1 |
+| owfs-seg-delsnap | owfs-seg: delete snapshots s1, s2 | PASS | 2s | ok |
+| owfs-seg-migrate-live | owfs-seg: live migration pve1->pve2 while the guest writes | PASS | 16s | writer: 194 -> 233 lines, no gaps |
+| owfs-seg-migrate-offline | owfs-seg: offline migration back to pve1 | PASS | 28s | ok |
+| owfs-seg-resize-offline | owfs-seg: resize +1G while stopped | PASS | 26s | 4G |
+| owfs-seg-resize-online | owfs-seg: resize +1G while running (expected only with ublk) | PASS | 5s |  |
+| owfs-seg-move-disk | owfs-seg: move-disk (running) owfs-seg -> local-lvm -> owfs-seg | PASS | 23s | owfs-seg:vm-9201-disk-0 |
+| owfs-seg-vzdump | owfs-seg: vzdump (snapshot mode) to local, restore onto owfs-seg as 9204, boot | PASS | 53s | write/fsync/read 64 MiB ok |
+| owfs-seg-clone-full | owfs-seg: full clone 9201 -> 9203, boot | PASS | 44s | write/fsync/read 64 MiB ok |
+| owfs-seg-template | owfs-seg: convert 9203 to a template | PASS | 3s | scsi0: owfs-seg:vm-9203-disk-0,discard=on,size=5G |
+| owfs-seg-clone-linked | owfs-seg: linked clone of template 9203 -> 9202, boot (segments: not offered) | FAIL (expected) | 2s | Linked clone feature is not supported for 'owfs-seg:vm-9203-disk-0' (scsi0) |
+| owfs-seg-status | owfs-seg: pvesm status / list | PASS | 2s | 6 volumes |
+| owfs-seg-destroy | owfs-seg: destroy 9202 9204 9203 9201, volumes gone | PASS | 11s | ok |
+| owfs-seg-leaks | owfs-seg: no nbd/ublk devices or volumes left on any node | PASS | 1s | no devices or volumes left |
+| lxc-owfs-create | owfs: LXC container 9301 with rootfs on owfs (4G) | PASS | 7s |  |
+| lxc-owfs-io | owfs: start container, write/fsync/read inside | PASS | 8s | /dev/nbd0 3.9G 604M 3.1G 17% / |
+| lxc-owfs-snap | owfs: container snapshot + rollback | PASS | 56s | ok |
+| lxc-owfs-migrate | owfs: container restart-migration to pve2 and back | PASS | 17s | ok |
+| lxc-owfs-destroy | owfs: destroy container | PASS | 4s | ok |
+| lxc-owfs-leaks | owfs: no nbd/ublk devices or volumes left on any node | PASS | 1s | no devices or volumes left |
+| lxc-owfs-seg-create | owfs-seg: LXC container 9311 with rootfs on owfs-seg (4G) | PASS | 5s |  |
+| lxc-owfs-seg-io | owfs-seg: start container, write/fsync/read inside | PASS | 8s | /dev/ublkb0 3.9G 604M 3.1G 17% / |
+| lxc-owfs-seg-snap | owfs-seg: container snapshot + rollback | PASS | 57s | ok |
+| lxc-owfs-seg-migrate | owfs-seg: container restart-migration to pve2 and back | PASS | 17s | ok |
+| lxc-owfs-seg-destroy | owfs-seg: destroy container | PASS | 3s | ok |
+| lxc-owfs-seg-leaks | owfs-seg: no nbd/ublk devices or volumes left on any node | PASS | 1s | no devices or volumes left |
+| storage-add-remove | pvesm add/status/list/remove of a third entry (owfs-tmp) | PASS | 4s | ok |
+| storage-status | pvesm status on every node | PASS | 2s | ok |
+
 ### Round 1: 2026-12-03, pve-manager 9.3.1 (kernel 7.0.14-30-pve), owfs 0.1.0 from phase2 `8b3996d`
 
 **`owfs` (stripes, NBD): 17 of 17 pass, plus online resize refused as designed.**
