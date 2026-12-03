@@ -130,6 +130,9 @@ pub struct Client {
     http: reqwest::Client,
     /// Shard bytes received from chunk servers (reads), for metrics/tests.
     shard_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Data-path handshake token, if not the cluster token (a tenant's
+    /// refreshed capability; see `MetaClient::capability_source`).
+    wire_token: Arc<RwLock<Option<owfs_wire::TokenSource>>>,
 }
 
 impl Client {
@@ -154,7 +157,15 @@ impl Client {
             t.urls.insert(n.id.0, n.url.trim_end_matches('/').to_string());
             t.state.insert(n.id.0, NodeState::Up);
         }
-        Ok(Self { nodes: Arc::new(RwLock::new(t)), wire: Arc::default(), layout, quorum: WriteQuorum::All, http, shard_bytes: Arc::default() })
+        Ok(Self {
+            nodes: Arc::new(RwLock::new(t)),
+            wire: Arc::default(),
+            layout,
+            quorum: WriteQuorum::All,
+            http,
+            shard_bytes: Arc::default(),
+            wire_token: Arc::default(),
+        })
     }
 
     /// Replace the node table (from the metadata service's cluster config).
@@ -177,6 +188,13 @@ impl Client {
     }
 
     /// Replace the HTTP client (e.g. custom timeouts or connection pooling).
+    /// Use `source` instead of the cluster token for data-path connections
+    /// (shared with clones of this client; existing connections are dropped).
+    pub fn set_wire_token_source(&self, source: owfs_wire::TokenSource) {
+        *self.wire_token.write().unwrap() = Some(source);
+        self.wire.write().unwrap().clear();
+    }
+
     pub fn with_http(mut self, http: reqwest::Client) -> Self {
         self.http = http;
         self
@@ -222,7 +240,11 @@ impl Client {
         match pools.get(&node) {
             Some((u, w)) if *u == url => Some(w.clone()),
             _ => {
-                let w = Arc::new(owfs_wire::WireClient::from_url(&url, owfs_auth::token()));
+                let mut w = owfs_wire::WireClient::from_url(&url, owfs_auth::token());
+                if let Some(src) = self.wire_token.read().unwrap().clone() {
+                    w = w.with_token_source(src);
+                }
+                let w = Arc::new(w);
                 pools.insert(node, (url, w.clone()));
                 Some(w)
             }

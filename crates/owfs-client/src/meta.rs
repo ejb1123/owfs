@@ -315,6 +315,39 @@ impl MetaClient {
     pub async fn capability(&self) -> Result<access::CapabilityResp, ClientError> {
         self.post("/auth/capability", &()).await
     }
+
+    /// A data-path token source holding a fresh capability: fetched now,
+    /// then refreshed at half its lifetime by a background task (which ends
+    /// when the source is dropped). Connections closed by a chunk server at
+    /// expiry reconnect with the current one.
+    pub async fn capability_source(&self) -> Result<owfs_wire::TokenSource, ClientError> {
+        let first = self.capability().await?;
+        let mut expires = first.capability.expires;
+        let cell = Arc::new(std::sync::RwLock::new(first.cap));
+        let weak = Arc::downgrade(&cell);
+        let meta = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                let wait = Duration::from_secs(expires.saturating_sub(now) / 2).max(Duration::from_secs(5));
+                tokio::time::sleep(wait).await;
+                let Some(cell) = weak.upgrade() else { return };
+                match meta.capability().await {
+                    Ok(c) => {
+                        expires = c.capability.expires;
+                        *cell.write().unwrap() = c.cap;
+                    }
+                    Err(e) => tracing::warn!(error = %e, "refreshing the data-path capability failed; retrying"),
+                }
+            }
+        });
+        Ok(Arc::new(move || Some(cell.read().unwrap().clone())))
+    }
+}
+
+/// Is the configured token a tenant's (not the cluster token)?
+pub fn tenant_token_configured() -> bool {
+    owfs_auth::token().is_some_and(|t| t.starts_with(owfs_auth::TENANT_TOKEN_PREFIX))
 }
 
 /// Percent-encode a path segment (file names can contain anything but '/').

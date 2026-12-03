@@ -133,6 +133,10 @@ impl Volumes {
         let meta = MetaClient::new(meta_url)?;
         let cfg = meta.config().await?;
         let data = data_client(&cfg)?;
+        if owfs_client::meta::tenant_token_configured() {
+            // Chunk servers take tenants' capabilities, not their tokens.
+            data.set_wire_token_source(meta.capability_source().await?);
+        }
         let v = Self { meta, data, root: ROOT };
         match fs {
             None => Ok(v),

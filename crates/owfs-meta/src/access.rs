@@ -50,6 +50,14 @@ pub enum Access {
 /// Lifetime of a data-path capability.
 pub const CAPABILITY_TTL_S: u64 = 3600;
 
+static CAPABILITY_KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Sign capabilities with this cluster token instead of `owfs_auth::token()`
+/// (tests that run tenants and the cluster in one process).
+pub fn set_capability_key(cluster_token: String) {
+    let _ = CAPABILITY_KEY.set(cluster_token);
+}
+
 impl MetaService {
     /// Refuse the request unless the caller may do `a`.
     pub async fn allow(&self, c: &Caller, a: Access) -> Result<(), MetaError> {
@@ -283,7 +291,7 @@ impl MetaService {
         let filesystems = self.fs.lock().await.tenancy().filesystems().iter().filter(|f| f.tenant == tenant).map(|f| f.id).collect();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let cap = Capability { tenant, filesystems, read_only: role == Role::ReadOnly, expires: now + CAPABILITY_TTL_S };
-        let key = owfs_auth::token().unwrap_or_default();
+        let key = CAPABILITY_KEY.get().cloned().or_else(owfs_auth::token).unwrap_or_default();
         Ok(CapabilityResp { cap: cap.sign(&key), capability: cap })
     }
 }
