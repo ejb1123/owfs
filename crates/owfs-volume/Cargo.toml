@@ -26,6 +26,8 @@ owfs-chunkserver = { path = "../owfs-chunkserver" }
 owfs-blockio = { path = "../owfs-blockio" }
 axum = "0.8"
 tempfile = "3"
+owfs-crypt = { path = "../owfs-crypt" }
+base64 = "0.22"
 
 # owfs-ublk (Linux only). Building libublk needs libclang (bindgen).
 [target.'cfg(target_os = "linux")'.dependencies]

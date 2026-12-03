@@ -8,7 +8,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use owfs_crypt::kms::{Kms, Wrapped};
 use owfs_crypt::VolumeCipher;
+use crate::meta::MetaClient;
 use owfs_meta::fs::{VolCrypt, VolKey};
+use owfs_meta::tenancy::FsCrypt;
 use std::sync::{Arc, OnceLock};
 
 pub use owfs_crypt::{Family, FORMAT};
@@ -47,9 +49,103 @@ pub async fn cipher_with(kms: &Kms, ino: u64, c: &VolCrypt) -> Result<Arc<Volume
     VolumeCipher::new(c.fmt, keys).map_err(err)
 }
 
-/// `cipher_with` the process's providers.
-pub async fn cipher(ino: u64, c: &VolCrypt) -> Result<Arc<VolumeCipher>, ClientError> {
-    cipher_with(kms()?, ino, c).await
+/// `cipher_with` the process's providers, first loading any filesystem
+/// keys (W9) the volume's keys are wrapped with.
+pub async fn cipher(meta: &MetaClient, ino: u64, c: &VolCrypt) -> Result<Arc<VolumeCipher>, ClientError> {
+    let kms = kms()?;
+    load_fs_keys(kms, meta, c).await?;
+    cipher_with(kms, ino, c).await
+}
+
+// ------------------------------------------------ filesystem keys (W9)
+
+/// `"<fs>/<gen>"` -> (fs, gen).
+fn parse_fs_kek(kek: &str) -> Result<(u32, u8), ClientError> {
+    let (f, g) = kek.split_once('/').ok_or_else(|| err(format!("bad filesystem key name {kek:?}")))?;
+    Ok((f.parse().map_err(err)?, g.parse().map_err(err)?))
+}
+
+/// Unwrap generation `gen` of filesystem `fs`'s key through the KMS (once
+/// per client) and keep it in `kms.fs`. Returns its kek name.
+pub async fn load_fs_key(kms: &Kms, meta: &MetaClient, fs: u32, gen: u8) -> Result<String, ClientError> {
+    let kek = owfs_crypt::kms::fs_kek(fs, gen);
+    if kms.fs.has(&kek) {
+        return Ok(kek);
+    }
+    let info = meta.filesystem(fs).await?;
+    let fc = info.fs.crypt.ok_or_else(|| err(format!("filesystem {fs} has no keys")))?;
+    let k = fc.keys.iter().find(|k| k.gen == gen).ok_or_else(|| err(format!("filesystem {fs} has no key generation {gen}")))?;
+    let w = Wrapped { provider: k.provider.clone(), kek: k.kek.clone(), wrapped: B64.decode(&k.wrapped).map_err(err)? };
+    let key = kms.unwrap(owfs_crypt::kms::fs_key_ino(fs), &w).await.map_err(err)?;
+    kms.fs.insert(&kek, &key).map_err(err)?;
+    Ok(kek)
+}
+
+async fn load_fs_keys(kms: &Kms, meta: &MetaClient, c: &VolCrypt) -> Result<(), ClientError> {
+    for k in c.keys.iter().filter(|k| k.provider == "fs" && !kms.fs.has(&k.kek)) {
+        let (fs, gen) = parse_fs_kek(&k.kek)?;
+        load_fs_key(kms, meta, fs, gen).await?;
+    }
+    Ok(())
+}
+
+/// The newest usable generation of a filesystem's keys, loaded.
+async fn current_fs_kek(kms: &Kms, meta: &MetaClient, fs: u32, fc: &FsCrypt) -> Result<String, ClientError> {
+    let gen = fc.keys.iter().filter(|k| !k.retired).map(|k| k.gen).max().ok_or_else(|| err(format!("filesystem {fs} has no live key")))?;
+    load_fs_key(kms, meta, fs, gen).await
+}
+
+/// Key material for a new volume in filesystem `fs` (which has keys): a
+/// fresh volume key wrapped by the filesystem key, so opening the volume
+/// needs no KMS call beyond the filesystem key's.
+pub async fn new_crypt_in_fs(kms: &Kms, meta: &MetaClient, fs: u32, fc: &FsCrypt, ino: u64) -> Result<VolCrypt, ClientError> {
+    let kek = current_fs_kek(kms, meta, fs, fc).await?;
+    let key = owfs_crypt::generate_key();
+    let w = kms.fs.wrap(ino, &kek, &key[..]).map_err(err)?;
+    Ok(VolCrypt { fmt: FORMAT, cipher: owfs_crypt::CIPHER.into(), keys: vec![vol_key(1, w)] })
+}
+
+/// The filesystem a volume's keys are wrapped under, if any.
+fn fs_of_crypt(c: &VolCrypt) -> Option<u32> {
+    c.keys.iter().rev().find(|k| k.provider == "fs").and_then(|k| parse_fs_kek(&k.kek).ok()).map(|(f, _)| f)
+}
+
+/// Rotation for a volume, filesystem-aware: a new generation is wrapped by
+/// the same filesystem's newest key (else the master key); `kek_only`
+/// re-wraps every generation: fs-wrapped ones onto the filesystem's newest
+/// key (so old filesystem generations can be retired), master-wrapped ones
+/// with the KMS's current master key.
+pub async fn rotate(meta: &MetaClient, ino: u64, c: &VolCrypt, kek_only: bool) -> Result<VolCrypt, ClientError> {
+    let kms = kms()?;
+    load_fs_keys(kms, meta, c).await?;
+    let fs = match fs_of_crypt(c) {
+        Some(fs) => {
+            let fc = meta.filesystem(fs).await?.fs.crypt.ok_or_else(|| err(format!("filesystem {fs} lost its keys")))?;
+            Some((fs, current_fs_kek(kms, meta, fs, &fc).await?))
+        }
+        None => None,
+    };
+    if !kek_only {
+        let Some((_, kek)) = fs else { return add_generation_with(kms, ino, c).await };
+        let next = c.keys.iter().map(|k| k.gen).max().unwrap_or(0).checked_add(1).ok_or_else(|| err("255 key generations used"))?;
+        let key = owfs_crypt::generate_key();
+        let mut out = c.clone();
+        out.keys.push(vol_key(next, kms.fs.wrap(ino, &kek, &key[..]).map_err(err)?));
+        return Ok(out);
+    }
+    let mut out = c.clone();
+    for k in out.keys.iter_mut() {
+        let w = wrapped(k)?;
+        let new = match (&fs, w.provider.as_str()) {
+            (Some((_, kek)), "fs") => {
+                let dek = kms.unwrap(ino, &w).await.map_err(err)?;
+                kms.fs.wrap(ino, kek, &dek).map_err(err)?
+            }
+            _ => kms.rewrap(ino, &w).await.map_err(err)?,
+        };
+        *k = vol_key(k.gen, new);
+    }
+    Ok(out)
 }
 
 /// Key material for a new encrypted volume: one fresh key (generation 1),
