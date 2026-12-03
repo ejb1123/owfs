@@ -109,7 +109,7 @@ prepare() {
     nscp "$SSH_KEY.pub" "root@${NODE_IP[$n]}:/root/pvelab.pub"
   done
   local pv; pv=$(nssh "${NODES[0]}" pveversion)
-  local ov; ov=$(nssh "${NODES[0]}" "dpkg-query -W -f='\${Version}' owfs libpve-storage-owfs-perl")
+  local ov; ov=$(nssh "${NODES[0]}" "dpkg-query -W -f='\${Package} \${Version}  ' owfs libpve-storage-owfs-perl")
   cat > "$SUMMARY" <<MD
 # owfs Proxmox validation $(date '+%Y-%m-%d %H:%M')
 
@@ -128,7 +128,7 @@ suite_vm() {  # storage base-id
   local stripes=0; [ "$S" = owfs ] && stripes=1
   local seg=0; [ "$S" = owfs-seg ] && seg=1
   # first-run image import holds the shared server lock (I/O on the shared cluster)
-  exec 8>"$LOCKF"; flock -s 8
+  exec 8<"$LOCKF"; flock -s 8
   step "$S-create" "$S: create VM $B, import Debian cloud image to $S" create_vm "$B" "$S" || { flock -u 8; return; }
   flock -u 8
   step "$S-boot" "$S: boot, guest write/fsync/read" "vm_start $B && guest_io $ip" || return
@@ -149,7 +149,7 @@ suite_vm() {  # storage base-id
      echo \"guest size \$a -> \$b\"; [ \"\$b\" -gt \"\$a\" ] && echo RESULT guest sees \$a -> \$b"
   step "$S-move-disk" "$S: move-disk (running) $S -> local-lvm -> $S" \
     "on $B 'qm disk move $B scsi0 local-lvm --delete 1' && on $B 'qm disk move $B scsi0 $S --delete 1' && guest_io $ip && echo RESULT \$(disk_of $B)"
-  exec 8>"$LOCKF"; flock -s 8
+  exec 8<"$LOCKF"; flock -s 8
   step "$S-vzdump" "$S: vzdump (snapshot mode) to local, restore onto $S as $R, boot" \
     "on $B 'vzdump $B --storage local --mode snapshot --compress zstd --remove 0' && \
      f=\$(on $B 'ls -t /var/lib/vz/dump/vzdump-qemu-$B-*.vma.zst | head -1') && on $B \"qmrestore \$f $R --storage $S --unique 1\" && \
