@@ -988,7 +988,7 @@ mod tests {
         assert_eq!(fs.readlink(&r, l.ino).await.unwrap(), "f");
         let p = fs.mknod(&r, root, "p", FileType::Fifo, 0o600, (0, 0)).await.unwrap();
         assert_eq!(p.kind, FileType::Fifo);
-        assert_eq!(fs.mknod(&user(1), root, "d", FileType::CharDev, 0o600, (1, 3)).await.unwrap_err(), VfsError::Access);
+        assert_eq!(fs.mknod(&user(1), root, "d", FileType::CharDev, 0o600, (1, 3)).await.unwrap_err(), VfsError::Perm);
         let dev = fs.mknod(&r, root, "d", FileType::CharDev, 0o600, (1, 3)).await.unwrap();
         assert_eq!(dev.rdev, (1, 3));
     }
