@@ -33,7 +33,7 @@ async fn stripes_over_rdma() {
     // Registered memory counts against `ulimit -l` (often 8 MiB): small pools.
     std::env::set_var("OWFS_RDMA_POOL_KB", "256");
     std::env::set_var("OWFS_RDMA_CONNS", "1");
-    let cfg = RdmaConfig { pool_bytes: 256 << 10, recv_depth: 32, conns: 1, ..RdmaConfig::default() };
+    let cfg = RdmaConfig { pool_bytes: 256 << 10, server_pool_bytes: 1 << 20, srq_depth: 256, recv_depth: 32, conns: 1, ..RdmaConfig::default() };
     let mut nodes = Vec::new();
     let mut dirs = Vec::new();
     for i in 0..6 {
