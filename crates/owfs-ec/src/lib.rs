@@ -24,8 +24,33 @@ impl From<reed_solomon_erasure::Error> for EcError {
     }
 }
 
-fn codec(layout: &StripeLayout) -> Result<ReedSolomon, EcError> {
-    Ok(ReedSolomon::new(layout.data_shards(), layout.parity_shards())?)
+/// The codec for a k+m layout. Building one inverts matrices, so each
+/// thread keeps the ones it has used.
+fn codec(layout: &StripeLayout) -> Result<std::rc::Rc<ReedSolomon>, EcError> {
+    codec_km(layout.data_shards(), layout.parity_shards())
+}
+
+fn codec_km(k: usize, m: usize) -> Result<std::rc::Rc<ReedSolomon>, EcError> {
+    thread_local! {
+        static CODECS: std::cell::RefCell<Vec<((usize, usize), std::rc::Rc<ReedSolomon>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if let Some(c) = CODECS.with(|c| c.borrow().iter().find(|(km, _)| *km == (k, m)).map(|(_, r)| r.clone())) {
+        return Ok(c);
+    }
+    let r = std::rc::Rc::new(ReedSolomon::new(k, m)?);
+    CODECS.with(|c| c.borrow_mut().push(((k, m), r.clone())));
+    Ok(r)
+}
+
+/// Compute the `m` parity shards of `shards` (`k` data shards then `m`
+/// parity shards, all the same length) in place. For callers that lay out
+/// the data shards themselves (no copy through `encode_stripe`).
+pub fn encode_parity(k: usize, m: usize, shards: &mut [Vec<u8>]) -> Result<(), EcError> {
+    if shards.len() != k + m {
+        return Err(EcError::WrongShardCount { expected: k + m, got: shards.len() });
+    }
+    codec_km(k, m)?.encode(shards)?;
+    Ok(())
 }
 
 /// Encode `data` into `layout.width()` shards, each `layout.chunk_size()` long.
@@ -127,5 +152,28 @@ mod tests {
         opt[1] = None;
         opt[2] = None;
         assert!(decode_stripe(&l, opt, 100).is_err());
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// Encode throughput. Ignored by default:
+    /// `cargo test --release -p owfs-ec encode_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn encode_throughput() {
+        for (k, m) in [(3u8, 2u8), (4, 2)] {
+            let l = StripeLayout::new(k, m, 64 * 1024).unwrap();
+            let data = vec![7u8; l.stripe_bytes()];
+            let n = 2000;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(encode_stripe(&l, &data).unwrap());
+            }
+            let s = t.elapsed().as_secs_f64();
+            eprintln!("{k}+{m} 64 KiB chunks: {:.0} MiB/s of data per core", (n * l.stripe_bytes()) as f64 / s / (1 << 20) as f64);
+        }
     }
 }

@@ -71,7 +71,10 @@ impl Cluster {
             return; // already dead (a JoinHandle can't be awaited twice)
         }
         self.servers[i].abort();
-        let _ = (&mut self.servers[i]).await;
+        // (Polling a finished handle panics: a node may be killed twice.)
+        while !self.servers[i].is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
 }
 
@@ -131,7 +134,7 @@ async fn node_failure_moves_to_a_new_epoch_and_data_survives() {
     let size = 2 << 20;
     let ino = c.volume("v", size).await;
     let mut image = vec![0u8; size as usize];
-    let mut v = c.open(ino, true).await;
+    let v = c.open(ino, true).await;
     for i in 0..20u64 {
         let off = (i * 37_123) as usize % (size as usize - 9000);
         let d = pattern(9000, i);
@@ -287,7 +290,7 @@ async fn degraded_epochs_and_no_epoch_storm() {
     let size = 2 << 20;
     let ino = c.volume("v", size).await;
     let mut image = vec![0u8; size as usize];
-    let mut v = c.open(ino, true).await;
+    let v = c.open(ino, true).await;
     let first = pattern(300_000, 1);
     v.write(0, &first).await.unwrap();
     v.flush().await.unwrap();
@@ -334,12 +337,12 @@ async fn lost_segments_in_sealed_epochs_are_errors_not_zeros() {
     let mut c = Cluster::start(9).await;
     let size = 2 << 20;
     let ino = c.volume("v", size).await;
-    let mut v = c.open(ino, true).await;
+    let v = c.open(ino, true).await;
     v.write(0, &pattern(400_000, 3)).await.unwrap();
     v.flush().await.unwrap();
     drop(v);
     // A second writer seals the first one's epoch.
-    let mut v = c.open(ino, true).await;
+    let v = c.open(ino, true).await;
     v.write(1_000_000, &pattern(100_000, 4)).await.unwrap();
     v.flush().await.unwrap();
     drop(v);
@@ -374,7 +377,7 @@ async fn cleaner_frees_dead_epochs_without_changing_data() {
 
     // Writer 1 fills the volume; writers 2 and 3 overwrite most of it.
     for (round, frac) in [(1u64, 1.0f64), (2, 0.9), (3, 0.3)] {
-        let mut v = c.open(ino, true).await;
+        let v = c.open(ino, true).await;
         let n = (size as f64 * frac) as usize / 4096 * 4096;
         let d = pattern(n, round);
         v.write(0, &d).await.unwrap();
@@ -426,7 +429,7 @@ async fn snapshots_pin_data_survive_cleaning_and_roll_back() {
     drop(w);
     // Overwrite everything twice (two writers: two more sealed epochs).
     for r in [2u64, 3] {
-        let mut w = c.open(ino, true).await;
+        let w = c.open(ino, true).await;
         w.write(0, &pattern(size as usize, r)).await.unwrap();
         w.flush().await.unwrap();
     }
@@ -435,7 +438,7 @@ async fn snapshots_pin_data_survive_cleaning_and_roll_back() {
         let dc = owfs_client::meta::data_client(&meta.config().await.unwrap()).unwrap();
         owfs_client::seglog::SegVolume::open_snapshot(meta, dc, ino, "s1").await.unwrap()
     };
-    let mut snap = open_snap().await;
+    let snap = open_snap().await;
     assert!(snap.read_only());
     assert_eq!(snap.read(0, size).await.unwrap(), snap_data);
     assert!(matches!(snap.write(0, b"x").await, Err(ClientError::ReadOnly(_))));
@@ -463,4 +466,34 @@ async fn snapshots_pin_data_survive_cleaning_and_roll_back() {
     let (freed, _) = w.clean(16, 0.9, std::time::Duration::ZERO).await.unwrap();
     assert!(freed > 0, "epochs held only by the deleted snapshot are reclaimed ({before} epochs)");
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), pattern(size as usize, 4));
+}
+
+/// A panic in the log writer (here: injected into a segment put) fails the
+/// flush cleanly instead of hanging it; a flush starts a new log writer,
+/// and everything written reads back, live and after replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn log_writer_panic_fails_flush_then_recovers() {
+    let c = Cluster::start(6).await;
+    let size = 2 << 20;
+    let ino = c.volume("v", size).await;
+    let mut image = vec![0u8; size as usize];
+    let v = c.open(ino, true).await;
+    let a = pattern(300_000, 1);
+    v.write(0, &a).await.unwrap();
+    v.flush().await.unwrap();
+    image[..a.len()].copy_from_slice(&a);
+
+    v.panic_next_put_for_test();
+    let b = pattern(400_000, 2);
+    v.write(200_000, &b).await.unwrap();
+    image[200_000..600_000].copy_from_slice(&b);
+    // The flush must not hang. It fails if the panic hit while it waited;
+    // if it hit before (during the write), the flush already retried.
+    let r = tokio::time::timeout(std::time::Duration::from_secs(20), v.flush()).await;
+    assert!(r.is_ok(), "flush must not hang after a log-writer panic");
+    if r.unwrap().is_err() {
+        v.flush().await.expect("the next flush recovers");
+    }
+    assert_eq!(v.read(0, size).await.unwrap(), image);
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image, "replay");
 }

@@ -101,3 +101,27 @@ thread doesn't spin by default: spinning bought no throughput and up to
 2.4× the client CPU per GiB; it does buy qd-1 latency, so it's a knob
 (`OWFS_RDMA_SPIN=always`) for hosts that can dedicate a core. See
 [design-rdma.md](design-rdma.md#as-built).
+
+### 2026-12-03 — Pipelined segment log, sealed at the last durable segment
+The segment writer keeps up to 16 segments in flight. Order is kept by
+handing out positions in cut order and moving segments into the map only in
+order, so "a flush returns when every earlier segment is durable" still
+holds. Epochs may only be sealed at a durable boundary, so the writer drains
+before opening a new epoch (once per 256 segments, or on failure) instead of
+tracking holes. Takeover seals the previous writer's epoch immediately
+rather than at its first write, because a dead writer's in-flight shards can
+land after our replay. Rejected: one segment at a time (throughput = 1 /
+segment latency), or acknowledging out of order with a hole list in
+metadata (more metadata, harder replay).
+
+### 2026-12-03 — Stripe write-back in background batches, committed in order
+Batches of dirty stripes are written in the background; metadata commits
+stay in order and in the foreground. Flush waits for every batch, so no
+log record is appended while a batch is in flight and a batch's log mark
+can't cover data it doesn't hold. On failure, no later batch commits.
+
+### 2026-12-03 — Few async workers per daemon
+A host runs a chunk server per drive, three metadata servers and a ublk
+process per volume; a tokio worker per core in each made idle workers the
+biggest CPU cost for small I/O. Defaults are now small (4) and set with
+OWFS_THREADS.

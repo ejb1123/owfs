@@ -9,6 +9,8 @@ server lock (`scripts/remote.sh bench`).
 | | Value |
 |---|---|
 | One 100G port | ~11.6 GiB/s |
+| One ConnectX-5 card (PCIe Gen3 x16) | ~126 Gb/s (~14.7 GiB/s) for both ports together |
+| Both cards (card 2 currently has no cable detected) | ~250 Gb/s |
 | Raw drives (5 × KIOXIA CD6, PCIe Gen3) | 14.6 GB/s read, 16.9 GB/s write |
 | Usable writes at 3+2 | ~10 GB/s (data × 5/3 on the drives) |
 | Raw 4k random | 3.4M read / 3.3M write IOPS |

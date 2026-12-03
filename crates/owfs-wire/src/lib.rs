@@ -36,7 +36,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
@@ -154,15 +154,69 @@ impl RdmaEndpoint {
     }
 }
 
-/// GET_RANGE reply body: `n u32 | crc32c u32 × n | data` (both transports).
-pub(crate) fn range_body(data: &[u8], crcs: &[u32]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(4 + crcs.len() * 4 + data.len());
-    body.extend_from_slice(&(crcs.len() as u32).to_le_bytes());
-    for c in crcs {
-        body.extend_from_slice(&c.to_le_bytes());
+// ---------------------------------------------------------------- framing
+
+/// Bodies at least this big are written from their own buffer (one writev
+/// with whatever small frames are gathered), not copied.
+const DIRECT: usize = 16 * 1024;
+/// Gathered small frames are written once this much is waiting.
+const GATHER: usize = 256 * 1024;
+
+/// Writes frames: small ones gathered into one buffer, big bodies straight
+/// from the caller's buffers. `flush` when the queue runs dry.
+struct FrameWriter<W> {
+    w: W,
+    buf: Vec<u8>,
+}
+
+impl<W: AsyncWrite + Unpin> FrameWriter<W> {
+    fn new(w: W) -> Self {
+        Self { w, buf: Vec::with_capacity(GATHER) }
     }
-    body.extend_from_slice(data);
-    body
+
+    async fn frame(&mut self, hdr: &[u8], parts: &[&[u8]]) -> io::Result<()> {
+        self.buf.extend_from_slice(hdr);
+        if parts.iter().map(|p| p.len()).sum::<usize>() < DIRECT {
+            for p in parts {
+                self.buf.extend_from_slice(p);
+            }
+            if self.buf.len() >= GATHER {
+                self.flush().await?;
+            }
+            return Ok(());
+        }
+        let mut slices: Vec<std::io::IoSlice<'_>> = Vec::with_capacity(1 + parts.len());
+        slices.push(std::io::IoSlice::new(&self.buf));
+        slices.extend(parts.iter().filter(|p| !p.is_empty()).map(|p| std::io::IoSlice::new(p)));
+        let mut slices = &mut slices[..];
+        while !slices.is_empty() {
+            let n = self.w.write_vectored(slices).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            std::io::IoSlice::advance_slices(&mut slices, n);
+        }
+        self.buf.clear();
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.w.write_all(&self.buf).await?;
+            self.buf.clear();
+        }
+        self.w.flush().await
+    }
+}
+
+/// Read exactly `len` bytes into a new buffer (not zero-filled first).
+async fn read_body<R: AsyncRead + Unpin>(r: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    let mut v = Vec::with_capacity(len);
+    r.take(len as u64).read_to_end(&mut v).await?;
+    if v.len() != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(v)
 }
 
 // ---------------------------------------------------------------- server
@@ -243,11 +297,12 @@ pub async fn serve_conn_advertising<B: Backend>(
     let version = version.unwrap_or(1);
 
     // Writer: batches responses, flushing only when the queue is empty.
-    let (tx, mut rx) = mpsc::channel::<([u8; RESP_HDR], Vec<u8>)>(1024);
+    // A response body is (head, data), sent without concatenating.
+    let (tx, mut rx) = mpsc::channel::<([u8; RESP_HDR], Vec<u8>, Vec<u8>)>(1024);
     let writer = async move {
-        while let Some((h, body)) = rx.recv().await {
-            w.write_all(&h).await?;
-            w.write_all(&body).await?;
+        let mut w = FrameWriter::new(w.into_inner());
+        while let Some((h, head, data)) = rx.recv().await {
+            w.frame(&h, &[&head, &data]).await?;
             if rx.is_empty() {
                 w.flush().await?;
             }
@@ -271,32 +326,38 @@ pub async fn serve_conn_advertising<B: Backend>(
             if len > max_payload {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("payload of {len} bytes exceeds {max_payload}")));
             }
-            let mut payload = vec![0u8; len];
-            r.read_exact(&mut payload).await?;
+            let payload = read_body(&mut r, len).await?;
             let permit = limit.clone().acquire_owned().await.expect("semaphore open");
             let (backend, tx) = (backend.clone(), tx.clone());
             let op = h[0];
             tasks.spawn(async move {
-                let (status, body) = match op {
-                    1 => (backend.put(chunk, payload).await, vec![]),
+                let (status, head, body) = match op {
+                    1 => (backend.put(chunk, payload).await, vec![], vec![]),
                     2 => match backend.get(chunk).await {
-                        Ok(d) => (Status::Ok, d),
-                        Err(s) => (s, vec![]),
+                        Ok(d) => (Status::Ok, vec![], d),
+                        Err(s) => (s, vec![], vec![]),
                     },
-                    3 => (backend.delete(chunk).await, vec![]),
+                    3 => (backend.delete(chunk).await, vec![], vec![]),
                     4 if version >= 2 && payload.len() == 8 => {
                         match backend.get_range(chunk, u32_at(&payload, 0), u32_at(&payload, 4)).await {
-                            Ok((data, crcs)) => (Status::Ok, range_body(&data, &crcs)),
-                            Err(s) => (s, vec![]),
+                            Ok((data, crcs)) => {
+                                let mut head = Vec::with_capacity(4 + crcs.len() * 4);
+                                head.extend_from_slice(&(crcs.len() as u32).to_le_bytes());
+                                for c in &crcs {
+                                    head.extend_from_slice(&c.to_le_bytes());
+                                }
+                                (Status::Ok, head, data)
+                            }
+                            Err(s) => (s, vec![], vec![]),
                         }
                     }
-                    _ => (Status::BadRequest, vec![]),
+                    _ => (Status::BadRequest, vec![], vec![]),
                 };
                 let mut rh = [0u8; RESP_HDR];
                 rh[0..8].copy_from_slice(&id.to_le_bytes());
                 rh[8] = status as u8;
-                rh[12..16].copy_from_slice(&(body.len() as u32).to_le_bytes());
-                let _ = tx.send((rh, body)).await;
+                rh[12..16].copy_from_slice(&((head.len() + body.len()) as u32).to_le_bytes());
+                let _ = tx.send((rh, head, body)).await;
                 drop(permit);
             });
             while tasks.try_join_next().is_some() {} // reap finished ones
@@ -377,9 +438,9 @@ impl Conn {
         let (p, a) = (pending.clone(), alive.clone());
         tokio::spawn(async move {
             let res: io::Result<()> = async {
+                let mut w = FrameWriter::new(w.into_inner());
                 while let Some((h, body)) = rx.recv().await {
-                    w.write_all(&h).await?;
-                    w.write_all(&body).await?;
+                    w.frame(&h, &[&body]).await?;
                     if rx.is_empty() {
                         w.flush().await?;
                     }
@@ -401,8 +462,7 @@ impl Conn {
                     r.read_exact(&mut h).await?;
                     let id = u64_at(&h, 0);
                     let len = u32_at(&h, 12) as usize;
-                    let mut body = vec![0u8; len];
-                    r.read_exact(&mut body).await?;
+                    let body = read_body(&mut r, len).await?;
                     if let Some(w) = p.lock().unwrap().remove(&id) {
                         let _ = w.send(Ok((Status::from_u8(h[8]), body)));
                     }
@@ -456,7 +516,10 @@ enum RdmaState {
 pub struct WireClient {
     addr: String,
     token: Option<String>,
-    conns: tokio::sync::Mutex<Vec<Option<Arc<Conn>>>>,
+    /// Live connections; requests only read-lock this.
+    conns: std::sync::RwLock<Vec<Option<Arc<Conn>>>>,
+    /// Held while (re)connecting, so concurrent requests don't all dial.
+    connecting: tokio::sync::Mutex<()>,
     next: AtomicUsize,
     ids: AtomicU64,
     timeout: Duration,
@@ -478,7 +541,8 @@ impl WireClient {
         Self {
             addr: addr.into(),
             token,
-            conns: tokio::sync::Mutex::new((0..POOL).map(|_| None).collect()),
+            conns: std::sync::RwLock::new((0..POOL).map(|_| None).collect()),
+            connecting: tokio::sync::Mutex::new(()),
             next: AtomicUsize::new(0),
             ids: AtomicU64::new(1),
             timeout: Duration::from_secs(10),
@@ -515,14 +579,16 @@ impl WireClient {
 
     async fn conn(&self) -> io::Result<Arc<Conn>> {
         let slot = self.next.fetch_add(1, Ordering::Relaxed) % POOL;
-        let mut conns = self.conns.lock().await;
-        if let Some(c) = &conns[slot] {
-            if c.alive.load(Ordering::Relaxed) {
-                return Ok(c.clone());
-            }
+        let live = |conns: &Vec<Option<Arc<Conn>>>| conns[slot].as_ref().filter(|c| c.alive.load(Ordering::Relaxed)).cloned();
+        if let Some(c) = live(&self.conns.read().unwrap()) {
+            return Ok(c);
+        }
+        let _dialing = self.connecting.lock().await;
+        if let Some(c) = live(&self.conns.read().unwrap()) {
+            return Ok(c); // someone else just connected it
         }
         let c = Arc::new(Conn::connect(&self.addr, self.token.as_deref()).await?);
-        conns[slot] = Some(c.clone());
+        self.conns.write().unwrap()[slot] = Some(c.clone());
         Ok(c)
     }
 
@@ -636,13 +702,15 @@ impl WireClient {
 
     /// GET_RANGE over RDMA, verified in the registered buffer and copied
     /// out once. None: use TCP.
-    async fn try_rdma_range(&self, chunk: &ChunkId, args: &[u8], count: u32) -> io::Result<Option<Result<Vec<u8>, Status>>> {
+    async fn try_rdma_range(&self, chunk: &ChunkId, args: &[u8], count: u32) -> io::Result<Option<Result<RangeData, Status>>> {
         let Some(rc) = self.rdma_conn().await? else { return Ok(None) };
         let cap = rdma::proto::range_capacity(count);
         if rc.version() < 2 || cap > rc.max_payload() {
             return Ok(None);
         }
-        match rc.call_with(Op::GetRange, chunk, &[], args, cap, self.timeout, |b| verify_range(b).map(<[u8]>::to_vec)).await {
+        // Verified in the registered buffer, copied out once.
+        let take = |b: &[u8]| verify_range(b).map(|off| RangeData { buf: b[off..].to_vec(), off: 0 });
+        match rc.call_with(Op::GetRange, chunk, &[], args, cap, self.timeout, take).await {
             Ok((Status::Ok, r)) => Ok(Some(r.ok_or(Status::Corrupt))),
             Ok((s, _)) => Ok(Some(Err(s))),
             Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && self.policy != RdmaPolicy::Require => Ok(None),
@@ -706,7 +774,7 @@ impl WireClient {
     /// may be short). Each block is checked against the CRC the server
     /// stored with it; a mismatch is `Status::Corrupt`. Against a v1 server
     /// this fetches the whole chunk and slices it.
-    pub async fn get_range(&self, chunk: &ChunkId, first: u32, count: u32) -> io::Result<Result<Vec<u8>, Status>> {
+    pub async fn get_range(&self, chunk: &ChunkId, first: u32, count: u32) -> io::Result<Result<RangeData, Status>> {
         let mut p = first.to_le_bytes().to_vec();
         p.extend_from_slice(&count.to_le_bytes());
         if let Some(r) = self.try_rdma_range(chunk, &p, count).await? {
@@ -723,23 +791,48 @@ impl WireClient {
                 return Ok(Err(Status::BadRequest));
             }
             let hi = (lo + count as usize * RANGE_BLOCK).min(body.len());
-            return Ok(Ok(body[lo..hi].to_vec()));
+            let mut body = body;
+            body.truncate(hi);
+            return Ok(Ok(RangeData { buf: body, off: lo }));
         }
         let (s, body) = self.call_on(&conn, Op::GetRange, chunk, p).await?;
         if s != Status::Ok {
             return Ok(Err(s));
         }
-        Ok(parse_range(&body).ok_or(Status::Corrupt))
+        Ok(parse_range(body).ok_or(Status::Corrupt))
+    }
+}
+
+/// Blocks from a range read: the reply buffer and where the data starts
+/// in it (no copy to strip the CRC prefix).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeData {
+    buf: Vec<u8>,
+    off: usize,
+}
+
+impl std::ops::Deref for RangeData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.off..]
+    }
+}
+
+impl RangeData {
+    pub fn into_vec(mut self) -> Vec<u8> {
+        self.buf.drain(..self.off);
+        self.buf
     }
 }
 
 /// Split a GET_RANGE reply and verify each block against its CRC.
-fn parse_range(body: &[u8]) -> Option<Vec<u8>> {
-    verify_range(body).map(<[u8]>::to_vec)
+fn parse_range(body: Vec<u8>) -> Option<RangeData> {
+    let off = verify_range(&body)?;
+    Some(RangeData { buf: body, off })
 }
 
-/// The data of a GET_RANGE reply if every block matches its CRC.
-fn verify_range(body: &[u8]) -> Option<&[u8]> {
+/// Where the data of a GET_RANGE reply starts, if every block matches its CRC.
+fn verify_range(body: &[u8]) -> Option<usize> {
     let n = u32::from_le_bytes(body.get(0..4)?.try_into().ok()?) as usize;
     let crcs_end = 4 + 4 * n;
     let data = body.get(crcs_end..)?;
@@ -751,7 +844,7 @@ fn verify_range(body: &[u8]) -> Option<&[u8]> {
             return None;
         }
     }
-    Some(data)
+    Some(crcs_end)
 }
 
 
@@ -852,8 +945,8 @@ mod tests {
         let c = WireClient::new(addr, None);
         let data: Vec<u8> = (0..(3 * RANGE_BLOCK + 10)).map(|i| (i * 7) as u8).collect();
         assert_eq!(c.put(&cid(5), data.clone()).await.unwrap(), Status::Ok);
-        assert_eq!(c.get_range(&cid(5), 1, 2).await.unwrap().unwrap(), &data[RANGE_BLOCK..3 * RANGE_BLOCK]);
-        assert_eq!(c.get_range(&cid(5), 3, 1).await.unwrap().unwrap(), &data[3 * RANGE_BLOCK..], "short last block");
+        assert_eq!(&*c.get_range(&cid(5), 1, 2).await.unwrap().unwrap(), &data[RANGE_BLOCK..3 * RANGE_BLOCK]);
+        assert_eq!(&*c.get_range(&cid(5), 3, 1).await.unwrap().unwrap(), &data[3 * RANGE_BLOCK..], "short last block");
         assert_eq!(c.get_range(&cid(5), 4, 1).await.unwrap(), Err(Status::BadRequest));
         assert_eq!(c.get_range(&cid(6), 0, 1).await.unwrap(), Err(Status::NotFound));
     }
@@ -864,11 +957,11 @@ mod tests {
         let mut body = 1u32.to_le_bytes().to_vec();
         body.extend_from_slice(&crc32c::crc32c(&block).to_le_bytes());
         body.extend_from_slice(&block);
-        assert_eq!(parse_range(&body), Some(block.clone()));
+        assert_eq!(parse_range(body.clone()).as_deref(), Some(&block[..]));
         let mut bad = body.clone();
         bad[100] ^= 1; // a flipped bit in transit or in memory
-        assert_eq!(parse_range(&bad), None);
-        assert_eq!(parse_range(&body[..body.len() - RANGE_BLOCK]), None, "missing data");
+        assert_eq!(parse_range(bad), None);
+        assert_eq!(parse_range(body[..body.len() - RANGE_BLOCK].to_vec()), None, "missing data");
     }
 
     #[test]

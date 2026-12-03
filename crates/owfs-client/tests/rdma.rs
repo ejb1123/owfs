@@ -59,6 +59,6 @@ async fn stripes_over_rdma() {
     let (stripe, loc) = &map[0];
     let chunk = owfs_core::ChunkId { stripe: owfs_core::StripeId { inode: 1, stripe: *stripe }, version: loc.version, index: 0 };
     let block = client.get_shard_range(loc.nodes[0], &chunk, 0, 1).await.unwrap();
-    assert_eq!(block, client.get_shard(loc.nodes[0], &chunk).await.unwrap()[..4096]);
+    assert_eq!(&*block, &client.get_shard(loc.nodes[0], &chunk).await.unwrap()[..4096]);
     assert_eq!(&block[..], &data[..4096], "shard 0 of stripe 0 holds the first data bytes");
 }

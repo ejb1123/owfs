@@ -123,6 +123,48 @@ profiling.
 The sixth drive (nvme0n1, model KCD61LUL7T68, fw 8001) does 3.3k IOPS / 13
 MB/s raw with 2383 error-log entries: excluded. See hardware.md.
 
+## Data path, in-process cluster on the server (perf branch, 2026-12-03)
+
+**Not end-to-end numbers.** `crates/owfs-volume/examples/volbench.rs`: five
+v3 chunk servers + one metadata server + a volume `Session`, all in one
+process on dev-server, drive images in `/dev/shm` (tmpfs, buffered: no
+NVMe, so io_uring falls back to kernel worker threads), 3+2, 64 KiB chunks,
+4 GiB volume, no ublk/NBD. Driven like ublk drives a session (512 KiB
+sequential = ublk's max_io, qd32; random 4k qd128; 10 s per random job).
+Run alone on the box (`scripts/volbench-server.sh`, exclusive lock). CPU is
+the whole process (client + servers + I/O threads) per GiB moved or per
+I/O, from `/proc/self/task/*/stat`. "Before" = the branch start (commit
+dd1cd29) with today's benchmark; "after" = perf branch at 9239749.
+
+Workers per runtime: 32+32 (one per core, what every daemon used) and 4
+client + 8 server (closest to the new daemon defaults, `OWFS_THREADS`).
+
+| Job | before, 32+32 | after, 32+32 | before, 4+8 | after, 4+8 |
+|---|---|---|---|---|
+| segments seq write | 350 MiB/s, 9.4 s/GiB | 1178 MiB/s, 8.2 s/GiB | 332 MiB/s, 9.3 s/GiB | **1265 MiB/s, 6.8 s/GiB** |
+| segments seq read | 3573 MiB/s, 5.9 s/GiB | 3482 MiB/s, 4.4 s/GiB | 2780 MiB/s, 3.9 s/GiB | **3278 MiB/s, 3.5 s/GiB** |
+| segments rand write 4k | 66k IOPS, 43 µs/IO | 133k IOPS, 90 µs/IO | 70k IOPS, 40 µs/IO | **167k IOPS, 34 µs/IO** |
+| segments 4k write+FUA qd32 | 5.1k IOPS | **23.3k IOPS** | 5.3k IOPS | 17.2k IOPS |
+| segments rand read 4k | 202k IOPS, 86 µs/IO | 193k IOPS, 90 µs/IO | 166k IOPS, 81 µs/IO | 173k IOPS, 84 µs/IO |
+| stripes seq write | 421 MiB/s, 10.5 s/GiB | 733 MiB/s, 9.4 s/GiB | 423 MiB/s, 10.3 s/GiB | **1383 MiB/s, 6.8 s/GiB** |
+| stripes rand write 4k | 1.4k IOPS | 2.6k IOPS | 1.4k IOPS | 2.3k IOPS |
+
+Reading:
+- Writes: the segment log writes 16 segments at once (was one at a time),
+  stripe write-back runs in the background, chunk stores group their index
+  writes, erasure coding is SIMD. Throughput 2.5–3.8x.
+- CPU per byte: copies, zero-fills and the I/O driver's busy-wait are gone
+  from the write path (about 30% of samples were memcpy/memset/page faults).
+  What's left is mostly kernel: loopback TCP (with nftables evaluated on
+  every packet), syscalls with SRSO mitigation, futex wakeups.
+- **Worker threads matter as much as code**: with 32 workers the pipelined
+  segment writer costs 90 µs CPU per random write (2x the old sequential
+  one); with 4 it costs 34 µs at higher IOPS. Hence the new defaults.
+- Random reads are unchanged at ~85 CPU-µs per I/O: ~8 syscalls and ~7
+  cross-thread wakeups per request (client task -> wire writer -> server
+  reader -> handler -> I/O driver x2 -> reply writer -> client reader).
+  That is the next structural target (see PERF notes in worklog).
+
 **Caveat for everything below:** measured in a Lima VM on a MacBook, with
 image files as drives. Until 2026-12-03 those files sat in the VM's `/tmp`,
 which is RAM. Numbers are only useful for before/after comparison of the same

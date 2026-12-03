@@ -152,7 +152,11 @@ struct Req {
 }
 
 fn serve(o: MapOpts) -> i32 {
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(owfs_core::worker_threads(4)) // one process per volume
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
     let opened = rt.block_on(async {
         let vols = Volumes::connect(&o.meta).await.map_err(|e| e.to_string())?;
         let s = Session::open(&vols, &o.export, o.max_dirty).await.map_err(|e| e.to_string())?;
@@ -184,26 +188,45 @@ fn serve(o: MapOpts) -> i32 {
             }
         })
     };
+    // Device id, once the device exists (for online resize).
+    let dev_id = Arc::new(std::sync::atomic::AtomicI32::new(-1));
     let ticker = {
-        let session = session.clone();
+        let (session, dev_id) = (session.clone(), dev_id.clone());
         rt.spawn(async move {
             let mut t = tokio::time::interval(RENEW_EVERY);
             loop {
                 t.tick().await;
                 session.tick().await;
+                // Online resize: the volume grew (owfsctl volume resize while
+                // attached); grow the kernel device to match.
+                if let Ok(Some(size)) = session.refresh_size().await {
+                    let id = dev_id.load(std::sync::atomic::Ordering::Relaxed);
+                    if id >= 0 {
+                        let r = tokio::task::spawn_blocking(move || UblkCtrl::new_simple(id).and_then(|c| c.update_size(size))).await;
+                        match r {
+                            Ok(Ok(_)) => tracing::info!(size, "volume grew: device resized"),
+                            Ok(Err(e)) => tracing::warn!(size, "volume grew but the device can't be resized: {e} (remap to see the new size)"),
+                            Err(e) => tracing::warn!("resize task: {e}"),
+                        }
+                    }
+                }
             }
         })
     };
 
-    let ctrl = match libublk::ctrl::UblkCtrlBuilder::default()
-        .name("owfs")
-        .id(-1)
-        .nr_queues(o.queues)
-        .depth(o.depth)
-        .io_buf_bytes(o.max_io)
-        .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
-        .build()
-    {
+    // Ask for live resize (Linux 6.16+); older kernels reject the flag.
+    let build = |flags: u64| {
+        libublk::ctrl::UblkCtrlBuilder::default()
+            .name("owfs")
+            .id(-1)
+            .nr_queues(o.queues)
+            .depth(o.depth)
+            .io_buf_bytes(o.max_io)
+            .ctrl_flags(flags)
+            .dev_flags(UblkFlags::UBLK_DEV_F_ADD_DEV)
+            .build()
+    };
+    let ctrl = match build(libublk::sys::UBLK_F_UPDATE_SIZE as u64).or_else(|_| build(0)) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!("creating ublk device failed: {e} (is ublk_drv loaded, and are we root?)");
@@ -245,6 +268,7 @@ fn serve(o: MapOpts) -> i32 {
 
     // Unmap (or SIGTERM -> unmap) stops the device; run_target then returns.
     let id = ctrl.dev_info().dev_id as i32;
+    dev_id.store(id, std::sync::atomic::Ordering::Relaxed);
     rt.spawn(async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
         tokio::select! {

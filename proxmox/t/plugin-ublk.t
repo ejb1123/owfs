@@ -40,6 +40,16 @@ is($rc, 0, 'QEMU writes through the ublk path') or diag $out;
 ($rc, $out) = sh("sudo qemu-io -f raw -r -c 'read -P 0x5a 0 8M' '$path'");
 unlike($out, qr/verification failed|error/i, 'and reads it back');
 
+# Online resize while mapped (the VM would be running): the ublk device
+# grows live, so QEMU's block_resize can follow.
+my $dev0 = readlink($path);
+my ($blk) = $dev0 =~ m!/dev/(ublkb\d+)$!;
+$P->volume_resize($scfg, $sid, $d, 64 << 20, 1);
+($rc, $out) = sh("cat /sys/block/$blk/size");
+is($out * 512, 64 << 20, "online resize grew $dev0 to 64 MiB");
+($rc, $out) = sh("sudo qemu-io -f raw -c 'write -P 0x6b 60M 1M' -c flush '$path'");
+is($rc, 0, 'writes past the old end work') or diag $out;
+
 $P->volume_snapshot($scfg, $sid, $d, 's1');
 my ($spath) = $P->path($scfg, $d, $sid, 's1');
 $P->activate_volume($sid, $scfg, $d, 's1');

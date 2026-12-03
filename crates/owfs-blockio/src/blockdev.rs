@@ -65,6 +65,25 @@ impl AlignedBuf {
         let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
         Self { ptr, len }
     }
+
+    /// A buffer of at least `len` bytes (rounded up to whole blocks) holding
+    /// `data` at offset `at`, zeros everywhere else. Each byte is written
+    /// once (no zero-fill under the copy).
+    pub fn with_data(len: usize, at: usize, data: &[u8]) -> Self {
+        let len = round_up(len.max(at + data.len()).max(1), BLOCK);
+        let layout = Layout::from_size_align(len, BLOCK).expect("valid layout");
+        // SAFETY: layout has non-zero size. Every byte is initialized below
+        // before the buffer is used.
+        let raw = unsafe { std::alloc::alloc(layout) };
+        let ptr = NonNull::new(raw).unwrap_or_else(|| handle_alloc_error(layout));
+        // SAFETY: ptr is valid for len bytes; the three ranges cover it.
+        unsafe {
+            std::ptr::write_bytes(raw, 0, at);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), raw.add(at), data.len());
+            std::ptr::write_bytes(raw.add(at + data.len()), 0, len - at - data.len());
+        }
+        Self { ptr, len }
+    }
 }
 
 impl Deref for AlignedBuf {

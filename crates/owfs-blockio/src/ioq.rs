@@ -49,6 +49,11 @@ pub trait IoQueue: Send {
     /// Issue queued ops and append completions to `out`, blocking until at
     /// least `min` have arrived (`min = 0` never blocks).
     fn poll(&mut self, out: &mut Vec<Completion>, min: usize) -> io::Result<()>;
+    /// Block until a completion arrives or the eventfd `bell` is written
+    /// (new requests). Returns false if this queue can't wait on a bell.
+    fn wait_or_bell(&mut self, _out: &mut Vec<Completion>, _bell: i32) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 // ---------------------------------------------------------------- thread pool
@@ -167,6 +172,9 @@ mod uring {
         expect: usize,
     }
 
+    /// user_data of the doorbell read (never a slot index).
+    const BELL: u64 = u64::MAX;
+
     pub struct UringQueue {
         ring: IoUring,
         fd: RawFd,
@@ -174,13 +182,17 @@ mod uring {
         slots: Vec<Option<Slot>>,
         free: Vec<usize>,
         inflight: usize,
+        /// A read of the doorbell eventfd is outstanding (into `bell_buf`).
+        bell_armed: bool,
+        bell_buf: Box<[u8; 8]>,
     }
 
     impl UringQueue {
         /// Fails with ENOSYS/EPERM where io_uring is unavailable or blocked
         /// (old kernels, some container seccomp profiles).
         pub fn new(dev: Arc<FileDevice>, depth: u32) -> io::Result<Self> {
-            let ring = IoUring::new(depth)?;
+            // One extra entry for the doorbell read.
+            let ring = IoUring::new(depth + 1)?;
             let fd = dev.as_raw_fd();
             let n = depth as usize;
             Ok(Self {
@@ -190,6 +202,8 @@ mod uring {
                 slots: (0..n).map(|_| None).collect(),
                 free: (0..n).rev().collect(),
                 inflight: 0,
+                bell_armed: false,
+                bell_buf: Box::new([0; 8]),
             })
         }
     }
@@ -248,6 +262,10 @@ mod uring {
                     Err(e) => return Err(e),
                 }
                 for cqe in self.ring.completion() {
+                    if cqe.user_data() == BELL {
+                        self.bell_armed = false; // rung (or failed): re-armed on the next wait
+                        continue;
+                    }
                     let idx = cqe.user_data() as usize;
                     let slot = self.slots[idx].take().expect("completion for live slot");
                     self.free.push(idx);
@@ -265,6 +283,36 @@ mod uring {
                 }
                 if got >= min {
                     return Ok(());
+                }
+            }
+        }
+
+        fn wait_or_bell(&mut self, out: &mut Vec<Completion>, bell: i32) -> io::Result<bool> {
+            if !self.bell_armed {
+                let sqe = opcode::Read::new(types::Fd(bell), self.bell_buf.as_mut_ptr(), 8).build().user_data(BELL);
+                // SAFETY: `bell_buf` is heap-allocated, owned by the queue,
+                // and lives until the read completes (or the ring is dropped).
+                unsafe {
+                    while self.ring.submission().push(&sqe).is_err() {
+                        self.ring.submit()?;
+                    }
+                }
+                self.bell_armed = true;
+            }
+            let before = out.len();
+            loop {
+                match self.ring.submit_and_wait(1) {
+                    Ok(_) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+                    Err(e) => return Err(e),
+                }
+                let rung = {
+                    let was = self.bell_armed;
+                    self.poll(out, 0)?;
+                    was && !self.bell_armed
+                };
+                if rung || out.len() > before {
+                    return Ok(true);
                 }
             }
         }
@@ -329,8 +377,41 @@ pub struct IoEngine {
     inner: Arc<EngineInner>,
 }
 
+/// Wakes a driver blocked in its queue (io_uring) when a request arrives.
+struct Bell {
+    fd: i32,
+    /// The driver is (about to be) blocked waiting: senders must ring.
+    sleeping: std::sync::atomic::AtomicBool,
+}
+
+impl Bell {
+    fn new() -> Option<Arc<Self>> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: plain syscall; the fd is owned by `Bell`.
+            let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+            (fd >= 0).then(|| Arc::new(Self { fd, sleeping: Default::default() }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+    fn ring(&self) {
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: valid eventfd, 8-byte write.
+        unsafe { libc::write(self.fd, one.as_ptr().cast(), 8) };
+    }
+}
+
+impl Drop for Bell {
+    fn drop(&mut self) {
+        // SAFETY: we own the fd.
+        unsafe { libc::close(self.fd) };
+    }
+}
+
 struct EngineInner {
     tx: Option<mpsc::Sender<Req>>,
+    bell: Option<Arc<Bell>>,
     driver: Option<JoinHandle<()>>,
     len: u64,
     backend: &'static str,
@@ -377,16 +458,20 @@ impl IoEngine {
         let (tx, rx) = mpsc::channel();
         let stats = Arc::new(IoStats::default());
         let st = stats.clone();
+        // Adaptive mode on io_uring blocks in the ring instead of spinning;
+        // new requests ring an eventfd the ring is also waiting on.
+        let bell = if opts.poll == PollMode::Adaptive && backend == "io_uring" { Bell::new() } else { None };
+        let b = bell.clone();
         let driver = std::thread::Builder::new()
             .name("owfs-io-driver".into())
             .spawn(move || {
-                if let Err(e) = drive(queue, rx, opts.poll, &st) {
+                if let Err(e) = drive(queue, rx, opts.poll, &st, b.as_deref()) {
                     tracing::error!(%e, "io driver failed");
                 }
             })?;
         tracing::info!(backend, poll = ?opts.poll, "io engine started");
         Ok(Self {
-            inner: Arc::new(EngineInner { tx: Some(tx), driver: Some(driver), len, backend, stats }),
+            inner: Arc::new(EngineInner { tx: Some(tx), bell, driver: Some(driver), len, backend, stats }),
         })
     }
 
@@ -401,7 +486,15 @@ impl IoEngine {
     }
 
     fn send(&self, r: Req) -> io::Result<()> {
-        self.inner.tx.as_ref().expect("engine open").send(r).map_err(|_| stopped())
+        self.inner.tx.as_ref().expect("engine open").send(r).map_err(|_| stopped())?;
+        // Pairs with the driver's store-then-recheck: either it sees our
+        // request, or we see it sleeping and wake it.
+        if let Some(b) = &self.inner.bell {
+            if b.sleeping.load(Ordering::SeqCst) {
+                b.ring();
+            }
+        }
+        Ok(())
     }
 
     /// Read `len` bytes (rounded up to whole blocks) at `off`.
@@ -437,7 +530,7 @@ impl IoEngine {
 /// blocking in the kernel.
 const SPIN_BUDGET: Duration = Duration::from_micros(50);
 
-fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats: &IoStats) -> io::Result<()> {
+fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats: &IoStats, bell: Option<&Bell>) -> io::Result<()> {
     let mut backlog: VecDeque<Req> = VecDeque::new();
     let mut waiters: HashMap<u64, Waiter> = HashMap::new();
     let mut next_tag = 0u64;
@@ -504,18 +597,45 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
             continue;
         }
 
-        // 4. Reap completions: spin, or after the spin budget block in the kernel.
-        let min = match (mode, idle_since) {
-            (PollMode::Adaptive, Some(t)) if t.elapsed() > SPIN_BUDGET => 1,
-            _ => 0,
-        };
-        q.poll(&mut done, min)?;
-        if done.is_empty() {
-            idle_since.get_or_insert_with(Instant::now);
-            std::hint::spin_loop();
-            continue;
+        // 4. Reap completions.
+        if let Some(b) = bell {
+            // No spinning: take what's ready; otherwise block in the ring
+            // until a completion, or (if requests could still be submitted)
+            // until a new request rings the bell. Step 2 submitted all it
+            // could, so a backlog here means the queue is full.
+            q.poll(&mut done, 0)?;
+            if done.is_empty() {
+                if !backlog.is_empty() || (!flush_next.is_empty() && !flush_inflight) {
+                    q.poll(&mut done, 1)?;
+                } else {
+                    b.sleeping.store(true, Ordering::SeqCst);
+                    match rx.try_recv() {
+                        Ok(r) => backlog.push_back(r),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            closed = true; // shutting down: just let in-flight I/O finish
+                            q.poll(&mut done, 1)?;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            q.wait_or_bell(&mut done, b.fd)?;
+                        }
+                    }
+                    b.sleeping.store(false, Ordering::SeqCst);
+                }
+            }
+        } else {
+            // Spin, or after the spin budget block in the kernel.
+            let min = match (mode, idle_since) {
+                (PollMode::Adaptive, Some(t)) if t.elapsed() > SPIN_BUDGET => 1,
+                _ => 0,
+            };
+            q.poll(&mut done, min)?;
+            if done.is_empty() {
+                idle_since.get_or_insert_with(Instant::now);
+                std::hint::spin_loop();
+                continue;
+            }
+            idle_since = None;
         }
-        idle_since = None;
 
         for c in done.drain(..) {
             match waiters.remove(&c.tag) {

@@ -149,8 +149,8 @@ async fn put_get_range_delete_out_of_order() {
     // GET_RANGE: verified blocks, short last block, out of range, missing.
     let data: Vec<u8> = (0..(3 * RANGE_BLOCK + 10)).map(|i| (i * 7) as u8).collect();
     assert_eq!(c.put(&cid(1000), data.clone()).await.unwrap(), Status::Ok);
-    assert_eq!(c.get_range(&cid(1000), 1, 2).await.unwrap().unwrap(), &data[RANGE_BLOCK..3 * RANGE_BLOCK]);
-    assert_eq!(c.get_range(&cid(1000), 3, 1).await.unwrap().unwrap(), &data[3 * RANGE_BLOCK..]);
+    assert_eq!(&*c.get_range(&cid(1000), 1, 2).await.unwrap().unwrap(), &data[RANGE_BLOCK..3 * RANGE_BLOCK]);
+    assert_eq!(&*c.get_range(&cid(1000), 3, 1).await.unwrap().unwrap(), &data[3 * RANGE_BLOCK..]);
     assert_eq!(c.get_range(&cid(1000), 4, 1).await.unwrap(), Err(Status::BadRequest));
     assert_eq!(c.get_range(&cid(9999), 0, 1).await.unwrap(), Err(Status::NotFound));
     // A GET that guessed too small a size retries with the real one.
@@ -297,7 +297,7 @@ async fn polling_thread_modes() {
                 let data = vec![i as u8; 1000 + i as usize * 300];
                 assert_eq!(c.put(&cid(i), data.clone()).await.unwrap(), Status::Ok);
                 assert_eq!(c.get(&cid(i)).await.unwrap().unwrap(), data);
-                assert_eq!(c.get_range(&cid(i), 0, 1).await.unwrap().unwrap(), &data[..data.len().min(RANGE_BLOCK)]);
+                assert_eq!(&*c.get_range(&cid(i), 0, 1).await.unwrap().unwrap(), &data[..data.len().min(RANGE_BLOCK)]);
             });
         }
         while let Some(r) = set.join_next().await {
