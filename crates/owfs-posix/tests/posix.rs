@@ -119,6 +119,9 @@ async fn links_symlinks_specials_and_rename_flags() {
     fs.release(h).await.unwrap();
     assert_eq!(fs.getattr(f.ino).await.unwrap().nlink, 1);
 
+    let long = "n".repeat(256);
+    assert_eq!(fs.lookup(&r, ROOT, &long).await, Err(Errno::ENAMETOOLONG));
+    assert_eq!(fs.rename(&r, d.ino, "g", ROOT, &long, 0).await, Err(Errno::ENAMETOOLONG));
     let s = fs.symlink(&r, ROOT, "s", "d/g").await.unwrap();
     assert_eq!((s.kind, s.size, s.st_mode()), (Kind::Symlink, 3, 0o120777));
     assert_eq!(fs.readlink(s.ino).await.unwrap(), "d/g");

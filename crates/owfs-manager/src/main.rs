@@ -46,6 +46,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    owfs_auth::tls::init().await?; // OWFS_TLS: fail now on a bad configuration
     let cfg = ManagerConfig {
         down_out: Duration::from_secs(args.down_out_secs),
         orphan_grace: Duration::from_secs(args.orphan_grace_secs),
