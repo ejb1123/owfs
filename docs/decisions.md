@@ -337,3 +337,27 @@ the parent's snapshot is still the same one (creation time recorded).
 Reads go through the volume session, so backups work for both layouts and
 need no cluster level. Rejected: shipping raw chunk-server shards (ties
 the backup to the layout and node set: useless for DR into another cluster).
+
+### 2026-12-03 — Segment replay ends only where a segment can't have been acknowledged
+Segments are acknowledged at k+1 shards, so "fewer than k shards readable"
+doesn't mean "never written". Replay of an open epoch stops at a segment
+only when more than k+m-quorum of its positions answer "no such chunk"
+(it can't have reached the quorum); an unreadable segment that may have
+been acknowledged blocks replay instead: the volume opens, reads fail and
+retry, takeovers are refused, and it recovers when the holders return. To
+keep that from blocking readers after ordinary failed writes, a segment
+write below the quorum deletes the shards that did land. Rejected: a
+metadata op per acknowledgement (one Raft op per flush, against the
+design); serving the older version (silent corruption); refusing to open
+(nobody would retry). Remaining ambiguity: a writer that dies mid-segment
+with holders down before cleanup blocks readers until those nodes return
+(or are repaired), which is the honest answer.
+
+### 2026-12-03 — Hedged and row-wise degraded reads
+A slow shard is dodged the way a dead one is: rebuild the same rows from
+the other shards, decode only those rows, first answer wins. Hedging starts
+after max(2 ms, 4 × the moving mean shard-read latency), so a uniformly
+busy cluster doesn't hedge. Degraded reads use range reads of the needed
+rows only, not whole shards. Next (W2): a hard bound on hedge volume and a
+per-node slow signal.
+

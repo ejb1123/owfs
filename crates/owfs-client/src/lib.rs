@@ -418,6 +418,17 @@ impl Client {
         }
     }
 
+    /// `get_raw` that tells why it failed: `Err(Some(status))` is the
+    /// server's answer (`NotFound`: it doesn't have the chunk), `Err(None)`
+    /// an unknown/unreachable node or a broken connection.
+    pub async fn get_raw_status(&self, node: u32, c: &ChunkId) -> Result<Vec<u8>, Option<owfs_wire::Status>> {
+        match self.wire(node).ok_or(None)?.get(c).await {
+            Ok(Ok(body)) => Ok(body),
+            Ok(Err(s)) => Err(Some(s)),
+            Err(_) => Err(None),
+        }
+    }
+
     /// Up nodes in rendezvous order for a key (first is preferred).
     pub fn up_candidates(&self, sid: StripeId) -> Vec<u32> {
         let ranked = self.candidates(sid); // takes the read lock itself

@@ -2,6 +2,39 @@
 
 ## 2026-12-03
 
+**readpath round 1 (segment read path, W2 hedged reads, replay data-loss fix):**
+- Replay **data loss** (found by chaos, durability.md 1a/1c): in an open
+  epoch, replay took "segment won't decode" as the end of the log. With
+  segments acknowledged at k+1, an acknowledged segment whose holders are
+  unreachable looked the same: a fresh reader served the older version (or
+  zeros), and a new writer sealed the epoch before it, losing it for good.
+  Now the end of the log is a segment that *can't* have reached the write
+  quorum (more than k+m-quorum positions answer "no such chunk"); anything
+  else blocks the replay: the volume opens, reads fail and retry (≤ 1/s),
+  a takeover is refused, and it recovers by itself when the nodes return.
+  A segment write that lands below the quorum now deletes the shards that
+  did land, so readers can tell it from an acknowledged one (otherwise the
+  "no epoch storm" case, a writer retrying dead nodes, blocked readers).
+  chaos's kplus1 reproducers pass.
+- Single-run fast path: a read that is one durable run (every random 4 KiB
+  read) returns the range read's own buffer: no zero-filled output, no
+  futures set/HashMap, no copy; unwritten ranges return calloc'd zeros; a
+  clone range that is all base goes straight to the base.
+- Degraded reads rebuild just the rows needed (range reads of those rows
+  from the first k other shards; a trimmed data shard of a short segment
+  answers BadRequest and counts as zeros), instead of fetching every shard
+  of the whole segment (up to k+m MiB for one 4 KiB block).
+- **Hedged reads (W2)**: a shard read slower than max(2 ms, 4 × the moving
+  mean) races a row rebuild without that shard; first answer wins
+  (`OWFS_READ_HEDGE_MS`, 0 = off). One node made 3 s slow: every block still
+  reads back, the test suite takes 9 s.
+- seglog tests lift the open-files soft limit: with every test running a
+  whole in-process cluster in one process, 1024 fds made them fail at
+  random (EMFILE).
+- No numbers yet: ublk benchmarks are banned until rdma's unmap fix; the
+  in-process A/B (`scripts/bench-readpath-vol.sh`) waits for exclusive runs
+  to resume. `scripts/bench-readpath.sh` is the ublk version.
+
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
 the leader (read shared, write exclusive), revokes delivered by long poll,
 FUSE keep_cache while granted + inval_inode on revoke, cached after close

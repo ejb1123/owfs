@@ -25,16 +25,21 @@
 //! Every shard is stored, empty data shards as zero-length chunks, so "is
 //! this segment complete" is simply "are at least `k` of its shards there".
 //!
-//! **Ordering.** Segments are written one at a time; a write returns once all
-//! `k + m` shards are durable, so every acknowledged flush has all earlier
-//! segments durable too. If a shard write fails, the epoch is abandoned (a
-//! new one avoiding that node is opened) and the segment written again there.
-//! A writer always starts a new epoch. So within an epoch, segments are
-//! contiguous from 1, and only an epoch's last one can be incomplete.
+//! **Ordering.** A segment counts as written once `k + 1` of its shards are
+//! durable (the write quorum; all `k + m` when every node is up), and a
+//! flush returns only when every earlier segment is too. If fewer shard
+//! writes succeed, the epoch is abandoned (a new one avoiding those nodes is
+//! opened) and the segment written again there. A writer always starts a new
+//! epoch. So within an epoch, segments are contiguous from 1, and only an
+//! epoch's last one can be incomplete.
 //!
 //! **Replay** (open, new writer, readers refreshing): load the latest map
-//! checkpoint, then apply the summaries of every later segment in order,
-//! moving to the next epoch at the first missing/undecodable one.
+//! checkpoint, then apply the summaries of every later segment in order. A
+//! sealed epoch ends at its recorded last segment. An open one ends at the
+//! first segment that *can't* have reached the write quorum (more than
+//! `k + m - quorum` of its shard positions answered "no such chunk"); one
+//! that merely can't be read now (holders unreachable) is an error, never
+//! the end of the log: an acknowledged segment must not read as older data.
 //!
 //! **Checkpoints** are the map, serialized into `map` segments in the log,
 //! then `MapCheckpoint` in metadata. They only bound replay time.
@@ -673,19 +678,34 @@ fn encode_segment_parts(k: usize, m: usize, parts: &[&[u8]]) -> Result<Vec<Vec<u
 /// node known to be gone).
 #[allow(clippy::too_many_arguments)]
 async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: Option<usize>) -> Option<Decoded> {
+    fetch_segment_counted(data, ino, k, m, epoch, seg, nodes, skip).await.0
+}
+
+/// `fetch_segment_on`, plus how many of the segment's shard positions are
+/// certainly *not written*: no node there, or the node answered that it
+/// doesn't have the chunk. Unreachable nodes and other errors don't count:
+/// those shards may exist. Replay uses it to tell an unwritten tail from an
+/// acknowledged segment whose holders are just unavailable.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_segment_counted(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: Option<usize>) -> (Option<Decoded>, usize) {
     if nodes.len() != k + m {
-        return None;
+        return (None, 0);
     }
-    let fetched = futures::future::join_all(
+    let answers = futures::future::join_all(
         nodes.iter().enumerate().map(|(i, &n)| async move {
             if skip == Some(i) {
-                return None;
+                return Err(None);
             }
-            data.get_raw(n, &seg_chunk(ino, epoch, seg, i)).await
+            if n == NO_NODE {
+                return Err(Some(owfs_wire::Status::NotFound));
+            }
+            data.get_raw_status(n, &seg_chunk(ino, epoch, seg, i)).await
         }),
     )
     .await;
-    decode_fetched(ino, k, m, epoch, seg, fetched)
+    let not_written = answers.iter().filter(|a| matches!(a, Err(Some(owfs_wire::Status::NotFound)))).count();
+    let fetched: Vec<Option<Vec<u8>>> = answers.into_iter().map(Result::ok).collect();
+    (decode_fetched(ino, k, m, epoch, seg, fetched), not_written)
 }
 
 /// Decode a segment from the shards that could be read (`None` = missing):
@@ -997,6 +1017,12 @@ struct State {
     /// Newest segment position known durable and part of the log (applied
     /// cuts and directly written map segments).
     durable_tail: Option<(u64, u64)>,
+    /// Replay stopped at a segment of an open epoch that may have been
+    /// acknowledged but can't be read now: the map is incomplete, so reads
+    /// fail (and retry the replay) until it can be read.
+    replay_blocked: bool,
+    /// When a read may next retry a blocked replay.
+    replay_retry_at: Option<Instant>,
     /// Data reduction for new segments (the volume's setting).
     reduce: Reduce,
     /// Write integrity tags (summary v2) in data segments.
@@ -1075,6 +1101,9 @@ pub struct SegVolume {
     /// Serializes read-modify-write of partially written blocks, so two
     /// concurrent writes to different bytes of one block both land.
     rmw: tokio::sync::Mutex<()>,
+    /// Serializes replays started by reads (a blocked replay retried);
+    /// `reload` replays under `&mut self`.
+    replaying: tokio::sync::Mutex<()>,
     /// Linked clone: the snapshot this volume was cloned from (the inode's
     /// `origin`). Blocks this volume's own map has never seen (neither
     /// written nor zeroed) read from it. A snapshot never changes, so it's
@@ -1127,6 +1156,8 @@ impl SegVolume {
             applied: 0,
             error: None,
             durable_tail: None,
+            replay_blocked: false,
+            replay_retry_at: None,
             relaxed_at: None,
             reduce: Reduce::default(),
             tagged: false,
@@ -1158,8 +1189,15 @@ impl SegVolume {
             Some(o) => Some(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?)),
             None => None,
         };
-        let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()), base };
-        v.replay_all().await?;
+        let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()), replaying: Default::default(), base };
+        match v.replay_all().await {
+            Ok(_) => {}
+            // Open anyway: reads fail until the segment can be read, and
+            // then the volume recovers by itself (a refusal to open would
+            // need someone to retry it).
+            Err(e) if v.st().replay_blocked => tracing::warn!(ino, error = %e, "volume opened with its replay blocked"),
+            Err(e) => return Err(e),
+        }
         Ok(v)
     }
 
@@ -1350,7 +1388,10 @@ impl SegVolume {
     /// Apply every segment from the cursor on. A sealed epoch is replayed
     /// exactly to its last segment, and one that won't decode there is data
     /// loss (an error, not zeros); an open epoch ends at its first segment
-    /// that won't decode (an unacknowledged tail).
+    /// that won't decode *and* can't have reached the write quorum (an
+    /// unacknowledged tail). One that won't decode but may have been
+    /// acknowledged (holders unreachable) is an error: the cursor stays on
+    /// it, and a new writer doesn't seal past it.
     ///
     /// Returns the **suspect** segments: in open epochs, data segments
     /// within the last `WINDOW` positions replayed that lack shards their
@@ -1365,6 +1406,7 @@ impl SegVolume {
         let mut cur = cursor;
         let mut suspects = Vec::new();
         let mut result = Ok(());
+        let mut blocked = false;
         'epochs: for (e, nodes) in epochs {
             let mut s = if e == cursor.0 { cursor.1 } else { 1 };
             let last = sealed.iter().find(|(x, _)| *x == e).map(|(_, n)| *n);
@@ -1374,7 +1416,11 @@ impl SegVolume {
                 if last.is_some_and(|n| s > n) {
                     break; // a sealed epoch ends exactly here
                 }
-                match self.sh.fetch_segment_on(e, s, &nodes).await {
+                let (got, not_written) = match last {
+                    Some(_) => (self.sh.fetch_segment_on(e, s, &nodes).await, 0),
+                    None => self.sh.fetch_segment_counted(e, s, &nodes).await,
+                };
+                match got {
                     Some(d) => {
                         if d.summary.kind == KIND_DATA {
                             apply_summary(&mut map, &d.summary);
@@ -1392,7 +1438,27 @@ impl SegVolume {
                         cur = (e, s);
                         break 'epochs;
                     }
-                    None => break,
+                    // So few shards can exist that it never reached the
+                    // write quorum: never acknowledged, the end of the log.
+                    None if not_written > self.sh.k + self.sh.m - self.sh.write_quorum() => break,
+                    // It may have been acknowledged and its holders are just
+                    // unreachable: stopping here would serve older data (or
+                    // zeros) for it, and a new writer would seal the epoch
+                    // before it, losing it for good. Fail (the cursor stays
+                    // here, so the next refresh tries again).
+                    None => {
+                        tracing::warn!(
+                            ino = self.sh.ino,
+                            epoch = e,
+                            seg = s,
+                            not_written,
+                            "segment unreadable but possibly acknowledged (shard holders unreachable): not replaying past it"
+                        );
+                        result = Err(ClientError::Unreadable { stripe: SEG_STRIPE | e, got: 0, needed: self.sh.k });
+                        blocked = true;
+                        cur = (e, s);
+                        break 'epochs;
+                    }
                 }
             }
             if last.is_none() {
@@ -1403,6 +1469,8 @@ impl SegVolume {
         let mut st = self.st();
         st.map = map;
         st.cursor = cur;
+        st.replay_blocked = blocked;
+        st.replay_retry_at = blocked.then(|| Instant::now() + Duration::from_secs(1));
         result.map(|()| suspects)
     }
 
@@ -1532,8 +1600,29 @@ impl SegVolume {
         Ok(blocks)
     }
 
+    /// The replay is blocked (see `State::replay_blocked`): try it again,
+    /// at most once a second; until it gets through, reads fail.
+    async fn retry_blocked_replay(&self) -> Result<(), ClientError> {
+        let blocked = || ClientError::Meta(format!("volume {}: replay blocked by an unreadable segment; retrying", self.sh.ino));
+        let _g = self.replaying.lock().await;
+        {
+            let st = self.st();
+            if !st.replay_blocked {
+                return Ok(()); // another read got it through
+            }
+            if st.replay_retry_at.is_some_and(|t| Instant::now() < t) {
+                return Err(blocked());
+            }
+        }
+        // Map and cursor move together; other reads wait on the flag.
+        self.replay_forward().await.map(|_| ())
+    }
+
     /// Whole blocks `[lba, lba + n)`.
     async fn read_blocks(&self, lba: u64, n: u64) -> Result<Vec<u8>, ClientError> {
+        if self.st().replay_blocked {
+            self.retry_blocked_replay().await?;
+        }
         let end = lba + n;
         // One consistent snapshot: durable runs, then (newer) cut segments,
         // then (newest) pending blocks and holes.
@@ -2070,6 +2159,13 @@ impl Shared {
         }
         // Released to (or also copied to) an object store.
         self.tiered_segment(epoch, seg).await
+    }
+
+    /// `fetch_segment_on` from the shards only (no tier: open epochs are
+    /// never tiered), plus how many shard positions are certainly not
+    /// written (see `fetch_segment_counted`).
+    async fn fetch_segment_counted(&self, epoch: u64, seg: u64, nodes: &[u32]) -> (Option<Decoded>, usize) {
+        fetch_segment_counted(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, None).await
     }
 
     /// A segment of a tiered epoch, from its object (cached).
@@ -2762,11 +2858,26 @@ impl Shared {
         let puts = futures::future::join_all(shards.into_iter().enumerate().filter(|(i, _)| nodes[*i] != NO_NODE).map(|(i, sh)| {
             let c = seg_chunk(self.ino, epoch, seg, i);
             let node = nodes[i];
-            async move { (node, self.data.put_shard(node, &c, sh).await) }
+            async move { (i, node, self.data.put_shard(node, &c, sh).await) }
         }))
         .await;
-        let failed: Vec<u32> = puts.iter().filter(|(_, ok)| !ok).map(|(n, _)| *n).collect();
-        (puts.len() - failed.len(), failed)
+        let failed: Vec<u32> = puts.iter().filter(|(_, _, ok)| !ok).map(|(_, n, _)| *n).collect();
+        let acked = puts.len() - failed.len();
+        if acked > 0 && acked < self.write_quorum() {
+            // Below the quorum: never acknowledged here (it's written again
+            // in a new epoch, or the write fails), so its chunk ids are never
+            // used again. Remove the shards that did land, before reporting
+            // the failure: replay must see "no such chunk" there to know the
+            // log ends before this segment. Left in place with their other
+            // holders unreachable, it would look possibly acknowledged and
+            // block readers (replay_forward).
+            futures::future::join_all(puts.iter().filter(|p| p.2).map(|&(i, node, _)| {
+                let c = seg_chunk(self.ino, epoch, seg, i);
+                async move { self.data.delete_shard(node, &c).await }
+            }))
+            .await;
+        }
+        (acked, failed)
     }
 
     fn avoid_nodes(&self, failed: &[u32]) {

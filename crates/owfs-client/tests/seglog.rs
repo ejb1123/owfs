@@ -690,3 +690,45 @@ async fn linked_clones_layer_over_the_origin_snapshot() {
     meta.seg_snapshot_delete(ino, "s1").await.unwrap();
     meta.unlink(ROOT, "base").await.unwrap();
 }
+
+/// An acknowledged segment whose shard holders are unreachable is not the
+/// end of the log (chaos, durability.md 1a/1c). Acked at k+1 with one
+/// holder dead, writer gone, two more holders down (3 of 6 shards left,
+/// k = 4): a fresh reader opens but its reads fail instead of returning the
+/// older version, and a takeover is refused (it would seal the epoch before
+/// the acknowledged segment and lose it for good). When the nodes return,
+/// the blocked reader recovers by itself and a new writer sees the data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreachable_acked_segment_is_not_the_end_of_the_log() {
+    let mut c = Cluster::start(6).await; // 4+2 on 6 nodes: every node holds a shard
+    let ino = c.volume("v", 1 << 20).await;
+    let w = c.open(ino, true).await;
+    let (a, b) = (pattern(8192, 1), pattern(8192, 2));
+    w.write(0, &a).await.unwrap();
+    w.flush().await.unwrap();
+    let nodes = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().1.clone();
+    c.kill(nodes[5] as usize).await;
+    w.write(0, &b).await.unwrap();
+    w.flush().await.expect("acknowledged at k+1");
+    drop(w); // the writer dies right after its ack
+    c.kill(nodes[0] as usize).await;
+    c.kill(nodes[1] as usize).await;
+
+    let r = c.open(ino, false).await; // opens, replay blocked
+    assert!(r.read(0, 8192).await.is_err(), "fewer than k shards reachable: an error, never the older version");
+    let mut t = c.open(ino, false).await;
+    assert!(t.reload(true).await.is_err(), "no takeover past a possibly acknowledged segment");
+    drop(t);
+
+    c.restart(nodes[0] as usize).await;
+    c.restart(nodes[1] as usize).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await; // the blocked reader's retry delay
+    assert_eq!(r.read(0, 8192).await.unwrap(), b, "the blocked reader recovers");
+    let w2 = c.open(ino, true).await;
+    assert_eq!(w2.read(0, 8192).await.unwrap(), b, "the new writer sees the acknowledged write");
+    w2.write(8192, &a).await.unwrap();
+    w2.flush().await.unwrap();
+    let mut want = b.clone();
+    want.extend_from_slice(&a);
+    assert_eq!(c.open(ino, false).await.read(0, 16384).await.unwrap(), want);
+}
