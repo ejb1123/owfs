@@ -24,9 +24,17 @@ TAG=owfsc$$
 mkdir -p "$RUN"
 LOOPS=()
 DMS=()
+# Logs live on brd RAM disks: dm-log-writes fails to log write data to a
+# loop-device log on this kernel ("Error writing log block, error=19").
+if lsmod | grep -q '^brd '; then echo "brd is already loaded (someone else's RAM disks); not touching it" >&2; exit 1; fi
+modprobe brd rd_nr=9 rd_size=$((2 << 20))   # 9 x 2 GiB, allocated as written
+BRD=1
+# Remove a dm device cleanly (the target finalizes its log on teardown).
+rmdm() { blockdev --flushbufs "/dev/mapper/$1" 2>/dev/null || true; udevadm settle; for _ in 1 2 3 4 5 6 7 8 9 10; do dmsetup remove "$1" 2>/dev/null && return 0; sleep 0.5; done; dmsetup remove "$1"; }
 cleanup() {
-  for d in "${DMS[@]}"; do dmsetup remove --retry "$d" 2>/dev/null || true; done
+  for d in "${DMS[@]}"; do rmdm "$d" 2>/dev/null || true; done
   for l in "${LOOPS[@]}"; do losetup -d "$l" 2>/dev/null || true; done
+  [ -n "${BRD:-}" ] && { udevadm settle; rmmod brd || true; }
   [ -n "${KEEP:-}" ] || rm -rf "$RUN"
 }
 trap cleanup EXIT
@@ -35,12 +43,12 @@ devs=()
 for i in 0 1 2; do devs+=("meta$i:32"); done
 for i in 0 1 2 3 4 5; do devs+=("cs$i:64"); done
 META=(); CS=(); NAMES=()
+ram=0
 for spec in "${devs[@]}"; do
   n=${spec%%:*}; mb=${spec##*:}
   truncate -s "${mb}M" "$RUN/$n.base"
-  truncate -s 2G "$RUN/$n.log"
-  base=$(losetup -f --show "$RUN/$n.base"); LOOPS+=("$base")
-  log=$(losetup -f --show "$RUN/$n.log"); LOOPS+=("$log")
+  base=$(losetup -f --show --direct-io=on "$RUN/$n.base"); LOOPS+=("$base")
+  log=/dev/ram$ram; ram=$((ram + 1))
   # The log must start zeroed (its super block says 0 entries).
   dd if=/dev/zero of="$log" bs=1M count=1 oflag=direct status=none
   sectors=$(blockdev --getsz "$base")
@@ -55,7 +63,7 @@ echo "== load: $LAYOUT, ${SECS}s"
 "$BIN" powerload --meta "$(join "${META[@]}")" --cs "$(join "${CS[@]}")" --mark-devs "$(join "${NAMES[@]}")" \
   --layout "$LAYOUT" --secs "$SECS" --blocks $BLOCKS --ops "$RUN/ops.jsonl" --seed "$SEED" --port-base $PORT_BASE
 # Power off: remove the dm devices (the logs keep everything they saw).
-for d in "${DMS[@]}"; do dmsetup remove --retry "$d"; done
+for d in "${DMS[@]}"; do rmdm "$d"; done
 DMS=()
 ACKS=$(grep -c '"t":"Ack"' "$RUN/ops.jsonl")
 echo "== $ACKS acknowledged flushes; $CUTS cut points"
