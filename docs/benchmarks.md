@@ -180,6 +180,24 @@ Reading:
   reader -> handler -> I/O driver x2 -> reply writer -> client reader).
   That is the next structural target (see PERF notes in worklog).
 
+### Live cluster, perf round 2 vs phase2 (same day, 2026-12-03)
+
+`scripts/bench-cpu.sh 8 segments` (8 segment volumes, one ublk device each,
+fio, pidstat), deployed with `scripts/deploy-server.sh`, run alone, one
+right after the other. phase2 = 8319bdb; perf = f71e765 (phase2 + frames
+written by the requesting task, segment reads into place, one slab per
+write, v3 block-CRC cache).
+
+| Job | phase2 | perf | |
+|---|---|---|---|
+| seq write 1M qd32 | 2.36 GiB/s, 5.21 CPU-s/GiB | 2.68 GiB/s, 4.31 CPU-s/GiB | +14%, -17% CPU |
+| seq read 1M qd32 | 5.20 GiB/s, 5.10 CPU-s/GiB | 6.14 GiB/s, 4.48 CPU-s/GiB | +18%, -12% CPU |
+| rand write 4k qd64 | 2.20 GiB/s, 9.58 CPU-s/GiB | 2.48 GiB/s, 8.57 CPU-s/GiB | +13%, -11% CPU |
+
+CPU split (perf): seq write: chunk servers 2.08, ublk clients 1.93; seq
+read: ublk 2.16, chunk servers 2.12; random write: ublk 4.66, chunk
+servers 2.40, fio 1.37 CPU-s/GiB.
+
 **Caveat for everything below:** measured in a Lima VM on a MacBook, with
 image files as drives. Until 2026-12-03 those files sat in the VM's `/tmp`,
 which is RAM. Numbers are only useful for before/after comparison of the same

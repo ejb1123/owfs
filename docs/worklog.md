@@ -240,3 +240,13 @@ del_gendisk (1 in 8); now spawn_blocking (0 in 56).
 - Retrying failed nodes when short of a quorum is limited to once per 2 s per
   volume, so a node that's really dead costs one epoch per 2 s, not one per
   retry.
+
+**Perf round 2:** frames written by the requesting task (FrameSink, flat
+combining; no writer-task wakeup per message on either side), segment reads
+fill the output in place, one slab per write for pending blocks (encoder
+takes block slices), v3 block-CRC cache (range reads: one device read).
+Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
++18% at -12%, random writes +13% at -11% (benchmarks.md). Bugs caught on
+the way: a server's connections outlived it (writer task kept the socket),
+and the in-process benchmark's tmpfs drives filled on fast write runs
+(default drive size now 12 GiB).
