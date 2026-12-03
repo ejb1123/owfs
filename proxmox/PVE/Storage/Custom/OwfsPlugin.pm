@@ -30,6 +30,7 @@ package PVE::Storage::Custom::OwfsPlugin;
 use strict;
 use warnings;
 
+use File::Path qw(make_path);
 use JSON;
 use PVE::Tools qw(run_command);
 
@@ -40,6 +41,8 @@ my $DEFAULT_SOCKET = '/run/owfs/nbd.sock';
 # Overridable for tests.
 our @UBLK = ('/usr/bin/owfs-ublk');
 our $DEV_DIR = '/dev/owfs';
+# Records of kernel NBD mappings (map_volume in NBD mode).
+our $MAP_DIR = '/run/owfs/map';
 
 # Storage plugin API version. Proxmox refuses plugins outside
 # [APIVER - APIAGE, APIVER]; report the host's version when it's one we've
@@ -137,28 +140,58 @@ sub export_name {
 }
 
 # Map an export with owfs-ublk (once) and keep a stable link to it.
+# Live owfs-ublk mappings: export name -> [devices] (from `owfs-ublk list`,
+# so a mapping whose /dev/owfs link went missing is still found).
+sub ublk_mappings {
+    my $map = {};
+    eval {
+        run_command([ @UBLK, 'list' ], outfunc => sub {
+            my ($dev, $export) = $_[0] =~ m!^(/dev/ublkb\d+)\s+(\S+)!;
+            push @{ $map->{$export} }, $dev if $dev;
+        });
+    };
+    return $map;
+}
+
 sub ublk_map {
     my ($scfg, $export) = @_;
     my $link = "$DEV_DIR/$export";
     return readlink($link) if -l $link && -b $link;
     unlink $link;
-    my $meta = $scfg->{'owfs-meta'} or die "owfs: 'owfs-meta' not configured\n";
-    my $dev = '';
-    run_command([ @UBLK, '--meta', $meta, 'map', $export ],
-        outfunc => sub { $dev = shift if $_[0] =~ m!^/dev/! },
-        errmsg => "owfs-ublk map $export failed");
-    die "owfs: owfs-ublk printed no device for $export\n" if $dev !~ m!^/dev/ublkb\d+$!;
-    PVE::Tools::mkdir_p($DEV_DIR);
-    symlink($dev, $link) or die "owfs: can't link $link -> $dev: $!\n";
+    # Already mapped (e.g. the link step failed earlier): reuse it.
+    my ($dev) = @{ ublk_mappings()->{$export} // [] };
+    if (!$dev) {
+        my $meta = $scfg->{'owfs-meta'} or die "owfs: 'owfs-meta' not configured\n";
+        $dev = '';
+        run_command([ @UBLK, '--meta', $meta, 'map', $export ],
+            outfunc => sub { $dev = shift if $_[0] =~ m!^/dev/! },
+            errmsg => "owfs-ublk map $export failed");
+        die "owfs: owfs-ublk printed no device for $export\n" if $dev !~ m!^/dev/ublkb\d+$!;
+    }
+    eval {
+        make_path($DEV_DIR);
+        symlink($dev, $link) or die "owfs: can't link $link -> $dev: $!\n";
+    };
+    if (my $err = $@) {
+        # Don't leave a device (and its serving process) nobody can find.
+        eval { run_command([ @UBLK, 'unmap', $dev ]) };
+        die $err;
+    }
     return $dev;
 }
 
 sub ublk_unmap {
     my ($export) = @_;
     my $link = "$DEV_DIR/$export";
-    return 1 if !-l $link;
-    my $dev = readlink($link);
-    run_command([ @UBLK, 'unmap', $dev ], errmsg => "owfs-ublk unmap $dev failed") if -b $dev;
+    my @devs;
+    if (-l $link) {
+        my $dev = readlink($link);
+        push @devs, $dev if -b $dev;
+    } else {
+        # No link: look for a mapping anyway (a failed map, a lost link).
+        @devs = @{ ublk_mappings()->{$export} // [] };
+    }
+    run_command([ @UBLK, 'unmap', $_ ], errmsg => "owfs-ublk unmap $_ failed") for @devs;
     unlink $link;
     return 1;
 }
@@ -207,6 +240,20 @@ sub alloc_image {
 sub free_image {
     my ($class, $storeid, $scfg, $volname, $isBase, $format) = @_;
     my (undef, $name) = $class->parse_volname($volname);
+    # Disconnect host block devices still attached to it (or its snapshots)
+    # on this node, so nothing keeps serving a deleted volume.
+    for my $record (glob("$MAP_DIR/$name"), glob("$MAP_DIR/$name\@*")) {
+        next if !-f $record;
+        chomp(my $dev = eval { PVE::Tools::file_get_contents($record) } // '');
+        eval { run_command([ 'nbd-client', '-d', $dev ]) } if $dev =~ m!^/dev/nbd\d+$! && -b $dev;
+        unlink $record;
+    }
+    if (use_ublk($scfg)) {
+        my $maps = ublk_mappings();
+        for my $export (grep { $_ eq $name || index($_, "$name\@") == 0 } keys %$maps) {
+            ublk_unmap($export);
+        }
+    }
     owfsctl($scfg, 'volume', 'delete', $name);
     return undef;
 }
@@ -467,7 +514,6 @@ sub deactivate_volume {
 
 # ----------------------------------------------- kernel block devices
 
-my $MAP_DIR = '/run/owfs/map';
 
 sub map_volume {
     my ($class, $storeid, $scfg, $volname, $snapname) = @_;
@@ -490,8 +536,15 @@ sub map_volume {
     die "owfs: no free /dev/nbd device\n" if !$dev;
     run_command([ 'nbd-client', '-unix', nbd_socket($scfg), '-N', $name, $dev ],
         errmsg => "nbd-client failed for $name");
-    PVE::Tools::mkdir_p($MAP_DIR);
-    PVE::Tools::file_set_contents($record, "$dev\n");
+    eval {
+        make_path($MAP_DIR);
+        PVE::Tools::file_set_contents($record, "$dev\n");
+    };
+    if (my $err = $@) {
+        # Never leave a connected device nobody knows about.
+        eval { run_command([ 'nbd-client', '-d', $dev ]) };
+        die $err;
+    }
     return $dev;
 }
 

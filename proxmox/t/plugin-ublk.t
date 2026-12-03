@@ -69,6 +69,14 @@ unlike($out, qr/verification failed|error/i, 'data persisted across unmap/map');
 $P->unmap_volume($sid, $scfg, $d);
 ok(!-e $path, 'unmap_volume');
 
+# A mapping without its link (e.g. a failed earlier activation): the plugin
+# reuses it instead of mapping twice, and free_image stops it.
+my ($orphan) = `@{[join ' ', @PVE::Storage::Custom::OwfsPlugin::UBLK]} --meta $meta map $d 2>/dev/null` =~ m!(/dev/ublkb\d+)!;
+ok($orphan && -b $orphan, "mapped behind the plugin's back: $orphan");
+$P->activate_volume($sid, $scfg, $d);
+is(readlink($path), $orphan, 'activation reuses the existing mapping');
+unlink $path; # lose the link again
 $P->volume_snapshot_delete($scfg, $sid, $d, 's1');
 $P->free_image($sid, $scfg, $d);
+ok(!-b $orphan || !grep({ /\Q$orphan\E\s/ } `@{[join ' ', @PVE::Storage::Custom::OwfsPlugin::UBLK]} list 2>/dev/null`), 'free_image stopped the unlinked mapping');
 done_testing();

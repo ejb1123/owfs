@@ -7,7 +7,7 @@ use IPC::Open3;
 use Symbol 'gensym';
 use File::Path ();
 use base 'Exporter';
-our @EXPORT_OK = qw(run_command file_get_contents file_set_contents mkdir_p);
+our @EXPORT_OK = qw(run_command file_get_contents file_set_contents);
 
 sub run_command {
     my ($cmd, %param) = @_;
@@ -45,5 +45,4 @@ sub run_command {
 
 sub file_get_contents { my ($f) = @_; open(my $fh, '<', $f) or die "$f: $!"; local $/; return <$fh>; }
 sub file_set_contents { my ($f, $d) = @_; open(my $fh, '>', $f) or die "$f: $!"; print $fh $d; close $fh; }
-sub mkdir_p { File::Path::make_path($_[0]); }
 1;
