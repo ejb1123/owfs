@@ -1713,8 +1713,51 @@ impl Shared {
                 w.next_seg > SEGS_PER_EPOCH
                     || st.close_requested
                     || (w.nodes.contains(&NO_NODE) && self.usable_nodes(&st.avoid, w.epoch + 1).len() >= self.k + self.m)
+                    || self.spread_improvable(&w.nodes, &st.avoid, w.epoch + 1)
             }
         }
+    }
+
+    /// Most shards of `nodes` in one failure domain (`NO_NODE` skipped).
+    fn worst_domain(&self, nodes: &[u32]) -> usize {
+        owfs_core::placement::max_per_domain(nodes.iter().copied().filter(|&n| n != NO_NODE), |n| self.data.domain_key(n))
+    }
+
+    /// Up to `width` of `usable` (placement order), at most
+    /// max(m, ceil(width / domains)) in any one failure domain, so losing a
+    /// whole domain (a server) never takes more than `m` shards of a new
+    /// epoch when the usable domains allow that. Fewer than `width` means a
+    /// degraded epoch, which the writer leaves once a full spread is usable;
+    /// that beats concentrating shards on one server while a node of
+    /// another is briefly avoided.
+    fn spread_pick(&self, usable: &[u32], width: usize) -> Vec<u32> {
+        let domains: HashSet<String> = usable.iter().map(|&n| self.data.domain_key(n)).collect();
+        let cap = self.m.max(width.div_ceil(domains.len().max(1)));
+        let mut per: HashMap<String, usize> = HashMap::new();
+        let mut out = Vec::with_capacity(width);
+        for &n in usable {
+            if out.len() == width {
+                break;
+            }
+            let c = per.entry(self.data.domain_key(n)).or_insert(0);
+            if *c < cap {
+                *c += 1;
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    /// The current epoch has more than `m` shards in one failure domain,
+    /// and a new one would have fewer: worth moving on (the manager never
+    /// moves the newest epoch, and an idle writer never fills it).
+    fn spread_improvable(&self, nodes: &[u32], avoid: &HashMap<u32, Instant>, next: u64) -> bool {
+        let worst = self.worst_domain(nodes);
+        if worst <= self.m {
+            return false;
+        }
+        let picked = self.spread_pick(&self.usable_nodes(avoid, next), self.k + self.m);
+        picked.len() >= self.write_quorum() && self.worst_domain(&picked) < worst
     }
 
     /// Where the next segment goes (reserving it): the current epoch, or a
@@ -1768,6 +1811,12 @@ impl Shared {
         };
         if nodes.len() < quorum {
             return Err(ClientError::WriteQuorum { stripe: SEG_STRIPE, acked: nodes.len(), needed: quorum });
+        }
+        // Spread over failure domains; if the cap leaves too few nodes to
+        // write at all, availability first.
+        let spread = self.spread_pick(&nodes, width);
+        if spread.len() >= quorum {
+            nodes = spread;
         }
         nodes.truncate(width);
         if nodes.len() < width {
