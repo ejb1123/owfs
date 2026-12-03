@@ -614,3 +614,26 @@ async fn rebuilds_two_lost_shards_of_an_epoch_at_once() {
     let len = a.len() as u64;
     assert_eq!(open(false).await.read(0, len).await.unwrap(), a);
 }
+
+/// Dead hosts (connections that never answer, no RST) are probed in
+/// parallel: four of them go Down in about one probe timeout, not four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hung_nodes_go_down_together() {
+    let c = Cluster::start(6).await;
+    let mut hung = Vec::new();
+    for _ in 0..4 {
+        // Bound and listening (the kernel completes the handshake) but never
+        // accepted or answered.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = c.meta().add_node(&format!("http://{}", l.local_addr().unwrap())).await.unwrap().id;
+        hung.push((l, id));
+    }
+    let mut m = c.manager().await;
+    let t = std::time::Instant::now();
+    let changes = m.health_pass().await.unwrap();
+    let el = t.elapsed();
+    for (_, id) in &hung {
+        assert!(changes.contains(&(*id, NodeState::Down)), "{changes:?}");
+    }
+    assert!(el < Duration::from_millis(3500), "health pass took {el:?} for 4 hung nodes");
+}

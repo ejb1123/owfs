@@ -282,3 +282,28 @@ Reading: the transport matters for large I/O. Small random I/O is the same
 on every path, so the limit there is owfs itself: a 4 KiB read fetches whole
 64 KiB chunks, and random 4 KiB writes rewrite whole stripes. Fixes: partial
 chunk reads, then 4 KiB redirect-on-write placement (roadmap #7).
+
+## Failure detection and rerouting (W4, 2026-12-03, branch resil)
+
+`crates/owfs-manager/examples/failbench.rs`: in-process cluster (6 chunk
+servers on tmpfs, 3+2, one metadata server), every chunk server behind a
+TCP proxy; one segment volume, qd 16; after 2 s the node holding the most
+shards fails; manager health passes every 2 s (the daemon default).
+`refuse` = the process died (connection refused); `blackhole` = the host
+died or left the network (nothing answers, no RST). Shared server, so the
+throughput numbers are rough; the stall times are the point.
+
+| Fault | Job | Worst single op after the fault | Throughput before → after | Manager marks Down |
+|---|---|---|---|---|
+| refuse | random 4k read | 0.06 s | 216k → 103k IOPS (degraded) | 0.02 s |
+| refuse | synced 4k write | 0.55 s | 3.1k → 2.2k IOPS | 0.02 s |
+| blackhole | random 4k read | 20 s | 191k → 8 IOPS for the next 25 s | 2.0 s |
+| blackhole | synced 4k write | 80 s | 2.3k → 0 for ~80 s, then 1.8k | 2.0 s |
+
+A dead host costs a 10 s wire timeout per request; a degraded segment read
+pays it twice (range read, then a whole-segment read that asks the dead
+node again), and segment sessions never learn that the manager marked the
+node Down. Proposed fixes (wire circuit breaker, skip the failed shard,
+refresh node states in sessions) are on the coordination board; the
+manager's health probes now run in parallel (a dead 12-drive server took
+24 s to mark Down, now one probe timeout).

@@ -15,6 +15,10 @@ writer placing 5 of 8 shards on one server (fixed: per-domain cap on new
 epochs + leave a skewed epoch), the manager aborting a pass when the
 cleaner freed an epoch mid-repair (fixed), and `owfsctl health` ignoring
 segment epochs (fixed). docs/small-clusters.md, docs/design-spdk.md.
+W4: `examples/failbench` (dead host vs crashed process behind a proxy):
+a dead host stalls segment reads 20 s and synced writes 80 s (10 s wire
+timeouts; sessions don't learn Down nodes); fixes proposed to the owners.
+Manager health probes now run in parallel.
 
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
 the leader (read shared, write exclusive), revokes delivered by long poll,

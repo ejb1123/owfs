@@ -170,8 +170,13 @@ impl Manager {
     pub async fn health_pass(&mut self) -> Result<Vec<(u32, NodeState)>, ClientError> {
         let cfg = self.refresh().await?;
         let mut changes = Vec::new();
-        for n in cfg.nodes.iter().filter(|n| n.state != NodeState::Out) {
-            let next = match (self.healthy(n).await, n.state) {
+        // Probe every node at once: a dead server's drives all time out
+        // together, so marking them Down takes one probe timeout, not one
+        // per drive.
+        let nodes: Vec<&NodeInfo> = cfg.nodes.iter().filter(|n| n.state != NodeState::Out).collect();
+        let alive = futures::future::join_all(nodes.iter().map(|n| self.healthy(n))).await;
+        for (n, ok) in nodes.into_iter().zip(alive) {
+            let next = match (ok, n.state) {
                 (true, NodeState::Down) => {
                     self.down_since.remove(&n.id);
                     Some(NodeState::Up)
