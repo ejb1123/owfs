@@ -33,6 +33,11 @@ BIN=${BIN:-$PWD/target/release}
 # Session served like owfs-ublk serves it, without the kernel/queue-thread
 # hop; build it with: cargo build --release -p owfs-volume --example polldrive).
 FRONT=${FRONT:-ublk}
+# CS_DEV=file (default: images on tmpfs; io_uring falls back to io-wq
+# workers) or nullb (/dev/nullb0-4 from `modprobe null_blk nr_devices=5
+# memory_backed=1 poll_queues=2 ...`: blk-mq with polled queues, like NVMe;
+# formatted by every run).
+CS_DEV=${CS_DEV:-file}
 POLLDRIVE=${POLLDRIVE:-$BIN/examples/polldrive}
 W=/dev/shm/owfs-bench-poll
 META=http://127.0.0.1:7500
@@ -77,7 +82,8 @@ start_cluster() {  # env for the daemons is already exported
   truncate -s 256M $W/meta.img
   local cs=()
   for i in 1 2 3 4 5; do
-    OWFS_CPUS=$(pick "${CS_CPUS:-}" $i) $BIN/owfs-chunkserver --listen $IP:750$i --device $W/cs$i.img --create-size 16G --max-chunk 1M ${CS_ARGS:-} >$W/cs$i.log 2>&1 &
+    if [ "$CS_DEV" = nullb ]; then dev=(--device /dev/nullb$((i - 1)) --format); else dev=(--device $W/cs$i.img --create-size 16G); fi
+    OWFS_CPUS=$(pick "${CS_CPUS:-}" $i) $BIN/owfs-chunkserver --listen $IP:750$i "${dev[@]}" --max-chunk 1M ${CS_ARGS:-} >$W/cs$i.log 2>&1 &
     CS_PIDS+=($!)
     cs+=(--chunkserver http://$IP:750$i)
   done
@@ -126,7 +132,7 @@ for cfg in ${CONFIGS:-base}; do
     IFS=+ ; for e in $envs; do export "$e"; done; unset IFS
     trap stop_cluster EXIT
     start_cluster
-    echo "== $name (${envs:-defaults}): $N segment volumes via $FRONT, RDMA, chunk servers on $IP, $(nproc) CPUs"
+    echo "== $name (${envs:-defaults}): $N segment volumes via $FRONT, chunk stores on $CS_DEV, RDMA, chunk servers on $IP, $(nproc) CPUs"
     if [ "$FRONT" = direct ]; then
       W=$W python3 "$HERE/poll-direct.py" "$POLLDRIVE" $META "$N" $(numfmt --from=iec "$SIZE") "$RUNTIME" "$QDS" "$JOBS" "$name" \
         "${CS_PIDS[@]}" $META_PID || { cp $W/*.log $LOGS/ 2>/dev/null; exit 1; }
