@@ -230,6 +230,7 @@ impl StripeCache {
         growable: bool,
         max_dirty: usize,
     ) -> Result<Self, ClientError> {
+        data.ensure_tier(&meta);
         let inode = meta.inode(ino).await?;
         let map = std::sync::Mutex::new(meta.stripes(ino).await?.into_iter().collect());
         let mut cache = Self {
@@ -263,6 +264,7 @@ impl StripeCache {
 
     /// Read-only view of snapshot `name` of a file or volume.
     pub async fn open_snapshot(meta: MetaClient, data: Client, ino: u64, name: &str) -> Result<Self, ClientError> {
+        data.ensure_tier(&meta);
         let snap = meta.snapshot_map(ino, name).await?;
         Ok(Self {
             meta,
@@ -910,7 +912,7 @@ impl StripeCache {
                 if w.version == 0 {
                     map.remove(&w.stripe);
                 } else {
-                    map.insert(w.stripe, StripeLoc { ino, version: w.version, nodes: w.nodes });
+                    map.insert(w.stripe, StripeLoc { ino, version: w.version, nodes: w.nodes, tier: None });
                 }
             }
             let first_gone = size.div_ceil(sb);

@@ -12,6 +12,8 @@ members = [
     "crates/owfs-fuse",
     "crates/owfs-volume",
     "crates/owfs-manager",
+    "crates/owfs-s3",
+    "crates/owfs-tier",
 ]
 
 [workspace.package]

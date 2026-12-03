@@ -1,0 +1,31 @@
+[package]
+name = "owfs-tier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tiering to object storage (mover daemon) and snapshot-to-object backups"
+
+[dependencies]
+owfs-core.workspace = true
+owfs-meta = { path = "../owfs-meta" }
+owfs-client = { path = "../owfs-client" }
+owfs-s3 = { path = "../owfs-s3", features = ["https"] }
+owfs-auth = { path = "../owfs-auth" }
+crc32c = "0.6"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+futures = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+owfs-s3 = { path = "../owfs-s3", features = ["server", "https"] }
+owfs-blockio = { path = "../owfs-blockio" }
+owfs-chunkserver = { path = "../owfs-chunkserver" }
+axum = "0.8"
+tempfile = "3"

@@ -3,6 +3,9 @@
 //! so every command can emit JSON.
 
 use clap::{Parser, Subcommand};
+
+#[path = "owfsctl_tier.rs"]
+mod tiercmd;
 use owfs_volume::volume::{VolumeError, Volumes};
 
 #[derive(Parser)]
@@ -34,6 +37,16 @@ enum Cmd {
     /// Data protection: how many stripes are degraded (a shard on a node
     /// that isn't Up, or not placed). The manager repairs them.
     Health,
+    /// Tiering cold data to object storage.
+    #[command(subcommand)]
+    Tier(tiercmd::TierCmd),
+    /// Snapshot-to-object backups (push, restore, prune).
+    Backup {
+        #[command(flatten)]
+        to: tiercmd::Where,
+        #[command(subcommand)]
+        cmd: tiercmd::BackupCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -162,6 +175,11 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<(), VolumeError> {
     let meta = owfs_client::meta::MetaClient::new(&cli.meta)?;
+    match cli.cmd {
+        Cmd::Tier(cmd) => return tiercmd::tier(cmd, &meta, &cli.meta, cli.json).await,
+        Cmd::Backup { to, cmd } => return tiercmd::backup(cmd, &to, &meta, &cli.meta, cli.json).await,
+        _ => {}
+    }
     if let Cmd::Node(cmd) = &cli.cmd {
         use owfs_meta::fs::NodeState;
         match cmd {
@@ -344,7 +362,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         Cmd::Volume(VolCmd::Rename { from, to }) => vols.rename(&from, &to).await?,
         Cmd::Volume(VolCmd::Export { name }) => export(&vols, &name).await?,
         Cmd::Volume(VolCmd::Import { name, size, layout }) => import(&vols, &name, size, layout).await?,
-        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) => unreachable!(),
+        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Tier(_) | Cmd::Backup { .. } => unreachable!(),
         Cmd::Status => {
             let c = vols.capacity().await?;
             if cli.json {

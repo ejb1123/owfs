@@ -136,6 +136,7 @@ leader, and reports why.
 | 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
 | 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
 | 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
+| 5 (`LEVEL_TIERING`, placeholder) | `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate`; `Inode.tier`, `SegLog.tiered`, `StripeLoc.tier`, `FsSnapshot.tier_targets` and `.tiered` (all serde-default, absent until used). A unit with a tier ref and an **empty node list** is released: its data is only in the object store |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -180,6 +181,39 @@ epoch u64 | segment u64) × extents | crc32c of everything before
 Replay: checkpoint (if any), then every later segment in (epoch, segment)
 order, moving to the next epoch at the first segment with fewer than k
 shards or a summary that doesn't check out.
+
+## Tier objects (client → S3; docs/design-tiering.md)
+
+One object per sealed epoch (`<prefix>tier/v1/<ino>/e<epoch>-<nonce>`) or
+per stripe group of one owner inode (`.../g<group>-<nonce>`, group =
+stripe / 256):
+
+```
+blocks (4 KiB, decoded data only: no parity) | index | index length u64 | "OWTE"
+index  "OWTI" | version u32 (1) | kind u8 (1 epoch, 2 stripe group) | 0u8 x3 | ino u64 @12 | unit u64 @20 |
+       entries u32 @28 | blocks u32 @32 | entries @36 | crc32c per block (u32 x blocks) | crc32c of the index so far
+  epoch entry  (24 B): segment u64 | first block u64 | slots u32 | 0u32
+  stripe entry (32 B): stripe u64 | version u64 | first block u64 | bytes u32 | 0u32
+```
+
+An epoch's slots are stored exactly as the writer laid them out (summary
+first), so its segments replay from the object. `TierRef` (metadata) =
+`{target, key, off, len, crc}`: for a stripe, its bytes in the object and
+their CRC-32C; for an epoch, `off` 0, `len` = object size, `crc` = the
+index's CRC. A newer index version is refused by readers (unknown version).
+
+## Backups (owfsctl backup; S3)
+
+```
+<prefix>backup/v1/chunks/<sha256[0..2]>/<sha256>   4 MiB of volume data, zero-padded at the end of the volume
+<prefix>backup/v1/manifests/<volume>/<id>.json      JSON: format "owfs-backup", version 1, id, volume, snapshot,
+                                                    snapshot_created, size, chunk_size, layout, parent, created,
+                                                    chunks [[index, sha256], ...] (all-zero chunks omitted), uploaded
+<prefix>backup/v1/pending/<id>                       a push in progress
+```
+
+Readers refuse a manifest with another `format` or a newer `version`;
+new fields are additive (serde defaults).
 
 ## Write-ahead-log records (client → chunk servers)
 
@@ -238,6 +272,11 @@ GET whose chunk exceeds the offered capacity gets status 3 with `len` = the
 size needed. The same version range and status codes as TCP apply.
 
 ## Metadata HTTP API
+
+Tiering routes: `GET/POST /tier/targets`, `POST /tier/policy`,
+`/tier/copied`, `/tier/release`, `/tier/rehydrate`, `GET /tier/view`. Chunk
+servers: `GET /heat[?drain=1]` → `{"overflow": bool, "keys": [[inode,
+unit, unix secs]]}` (unit: `SEG_STRIPE | epoch`, or stripe / 256).
 
 JSON over HTTP. Additive fields use serde defaults (for example
 `RaftStatus.max_level` and `build`), so mixed versions read each other.

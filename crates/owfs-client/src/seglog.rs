@@ -420,7 +420,29 @@ async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u6
         let layout = StripeLayout::new(k as u8, m as u8, rows * BLOCK).ok()?;
         decode_stripe(&layout, padded, k * rows * BLOCK).ok()?
     };
-    let mut d = Decoded { summary: Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![] }, present, k, rows, data };
+    with_summary(ino, Decoded { summary: Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![] }, present, k, rows, data })
+}
+
+/// A segment from its slots in log order (summary first), as a tiered
+/// epoch's object stores them: laid out like decoded shards.
+fn decoded_from_slots(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, slots: &[u8]) -> Option<Decoded> {
+    let n = slots.len() / BLOCK;
+    if n == 0 || slots.len() % BLOCK != 0 {
+        return None;
+    }
+    let rows = n.div_ceil(k);
+    let mut data = vec![0u8; k * rows * BLOCK];
+    for s in 0..n {
+        let o = ((s % k) * rows + s / k) * BLOCK;
+        data[o..o + BLOCK].copy_from_slice(&slots[s * BLOCK..(s + 1) * BLOCK]);
+    }
+    let summary = Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![] };
+    with_summary(ino, Decoded { summary, present: k + m, k, rows, data })
+}
+
+/// Parse and check the summary of decoded segment data.
+fn with_summary(ino: u64, mut d: Decoded) -> Option<Decoded> {
+    let (k, rows, epoch, seg) = (d.k, d.rows, d.summary.epoch, d.summary.seg);
     let first: Vec<u8> = d.slot(0).to_vec();
     let need = {
         let n = u32::from_le_bytes(first[40..44].try_into().ok()?) as usize;
@@ -441,6 +463,30 @@ async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u6
     Some(d)
 }
 
+
+/// Tiering: the slots (summary first, then data, as the writer laid them
+/// out) of segment `seg` of epoch `epoch` stored on `nodes`, decoded from
+/// any `k` shards. None if the segment doesn't decode (past the end).
+pub async fn read_segment_slots(data: &Client, ino: u64, epoch: u64, seg: u64, nodes: &[u32]) -> Option<Vec<u8>> {
+    let l = *data.layout();
+    let d = fetch_segment_on(data, ino, l.data_shards(), l.parity_shards(), epoch, seg, nodes, None).await?;
+    Some((0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect())
+}
+
+/// Tiering (rehydrate): the `k + m` shards of a segment from its slots,
+/// byte-identical to what the writer stored, and their chunk ids.
+pub fn segment_shards(data: &Client, ino: u64, epoch: u64, seg: u64, slots: &[u8]) -> Result<Vec<(ChunkId, Vec<u8>)>, ClientError> {
+    let l = *data.layout();
+    let shards = encode_segment(l.data_shards(), l.parity_shards(), slots)?;
+    Ok(shards.into_iter().enumerate().map(|(i, b)| (seg_chunk(ino, epoch, seg, i), b)).collect())
+}
+
+/// Tiering: check that `slots` are a well-formed segment of (ino, epoch,
+/// seg) (summary magic, ids, CRC, slot count).
+pub fn check_segment_slots(data: &Client, ino: u64, epoch: u64, seg: u64, slots: &[u8]) -> bool {
+    let l = *data.layout();
+    decoded_from_slots(ino, l.data_shards(), l.parity_shards(), epoch, seg, slots).is_some_and(|d| d.summary.slots as usize * BLOCK == slots.len())
+}
 
 /// Rebuild shard `shard` of every segment of one epoch onto node `target`
 /// (repair). Walks segments 1, 2, ... while they decode (the same rule
@@ -706,6 +752,7 @@ impl SegVolume {
             panic_next_put: Default::default(),
             writer_dead: Default::default(),
         };
+        sh.data.ensure_tier(&sh.meta);
         let origin = sh.meta.inode(ino).await?.origin;
         let base = match origin {
             Some(o) => Some(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?)),
@@ -754,6 +801,11 @@ impl SegVolume {
     /// Extents in the block map (memory use; fragmentation).
     pub fn map_extents(&self) -> usize {
         self.st().map.len()
+    }
+
+    /// A copy of the block map (snapshot diffs for incremental backups).
+    pub fn block_map(&self) -> ExtentMap {
+        self.st().map.clone()
     }
 
     /// Open snapshot `name` read-only: the map it pinned, nothing replayed.
@@ -869,6 +921,9 @@ impl SegVolume {
     /// `replay_forward`).
     async fn replay_all(&self) -> Result<Vec<(u64, u64)>, ClientError> {
         let (size, seg) = self.seglog().await?;
+        if let Some(t) = self.sh.data.tier() {
+            t.learn_epochs(self.sh.ino, &seg.tiered);
+        }
         let (map, cursor) = match seg.checkpoint {
             Some(c) => (self.load_checkpoint(&seg.epochs, &c).await?, (c.epoch, c.first_seg + c.nsegs)),
             None => (ExtentMap::default(), (seg.epochs.first().map_or(0, |e| e.0), 1)),
@@ -1532,7 +1587,27 @@ impl Shared {
 
     /// Read and decode a whole segment (needs any `k` of its shards).
     async fn fetch_segment_on(&self, epoch: u64, seg: u64, nodes: &[u32]) -> Option<Decoded> {
-        fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, None).await
+        if !nodes.is_empty() {
+            if let Some(d) = fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, None).await {
+                return Some(d);
+            }
+        }
+        // Released to (or also copied to) an object store.
+        self.tiered_segment(epoch, seg).await
+    }
+
+    /// A segment of a tiered epoch, from its object (cached).
+    async fn tiered_segment(&self, epoch: u64, seg: u64) -> Option<Decoded> {
+        let tier = self.data.tier()?;
+        let r = tier.epoch_ref(self.ino, epoch).await?;
+        match tier.read_segment(&r, seg).await {
+            Ok(Some(slots)) => decoded_from_slots(self.ino, self.k, self.m, epoch, seg, &slots),
+            Ok(None) => None, // past the epoch's last segment
+            Err(e) => {
+                tracing::warn!(ino = self.ino, epoch, seg, error = %e, "reading a tiered segment failed");
+                None
+            }
+        }
     }
 
     /// `len` consecutive slots of one segment: range reads of just those
@@ -1545,7 +1620,16 @@ impl Shared {
         };
         let unreadable = || ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k };
         if nodes.len() != self.k + self.m {
-            return Err(unreadable());
+            // No shards (a released epoch): the whole segment from its object.
+            let d = self.fetch_segment_on(epoch, seg, &[]).await.ok_or_else(unreadable)?;
+            let (s0, n) = (slot as usize, len as usize);
+            if s0 + n > d.summary.slots as usize {
+                return Err(unreadable());
+            }
+            for s in s0..s0 + n {
+                out[(s - s0) * BLOCK..(s - s0 + 1) * BLOCK].copy_from_slice(d.slot(s));
+            }
+            return Ok(());
         }
         let k = self.k;
         let (s0, n) = (slot as usize, len as usize);

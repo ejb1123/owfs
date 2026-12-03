@@ -1,6 +1,6 @@
 # Design: tiering to object storage, snapshot-to-object
 
-Status: **proposed** (roadmap #15, weka-gap §4). Owner: tiering.
+Status: **implemented on branch tiering** (roadmap #15, weka-gap §4). Owner: tiering.
 
 Two features that share an S3 client and a bucket:
 
@@ -93,7 +93,7 @@ job, below). `UpdatePlacement`/`UpdateEpochPlacement` are never proposed for
 a released unit (no shards to move).
 
 HTTP: `GET/POST /tier/targets`, `POST /tier/policy`, `POST /tier/copied`,
-`POST /tier/release`, `POST /tier/rehydrate`, and `GET /tier/units` (every
+`POST /tier/release`, `POST /tier/rehydrate`, and `GET /tier/view` (every
 tiered or tierable unit: what the mover and GC need in one call). MetaClient
 gets the matching methods. @metashard: these are per-inode except targets,
 which are cluster-wide like nodes.

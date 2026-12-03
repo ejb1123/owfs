@@ -49,7 +49,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 12 | later | Metadata | Raft membership changes (add/remove servers online) | |
 | 13 | later | Metadata | Metadata sharded over many Raft groups | scale past ~10 nodes; WEKA uses thousands of buckets |
 | 14 | later | Metadata | Cross-shard rename (distributed transaction) | needed once #13 lands |
-| 15 | later | Features | S3 tiering, snapshot-to-object | cold data and backup/DR |
+| 15 | wip | Features | S3 tiering, snapshot-to-object ([design](design-tiering.md)) | cold data and backup/DR. Written on branch `tiering`: S3 client (SigV4), cluster level 5 ops, copy/release/rehydrate of sealed epochs and stripe groups, read-back with cache, mover daemon `owfs-tier` (heat from chunk servers, compaction, GC), `owfsctl tier`, `owfsctl backup push/restore/list/verify/prune` (full + incremental) |
 | 16 | later | Clients | NFS v3/v4, SMB, S3 front ends; full POSIX (locks, xattrs, ACLs) | |
 | 17 | later | Features | Multiple filesystems, quotas, tenants, encryption at rest | |
 | 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | |
