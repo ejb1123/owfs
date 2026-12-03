@@ -94,3 +94,29 @@ Reported to the main session: replace `PVE::Tools::mkdir_p` with
 `File::Path::make_path`, drop it from the stand-in so the unit tests catch
 it, and undo the NBD/ublk device when map_volume/ublk_map fails after
 connecting. Re-run of owfs-seg + LXC pending that fix.
+
+### Round 2: 2026-12-03, same PVE, phase2 `961a1d9` (mkdir_p + leak fixes)
+
+**`owfs-seg` (segments, ublk) VMs:** create/import, boot + guest fsync I/O,
+snapshot with and without RAM, both rollbacks, delete snapshots, **live
+migration while the guest fsyncs (no gaps)**, **online resize (the guest saw
+the disk grow)**, vzdump + restore onto owfs-seg, full clone, template,
+status/list and destroy all PASS. Linked clone refused as designed
+(`Linked clone feature is not supported for 'owfs-seg:vm-9203-disk-0'`).
+
+Findings (all sent to the main session):
+
+| finding | evidence | status |
+|---|---|---|
+| Offline resize not seen by the VM on owfs-seg | `qm resize` on a stopped VM activates the volume first, so `ublk_map` creates a mapping at the old size; `volume_resize` grows only the metadata; `qm start` reuses the stale mapping. `owfs-ublk list` empty after `qm stop`, a mapping appears right after `qm resize`, `blockdev --getsize64` = old size after start (`scripts/pvelab/resize-repro.sh`). Still present in `46e9425`. | fix pending |
+| `pct` runs Perl in taint mode (`#!/usr/bin/perl -T`; `qm`/`pvesm` don't) | owfs-seg CT create: `mkfs.ext4 ... /dev/ublkb0 failed: Insecure dependency in exec while running with -T switch`; owfs CT destroy: `failed to delete mountpoint volume owfs:vm-9301-disk-0: Insecure dependency in unlink ... OwfsPlugin.pm line 249`. The device and the volume leaked. | fixed in `46e9425` (plugin tests run under `perl -T`), re-run pending |
+| CT rollback on owfs (NBD) returned NUL bytes | snapshot → change file → stop → rollback → start → `cat` gave NULs; then start after a restart-migration failed (`lxc.hook.pre-start ... status 32`, a mount failure). `/dev/nbd0` stayed connected on both nodes. | `46e9425`: rollback detaches the node's mapping first or refuses, re-run pending |
+| Two storage entries on one cluster listed each other's volumes | `pvesm list owfs` showed owfs-seg's `vm-9311-disk-0` and vice versa | `46e9425`: each entry lists only its own layout |
+| qmeventd `qm cleanup` holds the VM lock for 30 s after a RAM rollback | `aborting cleanup, VM is still running after 30 seconds`; the next `qm stop` timed out | PVE behaviour; `validate.sh` now waits for the lock (`settle`) |
+| Writes failed during the server cluster's rolling redeploy | 17:01:26-37: `segment write failed; retrying in a new epoch`, `only 3 of 4 required shards were written`; a guest booting then never came up | main session: writes ride out chunk-server restarts for 60 s (pending) |
+
+Passed: LXC on owfs (NBD): create (rootfs on `/dev/nbd0`), start, write/fsync/read
+inside. Storage add/status/list/remove.
+
+A full matrix run on `46e9425` was cut short: the dev server was rebooted
+(orphaned ublk devices from other tests hung the kernel).
