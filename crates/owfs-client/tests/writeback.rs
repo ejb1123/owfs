@@ -23,6 +23,9 @@ struct Cluster {
 
 impl Cluster {
     async fn start() -> Self {
+        // These tests want write failures promptly, not after the default
+        // 60 s of riding out unavailable nodes.
+        owfs_client::set_write_patience(std::time::Duration::from_secs(1));
         let dir = tempfile::tempdir().unwrap();
         let (mut urls, mut servers) = (Vec::new(), Vec::new());
         for i in 0..6 {

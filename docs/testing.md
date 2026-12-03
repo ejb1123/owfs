@@ -103,3 +103,11 @@ Never `kill -9` an `owfs-ublk map` server. Stop it with `owfs-ublk unmap
 A ublk device without a server can wedge the kernel (udev, `sync`, shutdown).
 On 2026-12-03 that took a forced reboot of the dev server. Check with
 `owfs-ublk list` and `ls /dev/ublkb*` after tests.
+
+## Deploying to the shared cluster
+
+`scripts/deploy-server.sh` installs *your worktree's* build on the cluster
+everyone uses. It waits for `/tmp/owfs-deploy.lock`, which the Proxmox lab
+holds (shared) during a validation run, and records what's deployed:
+`cat /var/lib/owfs-deployed`. Agents: deploy only to benchmark, and say so in
+your report; the main session redeploys `phase2` afterwards.

@@ -31,6 +31,7 @@ use strict;
 use warnings;
 
 use File::Path qw(make_path);
+use Fcntl ();
 use JSON;
 use PVE::Tools qw(run_command);
 
@@ -490,10 +491,7 @@ sub volume_snapshot_rollback {
     # rootfs, a failed deactivation) would keep serving pre-rollback data from
     # the kernel's page cache: detach it first, or refuse if it's in use.
     for my $dev ($class->host_mappings($scfg, $name)) {
-        my ($blk) = $dev =~ m!/dev/(\w+)$!;
-        my @holders = glob("/sys/block/$blk/holders/*");
-        my $mounted = grep { m!^\Q$dev\E\s! } split(/\n/, eval { PVE::Tools::file_get_contents('/proc/mounts') } // '');
-        die "owfs: $volname is in use on this node ($dev); stop the guest first\n" if @holders || $mounted;
+        die "owfs: $volname is in use on this node ($dev); stop the guest first\n" if dev_busy($dev);
     }
     $class->unmap_volume(undef, $scfg, $volname);
     owfsctl($scfg, 'volume', 'snapshot', 'rollback', $name, $snap);
@@ -587,7 +585,14 @@ sub activate_volume {
 
 sub deactivate_volume {
     my ($class, $storeid, $scfg, $volname, $snapname, $cache) = @_;
-    ublk_unmap($class->export_name($volname, $snapname)) if use_ublk($scfg);
+    if (use_ublk($scfg)) {
+        ublk_unmap($class->export_name($volname, $snapname));
+    } else {
+        # A kernel NBD device left by map_volume (containers): deactivation
+        # means nothing on this node uses it, and a stale connection would
+        # keep the volume busy here (ext4 MMP refuses the mount elsewhere).
+        $class->unmap_volume($storeid, $scfg, $volname, $snapname);
+    }
     return 1;
 }
 
@@ -635,9 +640,40 @@ sub unmap_volume {
     my $record = "$MAP_DIR/$name";
     return 1 if !-f $record;
     my $dev = untaint_dev(PVE::Tools::file_get_contents($record) =~ s/\s+$//r);
-    run_command([ 'nbd-client', '-d', $dev ], errmsg => "nbd-client -d $dev failed") if $dev && -b $dev;
+    nbd_disconnect($dev) if $dev;
     unlink $record;
     return 1;
+}
+
+# Is a block device mounted (in any mount namespace: a container's rootfs
+# isn't in our /proc/mounts), held by device-mapper/md, or opened
+# exclusively? The kernel refuses an O_EXCL open of such a device.
+sub dev_busy {
+    my ($dev) = @_;
+    return 0 if !-b $dev;
+    if (sysopen(my $fh, $dev, Fcntl::O_RDONLY() | Fcntl::O_EXCL())) {
+        close($fh);
+        return 0;
+    }
+    return $!{EBUSY} ? 1 : 0;
+}
+
+# Disconnect a kernel NBD device and wait until the kernel lets go of it.
+# The owfs side writes back on its own after the disconnect (and rides out
+# brief cluster restarts), so nothing here waits for the data path.
+sub nbd_disconnect {
+    my ($dev) = @_;
+    my ($n) = $dev =~ m!^/dev/nbd(\d+)$! or return;
+    die "owfs: $dev is in use on this node (mounted or opened exclusively); not disconnecting\n" if dev_busy($dev);
+    for my $try (1 .. 5) {
+        return if !-e "/sys/block/nbd$n/pid";
+        eval { run_command([ 'nbd-client', '-d', $dev ], outfunc => sub {}, errfunc => sub {}) };
+        for (1 .. 20) {
+            return if !-e "/sys/block/nbd$n/pid";
+            select(undef, undef, undef, 0.1);
+        }
+    }
+    die "owfs: $dev is still connected after 5 disconnect attempts (in use? check mounts/holders)\n";
 }
 
 1;

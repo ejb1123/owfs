@@ -660,7 +660,14 @@ impl WireClient {
                 Ok(Some(c))
             }
             Err(e) => {
-                tracing::warn!(server = %self.addr, %target, error = %e, "RDMA connection failed; using TCP");
+                // A host without RDMA devices (ENODEV) is normal: say so once
+                // per process. Other failures are worth a warning each time.
+                if e.to_string().contains("(os error 19)") || e.kind() == std::io::ErrorKind::Unsupported {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::info!(error = %e, "no usable RDMA device on this host; data path uses TCP"));
+                } else {
+                    tracing::warn!(server = %self.addr, %target, error = %e, "RDMA connection failed; using TCP");
+                }
                 *self.rdma.lock().unwrap() = RdmaState::Idle(Some(std::time::Instant::now() + RDMA_RETRY));
                 self.no_rdma(e)
             }

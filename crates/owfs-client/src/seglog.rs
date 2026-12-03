@@ -65,16 +65,7 @@ pub const SEGS_PER_EPOCH: u64 = 256;
 const CKPT_AFTER_SEGS: u64 = 64;
 /// Attempts (each in a fresh epoch) to write one segment.
 const WRITE_ATTEMPTS: usize = 4;
-/// How long writes ride out nodes being unavailable (a chunk server
-/// restarting during a rolling upgrade, a brief network blip) before the
-/// error reaches the guest, like a SAN path timeout. `OWFS_WRITE_PATIENCE`
-/// (seconds) overrides.
-fn write_patience() -> Duration {
-    static P: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *P.get_or_init(|| {
-        std::env::var("OWFS_WRITE_PATIENCE").ok().and_then(|v| v.parse().ok()).map(Duration::from_secs).unwrap_or(Duration::from_secs(60))
-    })
-}
+use crate::write_patience;
 /// Backoff between retries: 100 ms, 200 ms, ... up to 2 s.
 fn backoff(attempt: usize) -> Duration {
     Duration::from_millis(50u64 << attempt.min(6)).min(Duration::from_secs(2))

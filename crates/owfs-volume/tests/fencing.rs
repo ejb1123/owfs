@@ -29,6 +29,8 @@ async fn cluster(dir: &tempfile::TempDir) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn durable_writes_need_a_live_lease() {
+    // Unacknowledged after 1 s of no renewal (default: waits up to 60 s).
+    owfs_client::set_write_patience(std::time::Duration::from_secs(1));
     let dir = tempfile::tempdir().unwrap();
     let meta = cluster(&dir).await;
     let vols = Volumes::connect(&meta).await.unwrap();
@@ -49,6 +51,16 @@ async fn durable_writes_need_a_live_lease() {
         let got = s.read(0, 12288).await.unwrap();
         assert_eq!(&got[..8192], &[1u8; 8192][..], "{name}");
         assert_eq!(&got[8192..], &[2u8; 4096][..], "{name}");
+
+        // Renewal merely late (metadata restarting): the flush waits for it
+        // instead of failing the I/O.
+        s.expire_lease_for_test();
+        s.write(12288, &[3u8; 4096], false).await.unwrap();
+        let (flushed, _) = tokio::join!(s.flush(), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            s.tick().await;
+        });
+        flushed.expect("acknowledged once the late renewal arrives");
         s.close().await;
     }
 }

@@ -240,3 +240,25 @@ del_gendisk (1 in 8); now spawn_blocking (0 in 56).
 - Retrying failed nodes when short of a quorum is limited to once per 2 s per
   volume, so a node that's really dead costs one epoch per 2 s, not one per
   retry.
+
+**Rolling restarts for stripe/NBD volumes too (pvelab matrix on 8319bdb):**
+segment/ublk was fully green, stripes/NBD failed while the cluster was being
+redeployed: buffered writes dropped on close, leases expiring, a container's
+NBD device left connected (ext4 MMP then refused it on the other node).
+- `write_patience()` (60 s, `OWFS_WRITE_PATIENCE`) now covers stripe
+  write-back (`write_stripe` retries below quorum with backoff) and metadata
+  failover (was 20 s). Test: `stripe_writeback_rides_out_chunk_servers_restarting`.
+- Lease fencing waits (outside the cache/lease locks) for a late renewal
+  instead of failing the I/O; renewal itself no longer holds the cache lock,
+  so a slow metadata service doesn't stall reads.
+- Plugin: deactivate_volume also disconnects a kernel NBD device; disconnects
+  retry until the kernel lets go; never disconnect a device that's in use
+  (O_EXCL open: catches mounts in a container's namespace too).
+- WriteQuorum stays ENOSPC on purpose (QEMU pauses the VM), now only after 60 s.
+- Missing RDMA hardware is logged once per process at info.
+- deploy-server.sh: restarts each metadata server only after the previous
+  one has a leader and has caught up (it restarted all three within 4 s,
+  dropping the Raft majority), pauses between chunk servers, waits for
+  `/tmp/owfs-deploy.lock` (the lab holds it shared during a run), records
+  the deployed branch@commit in /var/lib/owfs-deployed. Five deploys from
+  three agents' branches hit the shared cluster within 13 minutes today.
