@@ -65,3 +65,5 @@ amplification, which sets the next priorities.
 via `owfs-ublk` and links `/dev/owfs/<export>`, `path` returns the link,
 deactivate unmaps (write-back + lease release, so live migration hands over).
 `proxmox/t/plugin-ublk.t` runs it against the real cluster in the volumes e2e.
+
+**Design doc:** `docs/design-4k-placement.md` (4 KiB redirect-on-write, three phases).

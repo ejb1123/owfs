@@ -1,0 +1,306 @@
+# Design: 4 KiB redirect-on-write placement
+
+Status: **proposed** (2026-12-03). Roadmap items #7 and #7a.
+
+## Summary
+
+Volumes stop being arrays of fixed stripes that get rewritten in place
+(copy-on-write per stripe). Instead every write, of any size, is appended to
+the volume's **segment log**: new 4 KiB blocks are packed into fresh
+erasure-coded stripes ("segments"), parity is computed only over new data,
+and a per-volume **block map** records where each logical block now lives.
+Old copies become garbage that a cleaner reclaims. That is what WEKA
+describes as 4K-granular redirect-on-write: no read-modify-write, no parity
+update in place, and every small write costs `1 + m` block writes.
+
+It lands in three phases. Each ships on its own and is useful by itself:
+
+| Phase | What | Fixes |
+|---|---|---|
+| **P1** | Chunk store v3: 4 KiB extent allocator, per-4 KiB checksums, range reads | 16× read amplification on 4 KiB reads; 64 KiB slot waste on small chunks; slot-table RAM |
+| **P2** | Volume segment log: segments in epochs, block map + checkpoints, cleaner, snapshots/clones on the map | random-write amplification (~96× → ~3–5×); replaces the replicated WAL and destage |
+| **P3** | Files (FUSE) on the same layer; metadata sharding for epoch tables | one data path for everything; scale |
+
+## Why: what a 4 KiB write costs today
+
+Layout 4+2, 64 KiB chunks, so one stripe holds 256 KiB of data.
+
+A synced random 4 KiB write to a volume:
+
+1. WAL append: the 4 KiB goes to 3 chunk servers (2 must ack). **12 KiB written.**
+2. Later, write-back (destage) of that stripe: read the 256 KiB stripe
+   (4 × 64 KiB) if not cached, write a new version: 6 × 64 KiB = **384 KiB written.**
+
+When a volume is much larger than the write-back buffer, most stripes have
+one dirty block when they're written back, so a 4 KiB write turns into
+~396 KiB of device writes: **~99× write amplification**, plus a 256 KiB read.
+A random 4 KiB read fetches whole 64 KiB chunks: **16× read amplification**.
+
+`docs/benchmarks.md` shows the result: random 4 KiB I/O is the same speed
+through NBD, ublk and QEMU (≈6.4k read IOPS, ≈860 write IOPS in the VM),
+while large I/O doubles with ublk. The transport isn't the limit; the layout is.
+
+## Goals
+
+- A 4 KiB write costs `1 + m` 4 KiB device writes in the common case (no read).
+- A 4 KiB read costs one 4 KiB device read (no read-modify-anything).
+- Full-stripe parity always: never update parity in place, so no RAID write hole.
+- Every block checksummed individually (end-to-end: client computes, server
+  verifies on write, client verifies on read).
+- Synced small writes at least as fast as today's WAL (it's the same number of
+  device writes) and the WAL goes away.
+- Snapshots, linked clones, live migration and self-healing keep working.
+- Metadata (Raft) work does **not** grow with the number of writes: no Raft
+  operation per fsync.
+
+Non-goals for now: deduplication, compression (the block map makes both
+possible later), files on the new layout (P3).
+
+## P1: chunk store v3
+
+The chunk store keeps its job: immutable chunks addressed by `ChunkId`,
+written once, read, deleted. What changes is how space and integrity work.
+
+**Extents instead of slots.** Chunks are variable length in 4 KiB blocks
+(1 block up to a configured maximum, default 1 MiB). Space is allocated from
+an in-RAM free-extent tree, rebuilt at open from the index. Small chunks (a
+1-block segment shard) take 4 KiB plus a header, not a 64 KiB slot.
+
+**Index.** An append-only index log on the device (same crash rules as the
+metadata journal: records with CRC + sequence, torn tail discarded) records
+`put(id, extent, header crc)` and `delete(id)`. Periodically compacted into a
+checkpoint. RAM per chunk: ~48 bytes, so with 1 MiB chunks about 1/20000 of
+capacity instead of today's ~1/1024 with 64 KiB slots.
+
+**Chunk header (first 4 KiB block of the extent):**
+
+```
+magic "OWC3" | version | ChunkId (inode, stripe/segment, version, index)
+nblocks u32 | flags | per-block CRC32C [nblocks] | header crc
+```
+
+Room for 1000 blocks' CRCs in one 4 KiB header block; bigger chunks use a
+second header block. Segment shards also carry the logical block address of
+each data block there (P2).
+
+**Range reads.** Wire protocol v2 adds `GET_RANGE(id, first_block, count)`.
+The server reads just those blocks, verifies them against the header CRCs,
+and returns data plus CRCs so the client checks again end to end. Clients use
+it only when the handshake negotiated v2 (the version negotiation already
+exists). Degraded reads fetch the same block range from the other shards and
+reconstruct only that row.
+
+**Format.** v3 is a new major version of the chunk store (`SB_VERSION = 3`).
+v2 stores stay readable by the v3 binary (both code paths kept until P2
+ships). Migrating a drive uses tooling that already exists: `owfsctl node out`
+(manager rebuilds its data elsewhere), reformat, `owfsctl node add`
+(rebalance fills it). No in-place converter.
+
+P1 helps the current stripe layout immediately: 4 KiB reads stop reading
+64 KiB, WAL records stop occupying 64 KiB slots.
+
+## P2: the volume segment log
+
+### Pieces
+
+```
+logical block (LBA, 4 KiB) ──block map──▶ (epoch, segment, slot)
+epoch   = run of segments sharing one node set (k+m nodes), recorded in metadata
+segment = one erasure-coded stripe of new blocks, any fullness, immutable
+slot    = block position within the segment
+```
+
+**Segment.** Up to `k × B` blocks (`B` = blocks per data shard, e.g. 256 for
+1 MiB shards, so 4 MiB of data for 4+2). Blocks fill row by row: slot `s` is
+in data shard `s mod k`, row `s / k`. A partial segment (a flush with few
+blocks) is a short stripe: shard length is the number of rows used. One
+block → shard 0 holds 1 block, shards 1..k-1 are empty (not stored, treated
+as zeros), parity shards hold 1 block. **Cost: 1 + m block writes**, same as
+the 3-copy WAL today, at half the space. Row-wise filling also means `n`
+blocks need about `n/k + m·n/k` block writes once `n ≥ k`: a 64 KiB synced
+write costs 96 KiB, not the WAL's 192 KiB.
+
+Each data shard's header lists the LBA of every block it holds; with the
+segment's sequence number that is the **segment summary** used for replay.
+
+**Epoch.** A volume's writer opens an epoch by choosing `k+m` nodes
+(rendezvous over up nodes, spread over failure domains) and recording it in
+metadata (`Op::EpochStart{ino, epoch, nodes}`, like today's `WalStart`). Up
+to N segments (e.g. 256, so ≤1 GiB) go into the epoch, then a new one starts
+with a new node set, which spreads a volume across the cluster. Metadata cost:
+one Raft op per GiB written, not per write. The epoch table is small: a 1 TB
+volume at 1 GiB epochs is ~1000 entries.
+
+**Block map.** Held in the writer's memory as an extent map
+(`lba_start → {len, epoch, segment, first_slot}`), adjacent entries merged.
+Sequential writes produce one extent per segment; random writes produce one
+per block until the cleaner re-sorts them (below). Memory is ~48 bytes per
+extent.
+
+### Write path
+
+1. Writes land in the session's open segment buffer (overwriting a block
+   still in the buffer just replaces it).
+2. The segment is sealed when it's full, on flush/FUA, or after a short
+   timer (e.g. 2 ms of idleness with blocks pending, to batch concurrent
+   synced writes the way WEKA batches).
+3. Sealing: compute parity over the rows used, write all non-empty shards in
+   parallel to the epoch's nodes. Shards are new chunks (ids include epoch
+   and segment), so a crash can only leave garbage, never damage.
+4. When every shard is durable, update the map (old locations become dead,
+   see the cleaner below) and acknowledge the flush. Acknowledgement is in
+   segment order: a flush returns only when all earlier segments are durable
+   too, so replay can stop at the first incomplete segment.
+
+**Failure during a segment write.** The data is still in memory. Close the
+epoch, open a new one that avoids the failed node, and rewrite the segment
+there. Same as how the WAL retires an epoch today, with no partial-quorum
+states to reason about.
+
+### Read path
+
+LBA → extent → (epoch nodes, shard `slot mod k`, block offset) →
+`GET_RANGE` of exactly the needed blocks. Contiguous blocks in one shard come
+back in one request. Blocks never written read as zeros without I/O. Degraded:
+fetch the same rows from k other shards and decode just those rows.
+
+### Persistence of the map: checkpoints + replay
+
+The map is rebuilt from segment summaries, so it needs persisting only to
+bound replay time.
+
+- **Checkpoint** = the extent list serialized into blocks and written as
+  ordinary segments flagged "map" in the current epoch, followed by a
+  metadata op `Op::MapCheckpoint{ino, at: (epoch, segment), root}` where
+  `root` locates the checkpoint segments. Taken every N GiB written or T
+  seconds, and on lease handover and close.
+- **Replay** (new writer, reader, crash recovery): load the checkpoint, then
+  read summaries of every segment after `at`, in order, stopping at the first
+  missing or incomplete segment (anything after it was never acknowledged).
+  Segment locations come from the epoch table.
+- v1 writes full checkpoints (size proportional to the map). An incremental
+  copy-on-write B-tree comes later if large fragmented volumes make full
+  checkpoints too heavy.
+
+This replaces the `wal` field, `WalStart` and the applied marker: the segment
+log *is* the write-ahead log, and there is no destage.
+
+### Cleaner (garbage collection)
+
+Overwritten blocks are dead but still occupy their segments. Per epoch the
+writer tracks live blocks (from the map) and a **dead list** (blocks that died,
+with the log position when they died, used for snapshots below). The cleaner:
+
+1. Picks victim epochs by cost-benefit (`(1 - live) × age / (1 + live)`, as
+   in LFS), most profitable first.
+2. Reads their live blocks (range reads), **sorted by LBA**, and appends them
+   as new segments. This is how fragmentation gets repaired: random writes
+   become sequential extents again as data is cleaned.
+3. Updates the map, then records `Op::EpochFree{ino, epoch}` and deletes the
+   victim's chunks.
+
+Cleaning costs writes; at 80% space use the expected extra is ~2–3× of the
+data rewritten. Total amplification for random 4 KiB writes: `(k+m)/k` for
+the write plus cleaning, **~3–5×** instead of ~99×. The cleaner runs in the
+writer's session (it owns the map), throttled to leave headroom, faster when
+free space runs low.
+
+### Snapshots and clones
+
+Positions in the log are totally ordered `(epoch, segment)`.
+
+- **Snapshot** at position P: take a checkpoint at P and pin it
+  (`Op::Snapshot` records the checkpoint root). Reading the snapshot =
+  loading that map.
+- A block is still needed if any snapshot was taken between the block's
+  birth (when written) and its death (when overwritten), the same rule as
+  ZFS's birth-time deadlists. The cleaner keeps such blocks.
+- **Deleting a snapshot** frees blocks whose [birth, death) contained only
+  that snapshot; that's a scan of the dead lists of epochs in that range.
+- **Linked clone**: the clone's map starts empty and falls back to the
+  parent snapshot's map for unwritten blocks. The parent snapshot can't be
+  deleted while clones reference it (as today). Clone writes go to the
+  clone's own segment log.
+- Rollback: the current map becomes a copy of the snapshot's; blocks written
+  after it die.
+
+### Self-healing
+
+The manager works per epoch instead of per stripe: an epoch with a shard on
+an out node is rebuilt by reconstructing that shard of each of its segments
+onto a new node (range reads of whole shards), then
+`Op::UpdateEpochPlacement{ino, epoch, old, new}` (conditional, like
+`UpdatePlacement` today). Scrub verifies per-block CRCs on the chunk servers
+and treats chunks of live epochs as referenced. Rebalance moves whole epochs.
+Failure-domain spreading is chosen per epoch.
+
+### Concurrency and leases
+
+Exactly one writer per volume holds the lease (unchanged). Only the writer
+mutates the map, runs the cleaner and writes checkpoints. Readers on other
+hosts (a migration target before it writes) replay forward from the latest
+checkpoint. On handover the writer seals, checkpoints and releases; the new
+writer loads that checkpoint, so replay is short.
+
+### Migration from today's layout
+
+Volumes get a `layout` kind: `Stripes` (today) or `Segments`. New volumes
+use segments once the cluster feature level is 3 (P2's ops are new, so they
+are gated like failure domains were). Existing volumes keep working on
+stripes; `owfsctl volume convert` copies a volume into the new layout (or
+Proxmox's "move disk" does it at the VM level).
+
+## Expected results
+
+| Operation (4+2) | Today | After P1 | After P2 |
+|---|---|---|---|
+| 4 KiB random read | 64 KiB read | **4 KiB** | 4 KiB |
+| 4 KiB synced write | 12 KiB now + ~384 KiB at write-back (+256 KiB read) | same | **12 KiB** (+ cleaning) |
+| 64 KiB synced write | 192 KiB now + write-back | same | **96 KiB** |
+| Random-write amplification, large volume | ~99× | ~99× | **~3–5×** |
+| Space held by small synced writes | 3 × 64 KiB slots per record | 3 × 4 KiB | 1.5× data |
+| Raft ops per fsync | 0 (WAL) / 1 per write-back | same | 0; 1 per GiB written |
+
+Targets to check on the NVMe server (P2): random 4 KiB write IOPS within 2×
+of random read IOPS; synced 4 KiB latency bounded by one round trip plus one
+NVMe write.
+
+## Risks and open questions
+
+- **Map memory on huge random volumes.** A 1 TB volume written fully at
+  random has ~256M extents (~12 GB) until the cleaner re-sorts it. Plan: the
+  cleaner prioritizes fragmented ranges; later, page the map from the on-disk
+  B-tree. Watch real VM workloads first.
+- **Cleaner vs foreground I/O.** Needs throttling and free-space reserves.
+  Running out of space with everything live but fragmented must still work:
+  reserve a few epochs for the cleaner.
+- **Replay time** after a crash is bounded by data written since the last
+  checkpoint (tune N / T).
+- **Correctness surface.** Map replay, cleaner and snapshot liveness are the
+  classic places for log-structured systems to lose data. Plan: a model
+  (reference implementation over an in-memory map) and a randomized
+  crash-and-replay test that checks every acknowledged write against it, plus
+  a "fsck" that recomputes liveness from all maps.
+- **Read locality** after random writes until cleaned. Sequential readers of
+  freshly randomized data see 4 KiB extents. The cleaner fixes this over time.
+- **Batching timer** trades latency for throughput on synced writes. Start
+  with "seal immediately on flush" and measure.
+
+## Implementation order
+
+P1 (each step a commit with tests):
+1. Chunk store v3 format: extent allocator, index log, header with per-block
+   CRCs; v2 kept readable; `--inspect` shows both.
+2. `GET_RANGE` in the wire protocol (v2), server-side verify, client end-to-end check.
+3. Client reads through range reads (stripes as today): measure 4 KiB reads.
+
+P2:
+4. Segment writer + epoch ops (`EpochStart`, gated on level 3), in-memory map,
+   read path. Volumes with `layout = Segments`.
+5. Checkpoints + replay; crash tests against a model.
+6. Cleaner (cost-benefit, LBA-sorted rewrite).
+7. Snapshots, rollback, clones on maps.
+8. Manager: per-epoch repair/rebalance/scrub.
+9. `owfsctl volume convert`; benchmarks; switch the default for new volumes.
+
+P3 is designed after P2 is measured on real hardware.

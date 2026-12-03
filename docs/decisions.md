@@ -70,3 +70,12 @@ replies come back through a per-tag eventfd read on the queue's ring. No
 cross-thread wakers, no polling timeouts. NBD stays for QEMU on hosts without
 ublk and for remote clients. Front-end logic moved into a shared `Session`.
 Building needs libclang (libublk's bindgen); the binary needs only `ublk_drv`.
+
+### 2026-12-03 — Proposed: volumes become a log of erasure-coded segments
+See [design-4k-placement.md](design-4k-placement.md). Every write is appended
+as new 4 KiB blocks in fresh full-parity stripes, with a per-volume block map
+owned by the lease holder, checkpointed into the log itself. Rejected:
+updating parity in place (write hole, RMW reads) and keeping the WAL with
+smarter destage (still ~99× amplification on large random workloads). Cost:
+a cleaner, map memory on fragmented volumes. Phased so the chunk-store part
+(per-4 KiB checksums, range reads) pays off on its own first.
