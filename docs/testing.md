@@ -1,0 +1,39 @@
+# Testing
+
+## Unit and integration tests
+
+```sh
+cargo test                 # macOS or Linux (thread-pool I/O backend)
+scripts/vm.sh test         # inside the Lima VM: both backends, incl. io_uring and a raw /dev/vdb
+```
+
+Last full run (2026-12-03): macOS 72 passed, Linux 73 passed.
+
+Notable integration tests:
+
+| Test | Proves |
+|---|---|
+| `owfs-meta/tests/raft.rs` | election, failover with catch-up, no writes without a majority, conflicting entries discarded, lagging follower catches up from a snapshot |
+| `owfs-volume/tests/nbd.rs` | NBD protocol, snapshots/clones over NBD, write-lease handover between two clients, WAL survives a writer crash |
+| `owfs-manager/tests/repair.rs` | rebuild, rebalance, scrub, scrub keeps live WAL records, failed WAL append retires the epoch safely |
+| `proxmox/t/plugin.t` | 39 plugin tests against stand-in PVE modules (`prove -Iproxmox -Iproxmox/t/lib proxmox/t`) |
+
+## End-to-end (real processes, inside the VM)
+
+| Command | Script | What it does |
+|---|---|---|
+| `scripts/vm.sh e2e` | `e2e-fuse.sh` | 6 chunk servers + metadata + FUSE mount; file ops, crash of metadata, loss of 2 nodes |
+| `scripts/vm.sh volumes` | `e2e-volumes.sh` | NBD volumes: ext4 on `/dev/nbd0`, Proxmox plugin calls, `qemu-img`/`qemu-io` |
+| `scripts/vm.sh heal` | `e2e-heal.sh` | kill nodes under a running manager; rebuild, then rebalance onto a new node |
+| `scripts/vm.sh ha` | `e2e-ha.sh` | 3 Raft metadata servers; kill leaders under load, catch-up from snapshot, no split brain |
+
+Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
+
+## Pitfalls learned
+
+- In the VM, `/tmp` is tmpfs. Put fake drives on disk (`~/fake-nvme`) for
+  anything resembling a benchmark.
+- Don't `pkill -f` with a pattern that matches your own shell command line.
+  Use `$!` PIDs or `pkill -x`.
+- io_uring teardown can hold a device lock briefly after `kill -9`; the chunk
+  server waits up to 5 s for the lock.

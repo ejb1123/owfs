@@ -1,0 +1,55 @@
+# Decisions
+
+Newest last. Each entry: what, why, and what it costs.
+
+### 2026-12-03 — Name it owfs, write it in Rust
+WEKA is a trademark. Rust gives C-level control over memory and I/O without
+the memory-safety bugs a storage system can't afford.
+
+### 2026-12-03 — Raw devices, no local filesystem
+Chunk servers and the metadata journal own whole block devices with their own
+layout (superblock, slot table, data) and O_DIRECT. Same as WEKA: no ext4/XFS
+journal underneath doubling writes or reordering them.
+Cost: we own crash safety; recovery logic lives in `store.rs` and `journal.rs`.
+
+### 2026-12-03 — Develop on macOS, test Linux features in a Lima VM
+io_uring, NBD, FUSE and ublk need Linux. `scripts/vm.sh` runs everything in
+a VM. Image files stand in for drives. Benchmarks there are relative only.
+
+### 2026-12-03 — Store placement per stripe instead of computing it
+Rendezvous hashing picks nodes at write time; the result goes into metadata.
+Adding or losing nodes moves nothing implicitly; the manager rebalances on
+purpose, with conditional updates.
+
+### 2026-12-03 — Copy-on-write stripe versions
+Every stripe write goes to a new version and is committed atomically in
+metadata. Torn writes can't damage committed data, and snapshots/clones are
+just extra references. Cost: whole-stripe rewrite on small writes (the WAL
+hides it for synced writes; 4 KiB placement is the real fix).
+
+### 2026-12-03 — Raft for metadata, one group for now
+3 or 5 metadata servers, one log. Simple and correct first; sharding into many
+groups (WEKA-style buckets) when scale needs it.
+
+### 2026-12-03 — NBD first, ublk later
+NBD is supported by QEMU directly and by the kernel everywhere, so Proxmox
+works today. ublk is faster but newer.
+
+### 2026-12-03 — Binary data protocol on the same port as HTTP
+Shard I/O moved off HTTP/JSON to `OWD1` (pipelined, multiplexed). The first
+4 bytes of a connection pick the protocol, so one port per chunk server.
+HTTP stays for admin and debugging. RDMA can reuse the same message format.
+
+### 2026-12-03 — Write-ahead log for volumes, 3 copies, ack at 2
+Synced small writes append to a replicated log instead of rewriting stripes.
+2-of-3 tolerates one slow or dead node without stalling the guest.
+
+### 2026-12-03 — Token auth now, TLS later
+A shared bearer token stops accidents and casual access. It does not encrypt.
+
+### 2026-12-03 — Format versioning ext4-style
+Each device superblock carries a major version plus `compat`, `ro_compat` and
+`incompat` feature masks. Unknown incompat → refuse to open; unknown ro_compat
+→ open read-only; unknown compat → ignore. Metadata carries a cluster feature
+level in the replicated state; new op kinds are only proposed once every
+metadata server supports the level. See [on-disk-formats.md](on-disk-formats.md).

@@ -3,6 +3,8 @@
 An open-source, WEKA-inspired distributed filesystem in Rust: distributed
 erasure coding, sharded metadata, NVMe-first data path.
 
+Design notes, roadmap, formats, benchmarks and decisions live in [`docs/`](docs/README.md).
+
 ## Layout
 
 | Crate | Purpose |

@@ -1,0 +1,20 @@
+# owfs docs
+
+Project notes, kept in the repo so they change with the code.
+
+| Doc | What's in it |
+|---|---|
+| [weka-gap.md](weka-gap.md) | What WEKA has that owfs doesn't yet, by area, and why each gap matters |
+| [roadmap.md](roadmap.md) | Gap analysis against WEKA, what's done, what's next, in priority order |
+| [architecture.md](architecture.md) | How owfs works: components, write/read paths, metadata, healing |
+| [on-disk-formats.md](on-disk-formats.md) | Every persisted and wire format, versions, and the compatibility rules |
+| [decisions.md](decisions.md) | Why things are the way they are (dated decision log) |
+| [benchmarks.md](benchmarks.md) | Measured numbers, how they were taken, and their caveats |
+| [testing.md](testing.md) | Test suites, what each end-to-end script proves, how to run them |
+| [hardware.md](hardware.md) | The target NVMe server and Proxmox network, and the deployment plan for it |
+| [weka-research.md](weka-research.md) | What is publicly known about how WEKA works, with sources |
+| [worklog.md](worklog.md) | Dated log of what was built and what broke |
+
+**Keeping these current.** Any change that adds a feature, changes a format,
+or makes a design choice updates the matching doc in the same commit:
+roadmap status, a decisions entry, a format version bump, a worklog line.

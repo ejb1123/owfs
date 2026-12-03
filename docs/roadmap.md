@@ -1,0 +1,62 @@
+# Roadmap
+
+Status: `done` · `wip` · `next` · `later`. Order within "Open" is priority
+for the first deployment (one NVMe server feeding Proxmox, then a cluster).
+The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
+
+## Done
+
+| Area | Feature | Notes |
+|---|---|---|
+| Data | Reed-Solomon erasure coding (default 4+2, also 3+2 etc.) | `owfs-ec` |
+| Data | Rendezvous placement, per-stripe placement stored in metadata | `owfs-core::placement` |
+| Data | Copy-on-write versioned stripes, atomic commit | a failed write can't corrupt old data |
+| Data | Raw-device chunk store, no filesystem, O_DIRECT, crash-safe | `owfs-chunkserver::store` |
+| Data | I/O engine: io_uring + thread pool, group commit, polling | `owfs-blockio::ioq` |
+| Data | Binary pipelined data protocol (`OWD1`) | `owfs-wire` |
+| Data | Stripe cache, parallel fetch, write-back | `owfs-client::cache` |
+| Data | Per-volume write-ahead log (3 copies, 2-of-3 quorum) | fast synced small writes |
+| Metadata | Deterministic state machine + journal on a raw device | `owfs-meta::fs`, `journal` |
+| Metadata | Raft (elections, leader leases, read safety) | 3 or 5 servers |
+| Metadata | Log compaction + InstallSnapshot | `--compact-after` |
+| Healing | Health (up/down/out), rebuild, rebalance, scrub | `owfs-manager` |
+| Features | Snapshots, rollback, linked clones (refcounted stripes) | |
+| Features | Cluster-wide write leases with handover | live migration |
+| Clients | NBD server (QEMU + kernel), FUSE mount (Linux) | |
+| Clients | Proxmox storage plugin (API 10–12) | tested with stand-in PVE modules |
+| Ops | `.deb` packages, systemd units, single-node setup script | |
+| Security | Cluster token auth on every API | no encryption yet |
+
+## Open
+
+| # | Status | Area | Item | Why |
+|---|---|---|---|---|
+| 1 | done | Ops | Git repository | first commit `d61f3cc` |
+| 2 | wip | Ops | On-disk format versioning, feature flags, cluster feature level | real data must survive upgrades |
+| 3 | next | Data | Failure domains (drive / server / rack) | never two shards of a stripe in one domain |
+| 4 | next | Validation | Run on the NVMe server: real numbers, real Proxmox | everything so far ran in a VM on RAM-backed files |
+| 5 | next | Data | RDMA (RoCE v2) transport for the wire protocol | ConnectX-5, biggest network win |
+| 6 | next | Clients | `ublk` block device instead of NBD | io_uring between kernel and owfs; far less per-I/O overhead |
+| 7 | later | Data | 4 KiB redirect-on-write placement + allocator + GC | no read-modify-write on random writes (WEKA's core trick) |
+| 8 | later | Data | SPDK userspace NVMe backend, core pinning | remove the kernel from the drive path |
+| 9 | later | Security | TLS between nodes | token auth doesn't encrypt |
+| 10 | later | Data | Wider stripes (16+2, 16+4), per-filesystem layout | capacity efficiency at scale |
+| 11 | later | Healing | Rebuild priority (2-lost before 1-lost) | shortens the window of risk |
+| 12 | later | Metadata | Raft membership changes (add/remove servers online) | |
+| 13 | later | Metadata | Metadata sharded over many Raft groups | scale past ~10 nodes; WEKA uses thousands of buckets |
+| 14 | later | Metadata | Cross-shard rename (distributed transaction) | needed once #13 lands |
+| 15 | later | Features | S3 tiering, snapshot-to-object | cold data and backup/DR |
+| 16 | later | Clients | NFS v3/v4, SMB, S3 front ends; full POSIX (locks, xattrs, ACLs) | |
+| 17 | later | Features | Multiple filesystems, quotas, tenants, encryption at rest | |
+| 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | |
+| 19 | later | Ops | Rolling upgrades (uses #2), online drive add/remove | |
+| 20 | later | Testing | Offline `fsck`, fault injection, Jepsen-style tests | |
+| 21 | later | Clients | Kubernetes CSI driver | |
+
+## Known limits today
+
+- Chunk store slot table is held in RAM: about 1/1024 of capacity with 64 KiB
+  slots. Fine for testing, too much for large drives; the 4 KiB allocator (#7)
+  replaces it.
+- Metadata is one Raft group: every metadata change goes through one leader.
+- No TLS: keep the storage network private.
