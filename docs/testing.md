@@ -89,6 +89,8 @@ still works for offline use.
 | `scripts/vm.sh heal` | `e2e-heal.sh` | kill nodes under a running manager; rebuild, then rebalance onto a new node |
 | `scripts/vm.sh ha` | `e2e-ha.sh` | 3 Raft metadata servers; kill leaders under load, catch-up from snapshot, no split brain |
 | `scripts/remote.sh run 'cargo build --release -q && scripts/e2e-drain-fsck.sh'` | `e2e-drain-fsck.sh` | drain + remove a live node (`owfsctl node drain --wait --remove`), lose 3 nodes, data verifies; stop the cluster, `owfs-fsck` clean, damage a device, fsck finds it, `--repair` fixes it, restart and verify. Own ports (27400+) and temp dir, NBD only: fine under the shared lock |
+| `remote.sh run 'sudo scripts/gateway/nfs-client-test.sh'` | | Linux kernel NFS client (v3, v4.1, v4.2) against `owfs-nfsd` on 127.0.0.1 (build `owfs-nfs --release` first) |
+| `remote.sh run scripts/gateway/s3-client-test.sh` | | boto3 against `owfs-s3d` on 127.0.0.1 (build `owfs-s3gw --release` first) |
 
 Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
 

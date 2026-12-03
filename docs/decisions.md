@@ -179,3 +179,18 @@ than the TTL loses its locks (its next lock call there fails with EIO).
 changes (NFS/SMB need that), no format change. Cost: each page sorts the
 directory by hash (fine up to ~10^5 entries; huge directories wait for
 metashard's directory splitting).
+### 2026-12-03 — Protocol gateways: native NFS and S3, Samba for SMB
+See [design-gateways.md](design-gateways.md). NFS v3 and v4.1/4.2 are our
+own Rust server (hand-written ONC RPC/XDR): NFS is inode-handle based like
+owfs, v3 is small, and the v4.1 subset Linux needs (sessions, open/lock
+state, no delegations or pNFS) is bounded. nfs-ganesha was rejected: its
+FSAL API isn't packaged, is version-locked, and puts a second cache in front
+of owfs. S3 is our code on the `s3s` crate (SigV4, XML, routing), mapping
+buckets to directories and objects to files so all protocols share one
+namespace. SMB is Samba with our VFS module `vfs_owfs` over a C ABI
+(`libowfs_gw`), like vfs_ceph does with libcephfs: a native SMB server
+(auth, signing, leases, AD, Windows ACLs) is years of work. Cost: Samba's
+VFS ABI is tied to one Samba build, so the module is built inside a Samba
+source tree; the module is GPLv3 (Samba's licence), the rest stays
+Apache-2.0. All three sit on a dependency-free `owfs-vfs` trait that
+posixfs's `owfs-posix` is adapted to; an in-memory `MemFs` backs the tests.
