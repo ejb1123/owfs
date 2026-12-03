@@ -120,3 +120,13 @@ snapshot = pinned map checkpoint taken by briefly becoming the writer via
 lease handover; `vol@snap` exports; cleaner pins snapshot epochs; rollback.
 Tests: snapshot survives overwrite + cleaning, rollback, delete then reclaim;
 NBD: snapshot taken while a client is writing.
+
+**Proxmox segment volumes:** storage option `owfs-layout segments`; linked
+clones and templates not offered for segment volumes (full clones instead);
+`t/plugin-segments.t`. `scripts/deploy-server.sh` (rolling deploy to the dev
+cluster). All 51 plugin checks pass against the live server cluster.
+
+**Segment epoch rebalance + placement-aware scrub:** manager moves sealed
+epochs' shards for failure domains and load; scrub keeps segment chunks only
+on their placement node. Test: epochs written on 6 nodes spread over 9 nodes
+in 3 domains, a planted stale copy is collected, a whole server can die.

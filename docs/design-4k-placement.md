@@ -370,9 +370,13 @@ from the design above, and why:
   is exactly the unacknowledged-write case.
 - **Not yet for segment volumes:** snapshots, rollback, clones (refused
   with EOPNOTSUPP), shrinking (refused), cleaner (no space is reclaimed;
-  overwritten blocks stay in their segments), rebalance of epochs. Scrub
-  keeps every chunk of a live epoch (even on a node the epoch moved off) and
-  collects deleted volumes' chunks as orphans.
+  overwritten blocks stay in their segments). Scrub keeps a segment chunk
+  only on the node its epoch's placement names for that shard; copies left
+  elsewhere (after a move) and deleted volumes' chunks are orphans.
+- **Rebalance of epochs:** the manager moves shards of sealed epochs out of
+  over-full failure domains, then from the fullest to the emptiest node
+  (weighted by segment count): rebuild on the target, conditional
+  `UpdateEpochPlacement`, delete the old copies.
 - **Repair (added after P2 steps 4–5):** the manager rebuilds the shard of
   every *sealed* epoch that sits on an out node (`seglog::rebuild_shard`:
   walk the epoch's segments while they decode, re-encode each from its slots,

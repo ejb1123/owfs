@@ -13,8 +13,24 @@ scripts/remote.sh test -p owfs-client --test seglog
 scripts/remote.sh run 'OWFS_SEED=7 cargo test -p owfs-client --test seglog randomized'
 ```
 
+**One lock, no skewed numbers.** Everything that runs on the server through
+these scripts takes `/tmp/owfs-dev.lock`: builds and tests share it;
+`remote.sh bench '...'`, `remote.sh e2e` and `deploy-server.sh` hold it
+exclusively. A benchmark therefore waits for running builds and tests, and
+nothing else starts until it's done. Run every benchmark through
+`remote.sh bench`.
+
 These tests use in-process clusters on temp files and never touch the
 server's running owfs services or its drives.
+
+`scripts/deploy-server.sh [--upgrade]` deploys the current worktree to the
+server's running cluster (package, reinstall, rolling restart with readiness
+checks). Plugin tests against that live cluster, with real QEMU:
+
+```sh
+scripts/remote.sh run 'cd proxmox && sudo OWFS_META=$(sudo grep -o "http[^ ]*" /etc/owfs/owfs.env | head -1) \
+  prove -I t/lib -I . t/plugin.t t/plugin-segments.t'
+```
 
 ## Unit and integration tests
 
@@ -34,7 +50,14 @@ Notable integration tests:
 | `owfs-manager/tests/repair.rs` | rebuild, rebalance, scrub, scrub keeps live WAL records, failed WAL append retires the epoch safely |
 | `proxmox/t/plugin.t` | 39 plugin tests against stand-in PVE modules (`prove -Iproxmox -Iproxmox/t/lib proxmox/t`) |
 
-## End-to-end (real processes, inside the VM)
+## End-to-end (real processes)
+
+On the dev server: `scripts/remote.sh e2e volumes|heal|ha|fuse` (release
+build; processes on 127.0.0.1 while the live cluster listens on the storage
+address; the metadata device is an image file). The Lima VM (`scripts/vm.sh`)
+still works for offline use.
+
+### Suites
 
 | Command | Script | What it does |
 |---|---|---|

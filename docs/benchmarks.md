@@ -27,6 +27,21 @@ Segment layout (phase 2, `--layout segments`, after the server bug fixes):
 | **Random write 4k** | **1.1k IOPS** | **54k IOPS** | **48k IOPS** |
 | 4k write + fsync, qd1 | 886 IOPS | 2.7k IOPS | 2.8k IOPS |
 
+Aggregate, 8 segment volumes at once (each its own ublk device; clients on
+the same host; `scripts/remote.sh bench 'sudo scripts/bench-aggregate.sh 8
+segments'`, nothing else running):
+
+| Job (qd per volume) | Aggregate | vs raw 5 drives |
+|---|---|---|
+| Sequential write 1M qd32 | 1.26 GiB/s | 16.9 GB/s |
+| Sequential read 1M qd32 | 4.29 GiB/s | 14.6 GB/s |
+| Random read 4k qd64 | 254k IOPS | 3.42M |
+| Random write 4k qd64 | 225k IOPS | 3.27M |
+
+Load average 36 on 32 cores during the run: **CPU-bound** (clients, ublk
+daemons and chunk servers share the box). The next limit is CPU per byte,
+not the drives or the layout.
+
 Degraded: stopping one of the five chunk servers in the middle of a random
 4k write run (segments, ublk): 57.7k IOPS, no errors; everything read back.
 
