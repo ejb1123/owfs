@@ -125,3 +125,11 @@ A host runs a chunk server per drive, three metadata servers and a ublk
 process per volume; a tokio worker per core in each made idle workers the
 biggest CPU cost for small I/O. Defaults are now small (4) and set with
 OWFS_THREADS.
+
+### 2026-12-03 — RDMA completions on the tokio runtime by default
+A per-device polling thread that sleeps on a shared completion channel
+hands every completion to tokio: at qd 1 that cost more than TCP's
+syscalls. Each connection now has its own completion channel watched with
+`AsyncFd` on its runtime, and server requests are spawned from the
+completion path. qd-1 latency beats TCP without a spinning core; the
+polling thread stays for `OWFS_RDMA_SPIN` (µs or `always`).

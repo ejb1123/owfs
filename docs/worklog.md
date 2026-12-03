@@ -2,6 +2,16 @@
 
 ## 2026-12-03
 
+**RDMA, round 2:** completions handled on tokio per connection (no
+thread hand-off; qd-1 RDMA now beats TCP without spinning), server requests
+spawned from the completion path, PUT stored straight from the registered
+buffer (`Backend::put_ref`), GET_RANGE assembled in / verified in the
+registered buffer. Profiled the full stack first (`PERF=1
+scripts/bench-cpu-rdma.sh`, frame-pointer build): on sequential read,
+memmove + memset were ~45% of all CPU, ~15 points of it in owfs-wire. Merged
+`perf` (its store/framing copy work overlapped) and `phase2`. Full stack on
+RDMA: seq write 5.7, seq read 4.1 CPU-s/GiB (TCP 8.8 / 5.7).
+
 **RDMA transport (roadmap #5):** `owfs-wire::rdma` (rdma_cm + RC queue
 pairs, handshake in private data, inline SEND/RECV control messages,
 payloads by RDMA READ/WRITE between per-connection registered pools, one

@@ -108,6 +108,21 @@ itself (session, segment log, EC, chunk store), not the transport. The
 transport's share is visible in the first table: ~0.4–0.7 CPU-s/GiB both
 sides together on RDMA for large I/O.
 
+**After merging `perf`, with completions on tokio** (same scripts, same
+day; `perf` brings the store/EC/framing CPU work, so TCP improved too):
+
+| Job | TCP | RDMA | TCP CPU-s/GiB (ublk / chunk servers) | RDMA CPU-s/GiB (ublk / chunk servers) |
+|---|---|---|---|---|
+| Seq write 1M qd32 | 0.95 GiB/s | **1.05** | 8.81 (3.46 / 5.35) | **5.71** (2.09 / 3.62) |
+| Seq read 1M qd32 | 4.19 GiB/s | **5.20** | 5.74 (2.85 / 2.89) | **4.10** (2.12 / 1.99) |
+| Rand read 4k qd64 | 0.78 GiB/s | **1.22** | 28.06 (13.63 / 14.43) | **16.46** (7.68 / 8.77) |
+| Rand write 4k qd64 | 1.36 GiB/s | **1.74** | 13.22 (7.47 / 5.74) | **9.12** (5.28 / 3.84) |
+
+qd 1, 64K, default settings: TCP GET_RANGE 29.5k / GET 19.7k / PUT 20.1k
+IOPS; RDMA 34.4k / 27.3k / 22.1k at ~0.3 cores per process (was 20.9k /
+18.7k / 12.9k before completions moved onto tokio). Spinning always no
+longer helps (33.9k / 26.8k / 20.2k) and costs ~1.5 cores.
+
 Load average 36 on 32 cores during the run: **CPU-bound** (clients, ublk
 daemons and chunk servers share the box). The next limit is CPU per byte,
 not the drives or the layout.

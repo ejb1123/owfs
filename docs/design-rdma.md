@@ -130,23 +130,31 @@ The client's pool is registered for remote read and write by its (token-
 authenticated) server. Registered memory counts against `ulimit -l`; the
 systemd units set `LimitMEMLOCK=infinity` (and run as root anyway).
 
-**Copies.** Client: one copy into the pool on PUT and one out on GET (the
-kernel's two socket copies and the syscalls are gone). Server: the `Backend`
-trait is unchanged (`Vec<u8>` in and out), so it copies between its pool and
-the Vec once per request. Removing those copies needs registered memory all
-the way into the stripe cache and chunk store ("Later").
+**Copies.** Client: one copy into the pool on PUT and one out on GET.
+GET_RANGE is verified in the registered buffer and copied out once
+(`RangeData`). Server: PUT hands the registered buffer to the store as a
+slice (`Backend::put_ref`); the store copies it once into its aligned I/O
+buffer. GET_RANGE writes the CRC head and data straight into the
+registered buffer. GET copies the store's `Vec` in once. What remains is the
+store's own buffer → registered memory on reads and the client-side
+copies into the stripe cache / ublk buffers. Removing those needs the I/O
+engine to read into caller-owned (registered) memory, and the cache to
+allocate from registered memory.
 
-**Completions.** One CQ per connection on the device's completion channel;
-one polling thread per device for all connections in the process. Waiters
-are oneshot channels keyed by `wr_id`; server requests go to a tokio task
-per connection through an mpsc queue. Fire-and-forget SENDs are signaled
-only every 16th (the completion returns the send-queue entries of the ones
-before it). Default idle behaviour is **no spin** (`OWFS_RDMA_SPIN`, µs or
-`always`): measured, a 20 µs spin window raised client CPU per GiB by ~55%
-at store-bound rates for no throughput, and spinning always by 2.4×. At
-queue depth 1 the trade flips: without spin RDMA has *worse* latency than
-TCP (two thread hand-offs per request), with `always` it's clearly better
-(see benchmarks). Latency-sensitive hosts should give the poller a core.
+**Completions.** By default (`OWFS_RDMA_SPIN` unset or 0) each connection
+has its own completion channel, watched by a task on the connection's tokio
+runtime (`AsyncFd`): drain the CQ, arm it, poll once more, sleep. A
+completion wakes the waiting task on the same runtime, with no thread
+hand-off. Server requests are spawned straight from the completion path
+into the connection's task set (aborted on close). The first version used one
+polling thread per device that slept on a shared channel and handed every
+completion to tokio. At qd 1 that was slower than TCP. Moving completions
+onto tokio took GET_RANGE from 20.9k to 34.4k IOPS and PUT from 12.9k to
+22.1k, now ahead of TCP (29.5k / 20.1k) and level with spin-always, at about
+a fifth of its CPU. The per-device polling thread remains for
+`OWFS_RDMA_SPIN=<µs>` and `always`. Fire-and-forget SENDs are signaled only
+every 16th (the completion returns the send-queue entries of the ones
+before it).
 
 **Fallback.** `WireClient` (policy `Auto`, or `OWFS_RDMA=off`): RDMA when the
 server advertises it and the connect succeeds; otherwise TCP, retrying RDMA
@@ -164,8 +172,7 @@ dev server's mlx5.
 
 **Not done / next.** Shared receive queues (one ring per connection today:
 fine at tens of connections per server); jumbo MTU (ports run at RoCE MTU
-1024); registered memory up through the stripe cache and the store so the
-remaining copies go; handling requests on the polling thread for in-memory
-hits (cuts the qd-1 hand-offs); a busy-poll mode inside the tokio workers.
+1024); registered memory up through the I/O engine, stripe cache and ublk buffers
+so the remaining copies go (see Copies).
 Every number so far is same-host (NIC loopback), so a second machine is
 needed for the real wire.

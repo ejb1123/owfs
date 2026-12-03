@@ -11,10 +11,10 @@
 //!   server offers it and it connects);
 //! - `OWFS_RDMA_POOL_MB`: registered payload pool per connection (default 32);
 //! - `OWFS_RDMA_CONNS`: RDMA connections per chunk server (client, default 2);
-//! - `OWFS_RDMA_SPIN`: `always` makes the completion thread spin on its core,
-//!   or a number of microseconds to spin after the last completion before
-//!   sleeping (default 0: spinning cost CPU per GiB and bought no
-//!   throughput in benchmarks; it can lower latency).
+//! - `OWFS_RDMA_SPIN`: unset/0 (default) handles completions on the tokio
+//!   runtime (a task per connection, woken by its completion channel);
+//!   a number of microseconds, or `always`, uses one polling thread per
+//!   device that spins that long (or forever) before sleeping.
 //!
 //! Registered memory counts against the locked-memory limit (`ulimit -l`,
 //! systemd `LimitMEMLOCK`). If registration fails the client falls back to
