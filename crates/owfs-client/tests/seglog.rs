@@ -68,7 +68,10 @@ impl Cluster {
 
     async fn kill(&mut self, i: usize) {
         self.servers[i].abort();
-        let _ = (&mut self.servers[i]).await;
+        // (Polling a finished handle panics: a node may be killed twice.)
+        while !self.servers[i].is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
     }
 }
 
@@ -128,7 +131,7 @@ async fn node_failure_moves_to_a_new_epoch_and_data_survives() {
     let size = 2 << 20;
     let ino = c.volume("v", size).await;
     let mut image = vec![0u8; size as usize];
-    let mut v = c.open(ino, true).await;
+    let v = c.open(ino, true).await;
     for i in 0..20u64 {
         let off = (i * 37_123) as usize % (size as usize - 9000);
         let d = pattern(9000, i);
