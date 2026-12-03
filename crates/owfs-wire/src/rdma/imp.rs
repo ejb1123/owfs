@@ -36,6 +36,8 @@ const RECV_BIT: u64 = 1 << 63;
 /// Send queue entries per connection.
 const SQ_DEPTH: u32 = 256;
 const INLINE: u32 = 64;
+/// At most this many SQ entries between signaled WRs.
+const UNSIGNALED_MAX: u32 = 16;
 const CM_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn os_err(what: &str) -> io::Error {
@@ -540,9 +542,12 @@ struct Conn {
     pool: Arc<Pool>,
     sq: Arc<Semaphore>,
     next_wr: AtomicU64,
+    /// SQ entries posted unsignaled since the last signaled WR.
+    unsignaled: Mutex<u32>,
     waiters: Mutex<HashMap<u64, Waiter>>,
     role: Role,
     dead: AtomicBool,
+    closed: AtomicBool,
     /// Last: destroys the QP and the id after everything above is gone.
     id: CmId,
 }
@@ -608,9 +613,11 @@ impl Conn {
             pool,
             sq: Arc::new(Semaphore::new(sq as usize)),
             next_wr: AtomicU64::new(1),
+            unsignaled: Mutex::new(0),
             waiters: Mutex::default(),
             role,
             dead: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             id,
         });
         for i in 0..conn.depth {
@@ -642,10 +649,29 @@ impl Conn {
         }
         let n = wrs.len() as u32;
         self.sq.acquire_many(n).await.map_err(|_| dead())?.forget();
+        // Selective signaling: nobody waits for a fire-and-forget SEND, so
+        // only every UNSIGNALED_MAX-th one makes a completion; it gives back
+        // the SQ entries of the unsignaled ones before it (an RC send queue
+        // completes in order). The lock keeps "count, then post" in SQ order.
+        let mut unsignaled = self.unsignaled.lock().unwrap();
+        if tx.is_none() && *unsignaled + n < UNSIGNALED_MAX {
+            *unsignaled += n;
+            let r = self.post_now(wrs, 0, false);
+            if r != 0 {
+                *unsignaled -= n;
+                drop(unsignaled);
+                self.sq.add_permits(n as usize);
+                return check(r, "ibv_post_send");
+            }
+            return Ok(());
+        }
+        let permits = n + std::mem::take(&mut *unsignaled);
         let wr_id = self.next_wr.fetch_add(1, Ordering::Relaxed);
-        self.waiters.lock().unwrap().insert(wr_id, Waiter { permits: n, tx });
-        let r = self.post_now(wrs, wr_id);
+        self.waiters.lock().unwrap().insert(wr_id, Waiter { permits, tx });
+        let r = self.post_now(wrs, wr_id, true);
         if r != 0 {
+            *unsignaled = permits - n;
+            drop(unsignaled);
             self.waiters.lock().unwrap().remove(&wr_id);
             self.sq.add_permits(n as usize);
             return check(r, "ibv_post_send");
@@ -653,7 +679,7 @@ impl Conn {
         Ok(())
     }
 
-    fn post_now(&self, wrs: &[Wr], wr_id: u64) -> i32 {
+    fn post_now(&self, wrs: &[Wr], wr_id: u64, signaled: bool) -> i32 {
         let mut sges: Vec<sys::ibv_sge> = wrs.iter().map(|w| sys::ibv_sge { addr: w.local, length: w.len, lkey: w.lkey }).collect();
         let mut raw: Vec<sys::ibv_send_wr> = Vec::with_capacity(wrs.len());
         for (i, w) in wrs.iter().enumerate() {
@@ -670,7 +696,9 @@ impl Conn {
         }
         let last = raw.len() - 1;
         raw[last].wr_id = wr_id;
-        raw[last].send_flags |= sys::ibv_send_flags::IBV_SEND_SIGNALED.0;
+        if signaled {
+            raw[last].send_flags |= sys::ibv_send_flags::IBV_SEND_SIGNALED.0;
+        }
         let base = raw.as_mut_ptr();
         for i in 0..last {
             raw[i].next = unsafe { base.add(i + 1) };
@@ -783,6 +811,9 @@ impl Conn {
 
     /// Disconnect (the QP goes to error), stop polling, fail what's left.
     fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.dead.store(true, Ordering::Release);
         unsafe { sys::rdma_disconnect(self.id.id) };
         self.dev.send(PollMsg::Remove(self.cq as usize));
@@ -919,6 +950,11 @@ impl ClientConn {
         self.max_payload.min(self.conn.pool.ext.capacity())
     }
 
+    /// Free bytes in this connection's payload pool (metrics, tests).
+    pub fn pool_available(&self) -> usize {
+        self.conn.pool.ext.available()
+    }
+
     /// One request. `put` is PUT's data; `cap` the reply capacity for GET
     /// and GET_RANGE. Returns the status and the reply body.
     pub async fn call(&self, op: Op, chunk: &ChunkId, put: &[u8], inline: &[u8], cap: usize, timeout: Duration) -> io::Result<(Status, Vec<u8>)> {
@@ -944,10 +980,19 @@ impl ClientConn {
         let (msg, n) = proto::encode_request(&encode_req(op, chunk, id, 0), desc, inline);
         let (tx, rx) = oneshot::channel();
         pending.lock().unwrap().insert(id, Pending { tx, slot });
-        if let Err(e) = self.conn.send_msg(&msg[..n]).await {
-            pending.lock().unwrap().remove(&id);
-            return Err(e);
+        // If this future is dropped before the request is posted, nobody
+        // will ever answer it: take the entry (and its slot) back. (Posting
+        // only waits for SQ credits, which in-flight limits keep available,
+        // so this is a guard rather than a path seen in practice.)
+        struct Unsent<'a>(&'a Mutex<HashMap<u64, Pending>>, u64);
+        impl Drop for Unsent<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().remove(&self.1);
+            }
         }
+        let unsent = Unsent(pending, id);
+        self.conn.send_msg(&msg[..n]).await?; // on error `unsent` removes the entry
+        std::mem::forget(unsent);
         // On timeout the entry (and its slot) stays until the server answers
         // or the connection dies: the server may still write into it.
         let (status, len, slot) = match tokio::time::timeout(timeout, rx).await {
@@ -1017,8 +1062,8 @@ impl Server {
         impl Drop for Conns {
             fn drop(&mut self) {
                 for (_, (c, h)) in self.0.drain() {
+                    c.close(); // QP to error first: then handlers' slots can go
                     h.abort();
-                    c.close();
                 }
             }
         }
@@ -1085,14 +1130,15 @@ impl Server {
                         conn.close();
                         continue;
                     }
+                    tracing::debug!(version, "RDMA connection accepted");
                     let h = tasks.spawn(serve_requests(conn.clone(), rx, backend.clone(), version, max_payload));
                     conns.0.insert(conn.id.id as usize, (conn, h));
                 }
                 RDMA_CM_EVENT_DISCONNECTED | RDMA_CM_EVENT_DEVICE_REMOVAL | RDMA_CM_EVENT_CONNECT_ERROR
                 | RDMA_CM_EVENT_UNREACHABLE | RDMA_CM_EVENT_REJECTED => {
                     if let Some((c, h)) = conns.0.remove(&(ev.id as usize)) {
-                        h.abort();
                         c.close();
+                        h.abort();
                     }
                 }
                 _ => {} // ESTABLISHED, TIMEWAIT_EXIT

@@ -13,7 +13,8 @@
 //! - `OWFS_RDMA_CONNS`: RDMA connections per chunk server (client, default 2);
 //! - `OWFS_RDMA_SPIN`: `always` makes the completion thread spin on its core,
 //!   or a number of microseconds to spin after the last completion before
-//!   sleeping (default 20).
+//!   sleeping (default 0: spinning cost CPU per GiB and bought no
+//!   throughput in benchmarks; it can lower latency).
 //!
 //! Registered memory counts against the locked-memory limit (`ulimit -l`,
 //! systemd `LimitMEMLOCK`). If registration fails the client falls back to
@@ -50,7 +51,7 @@ pub struct RdmaConfig {
 
 impl Default for RdmaConfig {
     fn default() -> Self {
-        Self { pool_bytes: 32 << 20, recv_depth: 128, conns: 2, spin: Spin::Adaptive(Duration::from_micros(20)) }
+        Self { pool_bytes: 32 << 20, recv_depth: 128, conns: 2, spin: Spin::Adaptive(Duration::ZERO) }
     }
 }
 

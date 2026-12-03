@@ -246,3 +246,37 @@ async fn falls_back_to_tcp() {
     // OWFS_RDMA=off-style policy: TCP only.
     assert_eq!(client(&srv.tcp, None, RdmaPolicy::Off).transport().await.unwrap(), Transport::Tcp);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_requests_give_their_buffers_back() {
+    let (ip, _g) = rdma_test!();
+    let srv = start(ip, None, Mem::default(), 0, 0, 1 << 20).await;
+    let c = Arc::new(ClientConn::connect(srv.rdma, None, &small()).await.unwrap());
+    let full = c.pool_available();
+    let data = vec![5u8; 48 << 10];
+    let t = Duration::from_secs(5);
+    assert_eq!(c.call(crate::Op::Put, &cid(1), &data, &[], 0, t).await.unwrap().0, Status::Ok);
+    // Far more requests than the pool holds, each dropped at some point:
+    // waiting for pool space, or after sending (the server still writes
+    // into the buffer; it's released only when the late reply arrives).
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..300u64 {
+        let c = c.clone();
+        set.spawn(async move {
+            let dur = Duration::from_micros(i * 7 % 400);
+            let _ = tokio::time::timeout(dur, c.call(crate::Op::Get, &cid(1), &[], &[], 64 << 10, Duration::from_secs(5))).await;
+        });
+    }
+    while set.join_next().await.is_some() {}
+    let mut free = 0;
+    for _ in 0..50 {
+        free = c.pool_available();
+        if free == full {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await; // late replies release their slots
+    }
+    assert_eq!(free, full, "pool leaked");
+    let (s, body) = c.call(crate::Op::Get, &cid(1), &[], &[], 64 << 10, t).await.unwrap();
+    assert_eq!((s, body), (Status::Ok, data), "connection still works");
+}

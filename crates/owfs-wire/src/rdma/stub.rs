@@ -41,6 +41,9 @@ impl ClientConn {
     pub fn max_payload(&self) -> usize {
         match *self {}
     }
+    pub fn pool_available(&self) -> usize {
+        match *self {}
+    }
     pub async fn call(&self, _op: Op, _c: &ChunkId, _put: &[u8], _inline: &[u8], _cap: usize, _t: Duration) -> io::Result<(Status, Vec<u8>)> {
         match *self {}
     }
