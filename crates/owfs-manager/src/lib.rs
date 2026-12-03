@@ -29,6 +29,9 @@ use owfs_meta::{ClusterConfig, PlacementReq};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+mod drain;
+pub use drain::{DrainReport, DRAIN_HOLDER};
+
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
     /// How long a node may be Down before it's marked Out and rebuilt away.
@@ -187,7 +190,8 @@ impl Manager {
     /// fails, so the epoch it moves to is healthy and this one becomes
     /// repairable.
     async fn repair_segment_volumes(&self, state: &HashMap<u32, NodeState>, report: &mut RepairReport) -> Result<(), ClientError> {
-        let up: Vec<u32> = state.iter().filter(|(_, s)| **s == NodeState::Up).map(|(&n, _)| n).collect();
+        let up: Vec<u32> =
+            state.iter().filter(|(n, s)| **s == NodeState::Up && !self.data.is_draining(**n)).map(|(&n, _)| n).collect();
         for (ino, seg) in self.meta.seglogs().await? {
             let Some(newest) = seg.epochs.last().map(|e| e.0) else { continue };
             for (epoch, nodes) in seg.epochs.iter().filter(|(e, _)| *e != newest) {
@@ -266,7 +270,7 @@ impl Manager {
                 .enumerate()
                 .min_by_key(|&(pos, n)| (others.get(&self.data.domain_key(n)).copied().unwrap_or(0), pos))
                 .map(|(_, n)| n)
-                .or_else(|| (own != NO_NODE && state.get(&own) == Some(&NodeState::Up)).then_some(own));
+                .or_else(|| (own != NO_NODE && state.get(&own) == Some(&NodeState::Up) && !self.data.is_draining(own)).then_some(own));
             let Some(target) = target else { continue };
             let c = ChunkId { stripe: sid, version: loc.version, index: i as u8 };
             if self.data.put_shard(target, &c, shards[i].clone()).await {
@@ -301,7 +305,9 @@ impl Manager {
     /// (within one shard) or `max_moves`. Returns moves made.
     pub async fn rebalance_pass(&mut self) -> Result<usize, ClientError> {
         let cfg = self.refresh().await?;
-        let up: Vec<u32> = cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| n.id).collect();
+        // Draining nodes are neither sources nor destinations here: the
+        // drain pass empties them.
+        let up: Vec<u32> = cfg.nodes.iter().filter(|n| n.placeable()).map(|n| n.id).collect();
         if up.len() < 2 {
             return Ok(0);
         }

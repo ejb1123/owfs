@@ -397,6 +397,16 @@ async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u6
         }),
     )
     .await;
+    decode_fetched(ino, k, m, epoch, seg, fetched)
+}
+
+/// Decode a segment from the shards that could be read (`None` = missing):
+/// any `k` suffice. Checks the summary names this segment. Pure (no I/O):
+/// shared by the read path and offline tools.
+fn decode_fetched(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, fetched: Vec<Option<Vec<u8>>>) -> Option<Decoded> {
+    if fetched.len() != k + m {
+        return None;
+    }
     let present = fetched.iter().filter(|s| s.is_some()).count();
     if present < k {
         return None;
@@ -466,6 +476,40 @@ pub async fn rebuild_shard(data: &Client, ino: u64, epoch: u64, nodes: &[u32], s
         seg += 1;
     }
     Ok(seg - 1)
+}
+
+// ------------------------------------------------------- offline (fsck)
+
+/// One segment as `owfs-fsck` sees it: decoded from the shards it could
+/// read, with every shard re-encoded exactly as the writer stored it.
+pub struct SegmentImage {
+    /// A block-map checkpoint segment (else data).
+    pub is_map: bool,
+    /// Shards it decoded from.
+    pub present: usize,
+    /// All `k + m` shards, byte-identical to what the writer stored (data
+    /// shards trimmed to the rows they use), for rebuilding a lost one.
+    pub shards: Vec<Vec<u8>>,
+    /// Map segments: the payload slots (after the summary), in order.
+    pub payload: Vec<u8>,
+    /// Data segments: (first LBA, block count, hole) per summary entry.
+    pub entries: Vec<(u64, u32, bool)>,
+}
+
+/// Decode segment `seg` of `epoch` of volume `ino` from its shards as read
+/// off the devices (`None` = missing or corrupt). None if it doesn't decode.
+pub fn decode_segment_offline(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, shards: Vec<Option<Vec<u8>>>) -> Option<SegmentImage> {
+    let d = decode_fetched(ino, k, m, epoch, seg, shards)?;
+    let slots: Vec<u8> = (0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
+    let shards = encode_segment(k, m, &slots).ok()?;
+    let payload = slots[d.summary.sum_blocks as usize * BLOCK..].to_vec();
+    Some(SegmentImage {
+        is_map: d.summary.kind == KIND_MAP,
+        present: d.present,
+        shards,
+        payload,
+        entries: d.summary.entries.iter().map(|e| (e.lba, e.count, e.hole)).collect(),
+    })
 }
 
 // ----------------------------------------------------------------- volume

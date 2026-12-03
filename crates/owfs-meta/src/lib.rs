@@ -11,9 +11,14 @@
 //! directory, so they need nothing special here.
 
 pub mod events;
+pub mod acl;
 pub mod fs;
+pub mod posix_api;
 pub mod journal;
 pub mod metrics;
+pub mod offline;
+pub mod lock_api;
+pub mod locks;
 pub mod raft;
 
 use axum::{
@@ -63,6 +68,8 @@ pub struct MetaService {
     journal: Journal,
     layout: Layout,
     leases: std::sync::Mutex<HashMap<u64, WriteLease>>,
+    /// Client sessions and file locks (soft state, see lock_api).
+    locks: lock_api::LockService,
     started: std::sync::Mutex<Instant>,
     raft: RaftConfig,
     core: std::sync::Mutex<Core>,
@@ -158,10 +165,21 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::EpochFree { ino, .. }
         | Op::SegSnapshot { ino, .. }
         | Op::SegSnapshotDelete { ino, .. }
-        | Op::MapCheckpoint { ino, .. } => Some(*ino),
-        Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
+        | Op::MapCheckpoint { ino, .. }
+        | Op::UpdateWalPlacement { ino, .. }
+        | Op::MkNode { ino, .. }
+        | Op::Link { ino, .. }
+        | Op::SetAttrs { ino, .. }
+        | Op::SetXattr { ino, .. }
+        | Op::RemoveXattr { ino, .. } => Some(*ino),
+        Op::Reap { .. } | Op::Orphan { .. } => None,
+        Op::Rename { new_parent, new_name, .. } | Op::Rename2 { new_parent, new_name, .. } => {
+            fs.lookup(*new_parent, new_name).ok().map(|i| i.ino)
+        }
         Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
         | Op::SetNodeDomain { .. }
+        | Op::SetNodeDrain { .. }
+        | Op::RemoveNode { .. }
         | Op::Noop
         | Op::Event { .. }
         | Op::SetLevel { .. } => None,
@@ -252,6 +270,7 @@ impl MetaService {
             journal,
             layout,
             leases: Default::default(),
+            locks: Default::default(),
             started: std::sync::Mutex::new(Instant::now()),
             raft,
             core: std::sync::Mutex::new(core),
@@ -513,6 +532,35 @@ impl MetaService {
     /// Put a node in a failure domain (needs cluster feature level 2).
     pub async fn set_node_domain(&self, id: u32, domain: &str) -> Result<(), MetaError> {
         self.mutate(|_| Op::SetNodeDomain { id, domain: domain.to_string() }).await.map(|_| ())
+    }
+
+    /// Start or stop draining a node (needs `LEVEL_DRAIN`). Starting is
+    /// refused (EBUSY) if fewer other nodes would be left taking new data
+    /// than the widest layout in use needs.
+    pub async fn set_node_drain(&self, id: u32, drain: bool) -> Result<(), MetaError> {
+        let keep = {
+            let fs = self.fs.lock().await;
+            fs.widest_layout().max(self.layout.data as u32 + self.layout.parity as u32)
+        };
+        self.mutate(|_| Op::SetNodeDrain { id, drain, keep }).await.map(|_| ())
+    }
+
+    /// Unregister a drained (or Out) node that metadata no longer
+    /// references (EBUSY otherwise). Needs `LEVEL_DRAIN`.
+    pub async fn remove_node(&self, id: u32) -> Result<(), MetaError> {
+        self.mutate(|_| Op::RemoveNode { id }).await.map(|_| ())
+    }
+
+    /// What metadata still places on each node.
+    pub async fn node_refs(&self) -> Result<Vec<(u32, fs::NodeRefs)>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.node_refs().into_iter().collect())
+    }
+
+    /// Move a volume's write-ahead-log replicas (conditional, see
+    /// `Op::UpdateWalPlacement`).
+    pub async fn update_wal_placement(&self, r: WalPlacementReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::UpdateWalPlacement { ino: r.ino, epoch: r.epoch, old: r.old, nodes: r.nodes }).await
     }
 
     /// Commit point of a write (see `Op::CommitStripes`).
@@ -782,6 +830,25 @@ pub struct NodeDomainReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeDrainReq {
+    pub id: u32,
+    pub drain: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeIdReq {
+    pub id: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalPlacementReq {
+    pub ino: u64,
+    pub epoch: u64,
+    pub old: Vec<u32>,
+    pub nodes: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStateReq {
     pub id: u32,
     pub state: NodeState,
@@ -875,6 +942,25 @@ pub fn router(svc: Arc<MetaService>) -> Router {
                 s.set_node_state(r.id, r.state).await?;
                 R::Ok(Json(()))
             }),
+        )
+        .route(
+            "/nodes/drain",
+            post(|State(s): Svc, Json(r): Json<NodeDrainReq>| async move {
+                s.set_node_drain(r.id, r.drain).await?;
+                R::Ok(Json(()))
+            }),
+        )
+        .route(
+            "/nodes/remove",
+            post(|State(s): Svc, Json(r): Json<NodeIdReq>| async move {
+                s.remove_node(r.id).await?;
+                R::Ok(Json(()))
+            }),
+        )
+        .route("/nodes/refs", get(|State(s): Svc| async move { R::Ok(Json(s.node_refs().await?)) }))
+        .route(
+            "/wal/placement",
+            post(|State(s): Svc, Json(r): Json<WalPlacementReq>| async move { R::Ok(Json(s.update_wal_placement(r).await?)) }),
         )
         .route(
             "/nodes/domain",
@@ -982,6 +1068,8 @@ pub fn router(svc: Arc<MetaService>) -> Router {
                 R::Ok(Json(EventAppended { seq: s.post_event(ev).await? }))
             }),
         )
+        .merge(posix_api::routes())
+        .merge(lock_api::routes())
         .with_state(svc)
 }
 

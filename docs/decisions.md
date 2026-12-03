@@ -167,3 +167,38 @@ degraded-stripe count, so it needs no hooks in the repair code.
 The manager already polls the whole cluster, so it serves the UI and a
 small JSON API from its periodic status sample; the page is plain HTML/JS
 compiled in with `include_str!` (no build step, no CDN, works offline).
+### 2026-12-03 — Drain by copying under the write lease; fsck never rewrites metadata
+Retiring a drive by marking it Out rebuilds its shards from parity and runs
+degraded meanwhile. Draining instead copies everything off while the node
+still serves reads, so protection never drops. Data a writer may still be
+appending to (a volume's newest segment epoch, its write-ahead log) is moved
+under the volume's write lease, using the cooperative handover live
+migration already has, rather than teaching every writer to roll over.
+Removed node ids are never reused (`node_floor`), so nothing keyed by id can
+confuse a new drive with an old one.
+
+The offline fsck repairs only what needs no metadata change (rebuild in
+place, delete orphans): rewriting a Raft log offline, consistently on every
+replica, is how a checker destroys a cluster. Lost data is marked online,
+through the normal commit path, by `owfsctl fsck mark-lost`. Orphans are
+judged against the union of every replica's state at its commit hint and at
+its log end plus the ops in every log tail, so a lagging commit hint can
+never make committed data look like garbage.
+### 2026-12-03 — POSIX permission checks in the client library, not metadata
+`owfs-posix` checks modes, ACLs and the chown/chmod/sticky rules; the
+metadata service trusts authenticated clients (like an NFS server with
+AUTH_SYS). One implementation serves FUSE (where the kernel checks too) and
+the gateways. Cost: a client holding the cluster token can bypass them;
+tenancy's scoped tokens and root squash limit that.
+
+### 2026-12-03 — Locks and sessions as leader soft state with a grace period
+No Raft op per lock. A new leader starts empty and gives clients one lease
+TTL to reclaim (NFSv4-style); open references work the same way and decide
+whether an unlink orphans an open file. Cost: a client partitioned longer
+than the TTL loses its locks (its next lock call there fails with EIO).
+
+### 2026-12-03 — Readdir cookies are name hashes
+63-bit FNV-1a of the name, computed, not stored: stable while a directory
+changes (NFS/SMB need that), no format change. Cost: each page sorts the
+directory by hash (fine up to ~10^5 entries; huge directories wait for
+metashard's directory splitting).

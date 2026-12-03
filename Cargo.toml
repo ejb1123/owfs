@@ -10,9 +10,11 @@ members = [
     "crates/owfs-client",
     "crates/owfs-meta",
     "crates/owfs-fuse",
+    "crates/owfs-posix",
     "crates/owfs-volume",
     "crates/owfs-manager",
     "crates/owfs-metrics",
+    "crates/owfs-fsck",
 ]
 
 [workspace.package]

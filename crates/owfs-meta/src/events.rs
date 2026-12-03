@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// Cluster feature level that adds `Op::Event` (placeholder: the main
 /// session assigns the real number at merge time; see LEVELS.md).
-pub const LEVEL_EVENTS: u32 = 5;
+pub const LEVEL_EVENTS: u32 = 7;
 
 /// Events kept; older ones are dropped as new ones arrive.
 pub const EVENT_CAP: usize = 10_000;

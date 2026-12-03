@@ -1,0 +1,25 @@
+[package]
+name = "owfs-fsck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+owfs-core.workspace = true
+owfs-meta = { path = "../owfs-meta" }
+owfs-chunkserver = { path = "../owfs-chunkserver" }
+owfs-blockio = { path = "../owfs-blockio" }
+owfs-client = { path = "../owfs-client" }
+owfs-ec = { path = "../owfs-ec" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+owfs-auth = { path = "../owfs-auth" }
+owfs-volume = { path = "../owfs-volume" }
+axum = "0.8"
+tempfile = "3"

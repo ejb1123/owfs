@@ -4,6 +4,7 @@
 
 pub mod metrics;
 pub mod nbd;
+pub mod nodeadmin;
 pub mod session;
 /// `owfs-ublk`: volumes as /dev/ublkbN (Linux ublk driver).
 #[cfg(target_os = "linux")]

@@ -112,6 +112,8 @@ struct NodeTable {
     state: HashMap<u32, NodeState>,
     /// Failure domain per node (absent/empty = its own).
     domain: HashMap<u32, String>,
+    /// Nodes being drained: readable, but never chosen for new data.
+    draining: std::collections::HashSet<u32>,
 }
 
 impl NodeTable {
@@ -164,6 +166,12 @@ impl Client {
         t.urls = infos.iter().map(|n| (n.id, n.url.trim_end_matches('/').to_string())).collect();
         t.state = infos.iter().map(|n| (n.id, n.state)).collect();
         t.domain = infos.iter().map(|n| (n.id, n.domain.clone())).collect();
+        t.draining = infos.iter().filter(|n| n.draining).map(|n| n.id).collect();
+    }
+
+    /// Is this node being drained (readable, but takes no new data)?
+    pub fn is_draining(&self, id: u32) -> bool {
+        self.nodes.read().unwrap().draining.contains(&id)
     }
 
     /// Failure domain key of a node (see `NodeInfo::domain_key`).
@@ -188,14 +196,14 @@ impl Client {
     }
 
     /// Placement candidates for a stripe: rendezvous order over nodes that
-    /// aren't Out, with Up nodes before Down ones, each group spread over
+    /// aren't Out or draining, with Up nodes before Down ones, each group spread over
     /// failure domains (every domain's best node first, then the
     /// second-best...). The first `width` are the preferred placement; the
     /// rest are fallbacks.
     pub fn candidates(&self, sid: StripeId) -> Vec<u32> {
         let t = self.nodes.read().unwrap();
         let ids: Vec<NodeId> =
-            t.state.iter().filter(|(_, s)| **s != NodeState::Out).map(|(&id, _)| NodeId(id)).collect();
+            t.state.iter().filter(|(id, s)| **s != NodeState::Out && !t.draining.contains(id)).map(|(&id, _)| NodeId(id)).collect();
         let ranked: Vec<u32> = rank_nodes(sid.key(), &ids).into_iter().map(|n| n.0).collect();
         let (up, down): (Vec<u32>, Vec<u32>) = ranked.into_iter().partition(|id| t.state[id] == NodeState::Up);
         let mut out = spread_domains(&up, |n| t.domain_key(n));

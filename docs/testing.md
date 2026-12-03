@@ -88,6 +88,7 @@ still works for offline use.
 | `scripts/vm.sh bench-ublk` | `bench-ublk-vs-nbd.sh` | fio and qemu-img bench, same volume via kernel NBD, ublk, QEMU NBD |
 | `scripts/vm.sh heal` | `e2e-heal.sh` | kill nodes under a running manager; rebuild, then rebalance onto a new node |
 | `scripts/vm.sh ha` | `e2e-ha.sh` | 3 Raft metadata servers; kill leaders under load, catch-up from snapshot, no split brain |
+| `scripts/remote.sh run 'cargo build --release -q && scripts/e2e-drain-fsck.sh'` | `e2e-drain-fsck.sh` | drain + remove a live node (`owfsctl node drain --wait --remove`), lose 3 nodes, data verifies; stop the cluster, `owfs-fsck` clean, damage a device, fsck finds it, `--repair` fixes it, restart and verify. Own ports (27400+) and temp dir, NBD only: fine under the shared lock |
 
 Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
 

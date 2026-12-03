@@ -26,7 +26,7 @@ then a cluster) it's much shorter.
 | SPDK userspace NVMe driver, polling on dedicated cores | io_uring through the kernel | SPDK backend behind the existing `IoEngine`, plus core pinning |
 | DPDK / RDMA networking | TCP | RDMA (RoCE v2) transport for the wire protocol; fits the ConnectX-5s |
 | Writes placed in 4 KiB blocks, no read-modify-write | Whole-stripe copy-on-write (64 KiB slots) | Block allocator, a block map per file, garbage collection of dead blocks |
-| Kernel client (`wekafs`) | FUSE and NBD | A kernel module is a big job. A `ublk` block device (Linux 6.0+) is the practical step up from NBD for Proxmox |
+| Kernel client (`wekafs`) | FUSE (concurrent, POSIX: see design-posixfs.md) and NBD | A kernel module is a big job. A `ublk` block device (Linux 6.0+) is the practical step up from NBD for Proxmox |
 
 ### 2. Metadata at scale
 
@@ -61,9 +61,9 @@ then a cluster) it's much shorter.
 
 - **On-disk format versioning and migration.** The main blocker for real data:
   every format change so far meant a reformat. *(Done: see on-disk-formats.md.)*
-- Rolling upgrades, adding and removing drives online.
+- Rolling upgrades, adding and removing drives online. *(Drives: done, `owfsctl node add|drain|remove`; see design-drain-fsck.md.)*
 - Metrics (Prometheus), alerts, an event log, and a web UI. *(Done: see monitoring.md.)*
-- An offline `fsck`, plus fault-injection and Jepsen-style testing.
+- An offline `fsck` *(done: `owfs-fsck`)*, plus fault-injection and Jepsen-style testing.
 
 ## Recommended order for the first deployment
 

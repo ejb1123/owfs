@@ -12,13 +12,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
 
+#[path = "fs_check.rs"]
+mod check;
+pub use check::{Problem, StripeUsers};
+mod posix;
+pub use posix::*;
+
 pub const ROOT: u64 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Inode kinds. Everything after `Dir` exists only from `LEVEL_POSIX` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     File,
     Dir,
+    Symlink,
+    Fifo,
+    Socket,
+    CharDev,
+    BlockDev,
 }
 
 /// Erasure-coding layout a file was created with.
@@ -51,6 +63,10 @@ pub struct Inode {
     /// stripes. See docs/design-4k-placement.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seg: Option<SegLog>,
+    /// Owner, atime, change counter, generation, symlink target, xattrs
+    /// (`LEVEL_POSIX`; see fs/posix.rs).
+    #[serde(default, skip_serializing_if = "Posix::is_empty")]
+    pub posix: Posix,
 }
 
 /// Segment-log volume state kept in metadata: where each epoch's segments
@@ -207,12 +223,46 @@ pub struct NodeInfo {
     /// node is a domain of its own.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub domain: String,
+    /// Being drained (`LEVEL_DRAIN`): still readable, but no new data goes
+    /// there and the manager moves everything it holds elsewhere.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub draining: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl NodeInfo {
+    /// Up and accepting new data (not draining).
+    pub fn placeable(&self) -> bool {
+        self.state == NodeState::Up && !self.draining
+    }
+
     /// Key nodes share iff they're in the same failure domain.
     pub fn domain_key(&self) -> String {
         domain_key(self.id, &self.domain)
+    }
+}
+
+/// What metadata still places on one node (see `Fs::node_refs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRefs {
+    /// Shards of stripe versions (live, snapshot or clone) placed there.
+    pub stripe_shards: u64,
+    /// Segment-volume epochs with a shard there.
+    pub epoch_shards: u64,
+    /// Volumes whose write-ahead log has a replica there.
+    pub wals: u64,
+}
+
+impl NodeRefs {
+    pub fn total(&self) -> u64 {
+        self.stripe_shards + self.epoch_shards + self.wals
     }
 }
 
@@ -313,6 +363,60 @@ pub enum Op {
     SegSnapshotDelete { ino: u64, name: String },
     /// Append to the cluster event log (`events`). Level `LEVEL_EVENTS`.
     Event { ev: crate::events::NewEvent },
+    /// Start (`drain`) or stop draining a node: it stays readable, new data
+    /// avoids it, the manager moves its shards away. Starting is refused
+    /// (EBUSY) unless at least `keep` other nodes are Up and not draining
+    /// (the proposer passes the widest layout in use). `LEVEL_DRAIN`.
+    SetNodeDrain { id: u32, drain: bool, keep: u32 },
+    /// Unregister a node. Refused (EBUSY) unless it is draining or Out and
+    /// no stripe version, segment epoch or write-ahead log references it.
+    /// Its id is never handed out again. `LEVEL_DRAIN`.
+    RemoveNode { id: u32 },
+    /// Move a volume's write-ahead-log replicas (drain). Conditional:
+    /// refused with ESTALE unless the log is still at `epoch` on `old`.
+    /// `LEVEL_DRAIN`.
+    UpdateWalPlacement { ino: u64, epoch: u64, old: Vec<u32>, nodes: Vec<u32> },
+    /// Create an inode of any kind with an owner. Inherits the parent's
+    /// default ACL (else applies `umask`) and setgid group. `LEVEL_POSIX`.
+    MkNode {
+        parent: u64,
+        name: String,
+        ino: u64,
+        kind: Kind,
+        mode: u32,
+        umask: u32,
+        uid: u32,
+        gid: u32,
+        rdev: u64,
+        target: Option<String>,
+        now: i64,
+        layout: Option<Layout>,
+    },
+    /// Another name for a non-directory. `LEVEL_POSIX`.
+    Link { ino: u64, parent: u64, name: String, now: i64 },
+    /// `SetAttr` plus owner and atime. `LEVEL_POSIX`.
+    SetAttrs {
+        ino: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime_ns: Option<i64>,
+        mtime_ns: Option<i64>,
+        now: i64,
+    },
+    /// Set an extended attribute (ACLs included). `LEVEL_POSIX`.
+    SetXattr { ino: u64, name: String, value: Xattr, mode: XattrMode, now: i64 },
+    RemoveXattr { ino: u64, name: String, now: i64 },
+    /// Rename with `RENAME_NOREPLACE` / `RENAME_EXCHANGE` (and the internal
+    /// `RENAME_ORPHAN`: a replaced file that's still open is kept as an
+    /// orphan). `LEVEL_POSIX`.
+    Rename2 { parent: u64, name: String, new_parent: u64, new_name: String, flags: u32, now: i64 },
+    /// Unlink a name whose inode is open somewhere: at nlink 0 the inode
+    /// stays (an orphan, no name) until `Reap`. `LEVEL_POSIX`.
+    Orphan { parent: u64, name: String, now: i64 },
+    /// Free an orphan nobody has open any more. `LEVEL_POSIX`.
+    Reap { ino: u64 },
 }
 
 /// Highest cluster feature level this build understands.
@@ -330,11 +434,18 @@ pub enum Op {
 /// | 2     | `SetNodeDomain` (failure domains) |
 /// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`, `SegSnapshot`, `SegSnapshotDelete` (segment-log volumes) |
 /// | 4     | `Clone` of a segment volume (linked clone: a new segment log whose unwritten blocks read from the origin snapshot) |
-/// | 5*    | `Event` (cluster event log; *placeholder number, `events::LEVEL_EVENTS`) |
-pub const MAX_LEVEL: u32 = 5; // 5 = crate::events::LEVEL_EVENTS (placeholder, see LEVELS.md)
+/// | 5     | `SetNodeDrain`, `RemoveNode`, `UpdateWalPlacement` (online drain and removal of chunk servers; `LEVEL_DRAIN`) |
+/// | 6     | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; new `Kind`s; `change` counting (`LEVEL_POSIX`) |
+/// | 7*    | `Event` (cluster event log; *placeholder, `events::LEVEL_EVENTS`) |
+pub const MAX_LEVEL: u32 = 7;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
+
+/// Online drain and removal of chunk servers: `SetNodeDrain`, `RemoveNode`,
+/// `UpdateWalPlacement`. Placeholder number; the main session assigns the
+/// real one at merge (see owfs-coord/LEVELS.md).
+pub const LEVEL_DRAIN: u32 = 5;
 
 impl Op {
     /// Cluster feature level needed before this op may be committed.
@@ -346,6 +457,15 @@ impl Op {
             | Op::SegSnapshot { .. }
             | Op::SegSnapshotDelete { .. } => 3,
             Op::Event { .. } => crate::events::LEVEL_EVENTS,
+            Op::SetNodeDrain { .. } | Op::RemoveNode { .. } | Op::UpdateWalPlacement { .. } => LEVEL_DRAIN,
+            Op::MkNode { .. }
+            | Op::Link { .. }
+            | Op::SetAttrs { .. }
+            | Op::SetXattr { .. }
+            | Op::RemoveXattr { .. }
+            | Op::Rename2 { .. }
+            | Op::Orphan { .. }
+            | Op::Reap { .. } => LEVEL_POSIX,
             _ => 1,
         }
     }
@@ -379,6 +499,17 @@ impl Op {
             Op::SegSnapshot { .. } => "seg_snapshot",
             Op::SegSnapshotDelete { .. } => "seg_snapshot_delete",
             Op::Event { .. } => "event",
+            Op::SetNodeDrain { .. } => "set_node_drain",
+            Op::RemoveNode { .. } => "remove_node",
+            Op::UpdateWalPlacement { .. } => "update_wal_placement",
+            Op::MkNode { .. } => "mk_node",
+            Op::Link { .. } => "link",
+            Op::SetAttrs { .. } => "set_attrs",
+            Op::SetXattr { .. } => "set_xattr",
+            Op::RemoveXattr { .. } => "remove_xattr",
+            Op::Rename2 { .. } => "rename2",
+            Op::Orphan { .. } => "orphan",
+            Op::Reap { .. } => "reap",
         }
     }
 }
@@ -415,6 +546,21 @@ pub enum FsError {
     /// Needs a higher cluster feature level (finish upgrading every server).
     #[error("EOPNOTSUPP")]
     NotSupported,
+    #[error("EPERM")]
+    Perm,
+    #[error("EACCES")]
+    Access,
+    /// No such extended attribute.
+    #[error("ENODATA")]
+    NoData,
+    #[error("ERANGE")]
+    Range,
+    #[error("ENOSPC")]
+    NoSpace,
+    #[error("EMLINK")]
+    TooManyLinks,
+    #[error("EDEADLK")]
+    Deadlock,
 }
 
 impl FsError {
@@ -433,6 +579,13 @@ impl FsError {
             "ESTALE" => Self::Stale,
             "EBUSY" => Self::Busy,
             "EOPNOTSUPP" => Self::NotSupported,
+            "EPERM" => Self::Perm,
+            "EACCES" => Self::Access,
+            "ENODATA" => Self::NoData,
+            "ERANGE" => Self::Range,
+            "ENOSPC" => Self::NoSpace,
+            "EMLINK" => Self::TooManyLinks,
+            "EDEADLK" => Self::Deadlock,
             _ => return None,
         })
     }
@@ -475,6 +628,9 @@ pub struct Fs {
     events: std::collections::VecDeque<crate::events::Event>,
     /// Sequence number of the newest event ever appended.
     event_seq: u64,
+    /// Node ids below this were handed out before (some since removed):
+    /// never reuse them.
+    node_floor: u32,
 }
 
 /// Complete serializable state of the namespace (Raft snapshot payload).
@@ -495,11 +651,14 @@ pub struct FsSnapshot {
     /// Event log (absent before `LEVEL_EVENTS`: empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     events: Vec<crate::events::Event>,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     event_seq: u64,
+    /// Lowest node id never handed out (only set once a node was removed).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    node_floor: u32,
 }
 
-fn is_zero(v: &u64) -> bool {
+fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
@@ -522,6 +681,7 @@ impl Fs {
             level: self.level,
             events: self.events.iter().cloned().collect(),
             event_seq: self.event_seq,
+            node_floor: self.node_floor,
         };
         // Deterministic order, so identical states give identical snapshots.
         snap.inodes.sort_by_key(|i| i.ino);
@@ -552,6 +712,7 @@ impl Fs {
             level: s.level,
             events: s.events.into(),
             event_seq: s.event_seq,
+            node_floor: s.node_floor,
         }
     }
 }
@@ -596,6 +757,7 @@ impl Fs {
             origin: None,
             wal: None,
             seg: None,
+            posix: Posix::default(),
         };
         Self {
             inodes: HashMap::from([(ROOT, root)]),
@@ -608,6 +770,7 @@ impl Fs {
             level: 1,
             events: Default::default(),
             event_seq: 0,
+            node_floor: 0,
         }
     }
 
@@ -651,7 +814,7 @@ impl Fs {
     fn dir(&self, ino: u64) -> FsResult<&BTreeMap<String, u64>> {
         match self.get(ino)?.kind {
             Kind::Dir => Ok(&self.dirs[&ino]),
-            Kind::File => Err(FsError::NotDir),
+            _ => Err(FsError::NotDir),
         }
     }
 
@@ -672,8 +835,8 @@ impl Fs {
     /// Current stripe map of a file.
     pub fn stripe_map(&self, ino: u64) -> FsResult<Vec<(u64, StripeLoc)>> {
         match self.get(ino)?.kind {
-            Kind::File => Ok(self.maps.get(&ino).map(|m| self.resolve(m)).unwrap_or_default()),
             Kind::Dir => Err(FsError::IsDir),
+            _ => Ok(self.maps.get(&ino).map(|m| self.resolve(m)).unwrap_or_default()),
         }
     }
 
@@ -753,7 +916,40 @@ impl Fs {
     }
 
     pub fn next_node_id(&self) -> u32 {
-        self.nodes.keys().next_back().map_or(0, |&k| k + 1)
+        self.nodes.keys().next_back().map_or(0, |&k| k + 1).max(self.node_floor)
+    }
+
+    /// What metadata still places on each node: (stripe shards, segment
+    /// epoch shards, write-ahead logs). A node can be removed once all are 0.
+    pub fn node_refs(&self) -> BTreeMap<u32, NodeRefs> {
+        let mut m: BTreeMap<u32, NodeRefs> = self.nodes.keys().map(|&id| (id, NodeRefs::default())).collect();
+        for c in self.chunks.values() {
+            for n in &c.nodes {
+                if let Some(r) = m.get_mut(n) {
+                    r.stripe_shards += 1;
+                }
+            }
+        }
+        for i in self.inodes.values() {
+            for (_, nodes) in i.seg.iter().flat_map(|s| &s.epochs) {
+                for n in nodes {
+                    if let Some(r) = m.get_mut(n) {
+                        r.epoch_shards += 1;
+                    }
+                }
+            }
+            for n in i.wal.iter().flat_map(|w| &w.nodes) {
+                if let Some(r) = m.get_mut(n) {
+                    r.wals += 1;
+                }
+            }
+        }
+        m
+    }
+
+    /// Widest erasure-coding layout any file uses (0 if none).
+    pub fn widest_layout(&self) -> u32 {
+        self.inodes.values().filter_map(|i| i.layout).map(|l| l.data as u32 + l.parity as u32).max().unwrap_or(0)
     }
 
     fn check_placement(&self, ino: u64, nodes: &[u32]) -> FsResult<()> {
@@ -836,6 +1032,9 @@ impl Fs {
             Op::Clone { src, snapshot, parent, name, ino: ALLOCATE, mode, now } => {
                 Op::Clone { src, snapshot, parent, name, ino: self.next_ino, mode, now }
             }
+            Op::MkNode { parent, name, ino: ALLOCATE, kind, mode, umask, uid, gid, rdev, target, now, layout } => {
+                Op::MkNode { parent, name, ino: self.next_ino, kind, mode, umask, uid, gid, rdev, target, now, layout }
+            }
             Op::AddNode { id: ALLOCATE_NODE, url } => Op::AddNode { id: self.next_node_id(), url },
             op => op,
         }
@@ -859,6 +1058,14 @@ impl Fs {
             return Err(FsError::NotSupported);
         }
         match op {
+            Op::MkNode { .. }
+            | Op::Link { .. }
+            | Op::SetAttrs { .. }
+            | Op::SetXattr { .. }
+            | Op::RemoveXattr { .. }
+            | Op::Rename2 { .. }
+            | Op::Orphan { .. }
+            | Op::Reap { .. } => return self.check_posix(op),
             Op::Noop => {}
             Op::Event { ev } => {
                 if !ev.valid() {
@@ -903,14 +1110,15 @@ impl Fs {
                 }
                 if let Some(&dst) = dst_dir.get(new_name) {
                     let dst = &self.inodes[&dst];
-                    match (src.kind, dst.kind) {
+                    match (src.kind.is_dir(), dst.kind.is_dir()) {
                         _ if dst.ino == src.ino => {}
-                        (Kind::Dir, Kind::Dir) if !self.dirs[&dst.ino].is_empty() => return Err(FsError::NotEmpty),
-                        (Kind::Dir, Kind::File) => return Err(FsError::NotDir),
-                        (Kind::File, Kind::Dir) => return Err(FsError::IsDir),
-                        // Replacing a file deletes it: not a clone's base.
-                        (Kind::File, Kind::File) => self.check_not_seg_base(dst.ino, None)?,
-                        _ => {}
+                        (true, true) if !self.dirs[&dst.ino].is_empty() => return Err(FsError::NotEmpty),
+                        (true, true) => {}
+                        (true, false) => return Err(FsError::NotDir),
+                        (false, true) => return Err(FsError::IsDir),
+                        // Replacing a file's last link deletes it: not a clone's base.
+                        (false, false) if dst.nlink <= 1 => self.check_not_seg_base(dst.ino, None)?,
+                        (false, false) => {}
                     }
                 }
             }
@@ -1014,6 +1222,36 @@ impl Fs {
                     return Err(FsError::NotFound);
                 }
             }
+            Op::SetNodeDrain { id, drain, keep } => {
+                if !self.nodes.contains_key(id) {
+                    return Err(FsError::NotFound);
+                }
+                // Never drain below what the widest layout needs to place
+                // a full stripe on nodes that take new data.
+                let others = self.nodes.values().filter(|n| n.id != *id && n.placeable()).count();
+                if *drain && others < *keep as usize {
+                    return Err(FsError::Busy);
+                }
+            }
+            Op::RemoveNode { id } => {
+                let n = self.nodes.get(id).ok_or(FsError::NotFound)?;
+                if !n.draining && n.state != NodeState::Out {
+                    return Err(FsError::Busy);
+                }
+                if self.node_refs().get(id).is_some_and(|r| r.total() > 0) {
+                    return Err(FsError::Busy);
+                }
+            }
+            Op::UpdateWalPlacement { ino, epoch, old, nodes } => {
+                let w = self.get(*ino)?.wal.as_ref().ok_or(FsError::Stale)?;
+                if w.epoch != *epoch || w.nodes != *old {
+                    return Err(FsError::Stale);
+                }
+                let distinct: std::collections::HashSet<_> = nodes.iter().collect();
+                if nodes.len() != old.len() || distinct.len() != nodes.len() || nodes.iter().any(|n| !self.nodes.contains_key(n)) {
+                    return Err(FsError::Invalid);
+                }
+            }
             Op::SetNodeDomain { id, domain } => {
                 check_domain(domain)?;
                 if !self.nodes.contains_key(id) {
@@ -1107,8 +1345,23 @@ impl Fs {
     /// Apply a checked op. Returns stripe versions that are no longer
     /// referenced (their shards can be deleted).
     pub fn apply(&mut self, op: &Op) -> Vec<FreedStripe> {
+        let touched = self.touched(op);
+        let freed = self.apply_inner(op);
+        self.bump_change(&touched);
+        freed
+    }
+
+    fn apply_inner(&mut self, op: &Op) -> Vec<FreedStripe> {
         let mut freed = Vec::new();
         match op.clone() {
+            Op::MkNode { .. }
+            | Op::Link { .. }
+            | Op::SetAttrs { .. }
+            | Op::SetXattr { .. }
+            | Op::RemoveXattr { .. }
+            | Op::Rename2 { .. }
+            | Op::Orphan { .. }
+            | Op::Reap { .. } => return self.apply_posix(op),
             Op::Noop => {}
             Op::SetLevel { level } => self.level = level,
             Op::Event { ev } => {
@@ -1133,7 +1386,8 @@ impl Fs {
                         layout: None,
                         origin: None,
                         wal: None,
-            seg: None,
+                        seg: None,
+                        posix: Posix::default(),
                     },
                 );
                 self.dirs.insert(ino, BTreeMap::new());
@@ -1156,7 +1410,8 @@ impl Fs {
                         layout: Some(layout),
                         origin: None,
                         wal: None,
-            seg: None,
+                        seg: None,
+                        posix: Posix::default(),
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -1164,8 +1419,7 @@ impl Fs {
             }
             Op::Unlink { parent, name, now } => {
                 let ino = self.unlink_entry(parent, &name, now);
-                freed.extend(self.free_all(ino));
-                self.inodes.remove(&ino);
+                freed.extend(self.drop_link(ino, now));
             }
             Op::Rmdir { parent, name, now } => {
                 let ino = self.unlink_entry(parent, &name, now);
@@ -1179,14 +1433,13 @@ impl Fs {
                     if dst == src {
                         return freed;
                     }
-                    let dst_inode = self.inodes.remove(&dst).unwrap();
                     self.dirs.get_mut(&new_parent).unwrap().remove(&new_name);
-                    match dst_inode.kind {
-                        Kind::File => freed.extend(self.free_all(dst)),
-                        Kind::Dir => {
-                            self.dirs.remove(&dst);
-                            self.inodes.get_mut(&new_parent).unwrap().nlink -= 1;
-                        }
+                    if self.inodes[&dst].kind == Kind::Dir {
+                        self.inodes.remove(&dst);
+                        self.dirs.remove(&dst);
+                        self.inodes.get_mut(&new_parent).unwrap().nlink -= 1;
+                    } else {
+                        freed.extend(self.drop_link(dst, now));
                     }
                 }
                 self.unlink_entry(parent, &name, now);
@@ -1297,6 +1550,7 @@ impl Fs {
                         origin: Some(Origin { ino: src, snapshot }),
                         wal: None,
                         seg: Some(SegLog::default()),
+                        posix: Posix::default(),
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -1320,7 +1574,8 @@ impl Fs {
                         layout,
                         origin: Some(Origin { ino: src, snapshot }),
                         wal: None,
-            seg: None,
+                        seg: None,
+                        posix: Posix::default(),
                     },
                 );
                 self.maps.insert(ino, snap.map);
@@ -1328,13 +1583,23 @@ impl Fs {
                 self.next_ino = self.next_ino.max(ino + 1);
             }
             Op::AddNode { id, url } => {
-                self.nodes.insert(id, NodeInfo { id, url, state: NodeState::Up, domain: String::new() });
+                self.nodes.insert(id, NodeInfo { id, url, state: NodeState::Up, domain: String::new(), draining: false });
             }
             Op::SetNodeState { id, state } => {
                 self.nodes.get_mut(&id).unwrap().state = state;
             }
             Op::SetNodeDomain { id, domain } => {
                 self.nodes.get_mut(&id).unwrap().domain = domain;
+            }
+            Op::SetNodeDrain { id, drain, .. } => {
+                self.nodes.get_mut(&id).unwrap().draining = drain;
+            }
+            Op::RemoveNode { id } => {
+                self.nodes.remove(&id);
+                self.node_floor = self.node_floor.max(id + 1);
+            }
+            Op::UpdateWalPlacement { ino, nodes, .. } => {
+                self.inodes.get_mut(&ino).unwrap().wal.as_mut().unwrap().nodes = nodes;
             }
             Op::SegInit { ino } => {
                 self.inodes.get_mut(&ino).unwrap().seg = Some(SegLog::default());
@@ -1752,5 +2017,91 @@ mod tests {
         let op = Op::Create { parent: 1, name: "x".into(), ino: 9, mode: 0o600, now: 5, layout: L };
         let s = serde_json::to_string(&op).unwrap();
         assert_eq!(serde_json::from_str::<Op>(&s).unwrap(), op);
+    }
+
+    #[test]
+    fn drain_and_remove_nodes() {
+        let mut fs = new_fs();
+        run(&mut fs, Op::AddNode { id: 6, url: "http://n6".into() }).unwrap();
+        let f = create(&mut fs, ROOT, "vol").unwrap();
+        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 1)], size: Some(1), now: 1, wal: None }).unwrap();
+        let drain = |id, keep| Op::SetNodeDrain { id, drain: true, keep };
+        assert_eq!(run(&mut fs, drain(6, 6)), Err(FsError::NotSupported), "needs LEVEL_DRAIN");
+        run(&mut fs, Op::SetLevel { level: LEVEL_DRAIN }).unwrap();
+
+        // Protection: 6 nodes must stay placeable for a 4+2 layout.
+        run(&mut fs, drain(6, 6)).unwrap();
+        assert!(fs.nodes().iter().any(|n| n.id == 6 && n.draining && !n.placeable()));
+        assert_eq!(run(&mut fs, drain(5, 6)), Err(FsError::Busy), "would leave 5 placeable nodes");
+        assert_eq!(run(&mut fs, drain(99, 1)), Err(FsError::NotFound));
+
+        // Unreferenced and draining: removable; its id is never reused.
+        assert_eq!(run(&mut fs, Op::RemoveNode { id: 0 }), Err(FsError::Busy), "not draining");
+        run(&mut fs, Op::RemoveNode { id: 6 }).unwrap();
+        assert_eq!(fs.next_node_id(), 7);
+        let restored = Fs::restore(fs.snapshot());
+        assert_eq!(restored.next_node_id(), 7, "id floor survives snapshots");
+        run(&mut fs, Op::AddNode { id: 7, url: "http://n7".into() }).unwrap();
+
+        // Referenced by a stripe and a write-ahead log: not removable until moved.
+        run(&mut fs, Op::WalStart { ino: f, nodes: vec![0, 1, 2] }).unwrap();
+        run(&mut fs, drain(0, 6)).unwrap();
+        let refs = fs.node_refs();
+        assert_eq!(refs[&0], NodeRefs { stripe_shards: 1, epoch_shards: 0, wals: 1 });
+        assert_eq!(run(&mut fs, Op::RemoveNode { id: 0 }), Err(FsError::Busy));
+        run(&mut fs, Op::UpdatePlacement { ino: f, stripe: 0, version: 1, nodes: vec![7, 1, 2, 3, 4, 5] }).unwrap();
+        assert_eq!(run(&mut fs, Op::RemoveNode { id: 0 }), Err(FsError::Busy), "WAL still there");
+        let mv = |old: Vec<u32>, nodes: Vec<u32>| Op::UpdateWalPlacement { ino: f, epoch: 1, old, nodes };
+        assert_eq!(run(&mut fs, mv(vec![0, 1, 3], vec![7, 1, 3])), Err(FsError::Stale));
+        assert_eq!(run(&mut fs, mv(vec![0, 1, 2], vec![1, 1, 2])), Err(FsError::Invalid));
+        assert_eq!(run(&mut fs, mv(vec![0, 1, 2], vec![9, 1, 2])), Err(FsError::Invalid));
+        run(&mut fs, mv(vec![0, 1, 2], vec![7, 1, 2])).unwrap();
+        assert_eq!(fs.get(f).unwrap().wal.as_ref().unwrap().nodes, vec![7, 1, 2]);
+        run(&mut fs, Op::RemoveNode { id: 0 }).unwrap();
+        assert!(fs.nodes().iter().all(|n| n.id != 0));
+        assert_eq!(fs.next_node_id(), 8);
+
+        // Undrain; an Out node is removable too once nothing references it.
+        run(&mut fs, Op::SetNodeState { id: 3, state: NodeState::Out }).unwrap();
+        assert_eq!(run(&mut fs, Op::RemoveNode { id: 3 }), Err(FsError::Busy), "stripe shard still there");
+    }
+
+    #[test]
+    fn drain_fields_keep_old_encodings() {
+        // Nothing drained or removed: snapshots encode exactly as before.
+        let fs = new_fs();
+        let json = serde_json::to_string(&fs.snapshot()).unwrap();
+        assert!(!json.contains("draining") && !json.contains("node_floor"), "{json}");
+        let old = r#"{"id":3,"url":"http://x","state":"up"}"#;
+        let n: NodeInfo = serde_json::from_str(old).unwrap();
+        assert!(!n.draining && n.placeable());
+    }
+
+    #[test]
+    fn fsck_finds_nothing_in_a_consistent_namespace_and_flags_damage() {
+        let mut fs = new_fs();
+        let d = mkdir(&mut fs, ROOT, "vms").unwrap();
+        let sub = mkdir(&mut fs, d, "old").unwrap();
+        let f = create(&mut fs, d, "disk").unwrap();
+        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 1), w(1, 1)], size: Some(L.data as u64 * 65536 * 2), now: 1, wal: None }).unwrap();
+        run(&mut fs, Op::Snapshot { ino: f, name: "s1".into(), now: 2 }).unwrap();
+        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 2)], size: None, now: 3, wal: None }).unwrap();
+        let c = fs.next_ino();
+        run(&mut fs, Op::Clone { src: f, snapshot: "s1".into(), parent: sub, name: "c".into(), ino: c, mode: 0o600, now: 4 }).unwrap();
+        run(&mut fs, Op::WalStart { ino: f, nodes: vec![0, 1, 2] }).unwrap();
+        assert_eq!(fs.fsck(), vec![], "consistent");
+        assert_eq!(fs.path_of(c), "/vms/old/c");
+        let users = fs.stripe_users();
+        assert_eq!(users[&(f, 1, 1)].len(), 3, "snapshot, live file and clone share stripe 1: {:?}", users[&(f, 1, 1)]);
+        assert_eq!(Fs::restore(fs.snapshot()).fsck(), vec![]);
+
+        // Damage the tables directly.
+        fs.chunks.get_mut(&(f, 0, 2)).unwrap().refs += 1;
+        fs.dirs.get_mut(&d).unwrap().insert("ghost".into(), 999);
+        fs.chunks.get_mut(&(f, 1, 1)).unwrap().nodes[0] = 77;
+        let kinds: Vec<String> = fs.fsck().into_iter().map(|p| p.kind).collect();
+        for k in ["refcount", "dangling-entry", "placement"] {
+            assert!(kinds.iter().any(|x| x == k), "{k} not found in {kinds:?}");
+        }
     }
 }
