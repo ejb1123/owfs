@@ -232,10 +232,10 @@ async fn age_and_state_file() {
     w.flush().await.unwrap();
     m.advance_clock(1000);
     assert_eq!(m.pass().await.unwrap().copied_units, 0, "changed 1000 s ago");
-    let changed = m.unit_state(&(ino, 'g', 0)).unwrap().changed;
+    let changed = m.unit_state(&(ino, 'u', 0)).unwrap().changed;
     drop(m);
     let mut m = c.mover(cfg).await;
-    assert_eq!(m.unit_state(&(ino, 'g', 0)).unwrap().changed, changed, "state file reloaded");
+    assert_eq!(m.unit_state(&(ino, 'u', 0)).unwrap().changed, changed, "state file reloaded");
     m.advance_clock(2800 + 3600); // a new mover's clock starts at 0 again
     assert_eq!(m.pass().await.unwrap().copied_units, 4, "cold now; nothing released (copy-only)");
     assert_eq!(m.pass().await.unwrap().released_units, 0);
@@ -521,4 +521,23 @@ async fn encrypted_stripes_tier_as_ciphertext() {
         assert_eq!(keyed.read_stripe(ino, *s, loc, sb).await.unwrap(), plain[*s as usize], "decrypted from the object");
         assert_ne!(c.data().await.read_stripe(ino, *s, loc, sb).await.unwrap(), plain[*s as usize], "keyless: ciphertext");
     }
+}
+
+/// Cold units are packed into objects of at most 64 MiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packs_units_into_64_mib_objects() {
+    let c = Cluster::start().await;
+    let ino = c.meta().create(ROOT, "p", 0o600).await.unwrap().inode.unwrap().ino;
+    let n = 1100usize; // 68.75 MiB of 64 KiB stripes
+    let mut w = c.stripes(ino).await;
+    for i in 0..n {
+        w.write((i * STRIPE) as u64, &pattern(STRIPE, i as u64)).await.unwrap();
+    }
+    w.flush().await.unwrap();
+    c.policy(ino, 0, 0).await;
+    let r = c.mover(fast()).await.pass().await.unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!((r.copied_units, r.objects_written), (n, 2), "{r:?}");
+    let sizes: Vec<usize> = c.objects("c1/tier/v1/").iter().map(|k| c.s3srv.object("bkt", k).unwrap().len()).collect();
+    assert!(sizes.iter().all(|&s| s <= (64 << 20) + (1 << 20)), "{sizes:?}");
 }

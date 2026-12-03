@@ -18,7 +18,7 @@ Data moves in **units** that are immutable once written:
 | layout | unit | why |
 |---|---|---|
 | segment volumes | a **sealed epoch** (≤ 256 segments, ≤ 1 GiB) | sealed epochs never change; the cleaner already treats them as one unit |
-| stripe volumes | a **stripe group**: every stored version of stripes `g·256 … g·256+255` owned by one inode (64 MiB of data at 4+2 × 64 KiB) | one stripe version (256 KiB) is too small for an object; versions are immutable (copy-on-write) |
+| stripe volumes | **~1 MiB of a file** (WEKA's unit): the stored versions of as many consecutive stripes as make 1 MiB (at least one) owned by one inode; cold units are **packed into objects of up to 64 MiB** | versions are immutable (copy-on-write); 1 MiB keeps hot and cold apart, 64 MiB objects keep the object count sane |
 
 A unit goes through three states:
 
@@ -104,7 +104,7 @@ Keys (under the target's `prefix`):
 
 ```
 tier/v1/<ino>/e<epoch>-<nonce>     one sealed epoch
-tier/v1/<ino>/g<group>-<nonce>     one stripe group (owner inode)
+tier/v1/<ino>/g<stripe>-<nonce>    cold 1 MiB units of one owner inode, up to 64 MiB (named after the first stripe)
 backup/v1/chunks/<sha256>          snapshot-to-object data (content addressed)
 backup/v1/manifests/<volume>/<id>.json
 backup/v1/pending/<id>             a push in progress (blocks prune)
@@ -166,8 +166,8 @@ delays tiering). Every pass (default 10 min):
 
 1. **Heat.** Polls `GET /heat?drain=1` on every chunk server: the `(inode,
    unit)` keys read since the last poll (unit = epoch for segment chunks,
-   `stripe >> 8` for stripe chunks). This is the only chunk-server change:
-   a sharded map touched on GET/GET_RANGE, bounded (it's drained every pass;
+   the stripe for stripe chunks, which the mover maps to its 1 MiB units). This is the only chunk-server change:
+   a sharded map touched on GET/GET_RANGE (key: the stripe, or `SEG_STRIPE | epoch`), bounded (it's drained every pass;
    capped at 1M keys, overflow sets a flag that makes the mover treat every
    unit as read this pass). @perf: one hash insert per read, skipped when the
    key was touched in the same second. `OWFS_HEAT=0` turns it off.

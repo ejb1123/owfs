@@ -245,8 +245,8 @@ shards or a summary that doesn't check out.
 ## Tier objects (client → S3; docs/design-tiering.md)
 
 One object per sealed epoch (`<prefix>tier/v1/<ino>/e<epoch>-<nonce>`) or
-per stripe group of one owner inode (`.../g<group>-<nonce>`, group =
-stripe / 256):
+per pack of cold ~1 MiB units of one owner inode, up to 64 MiB
+(`.../g<first stripe>-<nonce>`):
 
 ```
 blocks (4 KiB, decoded data only: no parity) | index | index length u64 | "OWTE"
@@ -345,7 +345,7 @@ size needed. The same version range and status codes as TCP apply.
 Tiering routes: `GET/POST /tier/targets`, `POST /tier/policy`,
 `/tier/copied`, `/tier/release`, `/tier/rehydrate`, `GET /tier/view`. Chunk
 servers: `GET /heat[?drain=1]` → `{"overflow": bool, "keys": [[inode,
-unit, unix secs]]}` (unit: `SEG_STRIPE | epoch`, or stripe / 256).
+unit, unix secs]]}` (unit: `SEG_STRIPE | epoch`, or the stripe).
 
 JSON over HTTP. Additive fields use serde defaults (for example
 `RaftStatus.max_level` and `build`), so mixed versions read each other.

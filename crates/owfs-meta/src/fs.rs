@@ -354,8 +354,9 @@ pub struct TierPolicy {
     pub release_after_secs: u64,
 }
 
-/// A unit of tiering: a sealed epoch of a segment volume, or one stripe
-/// version (stripe versions are tiered in groups, one op per group).
+/// A unit of tiering in metadata: a sealed epoch of a segment volume, or
+/// one stripe version (the mover selects stripes in ~1 MiB units and packs
+/// them into objects of up to 64 MiB, one op per object).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TierUnit {
@@ -363,8 +364,6 @@ pub enum TierUnit {
     Stripe { ino: u64, stripe: u64, version: u64 },
 }
 
-/// Stripes per tiering group of a stripe volume.
-pub const TIER_GROUP_STRIPES: u64 = 256;
 
 /// The tier mover's view of the namespace (`Fs::tier_view`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
