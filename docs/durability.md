@@ -1,0 +1,64 @@
+# Durability assumptions
+
+When owfs says a write is done, what has to be true for it to stay done?
+Each assumption below has a test in `crates/owfs-chaos/tests/` that attacks
+it directly, and a status: **holds** (test passes), **violated** (test
+fails; owner and reproducer named), **fixed** (was violated; fix landed),
+or **untested** (no test yet).
+
+Run them on the dev server: `scripts/remote.sh test -p owfs-chaos`
+(failpoints are compiled in only for these tests; see design-chaos.md).
+
+## 1. The k+1 acknowledgement
+
+| Assumption | Test | Status |
+|---|---|---|
+| A segment acknowledged at k+1 of k+m shards, then m more nodes lost before repair (including the node that never got its shard): reads fail, never return wrong or zeroed data; with the nodes back the data reads correctly | `kplus1::segments_ack_at_k_plus_1_then_lose_m` | untested |
+| Ack at k+1, the writer crashes, one more node is lost: k shards are left and the new writer replays the acknowledged write | `kplus1::segments_ack_at_k_plus_1_kill_writer_lose_one` | untested |
+| Stripe volumes: a synced write acknowledged with 2 of 3 WAL copies, writer crashes before write-back, one of the 2 copies lost: unavailable or correct, never the old data served as current; with the copy back, the write is recovered | `kplus1::stripes_wal_ack_at_2_of_3_then_lose_one` | untested |
+
+## 2. Time-based write leases
+
+The lease (10 s TTL, held in the metadata leader's memory) is the only thing
+that stops two writers. A writer acknowledges only while its own clock says
+the lease is valid, with a 1 s margin. Since `LEVEL_FENCING`, metadata also
+refuses commits, WAL starts, epochs, checkpoints and snapshots carrying an
+older lease generation (design-fencing.md); chunk servers need no check.
+
+| Assumption | Test | Status |
+|---|---|---|
+| 2b. A writer frozen (SIGSTOP, frozen VM) right before its stripe write-back commit, resumed after another writer took over and flushed: the old commit must not replace the new writer's data | `lease::stripes_stale_commit_after_takeover` | **fixed**: was violated (the stale `CommitStripes` was applied; the new writer's flushed block read back as the old one). Lease fencing ([design-fencing.md](design-fencing.md), `LEVEL_FENCING`): metashard's `Inode.lease_gen` + ESTALE check, chaos's client side (stripe commits and WAL starts, segment epochs/checkpoints/snapshots carry the generation; ESTALE drops the lease) |
+| Same for a segment volume's map checkpoint | `lease::segments_stale_checkpoint_after_takeover` | holds (the takeover seals the old epoch; the stale checkpoint is refused) |
+| 2c. A writer frozen right before a lease renewal: after takeover, its renewal is refused, it acknowledges nothing, and its buffered writes never land | `lease::renewal_after_takeover_is_refused` | **fixed** (chaos): the flush was correctly refused, but `Session::close()` then wrote the stale cache back over the new writer's FUA-acknowledged data. `close()` now writes back only under a valid (or freshly renewed) lease |
+| Clock-rate skew between client and metadata leader within the 1 s margin (10%) is safe; beyond it, documented as unsafe | | untested |
+| A metadata leader change mid-renewal: the new leader's TTL wait covers leases granted by the old one | | untested |
+
+## 3. Drive flush and power loss
+
+| Assumption | Test | Status |
+|---|---|---|
+| Chunk store (v3 index, chunk data), Raft journal, segment data and WAL records survive power loss at any point after their ack, on drives that drop unflushed writes | `scripts/chaos/powerloss.sh` (dm-log-writes, every prefix) | untested |
+
+## 4. Write patience
+
+| Assumption | Test | Status |
+|---|---|---|
+| Nodes down just under / just over the write patience; slow-but-up nodes (delayed acks, half-open TCP); flapping nodes | | untested |
+
+## 5. Unflushed guest writes
+
+| Assumption | Test | Status |
+|---|---|---|
+| On a client crash only unflushed writes may be lost; nothing flushed; no acknowledged 4 KiB block torn into old and new | Jepsen harness (writer crash nemesis) | untested |
+
+## 6. Others
+
+| Assumption | Test | Status |
+|---|---|---|
+| A Raft leader isolated from its peers stops serving reads and granting leases within its lease window | | untested |
+| No two metadata leaders accept writes for the same term | | untested |
+| Manager repair racing a writer mid-epoch (`UpdateEpochPlacement`) | | untested |
+| The cleaner never frees an epoch a reader still uses (grace period) | | untested |
+| Snapshot and clone pins hold against the cleaner | | untested |
+| Rolling restart of metadata servers during a map checkpoint | | untested |
+| Media lies (from WEKA's notes): a chunk server returning an older version of a chunk, or another chunk's data, with a valid CRC, is detected, not served | lost/misdirected-read failpoints | untested |

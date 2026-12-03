@@ -1,0 +1,29 @@
+[package]
+name = "owfs-chaos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fault injection, Jepsen-style and power-loss tests for owfs"
+
+[dependencies]
+owfs-core.workspace = true
+owfs-fault = { path = "../owfs-fault" }
+owfs-blockio = { path = "../owfs-blockio" }
+owfs-chunkserver = { path = "../owfs-chunkserver" }
+owfs-client = { path = "../owfs-client" }
+owfs-meta = { path = "../owfs-meta" }
+owfs-manager = { path = "../owfs-manager" }
+owfs-volume = { path = "../owfs-volume" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+axum = "0.8"
+crc32c = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# Failpoints exist only in test builds (never in release binaries).
+owfs-fault = { path = "../owfs-fault", features = ["enabled"] }
+tempfile = "3"

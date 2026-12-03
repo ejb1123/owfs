@@ -24,6 +24,7 @@ their shard I/O there, falling back to TCP ([design-rdma.md](design-rdma.md)).
 | `owfs-ublk` | Maps a volume to `/dev/ublkbN` through the kernel's ublk driver (io_uring between kernel and owfs). |
 | `owfs-fuse` | POSIX mount (Linux). |
 | `owfsctl` | CLI for volumes, snapshots, clones, nodes, health. |
+| `owfs-fsck` | Offline consistency check of metadata journals and chunk stores (cluster stopped); `--repair` rebuilds in place and deletes orphans. |
 
 ## Data model
 
@@ -97,6 +98,12 @@ shards. Rebalance first moves shards out of over-full domains (at most
 `ceil(width / domains)` per domain), then evens out load without making any
 stripe's spread worse. This is what turns a second and third server into real
 protection for data written before they existed.
+
+**Draining** (`owfsctl node drain`): a draining node keeps serving reads but
+gets no new data; the manager's drain pass copies its shards elsewhere
+(conditional placement updates, newest segment epochs and write-ahead logs
+under the volume's write lease), then `owfsctl node remove` unregisters it.
+Protection never drops, unlike `node out`, which rebuilds from parity.
 
 The manager loops: health pass (heartbeats → up/down, down too long → out),
 repair pass (rebuild shards on out/missing nodes via reconstruct, then a
