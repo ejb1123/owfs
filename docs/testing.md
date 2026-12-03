@@ -49,7 +49,8 @@ Notable integration tests:
 | `owfs-volume/tests/nbd.rs` | NBD protocol, snapshots/clones over NBD, write-lease handover between two clients, WAL survives a writer crash |
 | `owfs-manager/tests/wide.rs` | 16+2 / 16+4 files and segment volumes next to 4+2 on 18-24 chunk servers: parity-many losses, degraded range reads move only their rows, 12 domains of 2 drives survive a server, create-time layout checks, filesystem default layouts, placement prefers emptier nodes (W5) |
 | `owfs-volume/tests/wide.rs` | volumes with their own layout through `Session` (WAL, write-back, snapshot, linked clone) |
-| `owfs-manager/tests/repair.rs` | rebuild, rebalance, scrub, scrub keeps live WAL records, failed WAL append retires the epoch safely |
+| `owfs-manager/tests/repair.rs` | rebuild, rebalance, scrub, scrub keeps live WAL records, failed WAL append retires the epoch safely, most-lost stripes repaired first, two lost shards of an epoch rebuilt in one pass |
+| `owfs-manager/tests/small_clusters.rs` | 2 servers + witness (1+1, 2+2, 3+3, 4+4, stripes 2+2) and 3 servers (4+2): kill a whole server under synced writes, no errors, nothing acknowledged lost, re-protection when it returns, then the other server dies; witness loss; 4+2 on 2 servers unavailable but not lost (docs/small-clusters.md) |
 | `proxmox/t/plugin.t` | 39 plugin tests against stand-in PVE modules (`prove -Iproxmox -Iproxmox/t/lib proxmox/t`) |
 
 ## RDMA

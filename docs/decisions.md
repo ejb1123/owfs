@@ -360,3 +360,24 @@ the parent's snapshot is still the same one (creation time recorded).
 Reads go through the volume session, so backups work for both layouts and
 need no cluster level. Rejected: shipping raw chunk-server shards (ties
 the backup to the layout and node set: useless for DR into another cluster).
+
+### 2026-12-03 — Repair: most-lost first, bounded parallelism, optional pacing
+The manager repairs groups (stripes, sealed epochs) in order of shards lost,
+so the window in which one more failure loses data closes first (WEKA does
+the same). `repair_parallel` (4) groups at once and `segment_window` (8)
+segments per epoch keep several drives busy without a thundering herd;
+`--rebuild-mib-s` caps rebuild writes for clusters where client latency
+matters more than rebuild time. Default unlimited until measurements show
+clients suffer. An epoch's lost shards are rebuilt together (one read of
+each segment for all of them), from k survivors, never from down nodes.
+
+### 2026-12-03 — Small clusters: a witness for metadata, a per-domain cap for epochs
+Two servers can't keep a Raft majority alone; the third voter is a full
+metadata replica on a small box (no new "witness" role in the code: same
+binary, tiny device). Rejected for now: a data-less voter type, leader
+preference. New segment epochs never put more than max(m, ceil(width /
+usable domains)) shards in one domain; when that leaves fewer than width
+nodes the epoch is degraded (filled by repair) rather than concentrated,
+because the manager never moves a newest epoch and a skewed one stays one
+server failure from unavailable. Availability first: if the cap can't meet
+the write quorum, the old unconstrained choice is used.

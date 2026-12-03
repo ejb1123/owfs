@@ -2,6 +2,20 @@
 
 ## 2026-12-03
 
+**resil: repair, small clusters.** Manager repair rewritten: one work list
+of degraded stripes and sealed epochs, most shards lost first, 4 at once,
+an epoch's lost shards rebuilt together from k survivors with 8 segments
+in flight, targets spread by load (it used to send every rebuilt epoch
+shard to the lowest-numbered spare node), `--rebuild-mib-s`. New
+benchmarks: `examples/rebuildbench` (degraded I/O, rebuild alone / under
+load, time out of the 2-lost window) and `examples/metabench` (metadata op
+rate). Small clusters (2 servers + witness, user task): tests kill whole
+servers under synced writes for 1+1 .. 4+4 and stripes; they found a
+writer placing 5 of 8 shards on one server (fixed: per-domain cap on new
+epochs + leave a skewed epoch), the manager aborting a pass when the
+cleaner freed an epoch mid-repair (fixed), and `owfsctl health` ignoring
+segment epochs (fixed). docs/small-clusters.md, docs/design-spdk.md.
+
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
 the leader (read shared, write exclusive), revokes delivered by long poll,
 FUSE keep_cache while granted + inval_inode on revoke, cached after close
