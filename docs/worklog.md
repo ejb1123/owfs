@@ -10,6 +10,14 @@ run caught a real bug: the grant was given back at close, so a later write
 revoked nobody and the next open reused stale kernel pages; grants now
 outlive the open. pjdfstest still 8798/8798, two-mount checks pass, 254
 workspace tests green.
+**Tenancy, round 4 (data path) + integration:** chunk servers accept
+tenant capabilities on TCP and RDMA as limited connections (own
+filesystems only, read-only honoured, closed at expiry); clients retire
+capability connections early and reconnect with refreshed ones. POSIX and
+lock routes authorize like the rest (a tenant token could reach other
+tenants' files through them), MkNode/Link/Rename2/SetAttrs/Reap follow
+filesystems and quotas, fsck understands filesystems and checks tenancy
+state.
 
 **Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
 servers can be drained (`owfsctl node drain ID --wait --remove`): new data

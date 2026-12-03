@@ -423,6 +423,10 @@ impl MetaClient {
     pub async fn fs_delete(&self, id: u32) -> Result<(), ClientError> {
         self.post(&format!("/fs/{id}/delete"), &()).await
     }
+    /// Replace a filesystem's keys (W9), conditional on `expect_gens`.
+    pub async fn fs_set_keys(&self, id: u32, req: &access::FsKeysReq) -> Result<access::FsInfo, ClientError> {
+        self.post(&format!("/fs/{id}/keys"), req).await
+    }
     pub async fn fs_usage(&self, id: u32) -> Result<access::FsUsage, ClientError> {
         self.get(&format!("/fs/{id}/usage")).await
     }
