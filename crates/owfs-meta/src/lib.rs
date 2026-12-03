@@ -10,12 +10,14 @@
 //! Volumes for block devices / Proxmox are plain files under a reserved
 //! directory, so they need nothing special here.
 
+pub mod events;
 pub mod fs;
 pub mod journal;
+pub mod metrics;
 pub mod raft;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -24,6 +26,7 @@ use axum::{
 use fs::{
     DirEntry, FreedStripe, Fs, FsError, Inode, Layout, NodeInfo, NodeState, Op, SnapshotInfo, StripeLoc, StripeWrite, ALLOCATE, ALLOCATE_NODE,
 };
+use events::{EventPage, NewEvent, Severity};
 use raft::{Core, Entry, RaftConfig};
 use journal::{Journal, JournalError};
 use owfs_blockio::ioq::IoEngine;
@@ -77,6 +80,10 @@ pub struct MetaService {
     /// Set when the replicated log needs a newer build: no applying, serving
     /// or leading from then on.
     halted: std::sync::Mutex<Option<String>>,
+    /// Metrics (`GET /metrics`).
+    pub(crate) obs: Arc<metrics::MetaMetrics>,
+    /// Lease takeovers to record as events: (ino, old holder, new holder).
+    pending_takeovers: std::sync::Mutex<Vec<(u64, String, String)>>,
 }
 
 /// What replaying a journal yields: the snapshot (if any) and the entries after it.
@@ -156,6 +163,7 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
         | Op::SetNodeDomain { .. }
         | Op::Noop
+        | Op::Event { .. }
         | Op::SetLevel { .. } => None,
     };
     Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
@@ -254,6 +262,8 @@ impl MetaService {
             snapshot_blob: std::sync::Mutex::new(blob),
             compact_lock: Default::default(),
             halted: Default::default(),
+            obs: Default::default(),
+            pending_takeovers: Default::default(),
         }
     }
 
@@ -353,7 +363,11 @@ impl MetaService {
             return Ok(info); // already there
         }
         match self.propose(Op::SetLevel { level: target }).await {
-            Ok(_) | Err(MetaError::Fs(FsError::Invalid)) => {} // Invalid: raced with another raise
+            Ok(_) => {
+                let msg = format!("cluster feature level raised from {} to {target}", info.level);
+                self.record(NewEvent::new(Severity::Info, events::kind::LEVEL_RAISED, &self.source(), msg)).await;
+            }
+            Err(MetaError::Fs(FsError::Invalid)) => {} // raced with another raise
             Err(e) => return Err(e),
         }
         tracing::info!(from = info.level, to = target, "cluster feature level raised");
@@ -366,7 +380,61 @@ impl MetaService {
     }
 
     async fn mutate(&self, op: impl FnOnce(i64) -> Op) -> Result<Mutated, MetaError> {
-        self.propose(op(now_ns())).await
+        let op = op(now_ns());
+        let (kind, t) = (op.kind_name(), owfs_metrics::Timer::start());
+        let r = self.propose(op).await;
+        self.obs.proposal(kind, t, r.is_ok());
+        r
+    }
+
+    /// Metrics of this server (its registry is what `/metrics` renders,
+    /// together with the process-wide one).
+    pub fn metrics(&self) -> &metrics::MetaMetrics {
+        &self.obs
+    }
+
+    /// "meta-<id>": the `source` of events this server records.
+    fn source(&self) -> String {
+        format!("meta-{}", self.raft.id)
+    }
+
+    /// Append an event to the cluster event log (`POST /events`). The
+    /// leader fills in `time` when it's 0. Refused (ENOTSUP) below
+    /// `events::LEVEL_EVENTS`, EINVAL when over the size limits.
+    pub async fn post_event(&self, mut ev: NewEvent) -> Result<u64, MetaError> {
+        if ev.time == 0 {
+            ev.time = now_ns() / 1_000_000_000;
+        }
+        self.mutate(|_| Op::Event { ev }).await?;
+        Ok(self.fs.lock().await.counts().event_seq)
+    }
+
+    /// Best effort: record an event this server noticed; failures are
+    /// counted and logged, never returned.
+    pub(crate) async fn record(&self, ev: NewEvent) {
+        if self.fs.lock().await.level() < events::LEVEL_EVENTS {
+            return;
+        }
+        if let Err(e) = self.post_event(ev.clone()).await {
+            self.obs.events_failed.inc();
+            tracing::debug!(error = %e, kind = %ev.kind, "event not recorded");
+        }
+    }
+
+    /// Up to `limit` events after `since` (oldest first).
+    pub async fn events(&self, since: u64, limit: usize) -> Result<EventPage, MetaError> {
+        self.check_read()?;
+        let fs = self.fs.lock().await;
+        let (events, last_seq) = fs.events(since, limit.min(events::EVENT_CAP));
+        Ok(EventPage { events, last_seq, enabled: fs.level() >= events::LEVEL_EVENTS })
+    }
+
+    /// This server just won an election (called from the Raft loop after
+    /// its first entry committed).
+    pub(crate) async fn on_elected(&self, term: u64) {
+        self.obs.elections_won.inc();
+        let msg = format!("metadata server {} elected leader for term {term}", self.raft.id);
+        self.record(NewEvent::new(Severity::Info, events::kind::LEADER_ELECTED, &self.source(), msg)).await;
     }
 
     pub async fn get(&self, ino: u64) -> Result<Inode, MetaError> {
@@ -421,12 +489,25 @@ impl MetaService {
     pub async fn add_node(&self, url: &str) -> Result<NodeInfo, MetaError> {
         let url = url.trim_end_matches('/').to_string();
         self.mutate(|_| Op::AddNode { id: ALLOCATE_NODE, url: url.clone() }).await?;
-        let fs = self.fs.lock().await;
-        Ok(fs.nodes().into_iter().find(|n| n.url == url).expect("node just added"))
+        let n = self.fs.lock().await.nodes().into_iter().find(|n| n.url == url).expect("node just added");
+        let msg = format!("node {} added: {url}", n.id);
+        self.record(NewEvent::new(Severity::Info, events::kind::NODE_ADDED, &self.source(), msg).node(n.id)).await;
+        Ok(n)
     }
 
     pub async fn set_node_state(&self, id: u32, state: NodeState) -> Result<(), MetaError> {
-        self.mutate(|_| Op::SetNodeState { id, state }).await.map(|_| ())
+        let before = self.fs.lock().await.nodes().into_iter().find(|n| n.id == id).map(|n| n.state);
+        self.mutate(|_| Op::SetNodeState { id, state }).await?;
+        if before.is_some_and(|b| b != state) {
+            let (sev, kind) = match state {
+                NodeState::Up => (Severity::Info, events::kind::NODE_UP),
+                NodeState::Down => (Severity::Warning, events::kind::NODE_DOWN),
+                NodeState::Out => (Severity::Critical, events::kind::NODE_OUT),
+            };
+            let msg = format!("node {id} is {} (was {})", state.as_str(), before.map_or("?", |b| b.as_str()));
+            self.record(NewEvent::new(sev, kind, &self.source(), msg).node(id)).await;
+        }
+        Ok(())
     }
 
     /// Put a node in a failure domain (needs cluster feature level 2).
@@ -509,10 +590,27 @@ impl MetaService {
             // holders re-claim theirs before anyone new can take one.
             return Err(FsError::Busy.into());
         }
+        let taken_from = leases.get(&req.ino).filter(|l| l.holder != req.holder).map(|l| l.holder.clone());
         let wanted = leases.get(&req.ino).filter(|l| l.holder == req.holder).and_then(|l| l.wanted_by.clone());
         let release_requested = wanted.is_some();
         leases.insert(req.ino, WriteLease { holder: req.holder.clone(), expires: now + LEASE_TTL, wanted_by: wanted });
+        drop(leases);
+        if let Some(prev) = taken_from {
+            // An expired holder (crashed, or partitioned away) lost its lease.
+            self.pending_takeovers.lock().unwrap().push((req.ino, prev, req.holder.clone()));
+        }
         Ok(LeaseResp { release_requested })
+    }
+
+    /// `lease_acquire`, recording takeovers from expired holders as events.
+    pub async fn lease_acquire_logged(&self, req: &LeaseReq) -> Result<LeaseResp, MetaError> {
+        let r = self.lease_acquire(req);
+        let pending = std::mem::take(&mut *self.pending_takeovers.lock().unwrap());
+        for (ino, prev, new) in pending {
+            let msg = format!("write lease on inode {ino} taken over by {new} from expired holder {prev}");
+            self.record(NewEvent::new(Severity::Warning, events::kind::LEASE_TAKEOVER, &self.source(), msg).ino(ino)).await;
+        }
+        r
     }
 
     pub fn lease_release(&self, req: &LeaseReq) {
@@ -802,7 +900,7 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         .route("/clone", post(|State(s): Svc, Json(r): Json<CloneReq>| async move { R::Ok(Json(s.clone_file(r).await?)) }))
         .route(
             "/lease/acquire",
-            post(|State(s): Svc, Json(r): Json<LeaseReq>| async move { R::Ok(Json(s.lease_acquire(&r)?)) }),
+            post(|State(s): Svc, Json(r): Json<LeaseReq>| async move { R::Ok(Json(s.lease_acquire_logged(&r).await?)) }),
         )
         .route(
             "/lease/release",
@@ -875,7 +973,49 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         )
         .route("/commit", post(|State(s): Svc, Json(r): Json<CommitReq>| async move { R::Ok(Json(s.commit(r).await?)) }))
         .route("/setattr", post(|State(s): Svc, Json(r): Json<SetAttrReq>| async move { R::Ok(Json(s.setattr(r).await?)) }))
+        .route(
+            "/events",
+            get(|State(s): Svc, Query(q): Query<EventsQuery>| async move {
+                R::Ok(Json(s.events(q.since.unwrap_or(0), q.limit.unwrap_or(1000)).await?))
+            })
+            .post(|State(s): Svc, Json(ev): Json<NewEvent>| async move {
+                R::Ok(Json(EventAppended { seq: s.post_event(ev).await? }))
+            }),
+        )
         .with_state(svc)
+}
+
+/// The whole HTTP service of a metadata server: `router` behind the
+/// cluster token, plus `GET /metrics` (open with `OWFS_METRICS_OPEN=1`) and
+/// per-route request metrics.
+pub fn app(svc: Arc<MetaService>, token: Option<String>) -> Router {
+    metrics::MetaMetrics::register(&svc);
+    let obs = svc.obs.clone();
+    let reg = obs.registry().clone();
+    let api = router(svc).route_layer(axum::middleware::from_fn_with_state(obs, metrics::track));
+    let metrics = Router::new().route(
+        "/metrics",
+        get(move || {
+            let reg = reg.clone();
+            async move { ([(axum::http::header::CONTENT_TYPE, owfs_metrics::CONTENT_TYPE)], owfs_metrics::render_with_global(&reg)) }
+        }),
+    );
+    if owfs_metrics::open_metrics() {
+        owfs_auth::protect(api, token).merge(metrics)
+    } else {
+        owfs_auth::protect(api.merge(metrics), token)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EventsQuery {
+    pub since: Option<u64>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventAppended {
+    pub seq: u64,
 }
 
 #[cfg(test)]

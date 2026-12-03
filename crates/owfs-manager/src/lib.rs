@@ -18,6 +18,9 @@
 //! copy. If a client rewrote the stripe meanwhile, the update fails with
 //! ESTALE and the copy is discarded, so moves can never clobber new data.
 
+pub mod observe;
+pub mod ui;
+
 use owfs_client::meta::{data_client, MetaClient};
 use owfs_client::{Client, ClientError};
 use owfs_core::{ChunkId, StripeId};

@@ -2,6 +2,7 @@
 //! shared by every front end (`session`), and an NBD server (`nbd`) that
 //! exports volumes to QEMU or the kernel's nbd client.
 
+pub mod metrics;
 pub mod nbd;
 pub mod session;
 /// `owfs-ublk`: volumes as /dev/ublkbN (Linux ublk driver).

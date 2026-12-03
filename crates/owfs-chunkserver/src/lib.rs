@@ -10,6 +10,7 @@
 //!   GET    /format                            on-disk format of the device, supported versions
 //!   GET    /usage                             {used_bytes, total_bytes}
 //!   GET    /rdma                              RDMA endpoint and this process's RDMA counters
+//!   GET    /metrics                           Prometheus metrics (see `metrics`)
 //!
 //! The same port also speaks the binary data protocol (`owfs-wire`), which
 //! clients use for shard I/O; `serve` tells the two apart by the first bytes
@@ -21,6 +22,7 @@
 //! client can treat it as a lost shard and rebuild it from parity.
 
 pub use owfs_blockio::{blockdev, ioq};
+pub mod metrics;
 pub mod store;
 
 use axum::{
@@ -201,9 +203,18 @@ mod tests {
 
 // ------------------------------------------------------------ serving
 
-/// Shard I/O for the binary protocol.
+/// Shard I/O for the binary protocol, counted in `metrics`.
 #[derive(Clone)]
-struct WireBackend(ChunkStore);
+struct WireBackend {
+    store: ChunkStore,
+    m: std::sync::Arc<metrics::ChunkMetrics>,
+    transport: metrics::Transport,
+}
+
+/// A store result counts as an error for metrics unless it's "not found".
+fn failed<T>(r: &Result<T, StoreError>) -> bool {
+    matches!(r, Err(e) if !matches!(e, StoreError::NotFound))
+}
 
 fn wire_status(e: StoreError) -> owfs_wire::Status {
     use owfs_wire::Status;
@@ -226,20 +237,46 @@ fn wire_status(e: StoreError) -> owfs_wire::Status {
 
 impl owfs_wire::Backend for WireBackend {
     async fn put(&self, id: ChunkId, data: Vec<u8>) -> owfs_wire::Status {
-        self.0.put(&id, &data).await.err().map_or(owfs_wire::Status::Ok, wire_status)
+        self.put_ref(id, &data).await
     }
     async fn put_ref(&self, id: ChunkId, data: &[u8]) -> owfs_wire::Status {
-        self.0.put(&id, data).await.err().map_or(owfs_wire::Status::Ok, wire_status)
+        let op = self.m.start(self.transport, metrics::Op::Put);
+        let r = self.store.put(&id, data).await;
+        op.done(data.len(), !failed(&r));
+        r.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
     async fn get(&self, id: ChunkId) -> Result<Vec<u8>, owfs_wire::Status> {
-        self.0.get(&id).await.map_err(wire_status)
+        let op = self.m.start(self.transport, metrics::Op::Get);
+        let r = self.store.get(&id).await;
+        op.done(r.as_ref().map_or(0, |d| d.len()), !failed(&r));
+        r.map_err(wire_status)
     }
     async fn delete(&self, id: ChunkId) -> owfs_wire::Status {
-        self.0.delete(&id).await.err().map_or(owfs_wire::Status::Ok, wire_status)
+        let op = self.m.start(self.transport, metrics::Op::Delete);
+        let r = self.store.delete(&id).await;
+        op.done(0, !failed(&r));
+        r.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
     async fn get_range(&self, id: ChunkId, first: u32, count: u32) -> Result<(Vec<u8>, Vec<u32>), owfs_wire::Status> {
-        self.0.get_range(&id, first, count).await.map(|r| (r.data, r.crcs)).map_err(wire_status)
+        let op = self.m.start(self.transport, metrics::Op::GetRange);
+        let r = self.store.get_range(&id, first, count).await;
+        op.done(r.as_ref().map_or(0, |d| d.data.len()), !failed(&r));
+        r.map(|r| (r.data, r.crcs)).map_err(wire_status)
     }
+}
+
+/// `GET /metrics`: the process-wide registry plus `reg`. With a token, the
+/// route is protected unless `OWFS_METRICS_OPEN=1`.
+pub fn metrics_route(reg: owfs_metrics::Registry) -> Router {
+    Router::new().route(
+        "/metrics",
+        get(move || {
+            let reg = reg.clone();
+            async move {
+                ([(axum::http::header::CONTENT_TYPE, owfs_metrics::CONTENT_TYPE)], owfs_metrics::render_with_global(&reg))
+            }
+        }),
+    )
 }
 
 /// Serve a chunk server on `listener`: the binary data protocol and the
@@ -266,15 +303,22 @@ pub async fn serve_with_rdma(
         let host = if a.ip().is_unspecified() { String::new() } else { a.ip().to_string() };
         owfs_wire::RdmaEndpoint { host, port: a.port() }
     });
-    let app = owfs_auth::protect(
-        router_with(store.clone(), endpoint.as_ref().map(|e| format!("{}:{}", e.host, e.port))),
-        token.clone(),
-    );
+    let m = std::sync::Arc::new(metrics::ChunkMetrics::default());
+    let reg = owfs_metrics::Registry::new();
+    m.register(&reg, store.clone());
+    owfs_wire::metrics::register();
+    let router = router_with(store.clone(), endpoint.as_ref().map(|e| format!("{}:{}", e.host, e.port)));
+    let app = if owfs_metrics::open_metrics() {
+        owfs_auth::protect(router, token.clone()).merge(metrics_route(reg))
+    } else {
+        owfs_auth::protect(router.merge(metrics_route(reg)), token.clone())
+    };
+    let backend = |transport| WireBackend { store: store.clone(), m: m.clone(), transport };
     let token = token.map(std::sync::Arc::new);
     let max_payload = store.max_chunk();
     let rdma_serve = async {
         match rdma {
-            Some(r) => r.serve(WireBackend(store.clone()), token.clone(), max_payload).await,
+            Some(r) => r.serve(backend(metrics::Transport::Rdma), token.clone(), max_payload).await,
             None => std::future::pending().await,
         }
     };
@@ -292,7 +336,7 @@ pub async fn serve_with_rdma(
             }
             Some(_) = conns.join_next(), if !conns.is_empty() => continue,
         };
-        let (app, store, token, endpoint) = (app.clone(), store.clone(), token.clone(), endpoint.clone());
+        let (app, wire, token, endpoint) = (app.clone(), backend(metrics::Transport::Tcp), token.clone(), endpoint.clone());
         conns.spawn(async move {
             // Peek (don't consume) the first bytes to pick the protocol.
             let mut magic = [0u8; 4];
@@ -306,7 +350,7 @@ pub async fn serve_with_rdma(
                 }
             }
             if &magic == owfs_wire::MAGIC {
-                if let Err(e) = owfs_wire::serve_conn_advertising(stream, WireBackend(store), token, max_payload, endpoint).await {
+                if let Err(e) = owfs_wire::serve_conn_advertising(stream, wire, token, max_payload, endpoint).await {
                     tracing::debug!(error = %e, "wire connection closed");
                 }
             } else {

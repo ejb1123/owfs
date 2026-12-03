@@ -103,6 +103,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    owfs_metrics::process::set_build(env!("CARGO_PKG_VERSION"), owfs_core::format::BUILD);
 
     if args.inspect && !args.device.exists() {
         return Err(format!("{} does not exist", args.device.display()).into());

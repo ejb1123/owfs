@@ -21,6 +21,9 @@ struct Args {
     /// Also listen on TCP (e.g. 127.0.0.1:10809). No authentication: keep it private.
     #[arg(long)]
     tcp: Option<String>,
+    /// Serve Prometheus `/metrics` on this address (or `$OWFS_METRICS_ADDR`).
+    #[arg(long)]
+    metrics_addr: Option<String>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -49,6 +52,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+    owfs_metrics::process::set_build(env!("CARGO_PKG_VERSION"), owfs_core::format::BUILD);
+    let _metrics = owfs_volume::metrics::export_from_env("nbd", args.metrics_addr.as_deref());
     let server = Arc::new(NbdServer::new(vols));
     if let Some(dir) = args.socket.parent() {
         std::fs::create_dir_all(dir)?;

@@ -234,6 +234,14 @@ impl MetaClient {
     pub async fn raise_level(&self, level: Option<u32>) -> Result<owfs_meta::LevelInfo, ClientError> {
         self.post("/cluster/level", &owfs_meta::RaiseLevelReq { level }).await
     }
+    /// Append to the cluster event log; returns its sequence number.
+    pub async fn post_event(&self, ev: &owfs_meta::events::NewEvent) -> Result<u64, ClientError> {
+        Ok(self.post::<_, owfs_meta::EventAppended>("/events", ev).await?.seq)
+    }
+    /// Events with `seq > since`, oldest first, at most `limit`.
+    pub async fn events(&self, since: u64, limit: usize) -> Result<owfs_meta::events::EventPage, ClientError> {
+        self.get(&format!("/events?since={since}&limit={limit}")).await
+    }
     pub async fn add_node(&self, url: &str) -> Result<NodeInfo, ClientError> {
         self.post("/nodes", &AddNodeReq { url: url.into() }).await
     }

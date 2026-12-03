@@ -8,6 +8,7 @@ license.workspace = true
 owfs-wire = { path = "../owfs-wire" }
 owfs-auth = { path = "../owfs-auth" }
 owfs-core.workspace = true
+owfs-metrics = { path = "../owfs-metrics" }
 owfs-ec = { path = "../owfs-ec" }
 crc32c = "0.6"
 thiserror.workspace = true

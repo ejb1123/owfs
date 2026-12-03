@@ -24,6 +24,8 @@ install -m 0755 packaging/owfs-setup-single-node $P/usr/sbin/
 install -m 0644 packaging/etc/owfs.env $P/etc/owfs/
 install -m 0644 packaging/etc/*.example $P/usr/share/doc/owfs/
 install -m 0644 README.md $P/usr/share/doc/owfs/
+install -d $P/usr/share/owfs/prometheus
+install -m 0644 packaging/prometheus/*.yml $P/usr/share/owfs/prometheus/
 cat > $P/DEBIAN/control <<CTL
 Package: owfs
 Version: $VERSION

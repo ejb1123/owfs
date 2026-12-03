@@ -284,3 +284,14 @@ Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
 the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
+
+**Observability (observe).** New crate `owfs-metrics` (std only: sharded
+atomic counters, log2 histograms, registries, Prometheus text, tiny HTTP
+server, node_exporter textfile). `/metrics` on the metadata service (Raft
+state, proposal latency by op, HTTP by route), chunk servers (shard ops,
+bytes, latency, errors by op and transport; RDMA counters), the manager
+(passes, repairs, cluster status incl. rebuild progress) and nbd/ublk
+(per-volume I/O, stripe cache hits). Cluster event log in the replicated
+metadata (`Op::Event`, level `LEVEL_EVENTS`, newest 10 000; `owfsctl
+events`). 21 Prometheus alert rules in packaging/prometheus. Web UI on
+`owfs-manager --http` (default 127.0.0.1:7300). Docs: monitoring.md.

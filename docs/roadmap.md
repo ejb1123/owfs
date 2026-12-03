@@ -52,7 +52,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 15 | later | Features | S3 tiering, snapshot-to-object | cold data and backup/DR |
 | 16 | later | Clients | NFS v3/v4, SMB, S3 front ends; full POSIX (locks, xattrs, ACLs) | |
 | 17 | later | Features | Multiple filesystems, quotas, tenants, encryption at rest | |
-| 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | |
+| 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | **Done** (observe branch): `/metrics` on every daemon (`owfs-metrics` crate), event log at `LEVEL_EVENTS`, `packaging/prometheus/owfs-alerts.yml`, UI on owfs-manager `--http`. See monitoring.md |
 | 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); online drive add/remove not yet |
 | 20 | later | Testing | Offline `fsck`, fault injection, Jepsen-style tests | |
 | 21 | later | Clients | Kubernetes CSI driver | |
