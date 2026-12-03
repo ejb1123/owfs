@@ -147,6 +147,7 @@ leader, and reports why.
 | 10 (`LEVEL_ENCRYPTION`) | `SetVolumeKeys`; `Inode.crypt` (encrypted volumes); `CommitStripes` on an encrypted inode requires each version's low byte to be a live key generation. At this level the metadata service refuses requests without `x-owfs-features: crypt1` (412 `EUPGRADE`), except `/health`, `/config`, `/raft/*`, `/cluster/*` |
 | 7 (`LEVEL_TENANCY`) | `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone`/`Link`/`Rename2` across filesystems |
 | 14* (`LEVEL_FS_KEYS`, placeholder) | `FsSetKeys`; `Filesystem.crypt` = `{fmt: 1, keys: [{gen, provider, kek, wrapped (base64), retired}], encrypt_new}` (per-filesystem keys wrapped by the KMS, W9; omitted when unset) |
+| 12 (`LEVEL_TIERING`) | `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate`; `Inode.tier`, `SegLog.tiered`, `StripeLoc.tier`, `FsSnapshot.tier_targets` and `.tiered` (all serde-default, absent until used). A unit with a tier ref and an **empty node list** is released: its data is only in the object store |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -244,6 +245,39 @@ Replay: checkpoint (if any), then every later segment in (epoch, segment)
 order, moving to the next epoch at the first segment with fewer than k
 shards or a summary that doesn't check out.
 
+## Tier objects (client → S3; docs/design-tiering.md)
+
+One object per sealed epoch (`<prefix>tier/v1/<ino>/e<epoch>-<nonce>`) or
+per stripe group of one owner inode (`.../g<group>-<nonce>`, group =
+stripe / 256):
+
+```
+blocks (4 KiB, decoded data only: no parity) | index | index length u64 | "OWTE"
+index  "OWTI" | version u32 (1) | kind u8 (1 epoch, 2 stripe group) | 0u8 x3 | ino u64 @12 | unit u64 @20 |
+       entries u32 @28 | blocks u32 @32 | entries @36 | crc32c per block (u32 x blocks) | crc32c of the index so far
+  epoch entry  (24 B): segment u64 | first block u64 | slots u32 | 0u32
+  stripe entry (32 B): stripe u64 | version u64 | first block u64 | bytes u32 | 0u32
+```
+
+An epoch's slots are stored exactly as the writer laid them out (summary
+first), so its segments replay from the object. `TierRef` (metadata) =
+`{target, key, off, len, crc}`: for a stripe, its bytes in the object and
+their CRC-32C; for an epoch, `off` 0, `len` = object size, `crc` = the
+index's CRC. A newer index version is refused by readers (unknown version).
+
+## Backups (owfsctl backup; S3)
+
+```
+<prefix>backup/v1/chunks/<sha256[0..2]>/<sha256>   4 MiB of volume data, zero-padded at the end of the volume
+<prefix>backup/v1/manifests/<volume>/<id>.json      JSON: format "owfs-backup", version 1, id, volume, snapshot,
+                                                    snapshot_created, size, chunk_size, layout, parent, created,
+                                                    chunks [[index, sha256], ...] (all-zero chunks omitted), uploaded
+<prefix>backup/v1/pending/<id>                       a push in progress
+```
+
+Readers refuse a manifest with another `format` or a newer `version`;
+new fields are additive (serde defaults).
+
 ## Write-ahead-log records (client → chunk servers)
 
 Stored as chunks `{inode, stripe: 1<<63 | epoch, version: seq, index: replica}`.
@@ -310,6 +344,11 @@ GET whose chunk exceeds the offered capacity gets status 3 with `len` = the
 size needed. The same version range and status codes as TCP apply.
 
 ## Metadata HTTP API
+
+Tiering routes: `GET/POST /tier/targets`, `POST /tier/policy`,
+`/tier/copied`, `/tier/release`, `/tier/rehydrate`, `GET /tier/view`. Chunk
+servers: `GET /heat[?drain=1]` → `{"overflow": bool, "keys": [[inode,
+unit, unix secs]]}` (unit: `SEG_STRIPE | epoch`, or stripe / 256).
 
 JSON over HTTP. Additive fields use serde defaults (for example
 `RaftStatus.max_level` and `build`), so mixed versions read each other.

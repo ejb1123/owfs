@@ -49,7 +49,8 @@ then a cluster) it's much shorter.
 ### 4. Features WEKA sells on
 
 - **Tiering to S3** (cold data goes to object storage) and snapshot-to-object
-  for backup and disaster recovery. A big one.
+  for backup and disaster recovery. A big one. *(In progress: see
+  [design-tiering.md](design-tiering.md).)*
 - **Protocol front ends:** NFS v3/v4, SMB and S3 *(in progress: [design-gateways.md](design-gateways.md))*. Plus full POSIX semantics:
   locks, xattrs, ACLs and `mmap` consistency.
 - **Multiple filesystems** with tenant isolation, quotas, and encryption at

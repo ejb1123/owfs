@@ -23,6 +23,8 @@ members = [
     "crates/owfs-csi",
     "crates/owfs-fault",
     "crates/owfs-chaos",
+    "crates/owfs-s3",
+    "crates/owfs-tier",
 ]
 
 [workspace.package]

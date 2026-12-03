@@ -10,6 +10,7 @@ owfs-auth = { path = "../owfs-auth" }
 owfs-fault = { path = "../owfs-fault" }
 owfs-core.workspace = true
 owfs-ec = { path = "../owfs-ec" }
+owfs-s3 = { path = "../owfs-s3" }
 owfs-crypt = { path = "../owfs-crypt" }
 base64 = "0.22"
 crc32c = "0.6"

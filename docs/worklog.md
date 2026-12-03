@@ -406,3 +406,14 @@ a write done" assumption with its test. First findings: a writer frozen
 past its lease TTL could still commit an old stripe write-back over the
 new writer's flushed data (open; fencing proposal in design-fencing.md), and
 `Session::close()` wrote a stale cache back after the lease was lost (fixed).
+**Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
+new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
+in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
+chunk servers' new `/heat`, age state file, copy of sealed epochs and stripe
+groups into one object each, release = empty node list, compaction of
+mostly-dead stripe-group objects, GC of unreferenced objects, rehydrate;
+`owfs-tier` daemon; backups: content-addressed 4 MiB chunks, manifests,
+incremental from metadata diffs, restore, verify, prune). Cluster level 12
+ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
+Clients read released data straight from S3 (`owfs_client::tier`, LRU
+cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.
