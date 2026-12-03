@@ -410,3 +410,57 @@ async fn cleaner_frees_dead_epochs_without_changing_data() {
     image[4096..4096 + 8192].copy_from_slice(&pattern(8192, 9));
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image);
 }
+
+/// Snapshots pin a map checkpoint: the snapshot keeps reading its data while
+/// the volume is overwritten, the cleaner leaves its epochs alone until it is
+/// deleted, and rollback brings its contents back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshots_pin_data_survive_cleaning_and_roll_back() {
+    let c = Cluster::start(8).await;
+    let size: u64 = 1 << 20;
+    let ino = c.volume("v", size).await;
+    let snap_data = pattern(size as usize, 1);
+    let mut w = c.open(ino, true).await;
+    w.write(0, &snap_data).await.unwrap();
+    w.snapshot("s1").await.unwrap();
+    drop(w);
+    // Overwrite everything twice (two writers: two more sealed epochs).
+    for r in [2u64, 3] {
+        let mut w = c.open(ino, true).await;
+        w.write(0, &pattern(size as usize, r)).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    let open_snap = || async {
+        let meta = c.meta();
+        let dc = owfs_client::meta::data_client(&meta.config().await.unwrap()).unwrap();
+        owfs_client::seglog::SegVolume::open_snapshot(meta, dc, ino, "s1").await.unwrap()
+    };
+    let mut snap = open_snap().await;
+    assert!(snap.read_only());
+    assert_eq!(snap.read(0, size).await.unwrap(), snap_data);
+    assert!(matches!(snap.write(0, b"x").await, Err(ClientError::ReadOnly(_))));
+
+    // The cleaner may not free what the snapshot needs.
+    let mut w = c.open(ino, true).await;
+    w.clean(16, 1.01, std::time::Duration::ZERO).await.unwrap();
+    assert_eq!(open_snap().await.read(0, size).await.unwrap(), snap_data, "snapshot intact after cleaning");
+    assert_eq!(w.read(0, size).await.unwrap(), pattern(size as usize, 3));
+
+    // Rollback, then the volume reads the snapshot's data (and replays so).
+    w.rollback("s1").await.unwrap();
+    assert_eq!(w.read(0, size).await.unwrap(), snap_data);
+    drop(w);
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), snap_data, "rollback survives replay");
+
+    // Snapshot listing, then deletion makes its epochs cleanable.
+    let snaps = c.meta().snapshots(ino).await.unwrap();
+    assert_eq!(snaps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["s1"]);
+    c.meta().seg_snapshot_delete(ino, "s1").await.unwrap();
+    let mut w = c.open(ino, true).await;
+    w.write(0, &pattern(size as usize, 4)).await.unwrap();
+    w.flush().await.unwrap();
+    let before = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.len();
+    let (freed, _) = w.clean(16, 0.9, std::time::Duration::ZERO).await.unwrap();
+    assert!(freed > 0, "epochs held only by the deleted snapshot are reclaimed ({before} epochs)");
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), pattern(size as usize, 4));
+}

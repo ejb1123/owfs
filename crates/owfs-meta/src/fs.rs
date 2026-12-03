@@ -66,9 +66,25 @@ pub struct SegLog {
     /// one of them is data loss, not an unacknowledged tail.
     #[serde(default)]
     pub sealed: Vec<(u64, u64)>,
+    /// Snapshots: each pins a map checkpoint (and every epoch its map
+    /// points into, which the cleaner then leaves alone).
+    #[serde(default)]
+    pub snapshots: Vec<SegSnap>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegSnap {
+    pub name: String,
+    pub ckpt: MapCheckpoint,
+    pub size: u64,
+    pub created: i64,
 }
 
 impl SegLog {
+    pub fn snapshot(&self, name: &str) -> Option<&SegSnap> {
+        self.snapshots.iter().find(|s| s.name == name)
+    }
+
     /// Last segment of a sealed epoch.
     pub fn sealed(&self, epoch: u64) -> Option<u64> {
         self.sealed.iter().find(|(e, _)| *e == epoch).map(|(_, n)| *n)
@@ -272,6 +288,10 @@ pub enum Op {
     /// (its chunks are then garbage). Never the newest epoch, nor the one
     /// holding the current map checkpoint. Level 3.
     EpochFree { ino: u64, epoch: u64 },
+    /// Pin a map checkpoint the writer just took as snapshot `name`. Level 3.
+    SegSnapshot { ino: u64, name: String, ckpt: MapCheckpoint, size: u64, now: i64 },
+    /// Drop a segment-volume snapshot (its epochs become cleanable). Level 3.
+    SegSnapshotDelete { ino: u64, name: String },
 }
 
 /// Highest cluster feature level this build understands.
@@ -287,7 +307,7 @@ pub enum Op {
 /// |-------|------|
 /// | 1     | everything up to and including `SetLevel` (the baseline) |
 /// | 2     | `SetNodeDomain` (failure domains) |
-/// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree` (segment-log volumes) |
+/// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`, `SegSnapshot`, `SegSnapshotDelete` (segment-log volumes) |
 pub const MAX_LEVEL: u32 = 3;
 
 impl Op {
@@ -295,7 +315,10 @@ impl Op {
     pub fn min_level(&self) -> u32 {
         match self {
             Op::SetNodeDomain { .. } => 2,
-            Op::SegInit { .. } | Op::EpochStart { .. } | Op::MapCheckpoint { .. } | Op::UpdateEpochPlacement { .. } | Op::EpochFree { .. } => 3,
+            Op::SegInit { .. } | Op::EpochStart { .. } | Op::MapCheckpoint { .. } | Op::UpdateEpochPlacement { .. }
+            | Op::EpochFree { .. }
+            | Op::SegSnapshot { .. }
+            | Op::SegSnapshotDelete { .. } => 3,
             _ => 1,
         }
     }
@@ -564,7 +587,9 @@ impl Fs {
     }
 
     pub fn snapshots(&self, ino: u64) -> FsResult<Vec<SnapshotInfo>> {
-        self.get(ino)?;
+        if let Some(seg) = &self.get(ino)?.seg {
+            return Ok(seg.snapshots.iter().map(|s| SnapshotInfo { name: s.name.clone(), size: s.size, created_ns: s.created }).collect());
+        }
         Ok(self
             .snaps
             .get(&ino)
@@ -900,9 +925,24 @@ impl Fs {
                 if seg.sealed(*epoch).is_none()
                     || seg.epochs.last().is_some_and(|(e, _)| e == epoch)
                     || seg.checkpoint.is_some_and(|c| c.epoch == *epoch)
+                    || seg.snapshots.iter().any(|s| s.ckpt.epoch == *epoch)
                 {
                     return Err(FsError::Busy);
                 }
+            }
+            Op::SegSnapshot { ino, name, ckpt, .. } => {
+                check_snap_name(name)?;
+                let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                if seg.snapshot(name).is_some() {
+                    return Err(FsError::Exists);
+                }
+                if seg.nodes(ckpt.epoch).is_none() || ckpt.nsegs == 0 {
+                    return Err(FsError::Invalid);
+                }
+            }
+            Op::SegSnapshotDelete { ino, name } => {
+                let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                seg.snapshot(name).ok_or(FsError::NotFound)?;
             }
             Op::UpdateEpochPlacement { ino, epoch, old, nodes } => {
                 let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
@@ -1146,6 +1186,14 @@ impl Fs {
             }
             Op::MapCheckpoint { ino, ckpt } => {
                 self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().checkpoint = Some(ckpt);
+            }
+            Op::SegSnapshot { ino, name, ckpt, size, now } => {
+                let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
+                seg.snapshots.push(SegSnap { name, ckpt, size, created: now });
+            }
+            Op::SegSnapshotDelete { ino, name } => {
+                let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
+                seg.snapshots.retain(|s| s.name != name);
             }
             Op::EpochFree { ino, epoch } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();

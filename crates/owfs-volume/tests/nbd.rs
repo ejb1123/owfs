@@ -390,9 +390,33 @@ async fn segment_volume_over_nbd() {
     assert_eq!(n.read(0, 2 << 20).await, want);
     n.disconnect().await;
 
-    // Not supported yet: snapshots (and their exports), shrinking.
-    assert!(vols.snapshot("seg", "s1").await.is_err());
-    assert!(Nbd::connect(&sock, "seg@s1").await.is_err());
+    // Snapshot while a client is connected and writing: the volume layer
+    // takes the write lease over (the client's session hands it over within
+    // a tick), pins a checkpoint, and gives it back.
+    let mut n = connect_retry(&sock, "seg").await;
+    n.write(0, &pattern(8192, 77), false).await;
+    n.flush().await;
+    want[..8192].copy_from_slice(&pattern(8192, 77));
+    let t = std::time::Instant::now();
+    vols.snapshot("seg", "s1").await.unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(20), "snapshot took {:?}", t.elapsed());
+    // The client keeps writing afterwards (re-takes the lease).
+    n.write(0, &pattern(8192, 78), true).await;
+    let mut now = want.clone();
+    now[..8192].copy_from_slice(&pattern(8192, 78));
+    assert_eq!(n.read(0, 2 << 20).await, now);
+    n.disconnect().await;
+    // The snapshot export is read-only and holds the data at snapshot time.
+    assert_eq!(read_all(&sock, "seg@s1", 2 << 20).await, want);
+    assert_eq!(vols.snapshots("seg").await.unwrap().len(), 1);
+    // Rollback (no client connected), then delete the snapshot.
+    vols.rollback("seg", "s1").await.unwrap();
+    assert_eq!(read_all(&sock, "seg", 2 << 20).await, want);
+    vols.delete_snapshot("seg", "s1").await.unwrap();
+    assert!(vols.snapshots("seg").await.unwrap().is_empty());
+
+    // Not supported yet: linked clones, shrinking.
+    assert!(vols.clone_volume("seg", "s1", "c1").await.is_err());
     assert!(vols.resize("seg", 1 << 20).await.is_err());
     vols.resize("seg", 4 << 20).await.unwrap();
     assert_eq!(read_all(&sock, "seg", 2 << 20).await, want);

@@ -340,6 +340,17 @@ from the design above, and why:
   fewer than `k + 1` usable nodes writes fail without opening epochs.
   (Found on real hardware: retrying failed nodes at once burned 850 epochs,
   i.e. Raft ops, in seconds while chunk servers were starting.)
+- **Snapshots and rollback (v1).** A snapshot pins a map checkpoint
+  (`SegSnapshot`, `SegLog.snapshots`). The map lives in the writer, so
+  `Volumes::snapshot` becomes the writer for a moment: it takes the write
+  lease (a running writer hands over within a tick, exactly as for live
+  migration; a VM's writes pause a few seconds), checkpoints, pins, and
+  releases. Snapshot exports (`vol@snap`) load the pinned map read-only.
+  The cleaner leaves every epoch a snapshot's map points into (and its
+  checkpoint epoch) alone; deleting the snapshot makes them cleanable.
+  Rollback makes the snapshot's map current and checkpoints it. Linked
+  clones of segment volumes are still refused (they need maps that point
+  into another volume's log).
 - **Cleaner (v1).** `SegVolume::clean`, run by the writer's session once per
   tick (3 s): picks the emptiest sealed epoch under 50% live (live blocks
   from the map, capacity = segments × slots, so epochs of small flushed

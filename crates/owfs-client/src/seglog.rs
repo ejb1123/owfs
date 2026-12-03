@@ -471,6 +471,10 @@ pub struct SegVolume {
     cursor: (u64, u64),
     writer: Option<Writer>,
     is_writer: bool,
+    /// Opened as a read-only view of this snapshot.
+    snapshot: Option<String>,
+    /// Epochs each snapshot's map points into (snapshots never change).
+    pin_cache: std::sync::Mutex<HashMap<(String, u64, u64), HashSet<u64>>>,
     /// Written but not yet in a segment: LBA -> block.
     pend: BTreeMap<u64, Vec<u8>>,
     /// Zeroed but not yet in a segment (always disjoint from `pend`).
@@ -512,6 +516,8 @@ impl SegVolume {
             pend_holes: ExtentMap::default(),
             avoid: HashMap::new(),
             sealed: vec![],
+            snapshot: None,
+            pin_cache: Default::default(),
             to_seal: None,
             doomed: Vec::new(),
             segs_since_ckpt: 0,
@@ -537,6 +543,88 @@ impl SegVolume {
     /// Extents in the block map (memory use; fragmentation).
     pub fn map_extents(&self) -> usize {
         self.map.len()
+    }
+
+    /// Open snapshot `name` read-only: the map it pinned, nothing replayed.
+    pub async fn open_snapshot(meta: MetaClient, data: Client, ino: u64, name: &str) -> Result<Self, ClientError> {
+        let mut v = Self::open(meta, data, ino).await?;
+        let (_, seg) = v.seglog().await?;
+        let snap = seg.snapshot(name).cloned().ok_or(ClientError::Fs(FsError::NotFound))?;
+        v.map = v.load_checkpoint(&snap.ckpt).await?;
+        v.size = snap.size;
+        v.snapshot = Some(name.to_string());
+        Ok(v)
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    fn check_writable(&self) -> Result<(), ClientError> {
+        match &self.snapshot {
+            Some(s) => Err(ClientError::ReadOnly(s.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Take snapshot `name` of everything written so far (writer only):
+    /// flush, checkpoint the map, and pin that checkpoint in metadata.
+    pub async fn snapshot(&mut self, name: &str) -> Result<(), ClientError> {
+        self.check_writable()?;
+        if !self.is_writer {
+            return Err(ClientError::Meta("snapshot needs the writer (hold the write lease)".into()));
+        }
+        self.checkpoint().await?;
+        let ckpt = self.checkpoint.expect("just checkpointed");
+        self.meta.seg_snapshot(self.ino, name, ckpt, self.size).await
+    }
+
+    /// Make the volume's contents those of snapshot `name` again (writer
+    /// only). Blocks written since become garbage for the cleaner. Rolling
+    /// back across a shrink isn't supported (volumes only grow).
+    pub async fn rollback(&mut self, name: &str) -> Result<(), ClientError> {
+        self.check_writable()?;
+        if !self.is_writer {
+            return Err(ClientError::Meta("rollback needs the writer (hold the write lease)".into()));
+        }
+        self.flush().await?;
+        let (_, seg) = self.seglog().await?;
+        let snap = seg.snapshot(name).cloned().ok_or(ClientError::Fs(FsError::NotFound))?;
+        if snap.size > self.size {
+            return Err(ClientError::Meta(format!("volume {}: snapshot {name} is larger than the volume", self.ino)));
+        }
+        self.map = self.load_checkpoint(&snap.ckpt).await?;
+        // Blocks the volume grew by after the snapshot read as zeros.
+        self.checkpoint().await
+    }
+
+    /// Epochs any snapshot still needs: its checkpoint's epoch and every
+    /// epoch its map points into.
+    async fn pinned_epochs(&self) -> Result<HashSet<u64>, ClientError> {
+        let (_, seg) = self.seglog().await?;
+        let mut pinned = HashSet::new();
+        for s in &seg.snapshots {
+            pinned.insert(s.ckpt.epoch);
+            let key = (s.name.clone(), s.ckpt.epoch, s.ckpt.first_seg);
+            let cached = self.pin_cache.lock().unwrap().get(&key).cloned();
+            let epochs = match cached {
+                Some(e) => e,
+                None => {
+                    let m = self.load_checkpoint(&s.ckpt).await?;
+                    let e: HashSet<u64> = m
+                        .iter()
+                        .filter_map(|(_, _, t)| match t {
+                            Target::At { epoch, .. } => Some(epoch),
+                            Target::Hole => None,
+                        })
+                        .collect();
+                    self.pin_cache.lock().unwrap().insert(key, e.clone());
+                    e
+                }
+            };
+            pinned.extend(epochs);
+        }
+        Ok(pinned)
     }
 
     fn check_range(&self, off: u64, len: u64) -> Result<(), ClientError> {
@@ -626,6 +714,9 @@ impl SegVolume {
     /// checkpoint (and future writes start a new epoch); as a reader, just
     /// segments written since the last look.
     pub async fn reload(&mut self, as_writer: bool) -> Result<(), ClientError> {
+        if self.snapshot.is_some() {
+            return Ok(()); // a snapshot never changes
+        }
         if !self.pend.is_empty() || !self.pend_holes.is_empty() {
             return Ok(());
         }
@@ -780,6 +871,7 @@ impl SegVolume {
     // ------------------------------------------------------------- writes
 
     pub async fn write(&mut self, off: u64, data: &[u8]) -> Result<(), ClientError> {
+        self.check_writable()?;
         self.check_range(off, data.len() as u64)?;
         if data.is_empty() {
             return Ok(());
@@ -807,6 +899,7 @@ impl SegVolume {
     /// Zero a range: whole blocks become holes (no data written), partial
     /// edge blocks are rewritten with zeros.
     pub async fn zero(&mut self, off: u64, len: u64) -> Result<(), ClientError> {
+        self.check_writable()?;
         self.check_range(off, len)?;
         if len == 0 {
             return Ok(());
@@ -1116,10 +1209,11 @@ impl SegVolume {
         let newest = self.epochs.last().map(|e| e.0);
         let ckpt = self.checkpoint.map(|c| c.epoch);
         let current = self.writer.as_ref().map(|w| w.epoch);
+        let pinned = self.pinned_epochs().await?;
         let mut victims: Vec<(f64, u64, u64)> = self
             .epoch_usage()
             .into_iter()
-            .filter(|&(e, _, _, _)| Some(e) != newest && Some(e) != ckpt && Some(e) != current)
+            .filter(|&(e, _, _, _)| Some(e) != newest && Some(e) != ckpt && Some(e) != current && !pinned.contains(&e))
             .filter_map(|(e, live, cap, last)| {
                 let frac = if cap == 0 { 0.0 } else { live as f64 / cap as f64 };
                 (frac < below).then_some((frac, e, last))

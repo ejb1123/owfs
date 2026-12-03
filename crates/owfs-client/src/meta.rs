@@ -201,6 +201,15 @@ impl MetaClient {
         self.post("/seg/checkpoint", &owfs_meta::CheckpointReq { ino, ckpt }).await
     }
     /// Every segment-log volume (scrub).
+    /// Pin a just-written map checkpoint as segment-volume snapshot `name`.
+    pub async fn seg_snapshot(&self, ino: u64, name: &str, ckpt: owfs_meta::fs::MapCheckpoint, size: u64) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/seg/snapshot", &owfs_meta::SegSnapshotReq { ino, name: name.into(), ckpt, size }).await?;
+        Ok(())
+    }
+    pub async fn seg_snapshot_delete(&self, ino: u64, name: &str) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/seg/snapshot/delete", &owfs_meta::SnapReq { ino, name: name.into() }).await?;
+        Ok(())
+    }
     /// Forget a segment epoch the cleaner emptied.
     pub async fn epoch_free(&self, ino: u64, epoch: u64) -> Result<(), ClientError> {
         let _: Mutated = self.post("/seg/epoch/free", &owfs_meta::EpochFreeReq { ino, epoch }).await?;

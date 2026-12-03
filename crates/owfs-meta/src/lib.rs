@@ -149,6 +149,8 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::EpochStart { ino, .. }
         | Op::UpdateEpochPlacement { ino, .. }
         | Op::EpochFree { ino, .. }
+        | Op::SegSnapshot { ino, .. }
+        | Op::SegSnapshotDelete { ino, .. }
         | Op::MapCheckpoint { ino, .. } => Some(*ino),
         Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
         Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
@@ -459,6 +461,14 @@ impl MetaService {
         self.mutate(|_| Op::EpochStart { ino, nodes, seal }).await
     }
 
+    /// Pin a just-written map checkpoint as a segment-volume snapshot.
+    pub async fn seg_snapshot(&self, r: SegSnapshotReq) -> Result<Mutated, MetaError> {
+        self.mutate(|now| Op::SegSnapshot { ino: r.ino, name: r.name, ckpt: r.ckpt, size: r.size, now }).await
+    }
+    pub async fn seg_snapshot_delete(&self, ino: u64, name: &str) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::SegSnapshotDelete { ino, name: name.into() }).await
+    }
+
     /// Forget an epoch the cleaner emptied (see the op).
     pub async fn epoch_free(&self, ino: u64, epoch: u64) -> Result<Mutated, MetaError> {
         self.mutate(|_| Op::EpochFree { ino, epoch }).await
@@ -646,6 +656,14 @@ pub struct AddNodeReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegSnapshotReq {
+    pub ino: u64,
+    pub name: String,
+    pub ckpt: fs::MapCheckpoint,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpochFreeReq {
     pub ino: u64,
     pub epoch: u64,
@@ -800,6 +818,11 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         .route(
             "/seg/checkpoint",
             post(|State(s): Svc, Json(r): Json<CheckpointReq>| async move { R::Ok(Json(s.map_checkpoint(r.ino, r.ckpt).await?)) }),
+        )
+        .route("/seg/snapshot", post(|State(s): Svc, Json(r): Json<SegSnapshotReq>| async move { R::Ok(Json(s.seg_snapshot(r).await?)) }))
+        .route(
+            "/seg/snapshot/delete",
+            post(|State(s): Svc, Json(r): Json<SnapReq>| async move { R::Ok(Json(s.seg_snapshot_delete(r.ino, &r.name).await?)) }),
         )
         .route(
             "/seg/epoch/free",

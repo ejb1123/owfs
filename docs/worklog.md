@@ -114,3 +114,9 @@ from the session tick. The randomized crash/replay model test now
 interleaves cleaner passes (20–60 epochs cleaned per run). Bug caught by it
 in the test's own assumptions: `clean` returned without flushing when there
 was nothing to clean; now it always flushes first.
+
+**Segment snapshots + rollback:** `SegSnapshot`/`SegSnapshotDelete` (level 3),
+snapshot = pinned map checkpoint taken by briefly becoming the writer via
+lease handover; `vol@snap` exports; cleaner pins snapshot epochs; rollback.
+Tests: snapshot survives overwrite + cleaning, rollback, delete then reclaim;
+NBD: snapshot taken while a client is writing.
