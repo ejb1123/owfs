@@ -5,7 +5,8 @@
 
 use crate::fs::{BucketPart, FsError, Kind, Op, Prepared, TxnId, TxnOp, ALLOCATE_NODE};
 use crate::shard::{Buckets, Global, GroupId, ShardMap, ROOT_GROUP};
-use crate::{MetaError, MetaService, Mutated};
+use crate::access::Access::{Cluster, Read};
+use crate::{Caller, MetaError, MetaService, Mutated};
 use axum::{
     extract::State,
     routing::{get, post},
@@ -234,84 +235,110 @@ type R<T> = Result<Json<T>, MetaError>;
 
 pub(crate) fn routes() -> Router<Arc<MetaService>> {
     Router::new()
-        .route("/global", get(|State(s): Svc| async move { R::Ok(Json(s.global().await?)) }))
-        .route("/shard/map", get(|State(s): Svc| async move { R::Ok(Json(s.shard_map().await?)) }))
+        .route("/global", get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.global().await?))
+            }))
+        .route("/shard/map", get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.shard_map().await?))
+            }))
         .route(
             "/shard/group/create",
-            post(|State(s): Svc, Json(r): Json<GroupCreateReq>| async move { R::Ok(Json(s.group_create(r.members).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<GroupCreateReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.group_create(r.members).await?)) }),
         )
         .route(
             "/shard/group/members",
-            post(|State(s): Svc, Json(r): Json<GroupMembersReq>| async move { R::Ok(Json(s.group_members(r.id, r.members).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<GroupMembersReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.group_members(r.id, r.members).await?)) }),
         )
         .route(
             "/shard/move/begin",
-            post(|State(s): Svc, Json(r): Json<MoveBeginReq>| async move { R::Ok(Json(s.move_begin(r).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<MoveBeginReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.move_begin(r).await?)) }),
         )
         .route(
             "/shard/move/commit",
-            post(|State(s): Svc, Json(r): Json<MoveReq>| async move { R::Ok(Json(s.move_step(Op::MoveCommit { id: r.id }).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<MoveReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.move_step(Op::MoveCommit { id: r.id }).await?)) }),
         )
         .route(
             "/shard/move/abort",
-            post(|State(s): Svc, Json(r): Json<MoveReq>| async move { R::Ok(Json(s.move_step(Op::MoveAbort { id: r.id }).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<MoveReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.move_step(Op::MoveAbort { id: r.id }).await?)) }),
         )
         .route(
             "/shard/move/end",
-            post(|State(s): Svc, Json(r): Json<MoveReq>| async move { R::Ok(Json(s.move_step(Op::MoveEnd { id: r.id }).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<MoveReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.move_step(Op::MoveEnd { id: r.id }).await?)) }),
         )
         .route(
             "/bucket/freeze",
-            post(|State(s): Svc, Json(r): Json<BucketsReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<BucketsReq>| async move {
+                s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.bucket_op(Op::BucketFreeze { fs: r.fs, buckets: r.buckets }).await?))
             }),
         )
         .route(
             "/bucket/unfreeze",
-            post(|State(s): Svc, Json(r): Json<BucketsReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<BucketsReq>| async move {
+                s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.bucket_op(Op::BucketUnfreeze { fs: r.fs, buckets: r.buckets }).await?))
             }),
         )
         .route(
             "/bucket/drop",
-            post(|State(s): Svc, Json(r): Json<BucketsReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<BucketsReq>| async move {
+                s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.bucket_op(Op::BucketDrop { fs: r.fs, buckets: r.buckets }).await?))
             }),
         )
         .route(
             "/bucket/activate",
-            post(|State(s): Svc, Json(r): Json<BucketsReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<BucketsReq>| async move {
+                s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.bucket_op(Op::BucketActivate { fs: r.fs, buckets: r.buckets }).await?))
             }),
         )
         .route(
             "/bucket/import",
-            post(|State(s): Svc, Json(p): Json<BucketPart>| async move {
+            post(|State(s): Svc, c: Caller, Json(p): Json<BucketPart>| async move {
+                s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.bucket_op(Op::BucketImport { part: Box::new(p) }).await?))
             }),
         )
         .route(
             "/bucket/export",
-            post(|State(s): Svc, Json(r): Json<BucketsReq>| async move { R::Ok(Json(s.bucket_export(r.fs, &r.buckets).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<BucketsReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.bucket_export(r.fs, &r.buckets).await?)) }),
         )
         .route(
             "/txn/prepare",
-            post(|State(s): Svc, Json(r): Json<PrepareReq>| async move { R::Ok(Json(s.txn_prepare(r.id, r.ops).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<PrepareReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.txn_prepare(r.id, r.ops).await?)) }),
         )
-        .route("/txn/commit", post(|State(s): Svc, Json(r): Json<TxnReq>| async move { R::Ok(Json(s.txn_commit(r.id).await?)) }))
-        .route("/txn/abort", post(|State(s): Svc, Json(r): Json<TxnReq>| async move { R::Ok(Json(s.txn_abort(r.id).await?)) }))
+        .route("/txn/commit", post(|State(s): Svc, c: Caller, Json(r): Json<TxnReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.txn_commit(r.id).await?)) }))
+        .route("/txn/abort", post(|State(s): Svc, c: Caller, Json(r): Json<TxnReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.txn_abort(r.id).await?)) }))
         .route(
             "/txn/status/{id}",
-            get(|State(s): Svc, axum::extract::Path(id): axum::extract::Path<TxnId>| async move { R::Ok(Json(s.txn_status(id).await?)) }),
+            get(|State(s): Svc, c: Caller, axum::extract::Path(id): axum::extract::Path<TxnId>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.txn_status(id).await?))
+            }),
         )
         .route(
             "/entry/{parent}/{name}",
-            get(|State(s): Svc, axum::extract::Path((p, n)): axum::extract::Path<(u64, String)>| async move {
+            get(|State(s): Svc, c: Caller, axum::extract::Path((p, n)): axum::extract::Path<(u64, String)>| async move {
+                s.allow(&c, Read(p)).await?;
                 R::Ok(Json(s.entry(p, &n).await?))
             }),
         )
         .route(
             "/bucket/closure",
-            post(|State(s): Svc, Json(r): Json<BucketsReq>| async move { R::Ok(Json(s.bucket_closure(r.fs, &r.buckets).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<BucketsReq>| async move {
+                s.allow(&c, Cluster).await?; R::Ok(Json(s.bucket_closure(r.fs, &r.buckets).await?)) }),
         )
 }

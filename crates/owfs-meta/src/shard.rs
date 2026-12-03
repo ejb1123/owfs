@@ -361,6 +361,9 @@ pub struct Global {
     pub level: u32,
     pub nodes: Vec<crate::fs::NodeInfo>,
     pub map: ShardMap,
+    /// Tenants, filesystems, credentials, quotas (absent: unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenancy: Option<crate::tenancy::TenancyState>,
 }
 
 #[cfg(test)]

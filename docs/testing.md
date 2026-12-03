@@ -47,6 +47,8 @@ Notable integration tests:
 |---|---|
 | `owfs-meta/tests/raft.rs` | election, failover with catch-up, no writes without a majority, conflicting entries discarded, lagging follower catches up from a snapshot, feature level waits for every server and old binaries halt |
 | `owfs-volume/tests/nbd.rs` | NBD protocol, snapshots/clones over NBD, write-lease handover between two clients, WAL survives a writer crash |
+| `owfs-manager/tests/wide.rs` | 16+2 / 16+4 files and segment volumes next to 4+2 on 18-24 chunk servers: parity-many losses, degraded range reads move only their rows, 12 domains of 2 drives survive a server, create-time layout checks, filesystem default layouts, placement prefers emptier nodes (W5) |
+| `owfs-volume/tests/wide.rs` | volumes with their own layout through `Session` (WAL, write-back, snapshot, linked clone) |
 | `owfs-manager/tests/repair.rs` | rebuild, rebalance, scrub, scrub keeps live WAL records, failed WAL append retires the epoch safely |
 | `proxmox/t/plugin.t` | 39 plugin tests against stand-in PVE modules (`prove -Iproxmox -Iproxmox/t/lib proxmox/t`) |
 
@@ -88,6 +90,9 @@ still works for offline use.
 | `scripts/vm.sh bench-ublk` | `bench-ublk-vs-nbd.sh` | fio and qemu-img bench, same volume via kernel NBD, ublk, QEMU NBD |
 | `scripts/vm.sh heal` | `e2e-heal.sh` | kill nodes under a running manager; rebuild, then rebalance onto a new node |
 | `scripts/vm.sh ha` | `e2e-ha.sh` | 3 Raft metadata servers; kill leaders under load, catch-up from snapshot, no split brain |
+| `scripts/remote.sh run 'cargo build --release -q && scripts/e2e-drain-fsck.sh'` | `e2e-drain-fsck.sh` | drain + remove a live node (`owfsctl node drain --wait --remove`), lose 3 nodes, data verifies; stop the cluster, `owfs-fsck` clean, damage a device, fsck finds it, `--repair` fixes it, restart and verify. Own ports (27400+) and temp dir, NBD only: fine under the shared lock |
+| `remote.sh run 'sudo scripts/gateway/nfs-client-test.sh'` | | Linux kernel NFS client (v3, v4.1, v4.2) against `owfs-nfsd` on 127.0.0.1 (build `owfs-nfs --release` first) |
+| `remote.sh run scripts/gateway/s3-client-test.sh` | | boto3 against `owfs-s3d` on 127.0.0.1 (build `owfs-s3gw --release` first) |
 
 Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
 
@@ -115,3 +120,36 @@ everyone uses. It waits for `/tmp/owfs-deploy.lock`, which the Proxmox lab
 holds (shared) during a validation run, and records what's deployed:
 `cat /var/lib/owfs-deployed`. Agents: deploy only to benchmark, and say so in
 your report; the main session redeploys `phase2` afterwards.
+
+## POSIX conformance (pjdfstest through FUSE)
+
+`scripts/e2e-posix.sh [tests/<dir> ...]` starts a private cluster (6 chunk
+servers on image files in /tmp, one metadata server, ports 17460–17466 or
+`$OWFS_POSIX_PORT`), mounts it as root with `--allow-other`, and runs
+pjdfstest (built from source into /var/lib/posixfs/pjdfstest on first use)
+with `prove`. On the server, with the build output on tmpfs:
+
+    scripts/remote.sh run 'export CARGO_TARGET_DIR=/tmp/owfs-target-posixfs; \
+      cargo build --release -q -p owfs-meta -p owfs-chunkserver -p owfs-fuse && \
+      BIN=$CARGO_TARGET_DIR/release scripts/e2e-posix.sh'
+
+2026-12-03: all 238 files, 8798 tests pass.
+## Kubernetes CSI driver
+
+```sh
+scripts/remote.sh test -p owfs-csi            # unit + controller integration tests (in-process cluster)
+scripts/remote.sh cargo build --release -p owfs-csi -p owfs-volume -p owfs-meta -p owfs-chunkserver -p owfs-manager
+ssh $OWFS_DEV_HOST 'cd dev/open-weka-csi && scripts/csi-vm.sh all'   # VMs, owfs, image, deploy, csi-sanity, k8s e2e
+```
+
+`scripts/csi-vm.sh` keeps everything under `/var/lib/csi` on the server:
+two Ubuntu 26.04 VMs (`csi-k1` 10.78.0.11 runs the k3s server and a 6-drive
+owfs cluster on image files; `csi-k2` 10.78.0.12 is a k3s agent) on their
+own libvirt network `owfs-csi`. Subcommands: `up`, `owfs`, `image`,
+`deploy`, `sanity [csi-sanity args]`, `e2e`, `ssh k1|k2 [cmd]`, `down`.
+`sanity` runs csi-sanity (v5.3.1) against `owfs-csi --mode all` with the
+direct launcher inside csi-k1; `e2e` runs `scripts/csi-e2e.sh` there:
+filesystem volume written on one node and read on the other, online
+expansion, snapshot + restore, clone of an in-use volume, raw block, a
+segment volume on xfs, a node-plugin restart under mounted volumes, and a
+teardown that must leave no PVs, attachments, owfs volumes or ublk devices.

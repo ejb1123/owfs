@@ -26,6 +26,9 @@ use owfs_meta::{ClusterConfig, PlacementReq};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+mod drain;
+pub use drain::{DrainReport, DRAIN_HOLDER};
+
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
     /// How long a node may be Down before it's marked Out and rebuilt away.
@@ -100,7 +103,7 @@ impl Manager {
     }
 
     async fn healthy(&self, n: &NodeInfo) -> bool {
-        let probe = self.http.get(format!("{}/health", n.url)).timeout(Duration::from_secs(2)).send();
+        let probe = self.http.get(format!("{}/health", owfs_auth::url(&n.url))).timeout(Duration::from_secs(2)).send();
         matches!(probe.await, Ok(r) if r.status().is_success())
     }
 
@@ -184,7 +187,8 @@ impl Manager {
     /// fails, so the epoch it moves to is healthy and this one becomes
     /// repairable.
     async fn repair_segment_volumes(&self, state: &HashMap<u32, NodeState>, report: &mut RepairReport) -> Result<(), ClientError> {
-        let up: Vec<u32> = state.iter().filter(|(_, s)| **s == NodeState::Up).map(|(&n, _)| n).collect();
+        let up: Vec<u32> =
+            state.iter().filter(|(n, s)| **s == NodeState::Up && !self.data.is_draining(**n)).map(|(&n, _)| n).collect();
         for (ino, seg) in self.meta.seglogs().await? {
             let Some(newest) = seg.epochs.last().map(|e| e.0) else { continue };
             for (epoch, nodes) in seg.epochs.iter().filter(|(e, _)| *e != newest) {
@@ -263,7 +267,7 @@ impl Manager {
                 .enumerate()
                 .min_by_key(|&(pos, n)| (others.get(&self.data.domain_key(n)).copied().unwrap_or(0), pos))
                 .map(|(_, n)| n)
-                .or_else(|| (own != NO_NODE && state.get(&own) == Some(&NodeState::Up)).then_some(own));
+                .or_else(|| (own != NO_NODE && state.get(&own) == Some(&NodeState::Up) && !self.data.is_draining(own)).then_some(own));
             let Some(target) = target else { continue };
             let c = ChunkId { stripe: sid, version: loc.version, index: i as u8 };
             if self.data.put_shard(target, &c, shards[i].clone()).await {
@@ -298,7 +302,9 @@ impl Manager {
     /// (within one shard) or `max_moves`. Returns moves made.
     pub async fn rebalance_pass(&mut self) -> Result<usize, ClientError> {
         let cfg = self.refresh().await?;
-        let up: Vec<u32> = cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| n.id).collect();
+        // Draining nodes are neither sources nor destinations here: the
+        // drain pass empties them.
+        let up: Vec<u32> = cfg.nodes.iter().filter(|n| n.placeable()).map(|n| n.id).collect();
         if up.len() < 2 {
             return Ok(0);
         }
@@ -569,7 +575,7 @@ impl Manager {
 
         // 1. Checksums: nodes drop corrupt chunks and report them.
         for n in &up {
-            if let Ok(r) = self.http.post(format!("{}/scrub", n.url)).timeout(Duration::from_secs(600)).send().await {
+            if let Ok(r) = self.http.post(format!("{}/scrub", owfs_auth::url(&n.url))).timeout(Duration::from_secs(600)).send().await {
                 let bad: Vec<[u64; 4]> = r.json().await.unwrap_or_default();
                 report.corrupt += bad.len();
             }
@@ -588,7 +594,7 @@ impl Manager {
         let mut present: HashSet<(u32, ShardKey)> = HashSet::new();
         let mut scanned: HashSet<u32> = HashSet::new();
         for n in &up {
-            let Ok(r) = self.http.get(format!("{}/inventory", n.url)).send().await else { continue };
+            let Ok(r) = self.http.get(format!("{}/inventory", owfs_auth::url(&n.url))).send().await else { continue };
             let Ok(inv) = r.json::<Vec<[u64; 4]>>().await else { continue };
             scanned.insert(n.id);
             for [ino, stripe, version, index] in inv {

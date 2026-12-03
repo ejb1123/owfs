@@ -266,7 +266,10 @@ impl Fs {
                                 return Err(FsError::Busy); // a filesystem root
                             }
                         }
-                        Kind::File => self.check_not_seg_base(*ino, None)?,
+                        // A file (or symlink, device...) with other names
+                        // only loses this one.
+                        _ if i.nlink > 1 => {}
+                        _ => self.check_not_seg_base(*ino, None)?,
                     }
                 }
                 TxnOp::SetParent { ino, parent } => {
@@ -288,7 +291,7 @@ impl Fs {
                     .into_iter()
                     .map(|o| match o {
                         TxnOp::NewInode { ino: ALLOCATE, parent, name, kind, mode, layout } => {
-                            let ino = self.alloc_distinct(|| self.alloc_ino(parent, &name), &mut taken);
+                            let ino = self.alloc_distinct(|| self.alloc_entry_ino(parent, &name), &mut taken);
                             TxnOp::NewInode { ino, parent, name, kind, mode, layout }
                         }
                         TxnOp::CloneInode { ino: ALLOCATE, src, snapshot, mode } => {
@@ -351,7 +354,32 @@ impl Fs {
                 Vec::new()
             }
             Op::TxnCommit { id, now } => match self.txns.remove(&id) {
-                Some(p) => p.ops.iter().flat_map(|o| self.apply_txn_step(o, now)).collect(),
+                Some(p) => {
+                    // POSIX change counters: every local inode the steps
+                    // touch, once, as the single-group op would.
+                    let mut touched: Vec<u64> = p
+                        .ops
+                        .iter()
+                        .flat_map(|o| match o {
+                            TxnOp::LinkEntry { parent, ino, .. } | TxnOp::UnlinkEntry { parent, ino, .. } => vec![*parent, *ino],
+                            TxnOp::NewInode { ino, .. }
+                            | TxnOp::CloneInode { ino, .. }
+                            | TxnOp::DropInode { ino }
+                            | TxnOp::SetParent { ino, .. } => vec![*ino],
+                        })
+                        .collect();
+                    touched.sort();
+                    touched.dedup();
+                    // Quota usage of every inode created, resized or dropped.
+                    let before: Vec<_> = touched.iter().map(|i| self.inodes.get(i).map(acct)).collect();
+                    let freed = p.ops.iter().flat_map(|o| self.apply_txn_step(o, now)).collect();
+                    self.bump_change(&touched);
+                    for (ino, b) in touched.iter().zip(before) {
+                        let after = self.inodes.get(ino).map(acct);
+                        self.tenancy.account(*ino, b, after);
+                    }
+                    freed
+                }
                 None => Vec::new(),
             },
             Op::TxnBegin { id, plan, .. } => {
@@ -388,9 +416,10 @@ impl Fs {
                 if kind == Kind::Dir {
                     self.inodes.get_mut(&parent).unwrap().nlink -= 1;
                 }
-                // Another entry may still point at it only if it's a stub
-                // for a different name: entries are unique per inode.
-                self.remote.remove(&ino);
+                // Hard links: another local name may still point at it.
+                if !self.dirs.values().any(|d| d.values().any(|&c| c == ino)) {
+                    self.remote.remove(&ino);
+                }
             }
             TxnOp::NewInode { ino, parent, kind, mode, layout, .. } => {
                 let dir = kind == Kind::Dir;
@@ -409,6 +438,10 @@ impl Fs {
                         origin: None,
                         wal: None,
                         seg: None,
+                        posix: Posix { atime_ns: now, gen: now as u64, ..Posix::default() },
+                        lease_gen: 0,
+                        lease_holder: String::new(),
+                        crypt: None,
                     },
                 );
                 if dir {
@@ -422,9 +455,16 @@ impl Fs {
                 self.remote.remove(&ino);
             }
             TxnOp::DropInode { ino } => {
+                let i = self.inodes.get_mut(&ino).unwrap();
+                if i.kind != Kind::Dir && i.nlink > 1 {
+                    // Hard links (LEVEL_POSIX): another name keeps it.
+                    i.nlink -= 1;
+                    i.ctime_ns = now;
+                    return Vec::new();
+                }
                 let i = self.inodes.remove(&ino).unwrap();
                 self.dirs.remove(&ino);
-                if i.kind == Kind::File {
+                if i.kind != Kind::Dir {
                     return self.free_all(ino);
                 }
             }

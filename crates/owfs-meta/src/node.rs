@@ -16,7 +16,8 @@ use crate::fs::{BucketPart, FsError, Layout, Op};
 use crate::raft::{RaftConfig, Role};
 use crate::shard::{group_url, BucketMove, Buckets, Global, GroupId, ShardMap, ROOT_GROUP};
 use crate::shardsvc::{BucketsReq, MoveBeginReq};
-use crate::{ErrorBody, MetaError, MetaService};
+use crate::access::Access::{Cluster, Read, Write};
+use crate::{Caller, ErrorBody, MetaError, MetaService};
 use axum::{
     extract::{Request, State},
     http::StatusCode,
@@ -414,35 +415,77 @@ pub fn node_router(node: Arc<MetaNode>) -> Router {
     let admin = Router::new()
         .route(
             "/shard/move",
-            post(|State(n): N, Json(r): Json<MoveBucketsReq>| async move {
+            post(|State(n): N, c: Caller, Json(r): Json<MoveBucketsReq>| async move {
+                n.root.allow(&c, Cluster).await?;
                 n.move_buckets(r.fs, r.buckets, r.to).await.map(Json)
             }),
         )
         .route(
             "/shard/group/add",
-            post(|State(n): N, Json(r): Json<GroupMemberReq>| async move { n.group_add(r.group, &r.url).await.map(Json) }),
+            post(|State(n): N, c: Caller, Json(r): Json<GroupMemberReq>| async move {
+                n.root.allow(&c, Cluster).await?;
+                n.group_add(r.group, &r.url).await.map(Json)
+            }),
         )
         .route(
             "/shard/group/remove",
-            post(|State(n): N, Json(r): Json<GroupMemberReq>| async move { n.group_remove(r.group, &r.url).await.map(Json) }),
+            post(|State(n): N, c: Caller, Json(r): Json<GroupMemberReq>| async move {
+                n.root.allow(&c, Cluster).await?;
+                n.group_remove(r.group, &r.url).await.map(Json)
+            }),
         )
         .route(
             "/node/status",
-            get(|State(n): N| async move {
+            get(|State(n): N, c: Caller| async move {
+                n.root.allow(&c, Cluster).await?;
                 let mut groups = vec![(ROOT_GROUP, n.root.status())];
                 for g in n.hosted() {
                     if let Some(s) = n.group(g) {
                         groups.push((g, s.status()));
                     }
                 }
-                Json(NodeStatus { url: n.cfg.url.clone(), groups })
+                Ok::<_, MetaError>(Json(NodeStatus { url: n.cfg.url.clone(), groups }))
             }),
         )
-        .route("/txn/rename", post(|State(n): N, Json(r): Json<crate::RenameReq>| async move { n.txn_rename(r).await.map(Json) }))
-        .route("/txn/unlink", post(|State(n): N, Json(r): Json<crate::NameReq>| async move { n.txn_unlink(r).await.map(Json) }))
-        .route("/txn/rmdir", post(|State(n): N, Json(r): Json<crate::NameReq>| async move { n.txn_rmdir(r).await.map(Json) }))
-        .route("/txn/mkdir", post(|State(n): N, Json(r): Json<crate::NameReq>| async move { n.txn_mkdir(r).await.map(Json) }))
-        .route("/txn/clone", post(|State(n): N, Json(r): Json<crate::CloneReq>| async move { n.txn_clone(r).await.map(Json) }))
+        // Cross-group namespace ops (the root coordinates): same checks as
+        // the single-group routes.
+        .route(
+            "/txn/rename",
+            post(|State(n): N, c: Caller, Json(r): Json<crate::RenameReq>| async move {
+                n.root.allow(&c, Write(r.parent)).await?;
+                n.root.allow(&c, Write(r.new_parent)).await?;
+                n.txn_rename(r).await.map(Json)
+            }),
+        )
+        .route(
+            "/txn/unlink",
+            post(|State(n): N, c: Caller, Json(r): Json<crate::NameReq>| async move {
+                n.root.allow(&c, Write(r.parent)).await?;
+                n.txn_unlink(r).await.map(Json)
+            }),
+        )
+        .route(
+            "/txn/rmdir",
+            post(|State(n): N, c: Caller, Json(r): Json<crate::NameReq>| async move {
+                n.root.allow(&c, Write(r.parent)).await?;
+                n.txn_rmdir(r).await.map(Json)
+            }),
+        )
+        .route(
+            "/txn/mkdir",
+            post(|State(n): N, c: Caller, Json(r): Json<crate::NameReq>| async move {
+                n.root.allow(&c, Write(r.parent)).await?;
+                n.txn_mkdir(r).await.map(Json)
+            }),
+        )
+        .route(
+            "/txn/clone",
+            post(|State(n): N, c: Caller, Json(r): Json<crate::CloneReq>| async move {
+                n.root.allow(&c, Read(r.src)).await?;
+                n.root.allow(&c, Write(r.parent)).await?;
+                n.txn_clone(r).await.map(Json)
+            }),
+        )
         // `/g/{g}/...` is matched by hand: a route with path parameters
         // would leave them in the request for the group router's own
         // `Path` extractors to trip over.

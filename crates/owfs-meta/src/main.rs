@@ -86,6 +86,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    owfs_auth::tls::init().await?; // OWFS_TLS: fail now on a bad configuration
 
     let (d, p) = args.layout.split_once('+').ok_or("layout must look like 4+2")?;
     let layout = Layout { data: d.parse()?, parity: p.parse()?, chunk_size: args.chunk_size as u32 };
@@ -118,9 +119,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--join needs --url (this server's URL as the others reach it)".into());
     }
     let replicated = args.peers.len() > 1;
-    let mut raft = RaftConfig::cluster(args.id, if args.join { vec![] } else { args.peers.clone() });
+    let mut raft = RaftConfig::cluster(args.id, if args.join { vec![] } else { args.peers.iter().map(|p| owfs_auth::url(p)).collect() });
     raft.compact_after = args.compact_after;
-    raft.url = args.url.clone();
+    raft.url = args.url.as_deref().map(owfs_auth::url);
     raft.join = args.join;
     // A joining server's journal is filled by the leader: never seed it.
     let format_seed = format && !args.join;
@@ -179,7 +180,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(listen = %args.listen, replicated, "metadata service up");
-    axum::serve(listener, owfs_auth::protect(node_router(node), owfs_auth::token()))
+    // Cluster token = cluster admin; tenant tokens (owfs1.*) are checked
+    // against the replicated credentials.
+    let app = owfs_auth::protect_with(node_router(node), owfs_auth::token(), owfs_meta::access::verifier(svc));
+    axum::serve(owfs_auth::listener(listener)?, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

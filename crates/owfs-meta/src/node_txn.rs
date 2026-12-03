@@ -221,9 +221,9 @@ impl MetaNode {
             if d.ino == src.ino {
                 return Ok(Mutated { inode: Some(self.inode_of(&map, src.ino).await?), freed: vec![] });
             }
-            match (src.kind, d.kind) {
-                (Kind::Dir, Kind::File) => return Err(MetaError::Fs(FsError::NotDir)),
-                (Kind::File, Kind::Dir) => return Err(MetaError::Fs(FsError::IsDir)),
+            match (src.kind == Kind::Dir, d.kind == Kind::Dir) {
+                (true, false) => return Err(MetaError::Fs(FsError::NotDir)),
+                (false, true) => return Err(MetaError::Fs(FsError::IsDir)),
                 _ => {}
             }
         }
@@ -259,9 +259,9 @@ impl MetaNode {
         self.coord_root()?;
         let map = self.root.shard_map().await?;
         let e = self.entry(&map, r.parent, &r.name).await?.ok_or(FsError::NotFound)?;
-        match (want, e.kind) {
-            (Kind::File, Kind::Dir) => return Err(MetaError::Fs(FsError::IsDir)),
-            (Kind::Dir, Kind::File) => return Err(MetaError::Fs(FsError::NotDir)),
+        match (want == Kind::Dir, e.kind == Kind::Dir) {
+            (false, true) => return Err(MetaError::Fs(FsError::IsDir)),
+            (true, false) => return Err(MetaError::Fs(FsError::NotDir)),
             _ => {}
         }
         let steps = vec![

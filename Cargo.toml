@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/owfs-auth",
+    "crates/owfs-tls",
+    "crates/owfs-crypt",
     "crates/owfs-blockio",
     "crates/owfs-wire",
     "crates/owfs-core",
@@ -10,14 +12,21 @@ members = [
     "crates/owfs-client",
     "crates/owfs-meta",
     "crates/owfs-fuse",
+    "crates/owfs-posix",
     "crates/owfs-volume",
     "crates/owfs-manager",
+    "crates/owfs-fsck",
+    "crates/owfs-vfs",
+    "crates/owfs-nfs",
+    "crates/owfs-s3gw",
+    "crates/owfs-capi",
+    "crates/owfs-csi",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "LGPL-3.0-only"
 
 [workspace.dependencies]
 owfs-core = { path = "crates/owfs-core" }

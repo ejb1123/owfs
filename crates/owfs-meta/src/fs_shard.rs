@@ -49,7 +49,23 @@ impl Op {
 
     /// Cluster-global ops: only the root group runs them.
     pub fn is_global_op(&self) -> bool {
-        matches!(self, Op::AddNode { .. } | Op::SetNodeState { .. } | Op::SetNodeDomain { .. } | Op::SetLevel { .. })
+        matches!(
+            self,
+            Op::AddNode { .. }
+                | Op::SetNodeState { .. }
+                | Op::SetNodeDomain { .. }
+                | Op::SetLevel { .. }
+                | Op::SetNodeDrain { .. }
+                | Op::RemoveNode { .. }
+                | Op::TenantCreate { .. }
+                | Op::TenantUpdate { .. }
+                | Op::TenantDelete { .. }
+                | Op::FsCreate { .. }
+                | Op::FsUpdate { .. }
+                | Op::FsDelete { .. }
+                | Op::CredCreate { .. }
+                | Op::CredDelete { .. }
+        )
     }
 }
 
@@ -69,7 +85,13 @@ impl Fs {
     /// Root: the authoritative global state. Other groups: the last copy.
     pub fn global(&self) -> Global {
         if self.group == ROOT_GROUP {
-            Global { epoch: self.global.epoch, level: self.level, nodes: self.nodes(), map: self.global.map.clone() }
+            Global {
+                epoch: self.global.epoch,
+                level: self.level,
+                nodes: self.nodes(),
+                map: self.global.map.clone(),
+                tenancy: Some(self.tenancy.state()),
+            }
         } else {
             self.global.clone()
         }
@@ -223,7 +245,7 @@ impl Fs {
     /// Inode number for a new entry `(parent, name)`: sequential while this
     /// group holds the whole filesystem, else from a bucket it holds (the
     /// entry's hash bucket if possible). Deterministic.
-    pub fn alloc_ino(&self, parent: u64, name: &str) -> u64 {
+    pub fn alloc_entry_ino(&self, parent: u64, name: &str) -> u64 {
         let fs = fs_of(parent);
         if self.sequential(fs) {
             return ((fs as u64) << crate::shard::FS_SHIFT) | self.seq_next(fs);
@@ -431,6 +453,10 @@ impl Fs {
             Op::GlobalSync { global } => {
                 self.nodes = global.nodes.iter().map(|n| (n.id, n.clone())).collect();
                 self.level = self.level.max(global.level);
+                if let Some(t) = global.tenancy.clone() {
+                    self.tenancy = crate::tenancy::Tenancy::restore(t);
+                    self.recount_usage();
+                }
                 self.global = global;
             }
             Op::GroupCreate { id, members } => {
@@ -565,6 +591,13 @@ impl Fs {
         self.chunks.extend(sub.chunks);
         let hint: HashMap<u64, Kind> = part.kinds.into_iter().collect();
         self.fix_stubs(&hint);
+        self.recount_usage();
+    }
+
+    /// Quota usage is derived from the inodes held here: recount it after
+    /// inodes arrive or leave in bulk.
+    fn recount_usage(&mut self) {
+        *self = std::mem::take(self).with_usage();
     }
 
     /// Forget every bit of state of these buckets.
@@ -584,6 +617,7 @@ impl Fs {
         remove_from(&mut self.frozen, fs, buckets);
         remove_from(&mut self.importing, fs, buckets);
         self.fix_stubs(&hint);
+        self.recount_usage();
         // Nothing is freed: the chunks live on in the group that took over.
         Vec::new()
     }
@@ -705,7 +739,7 @@ mod tests {
             let f = fs.lookup(d, "f0").unwrap().ino;
             run(&mut fs, Op::SetAttr { ino: f, size: Some(1 << 20), mode: None, mtime_ns: None, now: 2 }).unwrap();
             let stripes = vec![StripeWrite { stripe: 0, version: 5 + k as u64, nodes: (0..6).collect() }];
-            run(&mut fs, Op::CommitStripes { ino: f, stripes, size: None, now: 3, wal: None }).unwrap();
+            run(&mut fs, Op::CommitStripes { ino: f, stripes, size: None, now: 3, wal: None, fence: None }).unwrap();
             run(&mut fs, Op::Snapshot { ino: f, name: "s".into(), now: 4 }).unwrap();
             run(&mut fs, Op::Clone { src: f, snapshot: "s".into(), parent: d, name: "c".into(), ino: ALLOCATE, mode: 0o600, now: 5 })
                 .unwrap();
@@ -792,7 +826,7 @@ mod tests {
         let src = fs.lookup(ROOT, "src").unwrap().ino;
         run(&mut fs, Op::SetAttr { ino: src, size: Some(1 << 20), mode: None, mtime_ns: None, now: 1 }).unwrap();
         let stripes = vec![StripeWrite { stripe: 0, version: 3, nodes: (0..6).collect() }];
-        run(&mut fs, Op::CommitStripes { ino: src, stripes, size: None, now: 1, wal: None }).unwrap();
+        run(&mut fs, Op::CommitStripes { ino: src, stripes, size: None, now: 1, wal: None, fence: None }).unwrap();
         run(&mut fs, Op::Snapshot { ino: src, name: "s".into(), now: 1 }).unwrap();
         run(&mut fs, Op::Clone { src, snapshot: "s".into(), parent: ROOT, name: "c".into(), ino: ALLOCATE, mode: 0o644, now: 1 })
             .unwrap();

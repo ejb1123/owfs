@@ -174,6 +174,27 @@ async fn token_is_enforced() {
     assert_eq!(good.transport().await.unwrap(), Transport::Rdma);
 }
 
+/// A tenant capability verified on the TCP handshake also admits the RDMA
+/// connection (matched by token digest), with the same limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capabilities_carry_over_to_rdma() {
+    let (ip, _g) = rdma_test!();
+    crate::limits::set_verifier(Box::new(|t: &str| {
+        (t == "cap-fs3").then(|| crate::limits::Grant { filesystems: vec![3], read_only: false, ttl: Duration::from_secs(60) })
+    }));
+    let srv = start(ip, Some("secret"), Mem::default(), 0, 0, 1 << 20).await;
+    // Never shown on TCP: refused on RDMA.
+    let err = ClientConn::connect(srv.rdma, Some("cap-fs3"), &small()).await.err().expect("no TCP handshake yet");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    let c = client(&srv.tcp, Some("cap-fs3"), RdmaPolicy::Require);
+    let mine = ChunkId { stripe: StripeId { inode: (3 << 40) | 5, stripe: 1 }, version: 1, index: 1 };
+    assert_eq!(c.put(&mine, vec![1u8; 4096]).await.unwrap(), Status::Ok);
+    assert_eq!(c.get(&mine).await.unwrap(), Ok(vec![1u8; 4096]));
+    assert_eq!(c.transport().await.unwrap(), Transport::Rdma);
+    assert_eq!(c.get(&cid(1)).await.unwrap(), Err(Status::Denied), "filesystem 0");
+    assert_eq!(c.delete(&cid(1)).await.unwrap(), Status::Denied);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn version_negotiation() {
     let (ip, _g) = rdma_test!();

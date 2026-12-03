@@ -168,7 +168,7 @@ async fn buckets_move_between_groups_and_clients_follow() {
             if f % 4 == 0 {
                 m.setattr(SetAttrReq { ino, size: Some(1 << 20), ..Default::default() }).await.unwrap();
                 let w = StripeWrite { stripe: 0, version: 10 + f, nodes: (0..6).collect() };
-                m.commit(CommitReq { ino, stripes: vec![w], size: None, wal: None }).await.unwrap();
+                m.commit(CommitReq { ino, stripes: vec![w], size: None, wal: None, fence: None }).await.unwrap();
             }
         }
         let f0 = m.lookup(dir, "f0").await.unwrap().ino;

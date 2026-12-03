@@ -449,14 +449,14 @@ async fn servers_are_added_and_removed_online() {
         let urls = c.peers.join(",");
         let stop = stop.clone();
         tokio::spawn(async move {
-            let http = reqwest::Client::new();
+            let http = owfs_auth::http_builder().build().unwrap(); // carries the client feature header
             let mut n = 0u32;
             let mut urls: Vec<String> = urls.split(',').map(String::from).collect();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 for u in urls.clone() {
                     let r = http
                         .post(format!("{u}/mkdir"))
-                        .json(&owfs_meta::NameReq { parent: ROOT, name: format!("w{n}"), mode: 0o755 })
+                        .json(&owfs_meta::NameReq { parent: ROOT, name: format!("w{n}"), mode: 0o755, layout: None })
                         .timeout(Duration::from_secs(5))
                         .send()
                         .await;
