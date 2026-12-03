@@ -57,6 +57,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 20 | later | Testing | Offline `fsck`, fault injection, Jepsen-style tests | |
 | 21 | later | Clients | Kubernetes CSI driver | |
 | 22 | done | Clients | Online resize of attached disks | ublk grows live (UPDATE_SIZE, SIGHUP to re-check at once); QEMU's NBD client can't, so online resize needs `owfs-attach ublk`. Validated on real Proxmox |
+| 23 | wip | Data | Data reduction on segment volumes: lz4/zstd compression, zero blocks, dedup ([design](design-reduce.md)) | per-volume `owfsctl volume reduce`; level `LEVEL_REDUCE`; also adds per-block integrity tags to segment summaries |
 
 ## Known limits today
 

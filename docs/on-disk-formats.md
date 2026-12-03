@@ -136,6 +136,7 @@ leader, and reports why.
 | 2 | `SetNodeDomain` (failure domains); `NodeInfo.domain` |
 | 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
 | 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
+| 5* | `SetReduce` (`LEVEL_REDUCE`, *placeholder number): per-volume data reduction (`SegLog.reduce`); from this level writers emit segment summary v2 (integrity tags) and, with reduction, packed units, references and map checkpoint v2 |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -169,6 +170,24 @@ A data entry takes the next `count` data slots after the summary, in order;
 a hole entry takes none and maps its blocks to zeros. Map segments carry a
 slice of the checkpoint in their data slots.
 
+**Summary v2** (data segments, from `LEVEL_REDUCE`; see
+[design-reduce.md](design-reduce.md)): version 2, `features u16 @6`
+(bit 0 = integrity tags), `tags u32 @52`; `entries` counts 16-byte words.
+
+```
+word 0: lba u64 | count u32 | flags u32
+flags:  bit 0 hole | bit 1 packed | bit 2 ref (one more word) | bits 4..7 algorithm (1 lz4, 2 zstd) |
+        bits 8..11 unit blocks - 1, bits 12..15 first block (ref to a packed unit) | bits 16..31 compressed length
+word 1 (ref): epoch u64 | segment u32 | slot or byte position u32
+then:   tags × CRC32C of each stored block's logical 4 KiB (plain slots in order, then packed units' blocks)
+slots:  [summary][plain data slots][packed area: compressed units back to back, padded to a slot]
+```
+
+A packed entry is one compressed unit of `count` (1..16) blocks: the next
+`clen` bytes of the packed area. A ref maps `count` blocks to blocks stored
+in an earlier segment (or earlier in this one). Unknown versions, flags or
+feature bits make the summary undecodable (never guessed at).
+
 Map checkpoint (concatenated data slots of the `nsegs` map segments,
 truncated to `bytes`):
 
@@ -176,6 +195,12 @@ truncated to `bytes`):
 "OWMC" | version u32 (1) | extents u64 | (lba u64 | len u64 | kind u8 + slot u32 << 8 as u64 |
 epoch u64 | segment u64) × extents | crc32c of everything before
 ```
+
+Version 2 (only when some extent is in a compressed unit): 48-byte records,
+the v1 fields plus `aux u64`; kind 2 = packed, `slot` field = byte position,
+`aux = clen | alg << 16 | ulen << 24 | idx << 32`. After the records,
+`ntags u64 | ntags × u32` (integrity tags of live blocks; currently 0),
+then the CRC.
 
 Replay: checkpoint (if any), then every later segment in (epoch, segment)
 order, moving to the next epoch at the first segment with fewer than k

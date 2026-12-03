@@ -82,6 +82,15 @@ enum VolCmd {
         /// or shrinking yet).
         #[arg(long, default_value = "stripes")]
         layout: owfs_volume::volume::VolumeLayout,
+        #[command(flatten)]
+        reduce: ReduceArgs,
+    },
+    /// Set a segment volume's data reduction for new writes (no flags =
+    /// off). Existing data keeps its form until rewritten or cleaned.
+    Reduce {
+        name: String,
+        #[command(flatten)]
+        reduce: ReduceArgs,
     },
     /// Delete a volume and free its data.
     Delete { name: String },
@@ -113,6 +122,47 @@ enum VolCmd {
         #[arg(long, default_value = "stripes")]
         layout: owfs_volume::volume::VolumeLayout,
     },
+}
+
+/// Data reduction of segment volumes (docs/design-reduce.md).
+#[derive(clap::Args, Debug, Default)]
+struct ReduceArgs {
+    /// Compression: none, lz4, zstd or zstd:LEVEL (1-19, default 3).
+    #[arg(long, value_parser = parse_compress)]
+    compress: Option<owfs_meta::fs::Compress>,
+    /// 4 KiB blocks per compression unit, 1-16 (default 8). Bigger
+    /// compresses better; smaller reads less on random 4 KiB reads.
+    #[arg(long)]
+    unit: Option<u8>,
+    /// Store all-zero blocks as holes.
+    #[arg(long)]
+    zeros: bool,
+    /// Store identical 4 KiB blocks once (within the volume).
+    #[arg(long)]
+    dedup: bool,
+}
+
+impl ReduceArgs {
+    fn given(&self) -> bool {
+        self.compress.is_some() || self.unit.is_some() || self.zeros || self.dedup
+    }
+    fn to_reduce(&self) -> owfs_meta::fs::Reduce {
+        let d = owfs_meta::fs::Reduce::default();
+        owfs_meta::fs::Reduce { compress: self.compress.unwrap_or(d.compress), unit: self.unit.unwrap_or(d.unit), zeros: self.zeros, dedup: self.dedup }
+    }
+}
+
+fn parse_compress(s: &str) -> Result<owfs_meta::fs::Compress, String> {
+    use owfs_meta::fs::Compress;
+    match s {
+        "none" | "off" => Ok(Compress::None),
+        "lz4" => Ok(Compress::Lz4),
+        "zstd" => Ok(Compress::Zstd { level: 3 }),
+        _ => match s.strip_prefix("zstd:").map(str::parse::<i32>) {
+            Some(Ok(level)) if (1..=19).contains(&level) => Ok(Compress::Zstd { level }),
+            _ => Err(format!("{s:?}: expected none, lz4, zstd or zstd:1..19")),
+        },
+    }
 }
 
 #[derive(Subcommand)]
@@ -294,9 +344,25 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
     let vols = Volumes::connect(&cli.meta).await?;
     let json = |v: &dyn erased::Json| println!("{}", v.to_json());
     match cli.cmd {
-        Cmd::Volume(VolCmd::Create { name, size, layout }) => {
-            let v = vols.create_with(&name, size, layout).await?;
+        Cmd::Volume(VolCmd::Create { name, size, layout, reduce }) => {
+            if reduce.given() && layout != owfs_volume::volume::VolumeLayout::Segments {
+                return Err(VolumeError::Invalid("--compress/--unit/--zeros/--dedup need --layout segments".into()).into());
+            }
+            let mut v = vols.create_with(&name, size, layout).await?;
+            if reduce.given() {
+                if let Err(e) = vols.set_reduce(&name, reduce.to_reduce()).await {
+                    let _ = vols.delete(&name).await;
+                    return Err(e.into());
+                }
+                v.reduce = Some(reduce.to_reduce());
+            }
             if cli.json { json(&v) } else { println!("created {} ({})", v.name, human(v.size)) }
+        }
+        Cmd::Volume(VolCmd::Reduce { name, reduce }) => {
+            vols.set_reduce(&name, reduce.to_reduce()).await?;
+            if !cli.json {
+                println!("{name}: data reduction {:?} (for new writes)", reduce.to_reduce());
+            }
         }
         Cmd::Volume(VolCmd::Delete { name }) => {
             vols.delete(&name).await?;
@@ -316,7 +382,14 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
         Cmd::Volume(VolCmd::Info { name }) => {
             let v = vols.info(&name).await?;
-            if cli.json { json(&v) } else { println!("{}  {} ({} bytes)", v.name, human(v.size), v.size) }
+            if cli.json {
+                json(&v)
+            } else {
+                println!("{}  {} ({} bytes)", v.name, human(v.size), v.size);
+                if let Some(r) = v.reduce {
+                    println!("  reduction: compress {:?}, unit {} blocks, zeros {}, dedup {}", r.compress, r.unit, r.zeros, r.dedup);
+                }
+            }
         }
         Cmd::Volume(VolCmd::Resize { name, size }) => {
             let v = vols.resize(&name, size).await?;

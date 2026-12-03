@@ -284,3 +284,17 @@ Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
 the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
+
+## 2026-12-03 — Data reduction for segment volumes (reduce)
+Per-volume compression (lz4/zstd on aligned units of 1–16 blocks, kept when
+they save ≥ 1/8, byte-packed after the plain slots), zero blocks as holes,
+and dedup (BLAKE3-128, a bounded per-volume index checked against the map;
+references are ordinary map entries, so no reference counts). Built in the
+log writer's per-segment task off the async workers. Segment summary v2
+(packed units, references, per-block integrity tags from the WEKA notes)
+and map checkpoint v2, both versioned; `Op::SetReduce` at `LEVEL_REDUCE`.
+`owfsctl volume create ... --compress lz4 --dedup`, `volume reduce`.
+Design: design-reduce.md. Tests: tests/reduce.rs (6 settings, degraded
+reads, randomized model with cleaner/snapshots/clone). Found on the way:
+after the server reboot the 1024 fd limit makes the in-process cluster
+tests flaky (EMFILE), on phase2 too.

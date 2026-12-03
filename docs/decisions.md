@@ -143,3 +143,22 @@ addresses to an RDMA NIC. User copy (`UBLK_F_USER_COPY`) keeps one kernel
 copy but lets the daemon choose the destination, so the session's own
 buffer receives write data and read results go straight out: one userspace
 copy fewer each way (live seq read +16%, CPU per GiB −14%).
+
+### 2026-12-03 — Data reduction in the segment log, map as the only reference count
+Compression, zero-block elimination and dedup happen where a cut becomes a
+segment (in the log writer's per-segment task, in parallel), so the write
+path, ordering and replay rules are unchanged. Units are aligned groups of
+up to 16 blocks, byte-packed after the plain slots and kept only when they
+save ≥ 1/8. Dedup references are ordinary map entries rebuilt from v2
+summaries; liveness stays "some map points here", so snapshots, clones,
+rollback and the cleaner need no reference counts. The dedup index is a
+per-volume, bounded, lossy cache whose hits are checked against the map;
+cross-volume dedup is out (it needs global reference counting; clones
+already share templates). BLAKE3-128, not xxh3: guest users must not be
+able to craft collisions. See docs/design-reduce.md.
+
+### 2026-12-03 — Integrity tags in the segment summary
+Per-block CRC32C of the logical data goes in the (erasure-coded) summary,
+apart from the data, to catch lost and misdirected writes (WEKA research
+notes). Written from `LEVEL_REDUCE` on for all segment volumes; verified by
+the read path (readpath).

@@ -17,6 +17,7 @@
 
 pub mod cache;
 pub mod meta;
+pub mod reduce;
 pub mod seglog;
 
 use futures::stream::{FuturesUnordered, StreamExt};

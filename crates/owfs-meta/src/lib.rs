@@ -151,6 +151,7 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::EpochFree { ino, .. }
         | Op::SegSnapshot { ino, .. }
         | Op::SegSnapshotDelete { ino, .. }
+        | Op::SetReduce { ino, .. }
         | Op::MapCheckpoint { ino, .. } => Some(*ino),
         Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
         Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
@@ -469,6 +470,11 @@ impl MetaService {
         self.mutate(|_| Op::SegSnapshotDelete { ino, name: name.into() }).await
     }
 
+    /// Set a segment volume's data reduction (see the op).
+    pub async fn seg_set_reduce(&self, ino: u64, reduce: fs::Reduce) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::SetReduce { ino, reduce }).await
+    }
+
     /// Forget an epoch the cleaner emptied (see the op).
     pub async fn epoch_free(&self, ino: u64, epoch: u64) -> Result<Mutated, MetaError> {
         self.mutate(|_| Op::EpochFree { ino, epoch }).await
@@ -664,6 +670,12 @@ pub struct SegSnapshotReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegReduceReq {
+    pub ino: u64,
+    pub reduce: fs::Reduce,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpochFreeReq {
     pub ino: u64,
     pub epoch: u64,
@@ -819,6 +831,7 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             "/seg/checkpoint",
             post(|State(s): Svc, Json(r): Json<CheckpointReq>| async move { R::Ok(Json(s.map_checkpoint(r.ino, r.ckpt).await?)) }),
         )
+        .route("/seg/reduce", post(|State(s): Svc, Json(r): Json<SegReduceReq>| async move { R::Ok(Json(s.seg_set_reduce(r.ino, r.reduce).await?)) }))
         .route("/seg/snapshot", post(|State(s): Svc, Json(r): Json<SegSnapshotReq>| async move { R::Ok(Json(s.seg_snapshot(r).await?)) }))
         .route(
             "/seg/snapshot/delete",

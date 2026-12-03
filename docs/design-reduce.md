@@ -1,6 +1,6 @@
 # Design: data reduction (compression and dedup) for segment volumes
 
-Status: **proposed** (agent `reduce`). Applies to segment-log volumes
+Status: **implemented** (compression, zero blocks, dedup; agent `reduce`). Applies to segment-log volumes
 (`--layout segments`, [design-4k-placement.md](design-4k-placement.md)).
 Stripe volumes are not reduced: they are being replaced by the segment log.
 
@@ -63,11 +63,17 @@ volume.
 
 ## Segment format v2
 
-Header unchanged except `version = 2`. `entries` now counts 16-byte
-**words**; an entry is one or two words. v1 segments keep being written
-whenever a segment has no packed units and no references, so volumes
-with reduction off never change format, and a reduced volume's plain
-segments stay v1.
+Header as v1 except `version = 2`, `features u16 @6` (bit 0 `TAGS`; bit 1
+reserved for posixfs `FILE_ENTRIES`, 24-byte file entries) and
+`tags u32 @52`. `entries` now counts 16-byte **words**; an entry is one or
+two words. After the entry words come `tags × u32` **integrity tags** (see
+below). Summary blocks = ⌈(64 + 16·words + 4·tags) / 4096⌉.
+
+When v2 is written: a data segment is v2 if it has packed units or
+references, or if the writer writes tags. The writer writes tags once the
+cluster level is ≥ `LEVEL_REDUCE` (it reads `/cluster/level` when it
+becomes the writer) or the volume has reduction on. Below that level,
+volumes with reduction off keep writing exactly v1. Map segments stay v1.
 
 ```
 word 0:  lba u64 | count u32 | flags u32
@@ -94,6 +100,18 @@ next `clen` bytes of the packed area, so its byte position is computed,
 not stored. A REF entry takes no space in this segment: it maps
 `count` blocks to an existing location (a plain slot run, or blocks of one
 packed unit) in an **earlier** segment, or an earlier entry of this one.
+
+**Integrity tags** (from the WEKA notes: keep each block's check apart
+from the data, to catch lost and misdirected writes, which a CRC stored
+next to the data on the same drive can't): CRC32C of the **logical**
+(uncompressed) 4 KiB of every block the segment stores, in order: plain
+data slots by slot, then each packed unit's blocks in entry order. Holes
+and REF entries carry none (a reference's tags are in the segment it points
+to). The summary is erasure-coded across the segment's shards, so the tags
+live on other drives than most of the data they cover. `Summary::tag_index`
+maps a target to its tag. Verification on read is readpath's (agreed on
+the board); checkpoint v2 reserves room for tags of live blocks (`ntags`,
+0 until the client keeps tags in RAM).
 
 Packing at byte granularity, not slots: a 32 KiB unit at 2:1 is 16 KiB ±
 the rounding; slot rounding would waste half a slot per unit on average
@@ -126,8 +144,10 @@ That's the main reason the unit is per-volume and defaults to 32 KiB, not
 
 Map checkpoint **v2** (`"OWMC"`, version 2) has 48-byte records: v1's 40
 plus an `aux` u64. Kind 2 is `Packed`: `word = 2 | pos << 8`,
-`aux = clen | alg << 16 | ulen << 24 | idx << 32`. A map with no `Packed`
-target is written as v1. Decoders accept both.
+`aux = clen | alg << 16 | ulen << 24 | idx << 32`. After the records:
+`ntags u64` and `ntags × u32` (integrity tags of the live blocks, record
+order; 0 for now), then the CRC. A map with no `Packed` target is written
+as v1. Decoders accept both.
 
 ## Write path
 
@@ -240,12 +260,23 @@ Proxmox. Revisit with measurements of cross-volume duplication on real
 clusters; the summary REF format can express a reference into another
 volume later by adding a word, under a new feature bit.
 
+### Encrypted volumes (agreed with security)
+
+Compression runs before encryption (ciphertext doesn't compress); security
+encrypts shards/units after `build`. Integrity tags of an encrypted volume
+are stored masked (`crc32c ^ VolumeCipher::tag_mask(...)`, a per-position
+one-time pad), so the plaintext summary leaks no checksum of the data; the
+format doesn't change. Dedup on an encrypted volume still shows *which*
+blocks of that volume are equal (REF entries are metadata), the same leak as
+any deterministic dedup: documented, and dedup can be left off for such
+volumes.
+
 ## Formats and levels (summary)
 
 | what | change | gate |
 |---|---|---|
 | `SegLog.reduce` | new field, serde default (off) | `Op::SetReduce`, `LEVEL_REDUCE` |
-| segment summary | v2 (PACKED, REF), written only when used | old readers refuse v2 |
+| segment summary | v2 (PACKED, REF, integrity tags) | old readers refuse v2; written at `LEVEL_REDUCE` or with reduction on |
 | map checkpoint | v2 (48-byte records), written only when a `Packed` target exists | old readers refuse v2 |
 
 ## Measurements (to fill in)
