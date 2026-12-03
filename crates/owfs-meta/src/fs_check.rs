@@ -130,14 +130,17 @@ impl Fs {
                         out.push(p("tree", format!("directory #{} is linked {} times", i.ino, links.get(&i.ino).copied().unwrap_or(0))));
                     }
                 }
-                Kind::File => {
+                kind => {
+                    // Files and special files (symlinks, devices, FIFOs,
+                    // sockets). nlink 0 with no name is an orphan: unlinked
+                    // while open, kept until `Reap` (posixfs), not an error.
                     let n = links.get(&i.ino).copied().unwrap_or(0);
-                    if n == 0 {
-                        out.push(p("unreachable", format!("file #{} is in no directory", i.ino)));
-                    } else if i.nlink != n {
-                        out.push(p("nlink", format!("file {} has nlink {}, but {n} directory entries", self.path_of(i.ino), i.nlink)));
+                    if n == 0 && i.nlink != 0 {
+                        out.push(p("unreachable", format!("inode #{} ({kind:?}) is in no directory but has nlink {}", i.ino, i.nlink)));
+                    } else if n != 0 && i.nlink != n {
+                        out.push(p("nlink", format!("{} has nlink {}, but {n} directory entries", self.path_of(i.ino), i.nlink)));
                     }
-                    if i.layout.is_none() {
+                    if kind == Kind::File && i.layout.is_none() {
                         out.push(p("layout", format!("file {} has no layout", self.path_of(i.ino))));
                     }
                 }

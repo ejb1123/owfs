@@ -145,6 +145,39 @@ impl MetaClient {
     pub async fn setattr(&self, req: SetAttrReq) -> Result<Mutated, ClientError> {
         self.post("/setattr", &req).await
     }
+    /// POSIX metadata op (`LEVEL_POSIX`): mknod/symlink/link/setattrs/xattrs/rename flags.
+    pub async fn posix(&self, req: owfs_meta::posix_api::PosixReq) -> Result<Mutated, ClientError> {
+        self.post("/posix", &req).await
+    }
+    /// Open (id 0) or renew a client session (locks belong to sessions).
+    pub async fn session(&self, id: u64) -> Result<owfs_meta::lock_api::SessionResp, ClientError> {
+        self.post("/session", &owfs_meta::lock_api::SessionReq { id }).await
+    }
+    pub async fn session_close(&self, id: u64) -> Result<(), ClientError> {
+        self.post("/session/close", &owfs_meta::lock_api::SessionReq { id }).await
+    }
+    /// Take a lock (waits server-side up to a few seconds if `wait`).
+    pub async fn lock(&self, req: &owfs_meta::lock_api::LockReq) -> Result<owfs_meta::lock_api::LockResp, ClientError> {
+        self.post("/lock", req).await
+    }
+    pub async fn lock_test(&self, req: &owfs_meta::lock_api::LockReq) -> Result<owfs_meta::lock_api::LockResp, ClientError> {
+        self.post("/lock/test", req).await
+    }
+    pub async fn unlock(&self, req: &owfs_meta::lock_api::UnlockReq) -> Result<(), ClientError> {
+        self.post("/unlock", req).await
+    }
+    /// This client has `ino` open (keeps it alive as an orphan if unlinked).
+    pub async fn open_ref(&self, session: u64, ino: u64) -> Result<(), ClientError> {
+        self.post("/open", &owfs_meta::lock_api::OpenReq { session, ino }).await
+    }
+    /// Last close on this client; returns stripes of a reaped orphan to delete.
+    pub async fn close_ref(&self, session: u64, ino: u64) -> Result<Vec<owfs_meta::fs::FreedStripe>, ClientError> {
+        self.post("/close", &owfs_meta::lock_api::OpenReq { session, ino }).await
+    }
+    /// Entries (with attributes) after readdir cookie `after` (0 = start).
+    pub async fn readdir_plus(&self, ino: u64, after: u64, limit: usize) -> Result<Vec<owfs_meta::fs::DirEntryPlus>, ClientError> {
+        self.get(&format!("/posix/readdir/{ino}?after={after}&limit={limit}")).await
+    }
     /// Current stripe map of a file.
     pub async fn stripes(&self, ino: u64) -> Result<Vec<(u64, StripeLoc)>, ClientError> {
         self.get(&format!("/stripes/{ino}")).await

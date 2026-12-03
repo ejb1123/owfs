@@ -15,6 +15,20 @@ decodability, map checkpoints, WAL replicas) and with `--repair` rebuilds in
 place and deletes orphans; lost stripes become holes online with `owfsctl
 fsck mark-lost`. Level 5 (placeholder `LEVEL_DRAIN`). Design:
 design-drain-fsck.md.
+**posixfs, rounds 1–2 (POSIX metadata, locks, owfs-posix):** design in
+design-posixfs.md (P3 files on segment logs, locks, the shared file API) and
+design-kernel-client.md. Metadata (`LEVEL_POSIX`): owners, atime, change
+counter, generation, symlinks and special files, hard links, xattrs, POSIX
+ACLs (chmod keeps the mask, default-ACL inheritance, setgid directories),
+renameat2 flags, readdir cookies stable under change, orphans for files
+unlinked while open. Leader soft state: client sessions, POSIX/flock locks
+(split/merge, blocking waits, EDEADLK, reclaim during a grace period after a
+leader change), open references. New crate `owfs-posix` (the file API FUSE
+and the gateways share; Linux permission rules); `owfs-fuse` rewritten over
+it: requests run concurrently (was one at a time on the FUSE thread), FUSE
+ABI 7.31 (was 7.8), every op incl. locks. Tests: 48 owfs-meta unit tests,
+7 multi-client integration tests. Found: the server's root fs at 100% made
+unrelated tests fail with ENOSPC (cleaned incremental dirs).
 
 **RDMA, round 3 (ublk + metrics):** `owfs-ublk` uses ublk user copy
 (pread/pwrite on the char device into the session's own buffers; tag-buffer

@@ -15,14 +15,22 @@ use thiserror::Error;
 #[path = "fs_check.rs"]
 mod check;
 pub use check::{Problem, StripeUsers};
+mod posix;
+pub use posix::*;
 
 pub const ROOT: u64 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Inode kinds. Everything after `Dir` exists only from `LEVEL_POSIX` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     File,
     Dir,
+    Symlink,
+    Fifo,
+    Socket,
+    CharDev,
+    BlockDev,
 }
 
 /// Erasure-coding layout a file was created with.
@@ -55,6 +63,10 @@ pub struct Inode {
     /// stripes. See docs/design-4k-placement.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seg: Option<SegLog>,
+    /// Owner, atime, change counter, generation, symlink target, xattrs
+    /// (`LEVEL_POSIX`; see fs/posix.rs).
+    #[serde(default, skip_serializing_if = "Posix::is_empty")]
+    pub posix: Posix,
 }
 
 /// Segment-log volume state kept in metadata: where each epoch's segments
@@ -343,6 +355,47 @@ pub enum Op {
     /// refused with ESTALE unless the log is still at `epoch` on `old`.
     /// `LEVEL_DRAIN`.
     UpdateWalPlacement { ino: u64, epoch: u64, old: Vec<u32>, nodes: Vec<u32> },
+    /// Create an inode of any kind with an owner. Inherits the parent's
+    /// default ACL (else applies `umask`) and setgid group. `LEVEL_POSIX`.
+    MkNode {
+        parent: u64,
+        name: String,
+        ino: u64,
+        kind: Kind,
+        mode: u32,
+        umask: u32,
+        uid: u32,
+        gid: u32,
+        rdev: u64,
+        target: Option<String>,
+        now: i64,
+        layout: Option<Layout>,
+    },
+    /// Another name for a non-directory. `LEVEL_POSIX`.
+    Link { ino: u64, parent: u64, name: String, now: i64 },
+    /// `SetAttr` plus owner and atime. `LEVEL_POSIX`.
+    SetAttrs {
+        ino: u64,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        atime_ns: Option<i64>,
+        mtime_ns: Option<i64>,
+        now: i64,
+    },
+    /// Set an extended attribute (ACLs included). `LEVEL_POSIX`.
+    SetXattr { ino: u64, name: String, value: Xattr, mode: XattrMode, now: i64 },
+    RemoveXattr { ino: u64, name: String, now: i64 },
+    /// Rename with `RENAME_NOREPLACE` / `RENAME_EXCHANGE` (and the internal
+    /// `RENAME_ORPHAN`: a replaced file that's still open is kept as an
+    /// orphan). `LEVEL_POSIX`.
+    Rename2 { parent: u64, name: String, new_parent: u64, new_name: String, flags: u32, now: i64 },
+    /// Unlink a name whose inode is open somewhere: at nlink 0 the inode
+    /// stays (an orphan, no name) until `Reap`. `LEVEL_POSIX`.
+    Orphan { parent: u64, name: String, now: i64 },
+    /// Free an orphan nobody has open any more. `LEVEL_POSIX`.
+    Reap { ino: u64 },
 }
 
 /// Highest cluster feature level this build understands.
@@ -361,7 +414,8 @@ pub enum Op {
 /// | 3     | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`, `SegSnapshot`, `SegSnapshotDelete` (segment-log volumes) |
 /// | 4     | `Clone` of a segment volume (linked clone: a new segment log whose unwritten blocks read from the origin snapshot) |
 /// | 5     | `SetNodeDrain`, `RemoveNode`, `UpdateWalPlacement` (online drain and removal of chunk servers; `LEVEL_DRAIN`) |
-pub const MAX_LEVEL: u32 = 5;
+/// | 6     | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; new `Kind`s; `change` counting (`LEVEL_POSIX`) |
+pub const MAX_LEVEL: u32 = 6;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
@@ -381,6 +435,14 @@ impl Op {
             | Op::SegSnapshot { .. }
             | Op::SegSnapshotDelete { .. } => 3,
             Op::SetNodeDrain { .. } | Op::RemoveNode { .. } | Op::UpdateWalPlacement { .. } => LEVEL_DRAIN,
+            Op::MkNode { .. }
+            | Op::Link { .. }
+            | Op::SetAttrs { .. }
+            | Op::SetXattr { .. }
+            | Op::RemoveXattr { .. }
+            | Op::Rename2 { .. }
+            | Op::Orphan { .. }
+            | Op::Reap { .. } => LEVEL_POSIX,
             _ => 1,
         }
     }
@@ -418,6 +480,21 @@ pub enum FsError {
     /// Needs a higher cluster feature level (finish upgrading every server).
     #[error("EOPNOTSUPP")]
     NotSupported,
+    #[error("EPERM")]
+    Perm,
+    #[error("EACCES")]
+    Access,
+    /// No such extended attribute.
+    #[error("ENODATA")]
+    NoData,
+    #[error("ERANGE")]
+    Range,
+    #[error("ENOSPC")]
+    NoSpace,
+    #[error("EMLINK")]
+    TooManyLinks,
+    #[error("EDEADLK")]
+    Deadlock,
 }
 
 impl FsError {
@@ -436,6 +513,13 @@ impl FsError {
             "ESTALE" => Self::Stale,
             "EBUSY" => Self::Busy,
             "EOPNOTSUPP" => Self::NotSupported,
+            "EPERM" => Self::Perm,
+            "EACCES" => Self::Access,
+            "ENODATA" => Self::NoData,
+            "ERANGE" => Self::Range,
+            "ENOSPC" => Self::NoSpace,
+            "EMLINK" => Self::TooManyLinks,
+            "EDEADLK" => Self::Deadlock,
             _ => return None,
         })
     }
@@ -590,6 +674,7 @@ impl Fs {
             origin: None,
             wal: None,
             seg: None,
+            posix: Posix::default(),
         };
         Self {
             inodes: HashMap::from([(ROOT, root)]),
@@ -621,7 +706,7 @@ impl Fs {
     fn dir(&self, ino: u64) -> FsResult<&BTreeMap<String, u64>> {
         match self.get(ino)?.kind {
             Kind::Dir => Ok(&self.dirs[&ino]),
-            Kind::File => Err(FsError::NotDir),
+            _ => Err(FsError::NotDir),
         }
     }
 
@@ -642,8 +727,8 @@ impl Fs {
     /// Current stripe map of a file.
     pub fn stripe_map(&self, ino: u64) -> FsResult<Vec<(u64, StripeLoc)>> {
         match self.get(ino)?.kind {
-            Kind::File => Ok(self.maps.get(&ino).map(|m| self.resolve(m)).unwrap_or_default()),
             Kind::Dir => Err(FsError::IsDir),
+            _ => Ok(self.maps.get(&ino).map(|m| self.resolve(m)).unwrap_or_default()),
         }
     }
 
@@ -839,6 +924,9 @@ impl Fs {
             Op::Clone { src, snapshot, parent, name, ino: ALLOCATE, mode, now } => {
                 Op::Clone { src, snapshot, parent, name, ino: self.next_ino, mode, now }
             }
+            Op::MkNode { parent, name, ino: ALLOCATE, kind, mode, umask, uid, gid, rdev, target, now, layout } => {
+                Op::MkNode { parent, name, ino: self.next_ino, kind, mode, umask, uid, gid, rdev, target, now, layout }
+            }
             Op::AddNode { id: ALLOCATE_NODE, url } => Op::AddNode { id: self.next_node_id(), url },
             op => op,
         }
@@ -862,6 +950,14 @@ impl Fs {
             return Err(FsError::NotSupported);
         }
         match op {
+            Op::MkNode { .. }
+            | Op::Link { .. }
+            | Op::SetAttrs { .. }
+            | Op::SetXattr { .. }
+            | Op::RemoveXattr { .. }
+            | Op::Rename2 { .. }
+            | Op::Orphan { .. }
+            | Op::Reap { .. } => return self.check_posix(op),
             Op::Noop => {}
             // Deterministic on every replica: only monotonic. Whether servers
             // *support* the level is checked by the leader before proposing.
@@ -901,14 +997,15 @@ impl Fs {
                 }
                 if let Some(&dst) = dst_dir.get(new_name) {
                     let dst = &self.inodes[&dst];
-                    match (src.kind, dst.kind) {
+                    match (src.kind.is_dir(), dst.kind.is_dir()) {
                         _ if dst.ino == src.ino => {}
-                        (Kind::Dir, Kind::Dir) if !self.dirs[&dst.ino].is_empty() => return Err(FsError::NotEmpty),
-                        (Kind::Dir, Kind::File) => return Err(FsError::NotDir),
-                        (Kind::File, Kind::Dir) => return Err(FsError::IsDir),
-                        // Replacing a file deletes it: not a clone's base.
-                        (Kind::File, Kind::File) => self.check_not_seg_base(dst.ino, None)?,
-                        _ => {}
+                        (true, true) if !self.dirs[&dst.ino].is_empty() => return Err(FsError::NotEmpty),
+                        (true, true) => {}
+                        (true, false) => return Err(FsError::NotDir),
+                        (false, true) => return Err(FsError::IsDir),
+                        // Replacing a file's last link deletes it: not a clone's base.
+                        (false, false) if dst.nlink <= 1 => self.check_not_seg_base(dst.ino, None)?,
+                        (false, false) => {}
                     }
                 }
             }
@@ -1135,8 +1232,23 @@ impl Fs {
     /// Apply a checked op. Returns stripe versions that are no longer
     /// referenced (their shards can be deleted).
     pub fn apply(&mut self, op: &Op) -> Vec<FreedStripe> {
+        let touched = self.touched(op);
+        let freed = self.apply_inner(op);
+        self.bump_change(&touched);
+        freed
+    }
+
+    fn apply_inner(&mut self, op: &Op) -> Vec<FreedStripe> {
         let mut freed = Vec::new();
         match op.clone() {
+            Op::MkNode { .. }
+            | Op::Link { .. }
+            | Op::SetAttrs { .. }
+            | Op::SetXattr { .. }
+            | Op::RemoveXattr { .. }
+            | Op::Rename2 { .. }
+            | Op::Orphan { .. }
+            | Op::Reap { .. } => return self.apply_posix(op),
             Op::Noop => {}
             Op::SetLevel { level } => self.level = level,
             Op::Mkdir { parent, name, ino, mode, now } => {
@@ -1154,7 +1266,8 @@ impl Fs {
                         layout: None,
                         origin: None,
                         wal: None,
-            seg: None,
+                        seg: None,
+                        posix: Posix::default(),
                     },
                 );
                 self.dirs.insert(ino, BTreeMap::new());
@@ -1177,7 +1290,8 @@ impl Fs {
                         layout: Some(layout),
                         origin: None,
                         wal: None,
-            seg: None,
+                        seg: None,
+                        posix: Posix::default(),
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -1185,8 +1299,7 @@ impl Fs {
             }
             Op::Unlink { parent, name, now } => {
                 let ino = self.unlink_entry(parent, &name, now);
-                freed.extend(self.free_all(ino));
-                self.inodes.remove(&ino);
+                freed.extend(self.drop_link(ino, now));
             }
             Op::Rmdir { parent, name, now } => {
                 let ino = self.unlink_entry(parent, &name, now);
@@ -1200,14 +1313,13 @@ impl Fs {
                     if dst == src {
                         return freed;
                     }
-                    let dst_inode = self.inodes.remove(&dst).unwrap();
                     self.dirs.get_mut(&new_parent).unwrap().remove(&new_name);
-                    match dst_inode.kind {
-                        Kind::File => freed.extend(self.free_all(dst)),
-                        Kind::Dir => {
-                            self.dirs.remove(&dst);
-                            self.inodes.get_mut(&new_parent).unwrap().nlink -= 1;
-                        }
+                    if self.inodes[&dst].kind == Kind::Dir {
+                        self.inodes.remove(&dst);
+                        self.dirs.remove(&dst);
+                        self.inodes.get_mut(&new_parent).unwrap().nlink -= 1;
+                    } else {
+                        freed.extend(self.drop_link(dst, now));
                     }
                 }
                 self.unlink_entry(parent, &name, now);
@@ -1318,6 +1430,7 @@ impl Fs {
                         origin: Some(Origin { ino: src, snapshot }),
                         wal: None,
                         seg: Some(SegLog::default()),
+                        posix: Posix::default(),
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -1341,7 +1454,8 @@ impl Fs {
                         layout,
                         origin: Some(Origin { ino: src, snapshot }),
                         wal: None,
-            seg: None,
+                        seg: None,
+                        posix: Posix::default(),
                     },
                 );
                 self.maps.insert(ino, snap.map);

@@ -10,9 +10,13 @@
 //! Volumes for block devices / Proxmox are plain files under a reserved
 //! directory, so they need nothing special here.
 
+pub mod acl;
 pub mod fs;
+pub mod posix_api;
 pub mod journal;
 pub mod offline;
+pub mod lock_api;
+pub mod locks;
 pub mod raft;
 
 use axum::{
@@ -61,6 +65,8 @@ pub struct MetaService {
     journal: Journal,
     layout: Layout,
     leases: std::sync::Mutex<HashMap<u64, WriteLease>>,
+    /// Client sessions and file locks (soft state, see lock_api).
+    locks: lock_api::LockService,
     started: std::sync::Mutex<Instant>,
     raft: RaftConfig,
     core: std::sync::Mutex<Core>,
@@ -153,8 +159,16 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::SegSnapshot { ino, .. }
         | Op::SegSnapshotDelete { ino, .. }
         | Op::MapCheckpoint { ino, .. }
-        | Op::UpdateWalPlacement { ino, .. } => Some(*ino),
-        Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
+        | Op::UpdateWalPlacement { ino, .. }
+        | Op::MkNode { ino, .. }
+        | Op::Link { ino, .. }
+        | Op::SetAttrs { ino, .. }
+        | Op::SetXattr { ino, .. }
+        | Op::RemoveXattr { ino, .. } => Some(*ino),
+        Op::Reap { .. } | Op::Orphan { .. } => None,
+        Op::Rename { new_parent, new_name, .. } | Op::Rename2 { new_parent, new_name, .. } => {
+            fs.lookup(*new_parent, new_name).ok().map(|i| i.ino)
+        }
         Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
         | Op::SetNodeDomain { .. }
         | Op::SetNodeDrain { .. }
@@ -248,6 +262,7 @@ impl MetaService {
             journal,
             layout,
             leases: Default::default(),
+            locks: Default::default(),
             started: std::sync::Mutex::new(Instant::now()),
             raft,
             core: std::sync::Mutex::new(core),
@@ -946,6 +961,8 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         )
         .route("/commit", post(|State(s): Svc, Json(r): Json<CommitReq>| async move { R::Ok(Json(s.commit(r).await?)) }))
         .route("/setattr", post(|State(s): Svc, Json(r): Json<SetAttrReq>| async move { R::Ok(Json(s.setattr(r).await?)) }))
+        .merge(posix_api::routes())
+        .merge(lock_api::routes())
         .with_state(svc)
 }
 
