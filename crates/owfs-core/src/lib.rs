@@ -2,6 +2,7 @@
 //! and stripe placement.
 
 pub mod format;
+pub mod lat;
 pub mod layout;
 pub mod placement;
 

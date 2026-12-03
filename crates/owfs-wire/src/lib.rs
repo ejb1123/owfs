@@ -29,6 +29,7 @@
 
 pub mod rdma;
 
+use owfs_core::lat::{self, Stage};
 use owfs_core::{ChunkId, StripeId};
 use std::collections::HashMap;
 use std::future::Future;
@@ -493,6 +494,7 @@ pub async fn serve_conn_advertising<B: Backend>(
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
                 Err(e) => return Err(e),
             }
+            let t = lat::start();
             let len = u32_at(&h, 4) as usize;
             let id = u64_at(&h, 8);
             let chunk = ChunkId { stripe: StripeId { inode: u64_at(&h, 16), stripe: u64_at(&h, 24) }, version: u64_at(&h, 32), index: h[1] };
@@ -504,6 +506,7 @@ pub async fn serve_conn_advertising<B: Backend>(
             let (backend, tx) = (backend.clone(), tx.clone());
             let op = h[0];
             tasks.spawn(async move {
+                lat::record(Stage::SrvTcpDispatch, t);
                 let (status, head, body) = match op {
                     1 => (backend.put(chunk, payload).await, vec![], vec![]),
                     2 => match backend.get(chunk).await {
@@ -531,6 +534,7 @@ pub async fn serve_conn_advertising<B: Backend>(
                 rh[8] = status as u8;
                 rh[12..16].copy_from_slice(&((head.len() + body.len()) as u32).to_le_bytes());
                 let _ = tx.send(Frame::new(&rh, head, body));
+                lat::record(Stage::SrvTcpTotal, t);
                 drop(permit);
             });
             while tasks.try_join_next().is_some() {} // reap finished ones
@@ -932,7 +936,7 @@ impl WireClient {
         }
     }
 
-    pub async fn put(&self, chunk: &ChunkId, data: Vec<u8>) -> io::Result<Status> {
+    async fn put_inner(&self, chunk: &ChunkId, data: Vec<u8>) -> io::Result<Status> {
         if let Some((s, _)) = self.try_rdma(Op::Put, chunk, &data, &[], Some(0)).await? {
             return Ok(s);
         }
@@ -945,7 +949,7 @@ impl WireClient {
 
     /// GET with the expected size, so RDMA reserves only that much of its
     /// pool (a bigger chunk still works, at the cost of a retry).
-    pub async fn get_sized(&self, chunk: &ChunkId, expect: Option<usize>) -> io::Result<Result<Vec<u8>, Status>> {
+    async fn get_sized_inner(&self, chunk: &ChunkId, expect: Option<usize>) -> io::Result<Result<Vec<u8>, Status>> {
         let (s, body) = match self.try_rdma(Op::Get, chunk, &[], &[], expect).await? {
             Some(r) => r,
             None => self.call(Op::Get, chunk, vec![]).await?,
@@ -953,7 +957,7 @@ impl WireClient {
         Ok(if s == Status::Ok { Ok(body) } else { Err(s) })
     }
 
-    pub async fn delete(&self, chunk: &ChunkId) -> io::Result<Status> {
+    async fn delete_inner(&self, chunk: &ChunkId) -> io::Result<Status> {
         if let Some((s, _)) = self.try_rdma(Op::Delete, chunk, &[], &[], Some(0)).await? {
             return Ok(s);
         }
@@ -964,7 +968,7 @@ impl WireClient {
     /// may be short). Each block is checked against the CRC the server
     /// stored with it; a mismatch is `Status::Corrupt`. Against a v1 server
     /// this fetches the whole chunk and slices it.
-    pub async fn get_range(&self, chunk: &ChunkId, first: u32, count: u32) -> io::Result<Result<RangeData, Status>> {
+    async fn get_range_inner(&self, chunk: &ChunkId, first: u32, count: u32) -> io::Result<Result<RangeData, Status>> {
         let mut p = first.to_le_bytes().to_vec();
         p.extend_from_slice(&count.to_le_bytes());
         if let Some(r) = self.try_rdma_range(chunk, &p, count).await? {
@@ -990,6 +994,31 @@ impl WireClient {
             return Ok(Err(s));
         }
         Ok(parse_range(body).ok_or(Status::Corrupt))
+    }
+}
+
+/// The public calls, each timed as a latency stage (`owfs_core::lat`).
+impl WireClient {
+    pub async fn put(&self, chunk: &ChunkId, data: Vec<u8>) -> io::Result<Status> {
+        lat::timed(Stage::WirePut, self.put_inner(chunk, data)).await
+    }
+
+    /// GET with the expected size, so RDMA reserves only that much of its
+    /// pool (a bigger chunk still works, at the cost of a retry).
+    pub async fn get_sized(&self, chunk: &ChunkId, expect: Option<usize>) -> io::Result<Result<Vec<u8>, Status>> {
+        lat::timed(Stage::WireGet, self.get_sized_inner(chunk, expect)).await
+    }
+
+    pub async fn delete(&self, chunk: &ChunkId) -> io::Result<Status> {
+        lat::timed(Stage::WireDelete, self.delete_inner(chunk)).await
+    }
+
+    /// `count` 4 KiB blocks of a chunk starting at block `first` (the last
+    /// may be short). Each block is checked against the CRC the server
+    /// stored with it; a mismatch is `Status::Corrupt`. Against a v1 server
+    /// this fetches the whole chunk and slices it.
+    pub async fn get_range(&self, chunk: &ChunkId, first: u32, count: u32) -> io::Result<Result<RangeData, Status>> {
+        lat::timed(Stage::WireGetRange, self.get_range_inner(chunk, first, count)).await
     }
 }
 

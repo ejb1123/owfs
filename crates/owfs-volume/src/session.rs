@@ -28,6 +28,7 @@ use owfs_client::cache::StripeCache;
 use owfs_client::seglog::SegVolume;
 use owfs_client::meta::MetaClient;
 use owfs_client::ClientError;
+use owfs_core::lat::{self, Stage};
 use owfs_meta::fs::FsError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -120,14 +121,14 @@ impl Data {
     }
     async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
         match self {
-            Data::Stripes(c) => c.read(off, len).await,
-            Data::Segments(v) => v.read(off, len).await,
+            Data::Stripes(c) => lat::timed(Stage::StripeRead, c.read(off, len)).await,
+            Data::Segments(v) => lat::timed(Stage::SegRead, v.read(off, len)).await,
         }
     }
     async fn write(&mut self, off: u64, data: &[u8]) -> Result<(), ClientError> {
         match self {
-            Data::Stripes(c) => c.write(off, data).await,
-            Data::Segments(v) => v.write(off, data).await,
+            Data::Stripes(c) => lat::timed(Stage::StripeWrite, c.write(off, data)).await,
+            Data::Segments(v) => lat::timed(Stage::SegWrite, v.write(off, data)).await,
         }
     }
     async fn zero(&mut self, off: u64, len: u64) -> Result<(), ClientError> {
@@ -138,8 +139,8 @@ impl Data {
     }
     async fn flush(&mut self) -> Result<(), ClientError> {
         match self {
-            Data::Stripes(c) => c.flush().await,
-            Data::Segments(v) => v.flush().await,
+            Data::Stripes(c) => lat::timed(Stage::StripeFlush, c.flush()).await,
+            Data::Segments(v) => lat::timed(Stage::SegFlush, v.flush()).await,
         }
     }
     async fn reload(&mut self, as_writer: bool) -> Result<(), ClientError> {
@@ -286,18 +287,22 @@ impl Session {
     }
 
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
-        self.cache.read().await.read(off, len).await
+        lat::timed(Stage::SessRead, async { self.cache.read().await.read(off, len).await }).await
     }
 
     /// Write; with `fua`, durable before returning.
     pub async fn write(&self, off: u64, data: &[u8], fua: bool) -> Result<(), ClientError> {
+        lat::timed(Stage::SessWrite, self.write_inner(off, data, fua)).await
+    }
+
+    async fn write_inner(&self, off: u64, data: &[u8], fua: bool) -> Result<(), ClientError> {
         let shared = {
             let c = self.cache.read().await;
             match c.shared().filter(|_| self.holding.load(Ordering::Acquire)) {
                 Some(v) => {
-                    v.write(off, data).await?;
+                    lat::timed(Stage::SegWrite, v.write(off, data)).await?;
                     if fua {
-                        v.flush().await?;
+                        lat::timed(Stage::SegFlush, v.flush()).await?;
                     }
                     true
                 }
@@ -353,13 +358,17 @@ impl Session {
     /// A session that isn't the writer has nothing of its own to flush;
     /// one that lost the lease with writes buffered must not claim them.
     pub async fn flush(&self) -> Result<(), ClientError> {
+        lat::timed(Stage::SessFlush, self.flush_inner()).await
+    }
+
+    async fn flush_inner(&self) -> Result<(), ClientError> {
         {
             let c = self.cache.read().await;
             if let Some(v) = c.shared() {
                 if !self.holding.load(Ordering::Acquire) {
                     return if v.dirty() { Err(lease_lost()) } else { Ok(()) };
                 }
-                v.flush().await?;
+                lat::timed(Stage::SegFlush, v.flush()).await?;
             } else {
                 drop(c);
                 let mut c = self.cache.write().await;
