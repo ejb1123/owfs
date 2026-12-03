@@ -44,10 +44,11 @@ pub struct Layout {
     pub chunk_size: u32,
 }
 
-/// Data shards a layout may have (WEKA's range; `owfs_core::layout` agrees).
-pub const LAYOUT_DATA: std::ops::RangeInclusive<u8> = 3..=16;
+/// Data shards a layout may have (`owfs_core::layout` agrees). WEKA allows
+/// 3..=16; 1 and 2 are for two-server clusters (1+1 mirroring, 2+2).
+pub const LAYOUT_DATA: std::ops::RangeInclusive<u8> = 1..=16;
 /// Parity shards a layout may have.
-pub const LAYOUT_PARITY: std::ops::RangeInclusive<u8> = 2..=4;
+pub const LAYOUT_PARITY: std::ops::RangeInclusive<u8> = 1..=4;
 /// Largest chunk (shard) size a layout may use.
 pub const LAYOUT_MAX_CHUNK: u32 = 1 << 20;
 
@@ -57,14 +58,14 @@ impl Layout {
         self.data as usize + self.parity as usize
     }
 
-    /// Whether this layout is one owfs can store: 3..=16 data shards, 2..=4
+    /// Whether this layout is one owfs can store: 1..=16 data shards, 1..=4
     /// parity shards, chunks a multiple of 4 KiB up to 1 MiB.
     pub fn validate(&self) -> Result<(), String> {
         if !LAYOUT_DATA.contains(&self.data) {
-            return Err(format!("data shards must be in 3..=16, got {}", self.data));
+            return Err(format!("data shards must be in 1..=16, got {}", self.data));
         }
         if !LAYOUT_PARITY.contains(&self.parity) {
-            return Err(format!("parity shards must be in 2..=4, got {}", self.parity));
+            return Err(format!("parity shards must be in 1..=4, got {}", self.parity));
         }
         if self.chunk_size == 0 || self.chunk_size % 4096 != 0 || self.chunk_size > LAYOUT_MAX_CHUNK {
             return Err(format!("chunk size must be a multiple of 4 KiB up to 1 MiB, got {}", self.chunk_size));
@@ -2495,7 +2496,8 @@ mod tests {
         assert_eq!(Layout { data: 16, parity: 2, chunk_size: 65536 }.to_string(), "16+2");
         let ok = |d, p, cs| Layout { data: d, parity: p, chunk_size: cs }.validate().is_ok();
         assert!(ok(16, 2, 65536) && ok(16, 4, 4096) && ok(3, 2, 1 << 20) && ok(4, 2, 16384));
-        assert!(!ok(2, 2, 4096) && !ok(17, 2, 4096) && !ok(16, 1, 4096) && !ok(16, 5, 4096));
+        assert!(ok(1, 1, 4096) && ok(2, 2, 4096) && ok(16, 1, 4096), "small-cluster layouts");
+        assert!(!ok(0, 2, 4096) && !ok(17, 2, 4096) && !ok(4, 0, 4096) && !ok(16, 5, 4096));
         assert!(!ok(16, 2, 0) && !ok(16, 2, 6000) && !ok(16, 2, 2 << 20));
         let domains = |d, p| Layout { data: d, parity: p, chunk_size: 4096 }.domains_for_domain_loss();
         assert_eq!((domains(4, 2), domains(16, 2), domains(16, 4), domains(8, 2)), (3, 9, 5, 5));
@@ -2505,7 +2507,7 @@ mod tests {
     fn create_validates_its_layout_from_the_file_layout_level() {
         let mut fs = new_fs();
         run(&mut fs, Op::SetLevel { level: LEVEL_FILE_LAYOUT - 1 }).unwrap();
-        let bad = Layout { data: 40, parity: 1, chunk_size: 3 };
+        let bad = Layout { data: 40, parity: 0, chunk_size: 3 };
         let mk = |fs: &Fs, name: &str, layout| Op::Create { parent: ROOT, name: name.into(), ino: fs.next_ino(), mode: 0o644, now: 1, layout };
         // Before the level an old leader could have journaled anything: it
         // must replay exactly as before.

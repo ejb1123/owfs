@@ -457,10 +457,12 @@ mod tests {
     #[test]
     fn layouts_follow_widestripe_bounds() {
         let l = |data, parity, chunk_size| Some(Layout { data, parity, chunk_size });
-        for ok in [None, l(4, 2, 65536), l(16, 4, 1 << 20), l(3, 2, 4096)] {
+        // Layout::validate's bounds: 1..=16 data, 1..=4 parity (2+2 and 1+1
+        // for two-server clusters), chunks 4 KiB..=1 MiB in 4 KiB steps.
+        for ok in [None, l(4, 2, 65536), l(16, 4, 1 << 20), l(3, 2, 4096), l(2, 2, 65536), l(1, 1, 4096)] {
             assert_eq!(check_layout(&ok), Ok(()), "{ok:?}");
         }
-        for bad in [l(40, 1, 65536), l(4, 0, 65536), l(2, 2, 65536), l(4, 5, 65536), l(4, 2, 1000), l(4, 2, 2 << 20)] {
+        for bad in [l(40, 1, 65536), l(4, 0, 65536), l(0, 2, 65536), l(4, 5, 65536), l(4, 2, 1000), l(4, 2, 2 << 20)] {
             assert_eq!(check_layout(&bad), Err(FsError::Invalid), "{bad:?}");
         }
     }
