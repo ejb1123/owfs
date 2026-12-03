@@ -22,6 +22,10 @@ RUN=$LAB_DIR/results/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$RUN"
 SUMMARY=$RUN/summary.md
 LOCKF=/tmp/owfs-dev.lock
+# Nobody redeploys the server cluster under a run: deploy-server.sh takes this
+# lock exclusively. Opened read-only (root can't open ej's /tmp files for
+# writing: fs.protected_regular).
+DEPLOY_LOCK=/tmp/owfs-deploy.lock
 
 gssh() { local ip=$1; shift; ssh -i "$SSH_KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
   -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 "debian@$ip" "$@"; }
@@ -227,6 +231,9 @@ cleanup() {
 
 [ "${1:-}" = cleanup ] && { cleanup; exit 0; }
 suites=("$@"); [ ${#suites[@]} -gt 0 ] || suites=(owfs owfs-seg lxc storage)
+[ -e "$DEPLOY_LOCK" ] || install -m 0666 /dev/null "$DEPLOY_LOCK"
+exec 7<"$DEPLOY_LOCK"
+flock -n -s 7 || { log "waiting for $DEPLOY_LOCK (a deploy is running)"; flock -s 7; }
 prepare
 for s in "${suites[@]}"; do
   case $s in
