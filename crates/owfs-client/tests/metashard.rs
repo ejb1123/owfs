@@ -320,3 +320,49 @@ async fn walk_ok(m: &MetaClient) -> bool {
         }
     }
 }
+
+/// W6 measurement (run alone: `scripts/remote.sh bench 'cargo test --release
+/// -p owfs-client --test metashard bench_groups -- --ignored --nocapture'`):
+/// metadata creates+setattrs per second with everything in one group vs.
+/// spread over three groups, 64 clients in parallel, same 3 servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[ignore]
+async fn bench_groups() {
+    let c = Cluster::start(3).await;
+    let m = c.client();
+    eventually("a root leader", 10, || async { m.config().await.is_ok() }).await;
+    m.raise_level(None).await.unwrap();
+    let dirs: Vec<u64> = futures::future::join_all((0..64).map(|d| {
+        let m = m.clone();
+        async move { m.mkdir(ROOT, &format!("b{d}"), 0o755).await.unwrap().inode.unwrap().ino }
+    }))
+    .await;
+    async fn run(m: &MetaClient, dirs: &[u64], tag: &str) -> f64 {
+        let t = Instant::now();
+        let n = 200;
+        futures::future::join_all(dirs.iter().map(|&d| {
+            let m = m.clone();
+            let tag = tag.to_string();
+            async move {
+                for i in 0..n {
+                    let ino = m.create(d, &format!("{tag}{i}"), 0o644).await.unwrap().inode.unwrap().ino;
+                    m.setattr(SetAttrReq { ino, size: Some(4096), ..Default::default() }).await.unwrap();
+                }
+            }
+        }))
+        .await;
+        (dirs.len() * n * 2) as f64 / t.elapsed().as_secs_f64()
+    }
+    let one = run(&m, &dirs, "a").await;
+    let g1 = m.group_create(&c.peers).await.unwrap();
+    let g2 = m.group_create(&c.peers).await.unwrap();
+    for g in [g1, g2] {
+        eventually("group leader", 20, || async { m.group_members_of(g).await.is_ok_and(|i| i.leader.is_some()) }).await;
+    }
+    // Spread leadership: one group led per server if the elections allow.
+    m.move_buckets(0, Buckets::Some((0..NBUCKETS as u16).filter(|b| b % 3 == 1).collect()), g1).await.unwrap();
+    m.move_buckets(0, Buckets::Some((0..NBUCKETS as u16).filter(|b| b % 3 == 2).collect()), g2).await.unwrap();
+    eventually("moves", 60, || async { moves_done(&m).await }).await;
+    let three = run(&m, &dirs, "b").await;
+    println!("W6 bench: 1 group {one:.0} ops/s, 3 groups {three:.0} ops/s ({:.2}x)", three / one);
+}
