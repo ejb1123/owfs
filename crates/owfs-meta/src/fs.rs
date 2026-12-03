@@ -1213,7 +1213,7 @@ impl Fs {
                 Op::CredCreate { id: self.tenancy.next_cred, tenant, name, role, hash, now }
             }
             Op::MkNode { parent, name, ino: ALLOCATE, kind, mode, umask, uid, gid, rdev, target, now, layout } => {
-                Op::MkNode { parent, name, ino: self.next_ino, kind, mode, umask, uid, gid, rdev, target, now, layout }
+                Op::MkNode { ino: self.alloc_ino(fs_of(parent), parent), parent, name, kind, mode, umask, uid, gid, rdev, target, now, layout }
             }
             Op::AddNode { id: ALLOCATE_NODE, url } => Op::AddNode { id: self.next_node_id(), url },
             op => op,
@@ -1259,7 +1259,13 @@ impl Fs {
             | Op::Clone { ino, .. }
             | Op::SetAttr { ino, .. }
             | Op::CommitStripes { ino, .. }
-            | Op::Rollback { ino, .. } => vec![*ino],
+            | Op::Rollback { ino, .. }
+            | Op::MkNode { ino, .. }
+            | Op::SetAttrs { ino, .. }
+            | Op::Reap { ino } => vec![*ino],
+            // A replaced target goes (or becomes an orphan, still counted
+            // until reaped); an exchange changes nothing.
+            Op::Rename2 { new_parent, new_name, .. } => self.lookup(*new_parent, new_name).map(|i| vec![i.ino]).unwrap_or_default(),
             Op::Unlink { parent, name, .. } | Op::Rmdir { parent, name, .. } => {
                 self.lookup(*parent, name).map(|i| vec![i.ino]).unwrap_or_default()
             }
@@ -1277,10 +1283,30 @@ impl Fs {
         }
     }
 
+    /// Filesystem boundaries and quotas for the POSIX ops (posixfs's
+    /// `check_posix` does the rest).
+    fn check_posix_tenancy(&self, op: &Op) -> FsResult<()> {
+        let cross = |a: u64, b: u64| if fs_of(a) != fs_of(b) { Err(FsError::CrossDevice) } else { Ok(()) };
+        match op {
+            Op::MkNode { parent, ino, .. } => {
+                self.check_new_ino(*parent, *ino)?;
+                self.tenancy.check_quota(fs_of(*parent), Usage { bytes: 0, inodes: 1 })
+            }
+            Op::Link { ino, parent, .. } => cross(*ino, *parent),
+            Op::Rename2 { parent, new_parent, .. } => cross(*parent, *new_parent),
+            Op::SetAttrs { ino, size, .. } => match self.inodes.get(ino) {
+                Some(i) => self.check_grow(i, *size),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
     pub fn check(&self, op: &Op) -> FsResult<()> {
         if op.min_level() > self.level {
             return Err(FsError::NotSupported);
         }
+        self.check_posix_tenancy(op)?;
         match op {
             Op::MkNode { .. }
             | Op::Link { .. }
@@ -2653,5 +2679,62 @@ mod tests {
         assert_eq!(back.dump(), fs.dump());
         assert_eq!(back.tenancy().fs_usage(0), Usage { bytes: 777, inodes: 2 });
         assert_eq!(back.tenancy().filesystem(0).unwrap().name, "default");
+    }
+
+    #[test]
+    fn posix_ops_respect_filesystems_and_quotas() {
+        let mut fs = tenancy_fs();
+        let t = new_tenant(&mut fs, "acme", Quota { bytes: Some(100), inodes: None });
+        let a = new_filesystem(&mut fs, t, "a", Quota { bytes: None, inodes: Some(4) }).unwrap();
+        let b = new_filesystem(&mut fs, t, "b", Quota::default()).unwrap();
+        let (ra, rb) = (fs_root(a), fs_root(b));
+        let node = |parent: u64, name: &str, kind: Kind| Op::MkNode {
+            parent,
+            name: name.into(),
+            ino: ALLOCATE,
+            kind,
+            mode: 0o644,
+            umask: 0,
+            uid: 1,
+            gid: 1,
+            rdev: 0,
+            target: (kind == Kind::Symlink).then(|| "x".into()),
+            now: 1,
+            layout: Some(L),
+        };
+        let ino = |op: Op| match op {
+            Op::MkNode { ino, .. } => ino,
+            _ => unreachable!(),
+        };
+        let f = ino(exec(&mut fs, node(ra, "f", Kind::File)).unwrap());
+        assert_eq!(f, ra + 1, "numbered in its filesystem");
+        let l = ino(exec(&mut fs, node(ra, "l", Kind::Symlink)).unwrap());
+        assert_eq!(l, ra + 2);
+        let g = ino(exec(&mut fs, node(rb, "g", Kind::File)).unwrap());
+        // Links and renames stay inside a filesystem.
+        assert_eq!(exec(&mut fs, Op::Link { ino: f, parent: rb, name: "x".into(), now: 2 }), Err(FsError::CrossDevice));
+        let r2 = |p, n: &str, np, nn: &str| Op::Rename2 { parent: p, name: n.into(), new_parent: np, new_name: nn.into(), flags: 0, now: 3 };
+        assert_eq!(exec(&mut fs, r2(ra, "f", rb, "f")), Err(FsError::CrossDevice));
+        // A hard link is one more name, not one more inode.
+        exec(&mut fs, Op::Link { ino: f, parent: ra, name: "f2".into(), now: 2 }).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(a), Usage { bytes: 0, inodes: 3 });
+        exec(&mut fs, node(ra, "p", Kind::Fifo)).unwrap();
+        assert_eq!(exec(&mut fs, node(ra, "q", Kind::Fifo)), Err(FsError::QuotaExceeded));
+        // Growing through SetAttrs counts against the tenant's bytes.
+        let grow = |ino, size| Op::SetAttrs { ino, mode: None, uid: None, gid: None, size: Some(size), atime_ns: None, mtime_ns: None, now: 4 };
+        exec(&mut fs, grow(f, 60)).unwrap();
+        assert_eq!(exec(&mut fs, grow(g, 41)), Err(FsError::QuotaExceeded));
+        exec(&mut fs, grow(g, 40)).unwrap();
+        // Replacing by rename frees the victim; orphan + reap frees too.
+        exec(&mut fs, r2(ra, "p", ra, "l")).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(a), Usage { bytes: 60, inodes: 3 });
+        exec(&mut fs, Op::Unlink { parent: ra, name: "f2".into(), now: 5 }).unwrap();
+        exec(&mut fs, Op::Orphan { parent: ra, name: "f".into(), now: 5 }).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(a), Usage { bytes: 60, inodes: 3 }, "an orphan still holds its space");
+        exec(&mut fs, Op::Reap { ino: f }).unwrap();
+        assert_eq!(fs.tenancy().fs_usage(a), Usage { bytes: 0, inodes: 2 });
+        // Same usage after snapshot/restore.
+        let back = Fs::restore(fs.snapshot());
+        assert_eq!(back.dump(), fs.dump());
     }
 }

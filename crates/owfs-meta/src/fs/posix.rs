@@ -407,7 +407,7 @@ impl Fs {
                     self.inodes.get_mut(&parent).unwrap().nlink += 1;
                 }
                 self.link(parent, name, ino, now);
-                self.next_ino = self.next_ino.max(ino + 1);
+                self.note_ino(ino); // per-filesystem counter (tenancy)
             }
             Op::Link { ino, parent, name, now } => {
                 self.link(parent, name, ino, now);
