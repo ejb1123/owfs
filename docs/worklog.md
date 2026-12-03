@@ -2,6 +2,15 @@
 
 ## 2026-12-03
 
+**posixfs W7 (reader caching, revoke on first write):** cache grants in
+the leader (read shared, write exclusive), revokes delivered by long poll,
+FUSE keep_cache while granted + inval_inode on revoke, cached after close
+up to 4096 files, write grants wait out a new leader's grace. First FUSE
+run caught a real bug: the grant was given back at close, so a later write
+revoked nobody and the next open reused stale kernel pages; grants now
+outlive the open. pjdfstest still 8798/8798, two-mount checks pass, 254
+workspace tests green.
+
 **Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
 servers can be drained (`owfsctl node drain ID --wait --remove`): new data
 avoids them at once, the manager's drain pass copies stripe shards and

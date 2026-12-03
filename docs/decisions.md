@@ -243,3 +243,12 @@ Per-block CRC32C of the logical data goes in the (erasure-coded) summary,
 apart from the data, to catch lost and misdirected writes (WEKA research
 notes). Written from `LEVEL_REDUCE` on for all segment volumes; verified by
 the read path (readpath).
+
+### 2026-12-03 — Reader caching with grants revoked on first write (W7)
+Clients keep file data cached (also after close, like NFS delegations)
+while they hold a grant from the leader; the first write elsewhere revokes
+it through a long poll. Chosen over shorter TTLs or always-revalidate
+because repeated reads then cost nothing, and correctness doesn't depend on
+clocks. Cost: a writer waits for every reader's revoke, up to one lease TTL
+(10 s) if a reader is unreachable; write grants wait out the grace period
+after a leader change.

@@ -185,6 +185,17 @@ impl MetaClient {
     pub async fn unlock(&self, req: &owfs_meta::lock_api::UnlockReq) -> Result<(), ClientError> {
         self.post("/unlock", req).await
     }
+    /// Ask for a cache grant (W7); waits a few seconds server-side for holders.
+    pub async fn grant(&self, req: &owfs_meta::lock_api::GrantReq) -> Result<owfs_meta::lock_api::GrantResp, ClientError> {
+        self.post("/grant", req).await
+    }
+    pub async fn grant_release(&self, req: &owfs_meta::lock_api::GrantReq) -> Result<(), ClientError> {
+        self.post("/grant/release", req).await
+    }
+    /// Long poll for revokes (also renews the session).
+    pub async fn session_events(&self, id: u64) -> Result<owfs_meta::lock_api::EventsResp, ClientError> {
+        self.post("/session/events", &owfs_meta::lock_api::SessionReq { id }).await
+    }
     /// This client has `ino` open (keeps it alive as an orphan if unlinked).
     pub async fn open_ref(&self, session: u64, ino: u64) -> Result<(), ClientError> {
         self.post("/open", &owfs_meta::lock_api::OpenReq { session, ino }).await

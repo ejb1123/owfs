@@ -82,6 +82,26 @@ for _ in $(seq 100); do mountpoint -q "$MNT" && break; sleep 0.1; done
 mountpoint -q "$MNT" || { echo "mount did not appear"; tail $W/fuse.log; exit 1; }
 echo "mounted $MNT (fuse pid $FUSE_PID)"
 
+# Two mounts (W7: reader caching revoked by the first write elsewhere).
+MNT2=$W/mnt2
+mkdir -p "$MNT2"
+sudo env OWFS_TOKEN="$OWFS_TOKEN" $BIN/owfs-fuse --meta http://127.0.0.1:$BASE --allow-other "$MNT2" >$W/fuse2.log 2>&1 &
+FUSE2_PID=$!
+for _ in $(seq 100); do mountpoint -q "$MNT2" && break; sleep 0.1; done
+two_ok=1
+w7() { if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1: got [$2], want [$3]"; two_ok=0; fi; }
+echo "== two mounts"
+echo v1 | sudo tee "$MNT/shared" >/dev/null
+w7 "second mount reads" "$(sudo cat "$MNT2/shared")" v1
+w7 "cached read" "$(sudo cat "$MNT2/shared")" v1
+echo v2-longer | sudo tee "$MNT/shared" >/dev/null
+w7 "write on one mount is seen by the other's cache" "$(sudo cat "$MNT2/shared")" v2-longer
+sudo bash -c "exec 3<'$MNT2/shared'; read -r a <&3; echo v3-held | tee '$MNT/shared' >/dev/null; cat '$MNT2/shared'" > $W/held.txt
+w7 "reader holding the file open sees the new data" "$(cat $W/held.txt)" v3-held
+for i in $(seq 20); do echo "round $i" | sudo tee "$MNT/shared" >/dev/null; got=$(sudo cat "$MNT2/shared"); [ "$got" = "round $i" ] || break; done
+w7 "20 alternating write/read rounds" "$got" "round 20"
+sudo fusermount3 -u "$MNT2" 2>/dev/null; sudo kill $FUSE2_PID 2>/dev/null
+
 TESTS=("$@")
 [ ${#TESTS[@]} -eq 0 ] && TESTS=(tests)
 ARGS=()
@@ -94,4 +114,5 @@ grep -E "^/.*\.t \.\." $W/prove.log | grep -v " ok$" > $W/summary.txt
 grep -E "^Failed|^Result|^Files=" $W/prove.log >> $W/summary.txt
 tail -n 40 $W/prove.log
 echo "--- failing files: $(grep -c '\.t \.\.' $W/summary.txt)"
+[ $two_ok = 1 ] || { echo "two-mount checks failed"; exit 1; }
 exit $rc
