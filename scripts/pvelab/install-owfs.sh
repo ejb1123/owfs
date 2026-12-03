@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Install owfs + the Proxmox plugin from this tree onto the lab nodes and
+# add the two storage entries. Runs on the dev server, in the synced tree:
+#   scripts/remote.sh run 'scripts/pvelab/install-owfs.sh'
+# (builds the release binaries and .debs first; sudo for the lab key/token).
+#
+#   owfs      stripes layout, QEMU attaches over NBD (owfs-nbd socket)
+#   owfs-seg  segments layout, disks mapped with owfs-ublk
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+source scripts/pvelab/lab.env
+SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
+
+if [ "${SKIP_BUILD:-0}" != 1 ]; then
+  log "cargo build --release + packaging/build-deb.sh"
+  source ~/.cargo/env 2>/dev/null || true
+  cargo build --release -q
+  packaging/build-deb.sh >/dev/null
+fi
+DEBS=(target/debian/owfs_*_amd64.deb target/debian/libpve-storage-owfs-perl_*_all.deb)
+ls "${DEBS[@]}" >/dev/null
+
+# root-only files on the server (read, never modified)
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+$SUDO cat "$SSH_KEY" > "$TMP/key"; chmod 600 "$TMP/key"; SSH_KEY=$TMP/key
+$SUDO cat /etc/owfs/token > "$TMP/token"; chmod 600 "$TMP/token"
+
+for n in "${NODES[@]}"; do
+  log "$n: install $(basename "${DEBS[0]}") $(basename "${DEBS[1]}")"
+  nssh "$n" 'rm -rf /root/owfs-debs; mkdir -p /root/owfs-debs /etc/owfs'
+  nscp "${DEBS[@]}" "root@${NODE_IP[$n]}:/root/owfs-debs/"
+  nscp "$TMP/token" "root@${NODE_IP[$n]}:/etc/owfs/token"
+  nssh "$n" bash -s <<SH
+set -e
+chmod 600 /etc/owfs/token
+# reinstall even when the version string is unchanged (dev builds)
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall /root/owfs-debs/*.deb >/dev/null 2>&1 || \
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall /root/owfs-debs/*.deb
+if grep -q '^OWFS_META=' /etc/owfs/owfs.env; then
+  sed -i 's#^OWFS_META=.*#OWFS_META=$OWFS_META_URLS#' /etc/owfs/owfs.env
+else
+  echo 'OWFS_META=$OWFS_META_URLS' >> /etc/owfs/owfs.env
+fi
+echo ublk_drv > /etc/modules-load.d/owfs-ublk.conf; modprobe ublk_drv
+modprobe nbd
+systemctl enable owfs-nbd >/dev/null 2>&1; systemctl restart owfs-nbd
+systemctl restart pvedaemon pveproxy pvestatd
+# reachability of the owfs cluster (metadata + chunk servers)
+for p in 7000 7001 7002 7100 7101 7102 7103 7104; do
+  timeout 3 bash -c "</dev/tcp/172.16.1.12/\$p" || { echo "$n: 172.16.1.12:\$p unreachable" >&2; exit 1; }
+done
+for i in \$(seq 20); do [ -S /run/owfs/nbd.sock ] && break; sleep 0.5; done
+systemctl is-active owfs-nbd >/dev/null && [ -S /run/owfs/nbd.sock ] || { journalctl -u owfs-nbd -n 20 --no-pager; exit 1; }
+SH
+  log "$n: owfs $(nssh "$n" "dpkg-query -W -f='\${Version}' owfs"), owfs-nbd active, 172.16.1.12:7000-7002,7100-7104 reachable"
+done
+
+first=${NODES[0]}
+add() {  # name, extra args
+  local name=$1; shift
+  if nssh "$first" "pvesm status --storage $name" >/dev/null 2>&1; then
+    log "storage $name exists"
+  else
+    log "pvesm add owfs $name $*"
+    nssh "$first" "pvesm add owfs $name --owfs-meta $OWFS_META_URLS --content images,rootdir --shared 1 $*"
+  fi
+}
+add owfs
+add owfs-seg --owfs-layout segments --owfs-attach ublk
+nssh "$first" pvesm status
