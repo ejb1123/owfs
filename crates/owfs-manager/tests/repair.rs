@@ -438,7 +438,7 @@ async fn rebalances_segment_epochs_and_scrubs_stale_copies() {
     };
     let mut image = vec![0u8; 4 << 20];
     for r in 0..3u64 {
-        let mut w = open(true).await;
+        let w = open(true).await;
         let off = (r as usize) << 20;
         let d = sample(1 << 20).iter().map(|b| b.wrapping_add(r as u8)).collect::<Vec<u8>>();
         w.write(off as u64, &d).await.unwrap();
@@ -455,7 +455,7 @@ async fn rebalances_segment_epochs_and_scrubs_stale_copies() {
     }
     // One more writer: its epoch is spread by domain from the start, and it
     // seals the previous newest so that one can be rebalanced too.
-    let mut w = open(true).await;
+    let w = open(true).await;
     let d = sample(1 << 20);
     w.write(3 << 20, &d).await.unwrap();
     w.flush().await.unwrap();
