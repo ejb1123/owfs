@@ -260,6 +260,9 @@ pub struct StripeCache {
     /// Log data replayed for reading (we're not the writer): stripe -> full
     /// contents including logged-but-not-written-back bytes.
     overlay: HashMap<u64, Vec<u8>>,
+    /// Write-lease generation sent with commits and WAL starts, so a writer
+    /// whose lease went to someone else is refused (design-fencing.md).
+    fence: Option<u64>,
 }
 
 /// Make `data` encrypt/decrypt file `inode` with its current keys (or not,
@@ -280,6 +283,11 @@ async fn install_keys(data: &Client, inode: &owfs_meta::fs::Inode) -> Result<(),
 }
 
 impl StripeCache {
+    /// The write-lease generation this writer holds (from the lease grant).
+    pub fn set_fence(&mut self, gen: Option<u64>) {
+        self.fence = gen;
+    }
+
     pub async fn open(
         meta: MetaClient,
         data: Client,
@@ -287,6 +295,7 @@ impl StripeCache {
         growable: bool,
         max_dirty: usize,
     ) -> Result<Self, ClientError> {
+        data.ensure_tier(&meta);
         let inode = meta.inode(ino).await?;
         let data = data.for_inode(&inode)?; // the file's own layout
         install_keys(&data, &inode).await?;
@@ -307,6 +316,7 @@ impl StripeCache {
             clean: Default::default(),
             wal: None,
             overlay: HashMap::new(),
+            fence: None,
         };
         // A writer may have crashed with acknowledged writes only in its log.
         cache.replay_wal(false).await?;
@@ -322,6 +332,7 @@ impl StripeCache {
 
     /// Read-only view of snapshot `name` of a file or volume.
     pub async fn open_snapshot(meta: MetaClient, data: Client, ino: u64, name: &str) -> Result<Self, ClientError> {
+        data.ensure_tier(&meta);
         let inode = meta.inode(ino).await?;
         let data = data.for_inode(&inode)?; // the file's own layout
         let snap = meta.snapshot_map(ino, name).await?;
@@ -342,6 +353,7 @@ impl StripeCache {
             clean: Default::default(),
             wal: None,
             overlay: HashMap::new(),
+            fence: None,
         })
     }
 
@@ -772,7 +784,7 @@ impl StripeCache {
             if nodes.len() < WAL_QUORUM {
                 return Err(ClientError::Meta("not enough nodes for a write-ahead log".into()));
             }
-            let inode = self.meta.wal_start(ino, nodes).await?.inode.expect("inode exists");
+            let inode = self.meta.wal_start_fenced(ino, nodes, self.fence).await?.inode.expect("inode exists");
             let started = inode.wal.expect("wal just started");
             let w = self.wal.as_mut().unwrap();
             (w.epoch, w.nodes, w.seq, w.applied) = (started.epoch, started.nodes, 0, 0);
@@ -942,7 +954,7 @@ impl StripeCache {
                 e
             }
             None => {
-                let req = CommitReq { ino, stripes: written.clone(), size: size_dirty.then_some(size), wal: wal_mark, fence: None };
+                let req = CommitReq { ino, stripes: written.clone(), size: size_dirty.then_some(size), wal: wal_mark, fence: self.fence };
                 match self.meta.commit(req).await {
                     Ok(m) => {
                         self.committed(&slots, size, wal_mark, retiring, written, m);
@@ -957,6 +969,16 @@ impl StripeCache {
                 }
             }
         };
+        if matches!(e, ClientError::Fs(owfs_meta::fs::FsError::Stale)) && self.fence.is_some() {
+            // Fenced off: another writer holds the lease now. Retrying would
+            // never succeed (and must not): drop what's in flight. Whatever
+            // was acknowledged is in the log the new writer replayed.
+            for b in self.batches.drain(..).collect::<Vec<_>>() {
+                let _ = b.task.await; // its versions become orphans
+            }
+            tracing::error!(ino, "write-back refused: the write lease belongs to another writer now");
+            return Err(e);
+        }
         // Undo: oldest first, so newer copies overwrite older ones; the
         // current dirty set is newest of all.
         let mut back: BTreeMap<u64, Slot> = BTreeMap::new();
@@ -991,7 +1013,7 @@ impl StripeCache {
                 if w.version == 0 {
                     map.remove(&w.stripe);
                 } else {
-                    map.insert(w.stripe, StripeLoc { ino, version: w.version, nodes: w.nodes });
+                    map.insert(w.stripe, StripeLoc { ino, version: w.version, nodes: w.nodes, tier: None });
                 }
             }
             let first_gone = size.div_ceil(sb);
