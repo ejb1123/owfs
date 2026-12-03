@@ -244,6 +244,23 @@ impl MetaClient {
     pub async fn set_node_domain(&self, id: u32, domain: &str) -> Result<(), ClientError> {
         self.post("/nodes/domain", &owfs_meta::NodeDomainReq { id, domain: domain.into() }).await
     }
+    /// Start (`true`) or stop draining a node (see `Op::SetNodeDrain`).
+    pub async fn set_node_drain(&self, id: u32, drain: bool) -> Result<(), ClientError> {
+        self.post("/nodes/drain", &owfs_meta::NodeDrainReq { id, drain }).await
+    }
+    /// Unregister a drained or Out node nothing references any more.
+    pub async fn remove_node(&self, id: u32) -> Result<(), ClientError> {
+        self.post("/nodes/remove", &owfs_meta::NodeIdReq { id }).await
+    }
+    /// What metadata still places on each node.
+    pub async fn node_refs(&self) -> Result<Vec<(u32, owfs_meta::fs::NodeRefs)>, ClientError> {
+        self.get("/nodes/refs").await
+    }
+    /// Move a volume's write-ahead-log replicas (conditional: ESTALE if the
+    /// log moved on from `epoch` or `old`).
+    pub async fn update_wal_placement(&self, ino: u64, epoch: u64, old: Vec<u32>, nodes: Vec<u32>) -> Result<Mutated, ClientError> {
+        self.post("/wal/placement", &owfs_meta::WalPlacementReq { ino, epoch, old, nodes }).await
+    }
     /// Commit newly written stripe versions (the commit point of a write).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, ClientError> {
         self.post("/commit", &req).await

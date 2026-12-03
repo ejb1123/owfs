@@ -53,8 +53,8 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 16 | later | Clients | NFS v3/v4, SMB, S3 front ends; full POSIX (locks, xattrs, ACLs) | |
 | 17 | later | Features | Multiple filesystems, quotas, tenants, encryption at rest | |
 | 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | |
-| 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); online drive add/remove not yet |
-| 20 | later | Testing | Offline `fsck`, fault injection, Jepsen-style tests | |
+| 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); drives: `owfsctl node add` (probed), `node drain`/`remove` (manager copies everything off while it's readable; [design](design-drain-fsck.md)) |
+| 20 | wip | Testing | Offline `fsck`, fault injection, Jepsen-style tests | `owfs-fsck`: journals + chunk stores offline, safe `--repair`, `owfsctl fsck mark-lost` ([design](design-drain-fsck.md)); fault injection/Jepsen: chaos agent |
 | 21 | later | Clients | Kubernetes CSI driver | |
 | 22 | done | Clients | Online resize of attached disks | ublk grows live (UPDATE_SIZE, SIGHUP to re-check at once); QEMU's NBD client can't, so online resize needs `owfs-attach ublk`. Validated on real Proxmox |
 
