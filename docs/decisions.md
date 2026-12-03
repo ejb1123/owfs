@@ -243,3 +243,12 @@ Per-block CRC32C of the logical data goes in the (erasure-coded) summary,
 apart from the data, to catch lost and misdirected writes (WEKA research
 notes). Written from `LEVEL_REDUCE` on for all segment volumes; verified by
 the read path (readpath).
+
+### 2026-12-03 — Placement weighted by free space, not just hashed
+New stripes and segment epochs rank nodes by weighted rendezvous (weight =
+quantized free fraction x a load factor for nodes with far more writes in
+flight). Rejected: picking the k+m emptiest nodes outright (herds every
+writer onto the same nodes and loses rendezvous' spread and rebuild
+parallelism); a background-only rebalancer (fills full nodes first, then
+moves data, doubling the writes). Quantizing free space keeps placement
+identical to plain rendezvous on an even cluster.

@@ -306,3 +306,39 @@ async fn filesystem_default_layout_applies_to_its_files() {
     let req = owfs_meta::access::FsCreateReq { layout: Some(Layout { data: 16, parity: 4, chunk_size: 0 }), name: "w2".into(), ..req };
     assert!(meta.fs_create(&req).await.is_err());
 }
+
+/// W5: new data goes preferentially to emptier nodes (weighted by free
+/// space), with every stripe still on distinct nodes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn placement_prefers_emptier_nodes() {
+    let c = Cluster::start(12).await;
+    let dc = c.dc().await;
+    // Fill nodes 0..4 to ~75% (32 MiB drives) with unrelated chunks.
+    let junk = vec![0xa5u8; 65536];
+    for node in 0..4u32 {
+        for i in 0..380u64 {
+            let id = owfs_core::ChunkId { stripe: StripeId { inode: 999_999, stripe: i }, version: 1, index: node as u8 };
+            assert!(dc.put_shard(node, &id, junk.clone()).await);
+        }
+    }
+    dc.refresh_load().await;
+    assert!(dc.node_free(0).unwrap() < 0.3 && dc.node_free(5).unwrap() > 0.9, "{:?} {:?}", dc.node_free(0), dc.node_free(5));
+
+    let ino = c.meta().create(ROOT, "f", 0o644).await.unwrap().inode.unwrap().ino;
+    let data = sample(200 * 4 * 16384, 3); // 200 stripes of 4+2
+    let mut cache = StripeCache::open(c.meta(), dc.clone(), ino, true, 1000).await.unwrap();
+    cache.write(0, &data).await.unwrap();
+    cache.flush().await.unwrap();
+    let mut per_node = [0usize; 12];
+    for p in c.placements(ino).await {
+        assert_eq!(p.iter().collect::<std::collections::HashSet<_>>().len(), 6, "distinct: {p:?}");
+        for n in p {
+            per_node[n as usize] += 1;
+        }
+    }
+    let full: usize = per_node[..4].iter().sum::<usize>() / 4;
+    let empty: usize = per_node[4..].iter().sum::<usize>() / 8;
+    // Free ~0.25 vs ~1.0: full nodes get well under half the shards each.
+    assert!(full * 2 < empty, "full nodes {full} vs empty {empty} shards each: {per_node:?}");
+    assert_eq!(c.read_file(ino, 0, data.len() as u64).await, data);
+}

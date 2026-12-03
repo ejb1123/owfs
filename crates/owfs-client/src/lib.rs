@@ -18,6 +18,7 @@
 pub mod cache;
 mod degraded;
 pub mod layouts;
+pub mod load;
 pub mod meta;
 pub mod reduce;
 pub mod seglog;
@@ -26,7 +27,7 @@ pub use layouts::FileClients;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_core::layout::StripeLayout;
-use owfs_core::placement::{rank_nodes, spread_domains, PlacementError};
+use owfs_core::placement::{rank_nodes, rank_weighted, spread_domains, PlacementError};
 use owfs_core::{ChunkId, NodeId, StripeId};
 use owfs_ec::{decode_stripe, encode_stripe, reconstruct_all, EcError};
 use owfs_meta::fs::{FreedStripe, NodeInfo, NodeState, StripeLoc, StripeWrite, NO_NODE};
@@ -132,6 +133,8 @@ pub struct Client {
     /// Binary data-protocol connection pools, per node (keyed with its URL
     /// so a node that moves gets a fresh pool).
     wire: Arc<RwLock<HashMap<u32, (String, Arc<owfs_wire::WireClient>)>>>,
+    /// Free space and write load per node, for placement (load.rs).
+    load: Arc<load::LoadTable>,
     layout: StripeLayout,
     quorum: WriteQuorum,
     http: reqwest::Client,
@@ -167,6 +170,7 @@ impl Client {
         Ok(Self {
             nodes: Arc::new(RwLock::new(t)),
             wire: Arc::default(),
+            load: Arc::default(),
             layout,
             quorum: WriteQuorum::All,
             http,
@@ -226,7 +230,16 @@ impl Client {
         let t = self.nodes.read().unwrap();
         let ids: Vec<NodeId> =
             t.state.iter().filter(|(id, s)| **s != NodeState::Out && !t.draining.contains(id)).map(|(&id, _)| NodeId(id)).collect();
-        let ranked: Vec<u32> = rank_nodes(sid.key(), &ids).into_iter().map(|n| n.0).collect();
+        // By free space and write load when they differ (load.rs), else
+        // plain rendezvous.
+        self.maybe_refresh_load();
+        let ranked: Vec<u32> = match self.load.weights(&ids) {
+            Some(w) => rank_weighted(sid.key(), &ids, |n| w[&n.0]),
+            None => rank_nodes(sid.key(), &ids),
+        }
+        .into_iter()
+        .map(|n| n.0)
+        .collect();
         let (up, down): (Vec<u32>, Vec<u32>) = ranked.into_iter().partition(|id| t.state[id] == NodeState::Up);
         let mut out = spread_domains(&up, |n| t.domain_key(n));
         out.extend(spread_domains(&down, |n| t.domain_key(n)));
@@ -272,6 +285,7 @@ impl Client {
 
     pub async fn put_shard(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> bool {
         let Some(w) = self.wire(node) else { return false };
+        let _busy = self.load.start_write(node);
         matches!(w.put(c, data).await, Ok(owfs_wire::Status::Ok))
     }
 
