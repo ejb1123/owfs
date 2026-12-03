@@ -284,3 +284,24 @@ Live cluster, same day vs phase2: seq write +14% at -17% CPU/GiB, seq read
 the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
+
+**Protocol gateways, round 1 (agent gateway):** design in
+[design-gateways.md](design-gateways.md). New crates: `owfs-vfs`
+(protocol-neutral inode API + in-memory `MemFs` with POSIX permissions,
+sticky/setgid rules, links, xattrs, byte-range locks, open-unlinked files),
+`owfs-nfs` (`owfs-nfsd`: own ONC RPC/XDR; MOUNT v3; all NFSv3 procedures;
+NFSv4.1/4.2 with sessions and an exactly-once reply cache, open/lock state,
+share reservations, a pseudo filesystem over the exports, grace period with
+`--state-dir`), `owfs-s3gw` (`owfs-s3d` on the `s3s` crate: buckets =
+directories, objects = files, metadata in `user.s3.*` xattrs, multipart
+uploads in a hidden directory, listing that walks directories in key
+order), `owfs-capi` (`libowfs_gw.so`, C ABI) and `samba/vfs_owfs.c`.
+Real clients on the dev server, in-memory backend:
+`scripts/gateway/nfs-client-test.sh` (Linux kernel client, NFS v3, v4.1,
+v4.2: random I/O vs a reference file, links, symlinks, fifos, 600-entry
+readdir, unprivileged/sticky permission checks, fcntl locks between
+processes, v3 writes seen by v4.2) and `scripts/gateway/s3-client-test.sh`
+(boto3: SigV4, 40 MiB multipart + parallel ranged download, delimiter
+listing, pagination, copy, tagging, bad signatures, per-user permissions):
+all pass. A gateway-created S3 root is mode 1777 so any S3 user can create
+buckets.
