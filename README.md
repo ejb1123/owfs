@@ -144,10 +144,35 @@ New stripes spread over domains; the manager re-spreads old ones.
 `owfsctl health` reports whether every stripe survives losing a whole domain
 (4+2 needs at least 3 domains).
 
+## Filesystems, quotas, tenants
+
+A cluster starts with one tenant and one filesystem, both `default`
+(everything created before filesystems existed lives there). After
+`owfsctl cluster upgrade`:
+
+```sh
+owfsctl tenant create acme --max-bytes 50T          # cluster token only
+owfsctl fs create vms --tenant acme --volume-layout segments --max-bytes 20T
+owfsctl token create ci --tenant acme --role user   # printed once
+owfsctl --fs acme/vms volume create disk0 --size 100G   # or name it acme/vms/disk0
+owfsctl fs usage acme/vms
+```
+
+Quotas count provisioned size (a 100 GiB sparse volume counts 100 GiB) and
+objects; going over fails the create or resize with EDQUOT. A host given a
+tenant token (in `/etc/owfs/token`) sees only that tenant's filesystems:
+other tenants' volumes don't exist for it. Volume names take `fs/vol`
+anywhere (owfs-nbd, the Proxmox plugin), or set `OWFS_FS`. Roles: `admin`
+(manage the tenant's filesystems and tokens), `user`, `readonly`. See
+[docs/design-tenancy.md](docs/design-tenancy.md). Not yet: chunk servers
+still take only the cluster token, so volume I/O from a host holding just a
+tenant token needs the data-path capabilities that are in progress.
+
 ## Security
 
 Every API requires the cluster token (`Authorization: Bearer`, from
-`$OWFS_TOKEN`, `$OWFS_TOKEN_FILE` or `/etc/owfs/token`). It authenticates but
+`$OWFS_TOKEN`, `$OWFS_TOKEN_FILE` or `/etc/owfs/token`), or on the metadata
+service a tenant token (see above). It authenticates but
 doesn't encrypt: keep the storage network private until TLS lands.
 
 ## Single storage server

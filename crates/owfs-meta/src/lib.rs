@@ -10,9 +10,18 @@
 //! Volumes for block devices / Proxmox are plain files under a reserved
 //! directory, so they need nothing special here.
 
+pub mod acl;
 pub mod fs;
+pub mod posix_api;
 pub mod journal;
+pub mod offline;
+pub mod lock_api;
+pub mod locks;
 pub mod raft;
+pub mod tenancy;
+pub mod access;
+
+pub use access::Caller;
 
 use axum::{
     extract::{Path, State},
@@ -53,6 +62,10 @@ pub enum MetaError {
     /// Version/upgrade problem, with a message for the operator.
     #[error("{0}")]
     Upgrade(String),
+    /// A request that can't be served as asked (e.g. a layout the cluster
+    /// can't place), with a message for the operator. HTTP 422 `EINVAL: ...`.
+    #[error("{0}")]
+    Invalid(String),
 }
 
 pub struct MetaService {
@@ -60,6 +73,8 @@ pub struct MetaService {
     journal: Journal,
     layout: Layout,
     leases: std::sync::Mutex<HashMap<u64, WriteLease>>,
+    /// Client sessions and file locks (soft state, see lock_api).
+    locks: lock_api::LockService,
     started: std::sync::Mutex<Instant>,
     raft: RaftConfig,
     core: std::sync::Mutex<Core>,
@@ -151,12 +166,32 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::EpochFree { ino, .. }
         | Op::SegSnapshot { ino, .. }
         | Op::SegSnapshotDelete { ino, .. }
-        | Op::MapCheckpoint { ino, .. } => Some(*ino),
-        Op::Rename { new_parent, new_name, .. } => fs.lookup(*new_parent, new_name).ok().map(|i| i.ino),
+        | Op::MapCheckpoint { ino, .. }
+        | Op::SetReduce { ino, .. }
+        | Op::UpdateWalPlacement { ino, .. }
+        | Op::MkNode { ino, .. }
+        | Op::Link { ino, .. }
+        | Op::SetAttrs { ino, .. }
+        | Op::SetXattr { ino, .. }
+        | Op::RemoveXattr { ino, .. } => Some(*ino),
+        Op::Reap { .. } | Op::Orphan { .. } => None,
+        Op::Rename { new_parent, new_name, .. } | Op::Rename2 { new_parent, new_name, .. } => {
+            fs.lookup(*new_parent, new_name).ok().map(|i| i.ino)
+        }
         Op::Unlink { .. } | Op::Rmdir { .. } | Op::AddNode { .. } | Op::SetNodeState { .. }
         | Op::SetNodeDomain { .. }
+        | Op::SetNodeDrain { .. }
+        | Op::RemoveNode { .. }
         | Op::Noop
-        | Op::SetLevel { .. } => None,
+        | Op::SetLevel { .. }
+        | Op::TenantCreate { .. }
+        | Op::TenantUpdate { .. }
+        | Op::TenantDelete { .. }
+        | Op::FsUpdate { .. }
+        | Op::FsDelete { .. }
+        | Op::CredCreate { .. }
+        | Op::CredDelete { .. } => None,
+        Op::FsCreate { id, .. } => Some(tenancy::fs_root(*id)),
     };
     Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
 }
@@ -244,6 +279,7 @@ impl MetaService {
             journal,
             layout,
             leases: Default::default(),
+            locks: Default::default(),
             started: std::sync::Mutex::new(Instant::now()),
             raft,
             core: std::sync::Mutex::new(core),
@@ -385,9 +421,58 @@ impl MetaService {
     pub async fn mkdir(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
         self.mutate(|now| Op::Mkdir { parent, name: name.into(), ino: ALLOCATE, mode, now }).await
     }
+    /// Layout for a new file in directory `parent`: its filesystem's
+    /// default, else the server's.
+    pub(crate) async fn fs_layout(&self, parent: u64) -> Layout {
+        self.fs.lock().await.tenancy().filesystem(tenancy::fs_of(parent)).ok().and_then(|f| f.layout).unwrap_or(self.layout)
+    }
+
     pub async fn create(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
-        let layout = self.layout;
+        self.create_with_layout(parent, name, mode, None).await
+    }
+
+    /// Create a file with an explicit erasure-coding layout (`None`: this
+    /// server's default). A chunk size of 0 means the default chunk size.
+    /// A layout other than the default needs `LEVEL_FILE_LAYOUT`, must be
+    /// valid, and must fit on the nodes that aren't out.
+    pub async fn create_with_layout(&self, parent: u64, name: &str, mode: u32, layout: Option<Layout>) -> Result<Mutated, MetaError> {
+        // Explicit request > the filesystem's default > this server's default.
+        let layout = match layout {
+            Some(l) => Some(l),
+            None => self.fs.lock().await.tenancy().filesystem(tenancy::fs_of(parent)).ok().and_then(|f| f.layout),
+        };
+        let layout = self.resolve_layout(layout).await?;
         self.mutate(|now| Op::Create { parent, name: name.into(), ino: ALLOCATE, mode, now, layout }).await
+    }
+
+    /// The layout a create asking for `want` gets, or why it can't.
+    pub async fn resolve_layout(&self, want: Option<Layout>) -> Result<Layout, MetaError> {
+        let Some(mut l) = want else { return Ok(self.layout) };
+        if l.chunk_size == 0 {
+            l.chunk_size = self.layout.chunk_size;
+        }
+        if l == self.layout {
+            return Ok(l);
+        }
+        l.validate().map_err(|e| MetaError::Invalid(format!("layout {l}: {e}")))?;
+        let fs = self.fs.lock().await;
+        if fs.level() < fs::LEVEL_FILE_LAYOUT {
+            return Err(MetaError::Upgrade(format!(
+                "layouts other than the default ({}) need cluster feature level {}: upgrade every node, then `owfsctl cluster upgrade`",
+                self.layout,
+                fs::LEVEL_FILE_LAYOUT
+            )));
+        }
+        let members = fs.nodes().iter().filter(|n| n.state != NodeState::Out).count();
+        if l.width() > members {
+            return Err(MetaError::Invalid(format!("layout {l} needs {} chunk servers, the cluster has {members}", l.width())));
+        }
+        Ok(l)
+    }
+
+    /// The layout new files get unless they ask for another.
+    pub fn default_layout(&self) -> Layout {
+        self.layout
     }
     pub async fn unlink(&self, parent: u64, name: &str) -> Result<Mutated, MetaError> {
         self.mutate(|now| Op::Unlink { parent, name: name.into(), now }).await
@@ -434,6 +519,35 @@ impl MetaService {
         self.mutate(|_| Op::SetNodeDomain { id, domain: domain.to_string() }).await.map(|_| ())
     }
 
+    /// Start or stop draining a node (needs `LEVEL_DRAIN`). Starting is
+    /// refused (EBUSY) if fewer other nodes would be left taking new data
+    /// than the widest layout in use needs.
+    pub async fn set_node_drain(&self, id: u32, drain: bool) -> Result<(), MetaError> {
+        let keep = {
+            let fs = self.fs.lock().await;
+            fs.widest_layout().max(self.layout.data as u32 + self.layout.parity as u32)
+        };
+        self.mutate(|_| Op::SetNodeDrain { id, drain, keep }).await.map(|_| ())
+    }
+
+    /// Unregister a drained (or Out) node that metadata no longer
+    /// references (EBUSY otherwise). Needs `LEVEL_DRAIN`.
+    pub async fn remove_node(&self, id: u32) -> Result<(), MetaError> {
+        self.mutate(|_| Op::RemoveNode { id }).await.map(|_| ())
+    }
+
+    /// What metadata still places on each node.
+    pub async fn node_refs(&self) -> Result<Vec<(u32, fs::NodeRefs)>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.node_refs().into_iter().collect())
+    }
+
+    /// Move a volume's write-ahead-log replicas (conditional, see
+    /// `Op::UpdateWalPlacement`).
+    pub async fn update_wal_placement(&self, r: WalPlacementReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::UpdateWalPlacement { ino: r.ino, epoch: r.epoch, old: r.old, nodes: r.nodes }).await
+    }
+
     /// Commit point of a write (see `Op::CommitStripes`).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, MetaError> {
         self.mutate(|now| Op::CommitStripes { ino: req.ino, stripes: req.stripes, size: req.size, now, wal: req.wal }).await
@@ -467,6 +581,11 @@ impl MetaService {
     }
     pub async fn seg_snapshot_delete(&self, ino: u64, name: &str) -> Result<Mutated, MetaError> {
         self.mutate(|_| Op::SegSnapshotDelete { ino, name: name.into() }).await
+    }
+
+    /// Set a segment volume's data reduction (see the op).
+    pub async fn seg_set_reduce(&self, ino: u64, reduce: fs::Reduce) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::SetReduce { ino, reduce }).await
     }
 
     /// Forget an epoch the cleaner emptied (see the op).
@@ -567,6 +686,11 @@ pub struct NameReq {
     pub name: String,
     #[serde(default)]
     pub mode: u32,
+    /// `/create` only: erasure-coding layout for the new file (absent: the
+    /// server's default). Older servers ignore it, so clients check the
+    /// layout of the inode they get back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Layout>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -664,6 +788,12 @@ pub struct SegSnapshotReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegReduceReq {
+    pub ino: u64,
+    pub reduce: fs::Reduce,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpochFreeReq {
     pub ino: u64,
     pub epoch: u64,
@@ -681,6 +811,25 @@ pub struct EpochPlacementReq {
 pub struct NodeDomainReq {
     pub id: u32,
     pub domain: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeDrainReq {
+    pub id: u32,
+    pub drain: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeIdReq {
+    pub id: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalPlacementReq {
+    pub ino: u64,
+    pub epoch: u64,
+    pub old: Vec<u32>,
+    pub nodes: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -725,6 +874,7 @@ impl IntoResponse for MetaError {
     fn into_response(self) -> Response {
         let status = match &self {
             MetaError::Fs(FsError::NotFound) => StatusCode::NOT_FOUND,
+            MetaError::Fs(FsError::Access) => StatusCode::FORBIDDEN,
             MetaError::Fs(FsError::Exists) | MetaError::Fs(FsError::Stale) | MetaError::Fs(FsError::Busy) => {
                 StatusCode::CONFLICT
             }
@@ -732,6 +882,7 @@ impl IntoResponse for MetaError {
             MetaError::Journal(JournalError::Full) => StatusCode::INSUFFICIENT_STORAGE,
             MetaError::NotLeader(_) => StatusCode::MISDIRECTED_REQUEST,
             MetaError::Upgrade(_) => StatusCode::PRECONDITION_FAILED,
+            MetaError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
             MetaError::Journal(e) => {
                 tracing::error!(%e, "journal error");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -743,6 +894,7 @@ impl IntoResponse for MetaError {
             MetaError::Journal(_) => ("EIO".into(), None),
             MetaError::NotLeader(l) => ("ENOTLEADER".into(), l),
             MetaError::Upgrade(m) => (format!("EUPGRADE: {m}"), None),
+            MetaError::Invalid(m) => (format!("EINVAL: {m}"), None),
         };
         (status, Json(ErrorBody { error, leader })).into_response()
     }
@@ -752,129 +904,330 @@ type Svc = State<Arc<MetaService>>;
 type R<T> = Result<Json<T>, MetaError>;
 
 pub fn router(svc: Arc<MetaService>) -> Router {
+    use access::Access::{Cluster, Read, Write};
     Router::new()
+        // Every client needs the node list and the default layout.
         .route("/config", get(|State(s): Svc| async move { R::Ok(Json(s.config().await?)) }))
-        .route("/raft/vote", post(|State(s): Svc, Json(r): Json<raft::VoteReq>| async move { Json(s.handle_vote(r).await) }))
+        .route(
+            "/raft/vote",
+            post(|State(s): Svc, c: Caller, Json(r): Json<raft::VoteReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.handle_vote(r).await))
+            }),
+        )
         .route(
             "/raft/append",
-            post(|State(s): Svc, Json(r): Json<raft::AppendReq>| async move { Json(s.handle_append(r).await) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<raft::AppendReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.handle_append(r).await))
+            }),
         )
         .route(
             "/raft/snapshot",
-            post(|State(s): Svc, Json(r): Json<raft::InstallSnapshotReq>| async move { Json(s.handle_snapshot(r).await) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<raft::InstallSnapshotReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.handle_snapshot(r).await))
+            }),
         )
-        .route("/raft/status", get(|State(s): Svc| async move { Json(s.status()) }))
+        .route(
+            "/raft/status",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.status()))
+            }),
+        )
         .route(
             "/cluster/level",
             get(|State(s): Svc| async move { s.level_info().await.map(Json) }).post(
-                |State(s): Svc, Json(req): Json<RaiseLevelReq>| async move { s.raise_level(req.level).await.map(Json) },
+                |State(s): Svc, c: Caller, Json(req): Json<RaiseLevelReq>| async move {
+                    s.allow(&c, Cluster).await?;
+                    s.raise_level(req.level).await.map(Json)
+                },
             ),
         )
-        .route("/nodes", post(|State(s): Svc, Json(r): Json<AddNodeReq>| async move { R::Ok(Json(s.add_node(&r.url).await?)) }))
+        .route(
+            "/nodes",
+            post(|State(s): Svc, c: Caller, Json(r): Json<AddNodeReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.add_node(&r.url).await?))
+            }),
+        )
         .route(
             "/nodes/state",
-            post(|State(s): Svc, Json(r): Json<NodeStateReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeStateReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.set_node_state(r.id, r.state).await?;
                 R::Ok(Json(()))
             }),
         )
         .route(
+            "/nodes/drain",
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeDrainReq>| async move {
+                s.allow(&c, Cluster).await?;
+                s.set_node_drain(r.id, r.drain).await?;
+                R::Ok(Json(()))
+            }),
+        )
+        .route(
+            "/nodes/remove",
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeIdReq>| async move {
+                s.allow(&c, Cluster).await?;
+                s.remove_node(r.id).await?;
+                R::Ok(Json(()))
+            }),
+        )
+        .route(
+            "/nodes/refs",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.node_refs().await?))
+            }),
+        )
+        .route(
+            "/wal/placement",
+            post(|State(s): Svc, c: Caller, Json(r): Json<WalPlacementReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.update_wal_placement(r).await?))
+            }),
+        )
+        .route(
             "/nodes/domain",
-            post(|State(s): Svc, Json(r): Json<NodeDomainReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeDomainReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.set_node_domain(r.id, &r.domain).await?;
                 R::Ok(Json(()))
             }),
         )
-        .route("/snapshot", post(|State(s): Svc, Json(r): Json<SnapReq>| async move { R::Ok(Json(s.snapshot(r.ino, &r.name).await?)) }))
+        .route(
+            "/snapshot",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SnapReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.snapshot(r.ino, &r.name).await?))
+            }),
+        )
         .route(
             "/snapshot/delete",
-            post(|State(s): Svc, Json(r): Json<SnapReq>| async move { R::Ok(Json(s.delete_snapshot(r.ino, &r.name).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<SnapReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.delete_snapshot(r.ino, &r.name).await?))
+            }),
         )
-        .route("/rollback", post(|State(s): Svc, Json(r): Json<SnapReq>| async move { R::Ok(Json(s.rollback(r.ino, &r.name).await?)) }))
+        .route(
+            "/rollback",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SnapReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.rollback(r.ino, &r.name).await?))
+            }),
+        )
         .route(
             "/snapshots/{ino}",
-            get(|State(s): Svc, Path(ino): Path<u64>| async move { R::Ok(Json(s.snapshots(ino).await?)) }),
+            get(|State(s): Svc, c: Caller, Path(ino): Path<u64>| async move {
+                s.allow(&c, Read(ino)).await?;
+                R::Ok(Json(s.snapshots(ino).await?))
+            }),
         )
         .route(
             "/snapshot/{ino}/{name}",
-            get(|State(s): Svc, Path((ino, n)): Path<(u64, String)>| async move { R::Ok(Json(s.snapshot_map(ino, &n).await?)) }),
+            get(|State(s): Svc, c: Caller, Path((ino, n)): Path<(u64, String)>| async move {
+                s.allow(&c, Read(ino)).await?;
+                R::Ok(Json(s.snapshot_map(ino, &n).await?))
+            }),
         )
-        .route("/clone", post(|State(s): Svc, Json(r): Json<CloneReq>| async move { R::Ok(Json(s.clone_file(r).await?)) }))
+        .route(
+            "/clone",
+            post(|State(s): Svc, c: Caller, Json(r): Json<CloneReq>| async move {
+                s.allow(&c, Read(r.src)).await?;
+                s.allow(&c, Write(r.parent)).await?;
+                R::Ok(Json(s.clone_file(r).await?))
+            }),
+        )
         .route(
             "/lease/acquire",
-            post(|State(s): Svc, Json(r): Json<LeaseReq>| async move { R::Ok(Json(s.lease_acquire(&r)?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<LeaseReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.lease_acquire(&r)?))
+            }),
         )
         .route(
             "/lease/release",
-            post(|State(s): Svc, Json(r): Json<LeaseReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<LeaseReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
                 s.lease_release(&r);
                 R::Ok(Json(()))
             }),
         )
-        .route("/wal/start", post(|State(s): Svc, Json(r): Json<WalStartReq>| async move { R::Ok(Json(s.wal_start(r.ino, r.nodes).await?)) }))
-        .route("/wals", get(|State(s): Svc| async move { R::Ok(Json(s.wals().await?)) }))
-        .route("/seg/init", post(|State(s): Svc, Json(r): Json<SegInitReq>| async move { R::Ok(Json(s.seg_init(r.ino).await?)) }))
-        .route("/seg/epoch", post(|State(s): Svc, Json(r): Json<EpochStartReq>| async move { R::Ok(Json(s.epoch_start(r.ino, r.nodes, r.seal).await?)) }))
+        .route(
+            "/wal/start",
+            post(|State(s): Svc, c: Caller, Json(r): Json<WalStartReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.wal_start(r.ino, r.nodes).await?))
+            }),
+        )
+        .route(
+            "/wals",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.wals().await?))
+            }),
+        )
+        .route(
+            "/seg/init",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SegInitReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.seg_init(r.ino).await?))
+            }),
+        )
+        .route(
+            "/seg/epoch",
+            post(|State(s): Svc, c: Caller, Json(r): Json<EpochStartReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.epoch_start(r.ino, r.nodes, r.seal).await?))
+            }),
+        )
         .route(
             "/seg/checkpoint",
-            post(|State(s): Svc, Json(r): Json<CheckpointReq>| async move { R::Ok(Json(s.map_checkpoint(r.ino, r.ckpt).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<CheckpointReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.map_checkpoint(r.ino, r.ckpt).await?))
+            }),
         )
-        .route("/seg/snapshot", post(|State(s): Svc, Json(r): Json<SegSnapshotReq>| async move { R::Ok(Json(s.seg_snapshot(r).await?)) }))
+        .route(
+            "/seg/snapshot",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SegSnapshotReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.seg_snapshot(r).await?))
+            }),
+        )
+        .route(
+            "/seg/reduce",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SegReduceReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.seg_set_reduce(r.ino, r.reduce).await?))
+            }),
+        )
         .route(
             "/seg/snapshot/delete",
-            post(|State(s): Svc, Json(r): Json<SnapReq>| async move { R::Ok(Json(s.seg_snapshot_delete(r.ino, &r.name).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<SnapReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.seg_snapshot_delete(r.ino, &r.name).await?))
+            }),
         )
         .route(
             "/seg/epoch/free",
-            post(|State(s): Svc, Json(r): Json<EpochFreeReq>| async move { R::Ok(Json(s.epoch_free(r.ino, r.epoch).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<EpochFreeReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.epoch_free(r.ino, r.epoch).await?))
+            }),
         )
         .route(
             "/seg/epoch/placement",
-            post(|State(s): Svc, Json(r): Json<EpochPlacementReq>| async move { R::Ok(Json(s.update_epoch_placement(r).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<EpochPlacementReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.update_epoch_placement(r).await?))
+            }),
         )
-        .route("/seglogs", get(|State(s): Svc| async move { R::Ok(Json(s.seglogs().await?)) }))
-        .route("/allstripes", get(|State(s): Svc| async move { R::Ok(Json(s.all_stripes().await?)) }))
+        .route(
+            "/seglogs",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.seglogs().await?))
+            }),
+        )
+        .route(
+            "/allstripes",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.all_stripes().await?))
+            }),
+        )
         .route(
             "/placement",
-            post(|State(s): Svc, Json(r): Json<PlacementReq>| async move { R::Ok(Json(s.update_placement(r).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<PlacementReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.update_placement(r).await?))
+            }),
         )
-        .route("/inode/{ino}", get(|State(s): Svc, Path(ino): Path<u64>| async move { R::Ok(Json(s.get(ino).await?)) }))
+        .route(
+            "/inode/{ino}",
+            get(|State(s): Svc, c: Caller, Path(ino): Path<u64>| async move {
+                s.allow(&c, Read(ino)).await?;
+                R::Ok(Json(s.get(ino).await?))
+            }),
+        )
         .route(
             "/lookup/{parent}/{name}",
-            get(|State(s): Svc, Path((p, n)): Path<(u64, String)>| async move { R::Ok(Json(s.lookup(p, &n).await?)) }),
+            get(|State(s): Svc, c: Caller, Path((p, n)): Path<(u64, String)>| async move {
+                s.allow(&c, Read(p)).await?;
+                R::Ok(Json(s.lookup(p, &n).await?))
+            }),
         )
         .route(
             "/readdir/{ino}",
-            get(|State(s): Svc, Path(ino): Path<u64>| async move { R::Ok(Json(s.readdir(ino).await?)) }),
+            get(|State(s): Svc, c: Caller, Path(ino): Path<u64>| async move {
+                s.allow(&c, Read(ino)).await?;
+                R::Ok(Json(s.readdir(ino).await?))
+            }),
         )
         .route(
             "/mkdir",
-            post(|State(s): Svc, Json(r): Json<NameReq>| async move { R::Ok(Json(s.mkdir(r.parent, &r.name, r.mode).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<NameReq>| async move {
+                s.allow(&c, Write(r.parent)).await?;
+                R::Ok(Json(s.mkdir(r.parent, &r.name, r.mode).await?))
+            }),
         )
         .route(
             "/create",
-            post(|State(s): Svc, Json(r): Json<NameReq>| async move { R::Ok(Json(s.create(r.parent, &r.name, r.mode).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<NameReq>| async move {
+                s.allow(&c, Write(r.parent)).await?;
+                R::Ok(Json(s.create_with_layout(r.parent, &r.name, r.mode, r.layout).await?))
+            }),
         )
         .route(
             "/unlink",
-            post(|State(s): Svc, Json(r): Json<NameReq>| async move { R::Ok(Json(s.unlink(r.parent, &r.name).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<NameReq>| async move {
+                s.allow(&c, Write(r.parent)).await?;
+                R::Ok(Json(s.unlink(r.parent, &r.name).await?))
+            }),
         )
         .route(
             "/rmdir",
-            post(|State(s): Svc, Json(r): Json<NameReq>| async move { R::Ok(Json(s.rmdir(r.parent, &r.name).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<NameReq>| async move {
+                s.allow(&c, Write(r.parent)).await?;
+                R::Ok(Json(s.rmdir(r.parent, &r.name).await?))
+            }),
         )
         .route(
             "/rename",
-            post(|State(s): Svc, Json(r): Json<RenameReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<RenameReq>| async move {
+                s.allow(&c, Write(r.parent)).await?;
+                s.allow(&c, Write(r.new_parent)).await?;
                 R::Ok(Json(s.rename(r.parent, &r.name, r.new_parent, &r.new_name).await?))
             }),
         )
         .route(
             "/stripes/{ino}",
-            get(|State(s): Svc, Path(ino): Path<u64>| async move { R::Ok(Json(s.stripes(ino).await?)) }),
+            get(|State(s): Svc, c: Caller, Path(ino): Path<u64>| async move {
+                s.allow(&c, Read(ino)).await?;
+                R::Ok(Json(s.stripes(ino).await?))
+            }),
         )
-        .route("/commit", post(|State(s): Svc, Json(r): Json<CommitReq>| async move { R::Ok(Json(s.commit(r).await?)) }))
-        .route("/setattr", post(|State(s): Svc, Json(r): Json<SetAttrReq>| async move { R::Ok(Json(s.setattr(r).await?)) }))
+        .route(
+            "/commit",
+            post(|State(s): Svc, c: Caller, Json(r): Json<CommitReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.commit(r).await?))
+            }),
+        )
+        .route(
+            "/setattr",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SetAttrReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.setattr(r).await?))
+            }),
+        )
+        .merge(posix_api::routes())
+        .merge(lock_api::routes())
+        .merge(access::routes())
         .with_state(svc)
 }
 
@@ -891,6 +1244,45 @@ mod tests {
     }
     fn engine(p: &std::path::Path) -> IoEngine {
         IoEngine::start(FileDevice::open(p).unwrap(), IoOptions::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn explicit_layouts_need_the_level_and_must_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 4 << 20).unwrap());
+        // A cluster upgraded from before per-file layouts: level just below.
+        let svc = MetaService::start(engine(&p), L, RaftConfig::standalone(), true).await.unwrap();
+        for u in seeds() {
+            svc.add_node(&u).await.unwrap();
+        }
+        svc.raise_level(Some(fs::LEVEL_FILE_LAYOUT - 1)).await.unwrap();
+        let k3m3 = Layout { data: 3, parity: 3, chunk_size: 0 };
+        let layout_of = |m: Mutated| m.inode.unwrap().layout.unwrap();
+        assert!(matches!(svc.create_with_layout(ROOT, "a", 0o644, Some(k3m3)).await, Err(MetaError::Upgrade(_))));
+        // The default, asked for explicitly (with or without a chunk size), is fine.
+        let same = Layout { chunk_size: 0, ..L };
+        assert_eq!(layout_of(svc.create_with_layout(ROOT, "b", 0o644, Some(same)).await.unwrap()), L);
+        assert_eq!(layout_of(svc.create_with_layout(ROOT, "c", 0o644, Some(L)).await.unwrap()), L);
+        assert_eq!(layout_of(svc.create(ROOT, "d", 0o644).await.unwrap()), L);
+
+        svc.raise_level(Some(fs::LEVEL_FILE_LAYOUT)).await.unwrap();
+        // Chunk size 0 takes the default's; an explicit one is kept.
+        assert_eq!(layout_of(svc.create_with_layout(ROOT, "a", 0o644, Some(k3m3)).await.unwrap()), Layout { chunk_size: 65536, ..k3m3 });
+        let small = Layout { data: 3, parity: 2, chunk_size: 16384 };
+        assert_eq!(layout_of(svc.create_with_layout(ROOT, "e", 0o644, Some(small)).await.unwrap()), small);
+        // Wider than the cluster, or outside the limits: refused with a reason.
+        match svc.create_with_layout(ROOT, "f", 0o644, Some(Layout { data: 16, parity: 2, chunk_size: 0 })).await {
+            Err(MetaError::Invalid(m)) => assert!(m.contains("needs 18 chunk servers"), "{m}"),
+            r => panic!("{r:?}"),
+        }
+        for bad in [Layout { data: 17, parity: 2, chunk_size: 0 }, Layout { data: 4, parity: 2, chunk_size: 5000 }] {
+            assert!(matches!(svc.create_with_layout(ROOT, "g", 0o644, Some(bad)).await, Err(MetaError::Invalid(_))), "{bad:?}");
+        }
+        assert!(svc.lookup(ROOT, "f").await.is_err() && svc.lookup(ROOT, "g").await.is_err());
+        // Out nodes don't count.
+        svc.set_node_state(0, NodeState::Out).await.unwrap();
+        assert!(matches!(svc.create_with_layout(ROOT, "h", 0o644, Some(k3m3)).await, Err(MetaError::Invalid(_))));
     }
 
     #[tokio::test]

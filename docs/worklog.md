@@ -2,6 +2,42 @@
 
 ## 2026-12-03
 
+**Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
+servers can be drained (`owfsctl node drain ID --wait --remove`): new data
+avoids them at once, the manager's drain pass copies stripe shards and
+segment epochs off while the node still serves reads (newest epochs and
+write-ahead logs under the volume's write lease), then `RemoveNode`
+unregisters it once metadata references nothing there; ids are never
+reused. `node add` probes the server first. New crate `owfs-fsck`: replays
+every metadata journal read-only, verifies every chunk's CRC on every
+device, cross-checks (missing, corrupt, misplaced, lost, orphans, segment
+decodability, map checkpoints, WAL replicas) and with `--repair` rebuilds in
+place and deletes orphans; lost stripes become holes online with `owfsctl
+fsck mark-lost`. Level 5 (placeholder `LEVEL_DRAIN`). Design:
+design-drain-fsck.md.
+**posixfs, rounds 1–2 (POSIX metadata, locks, owfs-posix):** design in
+design-posixfs.md (P3 files on segment logs, locks, the shared file API) and
+design-kernel-client.md. Metadata (`LEVEL_POSIX`): owners, atime, change
+counter, generation, symlinks and special files, hard links, xattrs, POSIX
+ACLs (chmod keeps the mask, default-ACL inheritance, setgid directories),
+renameat2 flags, readdir cookies stable under change, orphans for files
+unlinked while open. Leader soft state: client sessions, POSIX/flock locks
+(split/merge, blocking waits, EDEADLK, reclaim during a grace period after a
+leader change), open references. New crate `owfs-posix` (the file API FUSE
+and the gateways share; Linux permission rules); `owfs-fuse` rewritten over
+it: requests run concurrently (was one at a time on the FUSE thread), FUSE
+ABI 7.31 (was 7.8), every op incl. locks. Tests: 48 owfs-meta unit tests,
+7 multi-client integration tests. Found: the server's root fs at 100% made
+unrelated tests fail with ENOSPC (cleaned incremental dirs).
+**Tenancy, rounds 1–3 (roadmap #17):** filesystems as first-class objects
+(own root, inode range `fs<<40`, default EC and volume layout, quota),
+quotas on provisioned bytes and inodes per filesystem and tenant (EDQUOT in
+`check`), tenants with tokens `owfs1.<id>.<secret>` (admin/user/readonly),
+every metadata route authorized (foreign inodes ENOENT, cluster routes
+EACCES), volumes in a filesystem (`fs/vol`, `$OWFS_FS`), `owfsctl
+fs|tenant|token|whoami`. One new level (LEVEL_TENANCY). Design agreed with
+metashard ([design-tenancy.md](design-tenancy.md)).
+
 **RDMA, round 3 (ublk + metrics):** `owfs-ublk` uses ublk user copy
 (pread/pwrite on the char device into the session's own buffers; tag-buffer
 mode stays as fallback / `OWFS_UBLK_COPY=kernel`), min(4, cores) queues by
@@ -305,3 +341,24 @@ processes, v3 writes seen by v4.2) and `scripts/gateway/s3-client-test.sh`
 listing, pagination, copy, tagging, bad signatures, per-user permissions):
 all pass. A gateway-created S3 root is mode 1777 so any S3 user can create
 buckets.
+**Wide stripes, round 1 (widestripe):** per-file erasure coding. The inode's
+layout now drives every reader, writer and the stripe/segment open paths;
+`owfsctl volume create --ec 16+2 [--chunk-size 16K]`, gated by cluster
+level `LEVEL_FILE_LAYOUT`. `Client::read_range_degraded` rebuilds just the
+needed 4 KiB rows of a lost shard from k others (16+2, 64 KiB chunks: a
+degraded 4 KiB read moves ~68 KiB, not 1 MiB). owfsctl health judges each
+stripe by its own parity. Tests on 18-24 in-process chunk servers.
+Design: design-wide-stripes.md.
+## 2026-12-03 — Data reduction for segment volumes (reduce)
+Per-volume compression (lz4/zstd on aligned units of 1–16 blocks, kept when
+they save ≥ 1/8, byte-packed after the plain slots), zero blocks as holes,
+and dedup (BLAKE3-128, a bounded per-volume index checked against the map;
+references are ordinary map entries, so no reference counts). Built in the
+log writer's per-segment task off the async workers. Segment summary v2
+(packed units, references, per-block integrity tags from the WEKA notes)
+and map checkpoint v2, both versioned; `Op::SetReduce` at `LEVEL_REDUCE`.
+`owfsctl volume create ... --compress lz4 --dedup`, `volume reduce`.
+Design: design-reduce.md. Tests: tests/reduce.rs (6 settings, degraded
+reads, randomized model with cleaner/snapshots/clone). Found on the way:
+after the server reboot the 1024 fd limit makes the in-process cluster
+tests flaky (EMFILE), on phase2 too.

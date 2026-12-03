@@ -144,6 +144,41 @@ copy but lets the daemon choose the destination, so the session's own
 buffer receives write data and read results go straight out: one userspace
 copy fewer each way (live seq read +16%, CPU per GiB −14%).
 
+### 2026-12-03 — Drain by copying under the write lease; fsck never rewrites metadata
+Retiring a drive by marking it Out rebuilds its shards from parity and runs
+degraded meanwhile. Draining instead copies everything off while the node
+still serves reads, so protection never drops. Data a writer may still be
+appending to (a volume's newest segment epoch, its write-ahead log) is moved
+under the volume's write lease, using the cooperative handover live
+migration already has, rather than teaching every writer to roll over.
+Removed node ids are never reused (`node_floor`), so nothing keyed by id can
+confuse a new drive with an old one.
+
+The offline fsck repairs only what needs no metadata change (rebuild in
+place, delete orphans): rewriting a Raft log offline, consistently on every
+replica, is how a checker destroys a cluster. Lost data is marked online,
+through the normal commit path, by `owfsctl fsck mark-lost`. Orphans are
+judged against the union of every replica's state at its commit hint and at
+its log end plus the ops in every log tail, so a lagging commit hint can
+never make committed data look like garbage.
+### 2026-12-03 — POSIX permission checks in the client library, not metadata
+`owfs-posix` checks modes, ACLs and the chown/chmod/sticky rules; the
+metadata service trusts authenticated clients (like an NFS server with
+AUTH_SYS). One implementation serves FUSE (where the kernel checks too) and
+the gateways. Cost: a client holding the cluster token can bypass them;
+tenancy's scoped tokens and root squash limit that.
+
+### 2026-12-03 — Locks and sessions as leader soft state with a grace period
+No Raft op per lock. A new leader starts empty and gives clients one lease
+TTL to reclaim (NFSv4-style); open references work the same way and decide
+whether an unlink orphans an open file. Cost: a client partitioned longer
+than the TTL loses its locks (its next lock call there fails with EIO).
+
+### 2026-12-03 — Readdir cookies are name hashes
+63-bit FNV-1a of the name, computed, not stored: stable while a directory
+changes (NFS/SMB need that), no format change. Cost: each page sorts the
+directory by hash (fine up to ~10^5 entries; huge directories wait for
+metashard's directory splitting).
 ### 2026-12-03 — Protocol gateways: native NFS and S3, Samba for SMB
 See [design-gateways.md](design-gateways.md). NFS v3 and v4.1/4.2 are our
 own Rust server (hand-written ONC RPC/XDR): NFS is inode-handle based like
@@ -159,3 +194,52 @@ VFS ABI is tied to one Samba build, so the module is built inside a Samba
 source tree; the module is GPLv3 (Samba's licence), the rest stays
 Apache-2.0. All three sit on a dependency-free `owfs-vfs` trait that
 posixfs's `owfs-posix` is adapted to; an in-memory `MemFs` backs the tests.
+### 2026-12-03 — Inode numbers carry their filesystem
+`ino = fs << 40 | local`. Filesystem 0 is the existing namespace, unchanged.
+Anything holding an inode or chunk id knows its filesystem (and tenant)
+without a lookup: chunk servers can check a tenant's capability per request,
+metashard routes by (fs, bucket), quota accounting needs no per-inode field.
+Cost: 16 M filesystems of 1 T inodes each, and moving data between
+filesystems is a copy (rename/clone across them is EXDEV).
+
+### 2026-12-03 — Quotas count provisioned bytes, not physical
+A volume's size counts against the filesystem and tenant quota when it's
+created or grown (EDQUOT then), not as blocks get written. The metadata state
+machine knows provisioned size exactly at allocation, so enforcement is
+deterministic on every replica, and a guest never sees a quota failure in the
+middle of a write. Physical use (stripes referenced, incl. snapshots) is
+reported. Cost: thin provisioning can't overcommit a quota.
+
+### 2026-12-03 — Tenant tokens in metadata, cluster token stays admin
+Tenant credentials are replicated state (only a SHA-256 of a full-entropy
+secret), so revocation is one committed op and every metadata server can
+verify them. The existing cluster token is the cluster-admin principal, so
+existing deployments behave as before. Foreign inodes answer ENOENT, not
+EACCES, so tenants can't probe each other's namespaces.
+### 2026-12-03 — Erasure-coding layout per file, chosen at create time
+The inode already stored a layout; the data path ignored it. Now it is the
+source of truth for every reader, writer and repairer (`Client::for_inode`,
+cheap per-layout clones sharing node table and connections), set once at
+create and inherited by clones. Re-striping in place was rejected: a copy
+is simpler and cheaper to get right. Non-default layouts need a cluster
+feature level although metadata servers replay them fine, because older
+*clients* would decode a 16+2 file as 4+2. Limits stay WEKA's (3..=16 data,
+2..=4 parity); width beyond the nodes not out is refused at create.
+### 2026-12-03 — Data reduction in the segment log, map as the only reference count
+Compression, zero-block elimination and dedup happen where a cut becomes a
+segment (in the log writer's per-segment task, in parallel), so the write
+path, ordering and replay rules are unchanged. Units are aligned groups of
+up to 16 blocks, byte-packed after the plain slots and kept only when they
+save ≥ 1/8. Dedup references are ordinary map entries rebuilt from v2
+summaries; liveness stays "some map points here", so snapshots, clones,
+rollback and the cleaner need no reference counts. The dedup index is a
+per-volume, bounded, lossy cache whose hits are checked against the map;
+cross-volume dedup is out (it needs global reference counting; clones
+already share templates). BLAKE3-128, not xxh3: guest users must not be
+able to craft collisions. See docs/design-reduce.md.
+
+### 2026-12-03 — Integrity tags in the segment summary
+Per-block CRC32C of the logical data goes in the (erasure-coded) summary,
+apart from the data, to catch lost and misdirected writes (WEKA research
+notes). Written from `LEVEL_REDUCE` on for all segment volumes; verified by
+the read path (readpath).

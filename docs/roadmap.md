@@ -44,19 +44,20 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 7a | done | Data | Partial-chunk reads (GET_RANGE, wire v2) | small reads fetch only their 4 KiB blocks, verified end to end |
 | 8 | later | Data | SPDK userspace NVMe backend, core pinning | remove the kernel from the drive path |
 | 9 | later | Security | TLS between nodes | token auth doesn't encrypt |
-| 10 | later | Data | Wider stripes (16+2, 16+4), per-filesystem layout | capacity efficiency at scale |
+| 10 | wip | Data | Wider stripes (16+2, 16+4), per-filesystem layout ([design](design-wide-stripes.md)) | capacity efficiency at scale. **Per-file layouts done** (`owfsctl volume create --ec 16+2`, cluster level `LEVEL_FILE_LAYOUT`): stripes and segment volumes, degraded and partial reads, snapshots/clones, domain-aware placement, tested on 18-24 chunk servers; next: manager repair per file (with resil), EC numbers, per-filesystem default (tenancy) |
 | 11 | later | Healing | Rebuild priority (2-lost before 1-lost) | shortens the window of risk |
 | 12 | later | Metadata | Raft membership changes (add/remove servers online) | |
 | 13 | later | Metadata | Metadata sharded over many Raft groups | scale past ~10 nodes; WEKA uses thousands of buckets |
 | 14 | later | Metadata | Cross-shard rename (distributed transaction) | needed once #13 lands |
 | 15 | later | Features | S3 tiering, snapshot-to-object | cold data and backup/DR |
-| 16 | wip | Clients | NFS v3/v4, SMB, S3 front ends ([design](design-gateways.md)); full POSIX (locks, xattrs, ACLs) | `owfs-nfsd` (NFSv3 + v4.1/4.2) and `owfs-s3d` (S3) pass the Linux kernel client and boto3 on an in-memory backend; SMB (`vfs_owfs` for Samba) written, build pending; next: the `owfs-posix` backend (posixfs), then cross-protocol tests on a cluster |
-| 17 | later | Features | Multiple filesystems, quotas, tenants, encryption at rest | |
+| 16 | wip | Clients | NFS v3/v4, SMB, S3 front ends ([design](design-gateways.md)); full POSIX (locks, xattrs, ACLs) ([design](design-posixfs.md)) | POSIX metadata (owners, symlinks, special files, hard links, xattrs, POSIX ACLs, rename flags, stable readdir cookies), cluster-wide byte-range/flock locks with sessions and failover grace, open-unlinked files, `owfs-posix` library shared by FUSE and the gateways, concurrent FUSE (cluster level `LEVEL_POSIX`). Next: pjdfstest/xfstests through FUSE, files on segment logs (P3), FUSE writeback cache. Gateways: gateway agent Gateways: `owfs-nfsd` (NFSv3 + v4.1/4.2) and `owfs-s3d` (S3) pass the Linux kernel client and boto3 on an in-memory backend; SMB (`vfs_owfs` for Samba) written, build pending; next: the `owfs-posix` backend (posixfs), then cross-protocol tests on a cluster |
+| 17 | wip | Features | Multiple filesystems, quotas, tenants, encryption at rest | filesystems, quotas (provisioned bytes + inodes, per fs and tenant), tenants with scoped tokens and per-route isolation: branch tenancy, [design](design-tenancy.md); data-path capabilities next; encryption at rest: security |
 | 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | |
-| 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); online drive add/remove not yet |
-| 20 | later | Testing | Offline `fsck`, fault injection, Jepsen-style tests | |
+| 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); drives: `owfsctl node add` (probed), `node drain`/`remove` (manager copies everything off while it's readable; [design](design-drain-fsck.md)) |
+| 20 | wip | Testing | Offline `fsck`, fault injection, Jepsen-style tests | `owfs-fsck`: journals + chunk stores offline, safe `--repair`, `owfsctl fsck mark-lost` ([design](design-drain-fsck.md)); fault injection/Jepsen: chaos agent |
 | 21 | later | Clients | Kubernetes CSI driver | |
 | 22 | done | Clients | Online resize of attached disks | ublk grows live (UPDATE_SIZE, SIGHUP to re-check at once); QEMU's NBD client can't, so online resize needs `owfs-attach ublk`. Validated on real Proxmox |
+| 23 | wip | Data | Data reduction on segment volumes: lz4/zstd compression, zero blocks, dedup ([design](design-reduce.md)) | per-volume `owfsctl volume reduce`; level `LEVEL_REDUCE`; also adds per-block integrity tags to segment summaries |
 
 ## Known limits today
 
