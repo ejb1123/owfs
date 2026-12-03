@@ -19,7 +19,7 @@ the cluster-wide default.
 - The data path ignores it. `owfs-client::Client` holds one `StripeLayout`,
   built from `ClusterConfig.layout`, and every consumer (stripe cache,
   segment log, manager repair/rebalance, FUSE, owfsctl health) uses that.
-- `StripeLayout` accepts 3..=16 data and 2..=4 parity shards; Reed-Solomon
+- `StripeLayout` accepted 3..=16 data and 2..=4 parity shards; Reed-Solomon
   (`reed-solomon-erasure`, GF(2^8), SIMD) handles any of them. Placement
   (rendezvous ranking + `spread_domains`) works for any width. So the core
   pieces already allow 16+4; what's missing is choosing it per file and
@@ -43,7 +43,9 @@ Where a new file's layout comes from, first match wins:
 
 ### 2. Limits
 
-- data shards 3..=16, parity shards 2..=4 (unchanged; WEKA's range);
+- data shards 1..=16, parity shards 1..=4 (WEKA's range is 3..=16 and 2..=4;
+  1+1 mirroring and 2+2 exist for two-server clusters, where no server may
+  hold more than `parity` shards);
 - chunk size: a multiple of 4 KiB, 4 KiB..=1 MiB;
 - width (data + parity) must not exceed the nodes that aren't Out, or no
   stripe could be placed. Checked when creating with an explicit layout.
@@ -114,6 +116,22 @@ Creating with an explicit layout refuses `width > nodes not Out`, and the
 create response's `warnings` say when there are too few domains for the
 layout to survive a domain loss (it still survives `parity` drive losses).
 `owfsctl health` reports exposure per layout.
+
+### 6b. Placement by free space and load (WEKA task W5)
+
+WEKA picks a write's stripe members by load and capacity ("the best 18 of
+100"). owfs now does the same for every new stripe version and segment
+epoch (`owfs-client::load`): `Client::candidates` ranks nodes with
+**weighted rendezvous** (`placement::rank_weighted`, score `w / -ln(u)`),
+then spreads over domains as before. A node's weight is its free fraction
+(`GET /usage`, refreshed in the background at most every 5 s, quantized to
+1/16 so equally full nodes weigh the same), times a load factor when this
+client has far more writes in flight to it than to others (> 2x the
+average and >= 8; down to 1/4). Nodes under 5% free are last resort.
+Equal weights give exactly the old rendezvous order, so an even cluster
+places data as before; changing one node's weight never reorders the
+others. Placement is stored, so nothing is recomputed later.
+`OWFS_PLACE_BY_LOAD=0` turns it off.
 
 ### 7. Degraded and partial reads on wide stripes
 

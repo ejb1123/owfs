@@ -47,7 +47,7 @@ Notable integration tests:
 |---|---|
 | `owfs-meta/tests/raft.rs` | election, failover with catch-up, no writes without a majority, conflicting entries discarded, lagging follower catches up from a snapshot, feature level waits for every server and old binaries halt |
 | `owfs-volume/tests/nbd.rs` | NBD protocol, snapshots/clones over NBD, write-lease handover between two clients, WAL survives a writer crash |
-| `owfs-manager/tests/wide.rs` | 16+2 / 16+4 files and segment volumes next to 4+2 on 18-24 chunk servers: parity-many losses, degraded range reads move only their rows, 12 domains of 2 drives survive a server, create-time layout checks |
+| `owfs-manager/tests/wide.rs` | 16+2 / 16+4 files and segment volumes next to 4+2 on 18-24 chunk servers: parity-many losses, degraded range reads move only their rows, 12 domains of 2 drives survive a server, create-time layout checks, filesystem default layouts, placement prefers emptier nodes (W5) |
 | `owfs-volume/tests/wide.rs` | volumes with their own layout through `Session` (WAL, write-back, snapshot, linked clone) |
 | `owfs-manager/tests/repair.rs` | rebuild, rebalance, scrub, scrub keeps live WAL records, failed WAL append retires the epoch safely |
 | `proxmox/t/plugin.t` | 39 plugin tests against stand-in PVE modules (`prove -Iproxmox -Iproxmox/t/lib proxmox/t`) |
@@ -73,6 +73,22 @@ never-written blocks = ublk + session overhead), `UBLK_ARGS`,
 `OWFS_UBLK_COPY=kernel|user`, `PERF=1` (top symbols; with a frame-pointer
 build in `BIN=` for call stacks). Last run (2026-12-03): all RDMA tests pass on rxe and on
 mlx5; whole workspace passes.
+
+## Tiering and backups
+
+```sh
+scripts/remote.sh run 'source ~/.cargo/env; CARGO_PROFILE_DEV_DEBUG=0 cargo test -p owfs-s3 -p owfs-tier --features owfs-s3/server'
+scripts/remote.sh run 'source ~/.cargo/env; scripts/e2e-tier.sh'   # real processes, no sudo, ports 17300+ (BASE=...)
+```
+
+`owfs-tier/tests/tier.rs` runs an in-process cluster with the in-process S3
+server (`owfs_s3::testserver`); `tests/heat.rs` is separate because heat is
+per process. `e2e-tier.sh` drives `owfsctl tier ...`, `owfsctl backup ...`
+and the `owfs-tier` daemon against 6 chunk servers, a metadata server and
+the test S3 server as a process (`cargo run -p owfs-s3 --features server
+--example s3server`). `owfs-s3/tests/external.rs` runs the client against a
+real S3 server when `OWFS_S3_TEST_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY`,
+`_SECRET_KEY` are set (skipped otherwise).
 
 ## End-to-end (real processes)
 
@@ -120,3 +136,36 @@ everyone uses. It waits for `/tmp/owfs-deploy.lock`, which the Proxmox lab
 holds (shared) during a validation run, and records what's deployed:
 `cat /var/lib/owfs-deployed`. Agents: deploy only to benchmark, and say so in
 your report; the main session redeploys `phase2` afterwards.
+
+## POSIX conformance (pjdfstest through FUSE)
+
+`scripts/e2e-posix.sh [tests/<dir> ...]` starts a private cluster (6 chunk
+servers on image files in /tmp, one metadata server, ports 17460–17466 or
+`$OWFS_POSIX_PORT`), mounts it as root with `--allow-other`, and runs
+pjdfstest (built from source into /var/lib/posixfs/pjdfstest on first use)
+with `prove`. On the server, with the build output on tmpfs:
+
+    scripts/remote.sh run 'export CARGO_TARGET_DIR=/tmp/owfs-target-posixfs; \
+      cargo build --release -q -p owfs-meta -p owfs-chunkserver -p owfs-fuse && \
+      BIN=$CARGO_TARGET_DIR/release scripts/e2e-posix.sh'
+
+2026-12-03: all 238 files, 8798 tests pass.
+## Kubernetes CSI driver
+
+```sh
+scripts/remote.sh test -p owfs-csi            # unit + controller integration tests (in-process cluster)
+scripts/remote.sh cargo build --release -p owfs-csi -p owfs-volume -p owfs-meta -p owfs-chunkserver -p owfs-manager
+ssh $OWFS_DEV_HOST 'cd dev/open-weka-csi && scripts/csi-vm.sh all'   # VMs, owfs, image, deploy, csi-sanity, k8s e2e
+```
+
+`scripts/csi-vm.sh` keeps everything under `/var/lib/csi` on the server:
+two Ubuntu 26.04 VMs (`csi-k1` 10.78.0.11 runs the k3s server and a 6-drive
+owfs cluster on image files; `csi-k2` 10.78.0.12 is a k3s agent) on their
+own libvirt network `owfs-csi`. Subcommands: `up`, `owfs`, `image`,
+`deploy`, `sanity [csi-sanity args]`, `e2e`, `ssh k1|k2 [cmd]`, `down`.
+`sanity` runs csi-sanity (v5.3.1) against `owfs-csi --mode all` with the
+direct launcher inside csi-k1; `e2e` runs `scripts/csi-e2e.sh` there:
+filesystem volume written on one node and read on the other, online
+expansion, snapshot + restore, clone of an in-use volume, raw block, a
+segment volume on xfs, a node-plugin restart under mounted volumes, and a
+teardown that must leave no PVs, attachments, owfs volumes or ublk devices.

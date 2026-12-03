@@ -164,9 +164,9 @@ tenant token (in `/etc/owfs/token`) sees only that tenant's filesystems:
 other tenants' volumes don't exist for it. Volume names take `fs/vol`
 anywhere (owfs-nbd, the Proxmox plugin), or set `OWFS_FS`. Roles: `admin`
 (manage the tenant's filesystems and tokens), `user`, `readonly`. See
-[docs/design-tenancy.md](docs/design-tenancy.md). Not yet: chunk servers
-still take only the cluster token, so volume I/O from a host holding just a
-tenant token needs the data-path capabilities that are in progress.
+[docs/design-tenancy.md](docs/design-tenancy.md). Chunk servers never see
+tenant tokens: clients trade theirs for short-lived signed capabilities
+that only reach their own filesystems' data.
 
 ## Security
 
@@ -216,3 +216,13 @@ The journal is compacted automatically (`--compact-after`, default 50k
 changes): a namespace snapshot is written to the journal's other region and
 made active atomically; followers too far behind receive the snapshot.
 Not yet: adding/removing metadata servers online.
+
+## License
+
+owfs is free software: you can redistribute it and/or modify it under the
+terms of the GNU Lesser General Public License, version 3, as published by
+the Free Software Foundation (`LGPL-3.0-only`). See [COPYING.LESSER](COPYING.LESSER)
+and [COPYING](COPYING) (the GNU GPL v3, which the LGPL builds on).
+
+owfs is an independent project. It is not affiliated with or endorsed by
+WEKA (WekaIO); "WEKA" is used only to describe the kind of system this is.

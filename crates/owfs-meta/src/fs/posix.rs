@@ -400,6 +400,10 @@ impl Fs {
                         wal: None,
                         seg: None,
                         posix: Posix { uid, gid, atime_ns: now, change: 0, gen: now as u64, rdev, target, xattrs },
+                        lease_gen: 0,
+                        lease_holder: String::new(),
+                        crypt: None,
+                        tier: None,
                     },
                 );
                 if kind == Kind::Dir {
@@ -407,7 +411,7 @@ impl Fs {
                     self.inodes.get_mut(&parent).unwrap().nlink += 1;
                 }
                 self.link(parent, name, ino, now);
-                self.next_ino = self.next_ino.max(ino + 1);
+                self.note_ino(ino); // per-filesystem counter (tenancy)
             }
             Op::Link { ino, parent, name, now } => {
                 self.link(parent, name, ino, now);

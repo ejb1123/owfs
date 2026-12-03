@@ -126,6 +126,10 @@ pub struct LeaseReq {
 pub struct LeaseResp {
     /// Someone else wants to write: flush and release when idle.
     pub release_requested: bool,
+    /// The lease generation to send as `fence` with commits (at
+    /// `LEVEL_FENCING`; absent below it, or for an inode that doesn't exist).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gen: Option<u64>,
 }
 
 fn now_ns() -> i64 {
@@ -168,12 +172,15 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::SegSnapshotDelete { ino, .. }
         | Op::MapCheckpoint { ino, .. }
         | Op::SetReduce { ino, .. }
+        | Op::LeaseFence { ino, .. }
         | Op::UpdateWalPlacement { ino, .. }
         | Op::MkNode { ino, .. }
         | Op::Link { ino, .. }
         | Op::SetAttrs { ino, .. }
         | Op::SetXattr { ino, .. }
-        | Op::RemoveXattr { ino, .. } => Some(*ino),
+        | Op::RemoveXattr { ino, .. }
+        | Op::SetVolumeKeys { ino, .. }
+        | Op::TierPolicySet { ino, .. } => Some(*ino),
         Op::Reap { .. } | Op::Orphan { .. } => None,
         Op::Rename { new_parent, new_name, .. } | Op::Rename2 { new_parent, new_name, .. } => {
             fs.lookup(*new_parent, new_name).ok().map(|i| i.ino)
@@ -190,7 +197,12 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::FsUpdate { .. }
         | Op::FsDelete { .. }
         | Op::CredCreate { .. }
-        | Op::CredDelete { .. } => None,
+        | Op::CredDelete { .. }
+        | Op::FsSetKeys { .. } => None,
+        | Op::TierTargetSet { .. }
+        | Op::TierCopied { .. }
+        | Op::TierRelease { .. }
+        | Op::TierRehydrate { .. } => None,
         Op::FsCreate { id, .. } => Some(tenancy::fs_root(*id)),
     };
     Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
@@ -402,7 +414,13 @@ impl MetaService {
     }
 
     async fn mutate(&self, op: impl FnOnce(i64) -> Op) -> Result<Mutated, MetaError> {
-        self.propose(op(now_ns())).await
+        let mut op = op(now_ns());
+        // Below LEVEL_FENCING no server checks fences, and an old one
+        // couldn't: send the op unfenced (today's behaviour).
+        if op.fence().is_some() && self.fs.lock().await.level() < fs::LEVEL_FENCING {
+            op = op.without_fence();
+        }
+        self.propose(op).await
     }
 
     pub async fn get(&self, ino: u64) -> Result<Inode, MetaError> {
@@ -421,6 +439,12 @@ impl MetaService {
     pub async fn mkdir(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
         self.mutate(|now| Op::Mkdir { parent, name: name.into(), ino: ALLOCATE, mode, now }).await
     }
+    /// Layout for a new file in directory `parent`: its filesystem's
+    /// default, else the server's.
+    pub(crate) async fn fs_layout(&self, parent: u64) -> Layout {
+        self.fs.lock().await.tenancy().filesystem(tenancy::fs_of(parent)).ok().and_then(|f| f.layout).unwrap_or(self.layout)
+    }
+
     pub async fn create(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
         self.create_with_layout(parent, name, mode, None).await
     }
@@ -544,12 +568,15 @@ impl MetaService {
 
     /// Commit point of a write (see `Op::CommitStripes`).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, MetaError> {
-        self.mutate(|now| Op::CommitStripes { ino: req.ino, stripes: req.stripes, size: req.size, now, wal: req.wal }).await
+        self.mutate(|now| Op::CommitStripes { ino: req.ino, stripes: req.stripes, size: req.size, now, wal: req.wal, fence: req.fence }).await
     }
 
     /// Start a new write-ahead-log epoch for a file on `nodes`.
     pub async fn wal_start(&self, ino: u64, nodes: Vec<u32>) -> Result<Mutated, MetaError> {
-        self.mutate(|_| Op::WalStart { ino, nodes }).await
+        self.wal_start_fenced(ino, nodes, None).await
+    }
+    pub async fn wal_start_fenced(&self, ino: u64, nodes: Vec<u32>, fence: Option<u64>) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::WalStart { ino, nodes, fence }).await
     }
 
     pub async fn wals(&self) -> Result<Vec<(u64, fs::Wal)>, MetaError> {
@@ -559,6 +586,11 @@ impl MetaService {
 
     // ---------------------------------------------- segment-log volumes
 
+    /// Set an encrypted volume's (wrapped) keys; see `Op::SetVolumeKeys`.
+    pub async fn set_volume_keys(&self, ino: u64, expect: Vec<u8>, crypt: fs::VolCrypt) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::SetVolumeKeys { ino, expect: expect.clone(), crypt: crypt.clone() }).await
+    }
+
     /// Make an empty file a segment-log volume (cluster level 3).
     pub async fn seg_init(&self, ino: u64) -> Result<Mutated, MetaError> {
         self.mutate(|_| Op::SegInit { ino }).await
@@ -566,12 +598,21 @@ impl MetaService {
 
     /// Open the next segment epoch of a volume on `nodes`.
     pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>, seal: Option<(u64, u64)>) -> Result<Mutated, MetaError> {
-        self.mutate(|_| Op::EpochStart { ino, nodes, seal }).await
+        self.epoch_start_fenced(ino, nodes, seal, None).await
+    }
+    pub async fn epoch_start_fenced(
+        &self,
+        ino: u64,
+        nodes: Vec<u32>,
+        seal: Option<(u64, u64)>,
+        fence: Option<u64>,
+    ) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::EpochStart { ino, nodes, seal, fence }).await
     }
 
     /// Pin a just-written map checkpoint as a segment-volume snapshot.
     pub async fn seg_snapshot(&self, r: SegSnapshotReq) -> Result<Mutated, MetaError> {
-        self.mutate(|now| Op::SegSnapshot { ino: r.ino, name: r.name, ckpt: r.ckpt, size: r.size, now }).await
+        self.mutate(|now| Op::SegSnapshot { ino: r.ino, name: r.name, ckpt: r.ckpt, size: r.size, now, fence: r.fence }).await
     }
     pub async fn seg_snapshot_delete(&self, ino: u64, name: &str) -> Result<Mutated, MetaError> {
         self.mutate(|_| Op::SegSnapshotDelete { ino, name: name.into() }).await
@@ -594,7 +635,10 @@ impl MetaService {
 
     /// Record a block-map checkpoint.
     pub async fn map_checkpoint(&self, ino: u64, ckpt: fs::MapCheckpoint) -> Result<Mutated, MetaError> {
-        self.mutate(|_| Op::MapCheckpoint { ino, ckpt }).await
+        self.map_checkpoint_fenced(ino, ckpt, None).await
+    }
+    pub async fn map_checkpoint_fenced(&self, ino: u64, ckpt: fs::MapCheckpoint, fence: Option<u64>) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::MapCheckpoint { ino, ckpt, fence }).await
     }
 
     pub async fn seglogs(&self) -> Result<Vec<(u64, fs::SegLog)>, MetaError> {
@@ -602,12 +646,71 @@ impl MetaService {
         Ok(self.fs.lock().await.seglogs())
     }
 
+    // ------------------------------------------------------------ tiering
+
+    pub async fn tier_targets(&self) -> Result<Vec<(String, fs::TierTarget)>, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.tier_targets())
+    }
+    pub async fn tier_target_set(&self, r: TierTargetReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierTargetSet { name: r.name, target: r.target }).await
+    }
+    pub async fn tier_policy_set(&self, r: TierPolicyReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierPolicySet { ino: r.ino, policy: r.policy }).await
+    }
+    pub async fn tier_copied(&self, r: TierCopiedReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierCopied { units: r.units, old: r.old }).await
+    }
+    pub async fn tier_release(&self, r: TierNodesReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierRelease { units: r.units }).await
+    }
+    pub async fn tier_rehydrate(&self, r: TierNodesReq) -> Result<Mutated, MetaError> {
+        self.mutate(|_| Op::TierRehydrate { units: r.units }).await
+    }
+    pub async fn tier_view(&self) -> Result<fs::TierView, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.tier_view())
+    }
+
     // ------------------------------------------------------------ leases
 
     /// Take (or renew) the write lease. Fails with EBUSY while another live
     /// holder has it, and records that we want it so the holder hands over.
     /// Leases are leader soft state; a new leader starts a grace period.
-    pub fn lease_acquire(&self, req: &LeaseReq) -> Result<LeaseResp, MetaError> {
+    /// Take (or renew) the write lease, with its generation for fencing.
+    /// When the lease goes to a different holder than the generation was
+    /// last issued to, a `LeaseFence` is committed first, so the previous
+    /// holder's in-flight commits are refused. Renewals and re-grants to the
+    /// same holder (also after a leader change) cost no Raft write.
+    pub async fn lease_acquire(&self, req: &LeaseReq) -> Result<LeaseResp, MetaError> {
+        let resp = self.lease_grant(req)?;
+        let current = {
+            let fs = self.fs.lock().await;
+            if fs.level() < fs::LEVEL_FENCING {
+                return Ok(resp);
+            }
+            match fs.get(req.ino) {
+                Ok(i) if i.kind == fs::Kind::File => (i.lease_gen, i.lease_holder.clone()),
+                _ => return Ok(resp), // nothing to fence
+            }
+        };
+        let gen = if current.1 == req.holder {
+            current.0
+        } else {
+            match self.propose(Op::LeaseFence { ino: req.ino, holder: req.holder.clone() }).await {
+                Ok(m) => m.inode.map_or(current.0 + 1, |i| i.lease_gen),
+                Err(e) => {
+                    // Not granted after all: don't block others for a TTL.
+                    self.lease_release(req);
+                    return Err(e);
+                }
+            }
+        };
+        Ok(LeaseResp { gen: Some(gen), ..resp })
+    }
+
+    /// The in-memory grant (soft state on the leader).
+    fn lease_grant(&self, req: &LeaseReq) -> Result<LeaseResp, MetaError> {
         self.check_read()?;
         let now = Instant::now();
         let started = *self.started.lock().unwrap();
@@ -625,7 +728,7 @@ impl MetaService {
         let wanted = leases.get(&req.ino).filter(|l| l.holder == req.holder).and_then(|l| l.wanted_by.clone());
         let release_requested = wanted.is_some();
         leases.insert(req.ino, WriteLease { holder: req.holder.clone(), expires: now + LEASE_TTL, wanted_by: wanted });
-        Ok(LeaseResp { release_requested })
+        Ok(LeaseResp { release_requested, gen: None })
     }
 
     pub fn lease_release(&self, req: &LeaseReq) {
@@ -712,6 +815,43 @@ pub struct CommitReq {
     /// (epoch, seq): the last write-ahead-log record this write-back covers.
     #[serde(default)]
     pub wal: Option<(u64, u64)>,
+    /// Writer's lease generation (from `LeaseResp.gen`): refused with
+    /// ESTALE if another holder has taken the lease since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VolumeKeysReq {
+    pub ino: u64,
+    pub expect: Vec<u8>,
+    pub crypt: fs::VolCrypt,
+}
+
+/// Request header every client built with encryption support sends
+/// (`owfs_auth::http_builder`). Once the cluster is at `LEVEL_ENCRYPTION`,
+/// requests without it are refused: an older client could otherwise read
+/// an encrypted volume's ciphertext as its data.
+pub const FEATURES_HEADER: &str = "x-owfs-features";
+pub const FEATURE_CRYPT: &str = "crypt1";
+
+async fn require_features(State(s): Svc, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let has = req
+        .headers()
+        .get(FEATURES_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|f| f.trim() == FEATURE_CRYPT));
+    // Monitoring and cluster administration (scripts curl these) carry no
+    // volume data; everything else is refused to old clients.
+    let p = req.uri().path();
+    let exempt = p == "/health" || p == "/config" || p.starts_with("/raft/") || p.starts_with("/cluster/");
+    if !has && !exempt && s.fs_level().await >= fs::LEVEL_ENCRYPTION {
+        return MetaError::Upgrade(
+            "this cluster may hold encrypted volumes and this client predates encryption at rest: upgrade the owfs client".into(),
+        )
+        .into_response();
+    }
+    next.run(req).await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -723,6 +863,10 @@ pub struct SegInitReq {
 pub struct CheckpointReq {
     pub ino: u64,
     pub ckpt: fs::MapCheckpoint,
+    /// Writer's lease generation (from `LeaseResp.gen`): refused with
+    /// ESTALE if another holder has taken the lease since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -731,12 +875,20 @@ pub struct EpochStartReq {
     pub nodes: Vec<u32>,
     #[serde(default)]
     pub seal: Option<(u64, u64)>,
+    /// Writer's lease generation (from `LeaseResp.gen`): refused with
+    /// ESTALE if another holder has taken the lease since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WalStartReq {
     pub ino: u64,
     pub nodes: Vec<u32>,
+    /// Writer's lease generation (from `LeaseResp.gen`): refused with
+    /// ESTALE if another holder has taken the lease since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -779,6 +931,10 @@ pub struct SegSnapshotReq {
     pub name: String,
     pub ckpt: fs::MapCheckpoint,
     pub size: u64,
+    /// Writer's lease generation (from `LeaseResp.gen`): refused with
+    /// ESTALE if another holder has taken the lease since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -791,6 +947,31 @@ pub struct SegReduceReq {
 pub struct EpochFreeReq {
     pub ino: u64,
     pub epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierTargetReq {
+    pub name: String,
+    /// None removes the target.
+    pub target: Option<fs::TierTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierPolicyReq {
+    pub ino: u64,
+    pub policy: Option<fs::TierPolicy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierCopiedReq {
+    pub units: Vec<(fs::TierUnit, fs::TierRef)>,
+    #[serde(default)]
+    pub old: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TierNodesReq {
+    pub units: Vec<(fs::TierUnit, Vec<u32>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -956,22 +1137,33 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         )
         .route(
             "/nodes/drain",
-            post(|State(s): Svc, Json(r): Json<NodeDrainReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeDrainReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.set_node_drain(r.id, r.drain).await?;
                 R::Ok(Json(()))
             }),
         )
         .route(
             "/nodes/remove",
-            post(|State(s): Svc, Json(r): Json<NodeIdReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeIdReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.remove_node(r.id).await?;
                 R::Ok(Json(()))
             }),
         )
-        .route("/nodes/refs", get(|State(s): Svc| async move { R::Ok(Json(s.node_refs().await?)) }))
+        .route(
+            "/nodes/refs",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.node_refs().await?))
+            }),
+        )
         .route(
             "/wal/placement",
-            post(|State(s): Svc, Json(r): Json<WalPlacementReq>| async move { R::Ok(Json(s.update_wal_placement(r).await?)) }),
+            post(|State(s): Svc, c: Caller, Json(r): Json<WalPlacementReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.update_wal_placement(r).await?))
+            }),
         )
         .route(
             "/nodes/domain",
@@ -1028,7 +1220,7 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             "/lease/acquire",
             post(|State(s): Svc, c: Caller, Json(r): Json<LeaseReq>| async move {
                 s.allow(&c, Write(r.ino)).await?;
-                R::Ok(Json(s.lease_acquire(&r)?))
+                R::Ok(Json(s.lease_acquire(&r).await?))
             }),
         )
         .route(
@@ -1043,7 +1235,7 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             "/wal/start",
             post(|State(s): Svc, c: Caller, Json(r): Json<WalStartReq>| async move {
                 s.allow(&c, Write(r.ino)).await?;
-                R::Ok(Json(s.wal_start(r.ino, r.nodes).await?))
+                R::Ok(Json(s.wal_start_fenced(r.ino, r.nodes, r.fence).await?))
             }),
         )
         .route(
@@ -1064,14 +1256,14 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             "/seg/epoch",
             post(|State(s): Svc, c: Caller, Json(r): Json<EpochStartReq>| async move {
                 s.allow(&c, Write(r.ino)).await?;
-                R::Ok(Json(s.epoch_start(r.ino, r.nodes, r.seal).await?))
+                R::Ok(Json(s.epoch_start_fenced(r.ino, r.nodes, r.seal, r.fence).await?))
             }),
         )
         .route(
             "/seg/checkpoint",
             post(|State(s): Svc, c: Caller, Json(r): Json<CheckpointReq>| async move {
                 s.allow(&c, Write(r.ino)).await?;
-                R::Ok(Json(s.map_checkpoint(r.ino, r.ckpt).await?))
+                R::Ok(Json(s.map_checkpoint_fenced(r.ino, r.ckpt, r.fence).await?))
             }),
         )
         .route(
@@ -1121,6 +1313,52 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             get(|State(s): Svc, c: Caller| async move {
                 s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.all_stripes().await?))
+            }),
+        )
+        .route(
+            "/tier/targets",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_targets().await?))
+            })
+            .post(|State(s): Svc, c: Caller, Json(r): Json<TierTargetReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_target_set(r).await?))
+            }),
+        )
+        .route(
+            "/tier/policy",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierPolicyReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.tier_policy_set(r).await?))
+            }),
+        )
+        .route(
+            "/tier/copied",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierCopiedReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_copied(r).await?))
+            }),
+        )
+        .route(
+            "/tier/release",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierNodesReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_release(r).await?))
+            }),
+        )
+        .route(
+            "/tier/rehydrate",
+            post(|State(s): Svc, c: Caller, Json(r): Json<TierNodesReq>| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_rehydrate(r).await?))
+            }),
+        )
+        .route(
+            "/tier/view",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.tier_view().await?))
             }),
         )
         .route(
@@ -1208,9 +1446,18 @@ pub fn router(svc: Arc<MetaService>) -> Router {
                 R::Ok(Json(s.setattr(r).await?))
             }),
         )
+        .route(
+            "/volume/keys",
+            post(|State(s): Svc, c: Caller, Json(r): Json<VolumeKeysReq>| async move {
+                s.allow(&c, Write(r.ino)).await?;
+                R::Ok(Json(s.set_volume_keys(r.ino, r.expect, r.crypt).await?))
+            }),
+        )
         .merge(posix_api::routes())
         .merge(lock_api::routes())
         .merge(access::routes())
+        // Last, so it covers every route above (docs/design-security.md).
+        .layer(axum::middleware::from_fn_with_state(svc.clone(), require_features))
         .with_state(svc)
 }
 
@@ -1278,7 +1525,7 @@ mod tests {
         let home = svc.mkdir(ROOT, "home", 0o755).await.unwrap().inode.unwrap().ino;
         let f = svc.create(home, "notes.txt", 0o644).await.unwrap().inode.unwrap().ino;
         svc.setattr(SetAttrReq { ino: f, size: Some(12345), ..Default::default() }).await.unwrap();
-        svc.commit(CommitReq { ino: f, stripes: vec![StripeWrite { stripe: 0, version: 77, nodes: (0..6).collect() }], size: None, wal: None })
+        svc.commit(CommitReq { ino: f, stripes: vec![StripeWrite { stripe: 0, version: 77, nodes: (0..6).collect() }], size: None, wal: None, fence: None })
             .await
             .unwrap();
         svc.set_node_state(3, NodeState::Down).await.unwrap();
@@ -1333,21 +1580,62 @@ mod tests {
         let svc = MetaService::format(engine(&p), L, &seeds()).await.unwrap();
         let req = |holder: &str, renewal| LeaseReq { ino: 9, holder: holder.into(), renewal };
 
-        assert!(!svc.lease_acquire(&req("src", false)).unwrap().release_requested);
+        assert!(!svc.lease_acquire(&req("src", false)).await.unwrap().release_requested);
         // Migration target wants to write: refused, but the holder is told.
-        assert!(matches!(svc.lease_acquire(&req("dst", false)), Err(MetaError::Fs(FsError::Busy))));
-        assert!(svc.lease_acquire(&req("src", true)).unwrap().release_requested, "holder sees the request");
+        assert!(matches!(svc.lease_acquire(&req("dst", false)).await, Err(MetaError::Fs(FsError::Busy))));
+        assert!(svc.lease_acquire(&req("src", true)).await.unwrap().release_requested, "holder sees the request");
         // Holder flushes and releases; the target gets it.
         svc.lease_release(&req("src", true));
-        assert!(!svc.lease_acquire(&req("dst", false)).unwrap().release_requested);
-        assert!(matches!(svc.lease_acquire(&req("src", false)), Err(MetaError::Fs(FsError::Busy))));
+        assert!(!svc.lease_acquire(&req("dst", false)).await.unwrap().release_requested);
+        assert!(matches!(svc.lease_acquire(&req("src", false)).await, Err(MetaError::Fs(FsError::Busy))));
         drop(svc);
 
         // After a metadata restart only re-claims (renewal) are granted
         // until the old leases would have expired.
         let svc = MetaService::open(engine(&p), L).await.unwrap();
-        assert!(matches!(svc.lease_acquire(&req("new", false)), Err(MetaError::Fs(FsError::Busy))));
-        assert!(svc.lease_acquire(&req("dst", true)).is_ok(), "existing holder re-claims");
+        assert!(matches!(svc.lease_acquire(&req("new", false)).await, Err(MetaError::Fs(FsError::Busy))));
+        assert!(svc.lease_acquire(&req("dst", true)).await.is_ok(), "existing holder re-claims");
+    }
+
+    /// The lease generation goes up only when the lease changes hands, and
+    /// a commit fenced with an older generation is refused.
+    #[tokio::test]
+    async fn lease_takeover_fences_the_old_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 4 << 20).unwrap());
+        let svc = MetaService::format(engine(&p), L, &seeds()).await.unwrap();
+        let f = svc.create(ROOT, "vol", 0o600).await.unwrap().inode.unwrap().ino;
+        svc.setattr(SetAttrReq { ino: f, size: Some(1 << 20), ..Default::default() }).await.unwrap();
+        let req = |holder: &str, renewal| LeaseReq { ino: f, holder: holder.into(), renewal };
+        let commit = |fence, version| CommitReq {
+            ino: f,
+            stripes: vec![StripeWrite { stripe: 0, version, nodes: (0..6).collect() }],
+            size: None,
+            wal: None,
+            fence,
+        };
+
+        let ga = svc.lease_acquire(&req("a", false)).await.unwrap().gen.unwrap();
+        svc.commit(commit(Some(ga), 2)).await.unwrap();
+        assert_eq!(svc.lease_acquire(&req("a", true)).await.unwrap().gen, Some(ga), "renewals keep the generation");
+        svc.lease_release(&req("a", true));
+        let gb = svc.lease_acquire(&req("b", false)).await.unwrap().gen.unwrap();
+        assert_eq!(gb, ga + 1, "a new holder fences the old one");
+        // A's write-back arrives late: refused, B's is kept.
+        assert!(matches!(svc.commit(commit(Some(ga), 3)).await, Err(MetaError::Fs(FsError::Stale))));
+        svc.commit(commit(Some(gb), 4)).await.unwrap();
+        assert_eq!(svc.stripes(f).await.unwrap()[0].1.version, 4);
+        assert!(matches!(svc.wal_start_fenced(f, vec![0, 1, 2], Some(ga)).await, Err(MetaError::Fs(FsError::Stale))));
+        // No inode, nothing to fence.
+        assert_eq!(svc.lease_acquire(&LeaseReq { ino: 9999, holder: "x".into(), renewal: false }).await.unwrap().gen, None);
+        drop(svc);
+
+        // After a restart (or a leader change) the same holder re-claims
+        // with the same generation: no fence, no ESTALE for the rightful writer.
+        let svc = MetaService::open(engine(&p), L).await.unwrap();
+        assert_eq!(svc.lease_acquire(&req("b", true)).await.unwrap().gen, Some(gb));
+        svc.commit(commit(Some(gb), 5)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1371,5 +1659,29 @@ mod tests {
         let svc = MetaService::open(engine(&p), L).await.unwrap();
         assert_eq!(svc.readdir(ROOT).await.unwrap().len(), 200);
         assert_eq!(svc.dump().await, before);
+    }
+
+    /// At LEVEL_ENCRYPTION, clients that predate encryption (no feature
+    /// header) can't read volume metadata, but monitoring routes stay open.
+    #[tokio::test]
+    async fn old_clients_refused_at_encryption_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 4 << 20).unwrap());
+        let svc = Arc::new(MetaService::format(engine(&p), L, &seeds()).await.unwrap());
+        assert!(svc.fs_level().await >= fs::LEVEL_ENCRYPTION, "a new cluster starts at MAX_LEVEL");
+        let f = svc.create(ROOT, "v", 0o644).await.unwrap().inode.unwrap().ino;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, router(svc)).await.unwrap() });
+        let old = reqwest::Client::new();
+        let new = owfs_auth::http_builder().build().unwrap();
+        let r = old.get(format!("{base}/inode/{f}")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+        assert!(r.text().await.unwrap().contains("EUPGRADE"));
+        assert_eq!(new.get(format!("{base}/inode/{f}")).send().await.unwrap().status(), StatusCode::OK);
+        for open in ["/config", "/raft/status"] {
+            assert_eq!(old.get(format!("{base}{open}")).send().await.unwrap().status(), StatusCode::OK, "{open}");
+        }
     }
 }

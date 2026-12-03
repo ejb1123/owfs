@@ -119,6 +119,9 @@ async fn links_symlinks_specials_and_rename_flags() {
     fs.release(h).await.unwrap();
     assert_eq!(fs.getattr(f.ino).await.unwrap().nlink, 1);
 
+    let long = "n".repeat(256);
+    assert_eq!(fs.lookup(&r, ROOT, &long).await, Err(Errno::ENAMETOOLONG));
+    assert_eq!(fs.rename(&r, d.ino, "g", ROOT, &long, 0).await, Err(Errno::ENAMETOOLONG));
     let s = fs.symlink(&r, ROOT, "s", "d/g").await.unwrap();
     assert_eq!((s.kind, s.size, s.st_mode()), (Kind::Symlink, 3, 0o120777));
     assert_eq!(fs.readlink(s.ino).await.unwrap(), "d/g");
@@ -318,4 +321,54 @@ async fn unlinked_open_files_live_until_closed() {
     let _ = hh;
     b.shutdown().await;
     assert_eq!(a.getattr(h.ino).await, Err(Errno::ENOENT));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reader_caches_until_first_write_revokes() {
+    let c = cluster(LEVEL_POSIX).await;
+    let (a, b) = (Arc::new(fs(&c).await), Arc::new(fs(&c).await));
+    a.start_caching();
+    b.start_caching();
+    let invalidated = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = invalidated.clone();
+    b.set_invalidator(Arc::new(move |ino| seen.lock().unwrap().push(ino)));
+    let r = root();
+    let (f, ha) = a.create(&r, ROOT, "shared", 0o644, libc::O_RDWR, true).await.unwrap();
+    a.write(ha, 0, b"version 1").await.unwrap();
+    a.release(ha).await.unwrap();
+
+    // b reads and caches (holds a read grant across opens).
+    let hb = b.open(&r, f.ino, libc::O_RDONLY).await.unwrap();
+    assert!(b.keep_cache(f.ino).await);
+    assert_eq!(b.read(hb, 0, 9).await.unwrap(), b"version 1");
+
+    // a's first write revokes b's cache before it happens; b, still open,
+    // sees the new data on its next read without reopening.
+    let ha = a.open(&r, f.ino, libc::O_RDWR).await.unwrap();
+    a.write(ha, 0, b"version 2").await.unwrap();
+    assert!(!b.keep_cache(f.ino).await, "b's grant was revoked");
+    assert_eq!(*invalidated.lock().unwrap(), vec![f.ino], "front end told to drop its pages");
+    a.commit(ha).await.unwrap();
+    assert_eq!(b.read(hb, 0, 9).await.unwrap(), b"version 2");
+
+    // b reading again takes a read grant back, which revokes a's write
+    // grant: a flushes first, so b sees a's buffered write too.
+    a.write(ha, 0, b"version 3").await.unwrap();
+    b.release(hb).await.unwrap();
+    let hb = b.open(&r, f.ino, libc::O_RDONLY).await.unwrap();
+    assert_eq!(b.read(hb, 0, 9).await.unwrap(), b"version 3");
+    b.release(hb).await.unwrap();
+    a.release(ha).await.unwrap();
+
+    // A reader that goes away without answering delays a writer by at
+    // most the session lease, never forever.
+    let hb = b.open(&r, f.ino, libc::O_RDONLY).await.unwrap();
+    let _ = hb;
+    let gone = b.session_id().unwrap();
+    drop(b); // no more polls or renewals from b
+    let t = std::time::Instant::now();
+    let ha = a.open(&r, f.ino, libc::O_RDWR).await.unwrap();
+    a.write(ha, 0, b"version 4").await.unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(25), "writer waited {:?} for unreachable reader {gone}", t.elapsed());
+    a.release(ha).await.unwrap();
 }

@@ -1,0 +1,9 @@
+# Same image from binaries built elsewhere (scripts/csi-vm.sh uses it).
+# BASE must have the glibc the binaries were built against (or newer).
+ARG BASE=ubuntu:26.04
+FROM ${BASE}
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        e2fsprogs xfsprogs util-linux mount nbd-client kmod ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY owfs-csi owfs-ublk owfs-nbd owfsctl /usr/bin/
+ENTRYPOINT ["/usr/bin/owfs-csi"]
