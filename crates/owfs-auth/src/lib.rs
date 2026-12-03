@@ -7,15 +7,25 @@
 //!
 //!   head -c 32 /dev/urandom | base64 > /etc/owfs/token && chmod 600 /etc/owfs/token
 //!
-//! This authenticates; it doesn't encrypt. Run the storage network privately
-//! (or add TLS). `/health` stays open so load balancers and probes work.
+//! The token authenticates; it doesn't encrypt. For encryption (and mutual
+//! certificate authentication) turn on TLS (`OWFS_TLS`, crate `owfs-tls`):
+//! [`http_builder`] then speaks TLS with this node's certificate and
+//! [`listener`] accepts TLS. `/health` stays open (to TLS clients) so load
+//! balancers and probes work.
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use std::sync::Arc;
+
+pub use owfs_tls as tls;
+
+/// Client feature header (see `owfs_meta::FEATURES_HEADER`).
+pub const FEATURES_HEADER: &str = "x-owfs-features";
+/// What this build's clients support: encryption at rest (`crypt1`).
+pub const FEATURES: &str = "crypt1";
 
 pub const DEFAULT_TOKEN_FILE: &str = "/etc/owfs/token";
 
@@ -65,8 +75,14 @@ pub fn protect(router: Router, token: Option<String>) -> Router {
     }
 }
 
-/// An HTTP client builder that sends the cluster token (if configured).
+/// An HTTP client builder that sends the cluster token (if configured) and,
+/// with TLS on, uses TLS with this node's certificate and the cluster CA.
 pub fn http_builder() -> reqwest::ClientBuilder {
+    http_builder_with(owfs_tls::global())
+}
+
+/// `http_builder` with an explicit TLS context (tests, embedders).
+pub fn http_builder_with(tls: &owfs_tls::Context) -> reqwest::ClientBuilder {
     let mut headers = HeaderMap::new();
     if let Some(t) = token() {
         if let Ok(mut v) = HeaderValue::from_str(&format!("Bearer {t}")) {
@@ -74,7 +90,43 @@ pub fn http_builder() -> reqwest::ClientBuilder {
             headers.insert(header::AUTHORIZATION, v);
         }
     }
-    reqwest::Client::builder().default_headers(headers)
+    // Features this client understands; the metadata service refuses
+    // clients without `crypt1` once volumes may be encrypted.
+    headers.insert(HeaderName::from_static(FEATURES_HEADER), HeaderValue::from_static(FEATURES));
+    let b = reqwest::Client::builder().default_headers(headers);
+    match tls.http_client_config() {
+        Some(cfg) => b.use_preconfigured_tls((*cfg).clone()).https_only(true),
+        None => b,
+    }
+}
+
+/// A URL as this process should dial it: `https://` with TLS on, `http://`
+/// with it off. Use it where URLs enter (configuration, node registry).
+pub fn url(u: &str) -> String {
+    owfs_tls::global().url(u)
+}
+
+/// A listener for `axum::serve` that does TLS per the global context.
+pub fn listener(tcp: tokio::net::TcpListener) -> std::io::Result<TlsListener> {
+    listener_with(tcp, owfs_tls::global().clone())
+}
+
+pub fn listener_with(tcp: tokio::net::TcpListener, tls: Arc<owfs_tls::Context>) -> std::io::Result<TlsListener> {
+    Ok(TlsListener(owfs_tls::Listener::new(tcp, tls)?))
+}
+
+/// `owfs_tls::Listener` as an axum listener.
+pub struct TlsListener(owfs_tls::Listener);
+
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+    fn accept(&mut self) -> impl std::future::Future<Output = (Self::Io, Self::Addr)> + Send {
+        self.0.accept()
+    }
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.0.local_addr())
+    }
 }
 
 #[cfg(test)]

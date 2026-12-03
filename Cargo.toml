@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/owfs-auth",
+    "crates/owfs-tls",
+    "crates/owfs-crypt",
     "crates/owfs-blockio",
     "crates/owfs-wire",
     "crates/owfs-core",
