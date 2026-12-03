@@ -342,3 +342,36 @@ async fn placement_prefers_emptier_nodes() {
     assert!(full * 2 < empty, "full nodes {full} vs empty {empty} shards each: {per_node:?}");
     assert_eq!(c.read_file(ino, 0, data.len() as u64).await, data);
 }
+
+/// The manager repairs every file with that file's own layout (a 4+2 client
+/// indexing an 18-shard placement used to panic the repair pass).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn manager_rebuilds_wide_stripes_with_their_layout() {
+    use owfs_manager::{Manager, ManagerConfig};
+    let mut c = Cluster::start(20).await;
+    let layout = Layout { data: 16, parity: 2, chunk_size: 16384 };
+    let ino = c.create("wide", layout).await;
+    let data = sample(3 * 16 * 16384, 8);
+    c.write_file(ino, 0, &data).await;
+    let victim = c.placements(ino).await[0][4];
+    c.kill(victim).await;
+
+    let cfg = ManagerConfig { down_out: std::time::Duration::ZERO, orphan_grace: std::time::Duration::ZERO, max_moves: 1000 };
+    let mut m = Manager::connect(&c.meta_url, cfg).await.unwrap();
+    m.health_pass().await.unwrap(); // down
+    m.health_pass().await.unwrap(); // out
+    let r = m.repair_pass().await.unwrap();
+    assert!(r.shards_rebuilt > 0 && r.stuck == 0, "{r:?}");
+    let _ = m.rebalance_pass().await.unwrap();
+    let _ = m.scrub_pass().await.unwrap();
+    for p in c.placements(ino).await {
+        assert_eq!(p.len(), 18, "placement keeps its width: {p:?}");
+        assert!(!p.contains(&victim), "rebuilt off the dead node: {p:?}");
+    }
+    assert_eq!(c.read_file(ino, 0, data.len() as u64).await, data, "{r:?}");
+    // Full protection is back: two more failures (parity 2) are survivable.
+    let p0 = c.placements(ino).await[0].clone();
+    c.kill(p0[0]).await;
+    c.kill(p0[9]).await;
+    assert_eq!(c.read_file(ino, 0, data.len() as u64).await, data);
+}
