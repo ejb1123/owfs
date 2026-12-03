@@ -454,6 +454,12 @@ impl IoEngine {
             #[cfg(not(target_os = "linux"))]
             Backend::Auto => Box::new(ThreadPoolQueue::new(dev, 8)),
         };
+        Self::start_queue(queue, len, opts)
+    }
+
+    /// Drive an already-built queue (e.g. owfs-spdk's `SpdkQueue`) of a
+    /// device `len` bytes long. `opts.backend` is ignored; `opts.poll` applies.
+    pub fn start_queue(queue: Box<dyn IoQueue>, len: u64, opts: IoOptions) -> io::Result<Self> {
         let backend = queue.name();
         let (tx, rx) = mpsc::channel();
         let stats = Arc::new(IoStats::default());
