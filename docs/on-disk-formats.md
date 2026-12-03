@@ -137,7 +137,16 @@ leader, and reports why.
 | 3 | `SegInit`, `EpochStart`, `MapCheckpoint`, `UpdateEpochPlacement`, `EpochFree`; `EpochStart.seal`, `SegLog.sealed` (segment-log volumes); `Inode.seg` |
 | 4 | `Clone` of a segment volume (linked clone: `Inode.origin` on a segment volume, whose unwritten blocks read from the origin snapshot). Same op, new meaning, so it's gated in `check` by the level rather than `min_level` |
 
+| `LEVEL_POSIX` (placeholder 5, see LEVELS.md) | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; `Kind` `symlink`/`fifo`/`socket`/`chardev`/`blockdev`; `Inode.posix` (`uid`, `gid`, `atime_ns`, `change`, `gen`, `rdev`, `target`, `xattrs` with base64 values; absent = all defaults); `change` counting by every op (only from this level on, so replicas agree); `Unlink`/`Rename` decrement `nlink` (files only reach `nlink > 1` through `Link`, so older entries replay the same) |
+
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
+
+ACL xattrs (`system.posix_acl_access` / `_default`) use Linux's xattr
+encoding (version 2, `tag u16 | perm u16 | id u32` LE), stored in canonical
+(sorted) form; an access ACL equivalent to the mode is not stored.
+Orphans (open files whose last name was removed) are inodes with `nlink 0`
+until `Reap`; fsck must treat them as live. Locks, sessions and open
+references are leader soft state (not journaled).
 
 ## Segment-log volumes (client → chunk servers)
 
@@ -242,7 +251,15 @@ size needed. The same version range and status codes as TCP apply.
 JSON over HTTP. Additive fields use serde defaults (for example
 `RaftStatus.max_level` and `build`), so mixed versions read each other.
 Errors: `{"error": "<ERRNO>", "leader"?: url}`; upgrade problems are HTTP 412
-with `EUPGRADE: <message>`.
+with `EUPGRADE: <message>`. Error names added with `LEVEL_POSIX`: `EPERM`,
+`EACCES`, `ENODATA`, `ERANGE`, `ENOSPC`, `EMLINK`, `EDEADLK` (only new routes
+return them).
+
+POSIX routes (design-posixfs.md): `POST /posix` (`PosixReq`, tagged by
+`req`: `mk_node`, `link`, `set_attrs`, `set_xattr`, `remove_xattr`, `rename`,
+`unlink`), `GET /posix/readdir/{ino}?after=&limit=` (entries with cookies and
+inodes), `POST /session` (`{id}`; 0 opens), `/session/close`, `/open`,
+`/close` (open references), `/lock`, `/lock/test`, `/unlock`.
 
 ## Upgrade procedure
 

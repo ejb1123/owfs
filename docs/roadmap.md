@@ -50,7 +50,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 13 | later | Metadata | Metadata sharded over many Raft groups | scale past ~10 nodes; WEKA uses thousands of buckets |
 | 14 | later | Metadata | Cross-shard rename (distributed transaction) | needed once #13 lands |
 | 15 | later | Features | S3 tiering, snapshot-to-object | cold data and backup/DR |
-| 16 | later | Clients | NFS v3/v4, SMB, S3 front ends; full POSIX (locks, xattrs, ACLs) | |
+| 16 | wip | Clients | NFS v3/v4, SMB, S3 front ends; full POSIX (locks, xattrs, ACLs) ([design](design-posixfs.md)) | POSIX metadata (owners, symlinks, special files, hard links, xattrs, POSIX ACLs, rename flags, stable readdir cookies), cluster-wide byte-range/flock locks with sessions and failover grace, open-unlinked files, `owfs-posix` library shared by FUSE and the gateways, concurrent FUSE (cluster level `LEVEL_POSIX`). Next: pjdfstest/xfstests through FUSE, files on segment logs (P3), FUSE writeback cache. Gateways: gateway agent |
 | 17 | later | Features | Multiple filesystems, quotas, tenants, encryption at rest | |
 | 18 | later | Ops | Prometheus metrics, alerts, event log, web UI | |
 | 19 | wip | Ops | Rolling upgrades (uses #2), online drive add/remove | rolling restarts are invisible to clients (writes and leases wait up to 60 s; deploy restarts metadata servers one at a time); online drive add/remove not yet |

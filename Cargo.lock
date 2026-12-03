@@ -1449,6 +1449,7 @@ dependencies = [
  "libc",
  "owfs-client",
  "owfs-meta",
+ "owfs-posix",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1494,6 +1495,21 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "owfs-posix"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "libc",
+ "owfs-blockio",
+ "owfs-chunkserver",
+ "owfs-client",
+ "owfs-meta",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
