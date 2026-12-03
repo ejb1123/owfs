@@ -293,3 +293,25 @@ writer onto the same nodes and loses rendezvous' spread and rebuild
 parallelism); a background-only rebalancer (fills full nodes first, then
 moves data, doubling the writes). Quantizing free space keeps placement
 identical to plain rendezvous on an even cluster.
+
+### 2026-12-03 — Sharded metadata: buckets inside filesystems, Raft per group, 2PC through the root
+A filesystem is the default unit of placement (one group holds it, so
+quotas and renames stay local), and a large one splits into 4096 buckets
+by the low 12 bits of the inode number, so filesystem 0's existing,
+sequential inodes needed no renumbering. Groups replicate with Raft, not
+journals in EC storage (WEKA's model): Raft terms give takeover fencing for
+free, and metadata rate isn't the bottleneck. The routing table lives in the
+root group, with an `EWRONGGROUP` redirect instead of a pure hash ring, so
+moves are explicit and atomic. Cross-group ops use two-phase commit with
+the root as coordinator and presumed abort; directory moves in a split
+filesystem are serialized there so the cycle check (an ancestor walk across
+groups) can't race. Costs: every metadata server is a root member (learner
+at least) so it can host groups; cross-group ops take about 3 Raft commits;
+bucket placement is manual for now.
+
+### 2026-12-03 — Raft membership: single-server changes, not joint consensus
+One voter added or removed per change, new servers as learners first, the
+configuration in effect as soon as it's in the log (Raft thesis §4.1, with
+the fix of committing an entry of the leader's term first). Simpler than
+joint consensus and enough for operator-driven changes. Members have stable
+ids; the `--peer` list is only the bootstrap configuration.

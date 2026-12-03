@@ -1,6 +1,6 @@
 # Design: metadata at scale (membership changes, sharding, cross-shard transactions)
 
-Status: proposal, branch `metashard`. Owner: metashard. Gap list item 2
+Status: implemented (branch `metashard`; levels 14 membership, 15 sharding). See "As built" at the end. Owner: metashard. Gap list item 2
 ([weka-gap.md](weka-gap.md#2-metadata-at-scale)). Agreed with tenancy
 (ino layout, where tenancy state lives): see the board, 2026-12-03.
 
@@ -340,3 +340,21 @@ is seen holding a lease (best effort) and warns otherwise.
    `MetaClient` routing, filesystem/bucket moves, scans fan out.
 3. Transactions: coordinator, locks, recovery; rename/mkdir/rmdir/unlink/
    clone across groups; randomized test against a single-group model.
+
+## As built (differences from the proposal)
+
+- Every metadata server is a member of the root group (voter or learner):
+  that's how each one gets the routing table to decide what to host.
+  `group-create` refuses servers that aren't.
+- New directories in a split filesystem go to the bucket `(parent, name)`
+  hashes to (a transaction when that's another group). Files go with their
+  directory. `Create` stays single-group.
+- Tenancy state rides `GlobalSync` like nodes and the level; quota usage is
+  per group (exact while a filesystem is unsplit, as agreed with tenancy).
+- Hard links (posixfs): a cross-group unlink only drops the inode at its
+  last link. POSIX `change` counters and quota usage are kept by committed
+  transactions like by the single-group ops.
+- Not yet routed per group: posixfs's `/posix`, `/lock`, `/session`, `/open`
+  calls (they go to the root group, correct until a filesystem with POSIX
+  sessions leaves group 0; @posixfs).
+- No automatic bucket rebalancing; moves are operator commands.
