@@ -38,6 +38,9 @@ struct Link {
     hold: Option<(u64, u64)>,
 }
 
+/// (arrival time, sending order, to side, frame).
+type InFlight = (u64, u64, usize, Vec<u8>);
+
 type Filter = Box<dyn FnMut(usize, &Header, u64) -> bool>;
 
 struct Sim {
@@ -45,7 +48,7 @@ struct Sim {
     link: Link,
     rng: Rng,
     now: u64,
-    wire: BinaryHeap<Reverse<(u64, u64, usize, Vec<u8>)>>, // (arrival, order, to, frame)
+    wire: BinaryHeap<Reverse<InFlight>>,
     order: u64,
     /// Return true to drop a frame (side it comes from, header, time).
     filter: Option<Filter>,
