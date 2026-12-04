@@ -591,7 +591,7 @@ struct Conn {
     /// The server's RDMA endpoint (v3+), if it has one.
     rdma: Option<RdmaEndpoint>,
     sink: Arc<FrameSink>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>>,
+    pending: Arc<Pending>,
     alive: Arc<AtomicBool>,
     /// Under TLS: how much this connection's keys have encrypted.
     budget: Option<TlsBudget>,
@@ -677,36 +677,39 @@ fn broken(msg: &str) -> io::Error {
 impl Conn {
     async fn connect(addr: &str, token: Option<&str>) -> io::Result<Self> {
         // TLS below OWD1 when configured (kernel TLS: still a TcpStream),
-        // inside the same connect timeout.
+        // and the OWD1 handshake, all inside one connect timeout: a host
+        // that accepts but never answers (blackholed, wedged) must not hang
+        // the caller.
         let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
-        let stream = tokio::time::timeout(Duration::from_secs(2), async {
+        let (mut r, w, status, version, rdma) = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let s = TcpStream::connect(addr).await?;
             s.set_nodelay(true)?;
-            owfs_tls::global().connect_data(s, host).await
+            let stream = owfs_tls::global().connect_data(s, host).await?;
+            let (r, w) = stream.into_split();
+            let mut r = BufReader::with_capacity(READ_BUF, r);
+            let mut w = BufWriter::with_capacity(4096, w);
+            let t = token.unwrap_or("").as_bytes();
+            w.write_all(MAGIC).await?;
+            w.write_u16_le(t.len() as u16).await?;
+            w.write_all(t).await?;
+            w.write_u16_le(PROTO_MIN).await?;
+            w.write_u16_le(PROTO_MAX).await?;
+            w.flush().await?;
+            let status = Status::from_u8(r.read_u8().await?);
+            let version = r.read_u16_le().await?;
+            let mut rdma = None;
+            if status == Status::Ok && version >= 3 {
+                let port = r.read_u16_le().await?;
+                let mut host = vec![0u8; r.read_u8().await? as usize];
+                r.read_exact(&mut host).await?;
+                if port != 0 {
+                    rdma = Some(RdmaEndpoint { host: String::from_utf8_lossy(&host).into_owned(), port });
+                }
+            }
+            io::Result::Ok((r, w, status, version, rdma))
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
-        let (r, w) = stream.into_split();
-        let mut r = BufReader::with_capacity(READ_BUF, r);
-        let mut w = BufWriter::with_capacity(4096, w);
-        let t = token.unwrap_or("").as_bytes();
-        w.write_all(MAGIC).await?;
-        w.write_u16_le(t.len() as u16).await?;
-        w.write_all(t).await?;
-        w.write_u16_le(PROTO_MIN).await?;
-        w.write_u16_le(PROTO_MAX).await?;
-        w.flush().await?;
-        let status = Status::from_u8(r.read_u8().await?);
-        let version = r.read_u16_le().await?;
-        let mut rdma = None;
-        if status == Status::Ok && version >= 3 {
-            let port = r.read_u16_le().await?;
-            let mut host = vec![0u8; r.read_u8().await? as usize];
-            r.read_exact(&mut host).await?;
-            if port != 0 {
-                rdma = Some(RdmaEndpoint { host: String::from_utf8_lossy(&host).into_owned(), port });
-            }
-        }
         match status {
             Status::Ok => {}
             Status::Denied => {
@@ -723,7 +726,7 @@ impl Conn {
             other => return Err(io::Error::other(format!("handshake failed: {other:?}"))),
         }
 
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
+        let pending: Arc<Pending> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
         // Requests are written by the requesting task (see FrameSink).
         let (p, a) = (pending.clone(), alive.clone());
@@ -769,7 +772,10 @@ impl Conn {
     }
 }
 
-fn fail_all(p: &Mutex<HashMap<u64, oneshot::Sender<Reply>>>) {
+/// Requests waiting for their reply, by request id.
+type Pending = Mutex<HashMap<u64, oneshot::Sender<Reply>>>;
+
+fn fail_all(p: &Pending) {
     for (_, w) in p.lock().unwrap().drain() {
         let _ = w.send(Err(broken("connection lost")));
     }
@@ -817,7 +823,11 @@ pub struct WireClient {
     connecting: tokio::sync::Mutex<()>,
     next: AtomicUsize,
     ids: AtomicU64,
+    /// PUT/DELETE.
     timeout: Duration,
+    /// GET/GET_RANGE.
+    read_timeout: Duration,
+    breaker: Breaker,
     policy: RdmaPolicy,
     rdma_cfg: rdma::RdmaConfig,
     rdma: Mutex<RdmaState>,
@@ -828,6 +838,132 @@ pub struct WireClient {
 
 /// Connections per chunk server (requests are spread round-robin).
 pub const POOL: usize = 4;
+
+/// TCP connect + TLS + OWD1 handshake.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// PUT and DELETE (a put may wait on a group commit behind others).
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// GET and GET_RANGE, unless `OWFS_WIRE_READ_TIMEOUT_MS` says otherwise.
+/// Short, because a reader has somewhere else to go (other shards).
+pub const READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// Circuit breaker back-off after a node stops answering: first, and cap.
+pub const BREAKER_MIN: Duration = Duration::from_secs(1);
+pub const BREAKER_MAX: Duration = Duration::from_secs(10);
+
+fn read_timeout_from_env() -> Duration {
+    static T: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("OWFS_WIRE_READ_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(READ_TIMEOUT)
+    })
+}
+
+/// Per-node circuit breaker. A node that doesn't answer in time (request
+/// or connect timeout) costs one timeout, not one per request: for a
+/// back-off (1 s doubling to 10 s) requests to it fail at once with
+/// `TimedOut`, then a single probe request goes through; its success closes
+/// the breaker, its timeout reopens it with twice the back-off. Only
+/// timeouts trip it: a refused connection (restarting server) fails fast
+/// already and must not keep a node out after it is back.
+#[derive(Default)]
+struct Breaker(Mutex<BreakerState>);
+
+#[derive(Default)]
+struct BreakerState {
+    /// Open until then (None: closed).
+    open_until: Option<std::time::Instant>,
+    backoff: Duration,
+    /// The half-open probe is in flight.
+    probing: bool,
+    /// When a request last timed out.
+    last_fail: Option<std::time::Instant>,
+}
+
+/// Admitted to a node: whether this request is the half-open probe.
+struct Admit {
+    probe: bool,
+}
+
+impl Breaker {
+    fn admit(&self) -> io::Result<Admit> {
+        let mut st = self.0.lock().unwrap();
+        match st.open_until {
+            None => Ok(Admit { probe: false }),
+            Some(t) if std::time::Instant::now() >= t && !st.probing => {
+                st.probing = true;
+                Ok(Admit { probe: true })
+            }
+            Some(_) => {
+                CLIENT_COUNTERS.breaker_rejects.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::new(io::ErrorKind::TimedOut, "chunk server not answering (circuit open)"))
+            }
+        }
+    }
+
+    /// Whether a request timed out since `t` (callers that queued to dial
+    /// behind a connect that timed out give up instead of dialing again).
+    fn failed_since(&self, t: std::time::Instant) -> bool {
+        self.0.lock().unwrap().last_fail.is_some_and(|f| f >= t)
+    }
+
+    fn done(&self, a: Admit, outcome: Outcome) {
+        let mut st = self.0.lock().unwrap();
+        if a.probe {
+            st.probing = false;
+        }
+        match outcome {
+            Outcome::Answered => {
+                if st.open_until.take().is_some() {
+                    tracing::info!("chunk server answering again; circuit closed");
+                }
+                st.backoff = Duration::ZERO;
+            }
+            Outcome::TimedOut => {
+                let now = std::time::Instant::now();
+                st.last_fail = Some(now);
+                // Only one doubling per open period (many requests time out
+                // together when a node goes dark).
+                if st.open_until.is_none() || a.probe {
+                    st.backoff = (st.backoff * 2).clamp(BREAKER_MIN, BREAKER_MAX);
+                    st.open_until = Some(now + st.backoff);
+                    CLIENT_COUNTERS.breaker_trips.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Outcome::Other => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Outcome {
+    /// The node replied (any status) or a connect succeeded.
+    Answered,
+    TimedOut,
+    /// Some other error (refused, reset, protocol): says nothing either way.
+    Other,
+}
+
+fn outcome<T>(r: &io::Result<T>) -> Outcome {
+    match r {
+        Ok(_) => Outcome::Answered,
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Outcome::TimedOut,
+        Err(_) => Outcome::Other,
+    }
+}
+
+/// Process-wide wire client counters.
+#[derive(Default)]
+pub struct WireCounters {
+    /// Breaker opened (or reopened after a failed probe).
+    pub breaker_trips: AtomicU64,
+    /// Requests failed at once because a node's breaker was open.
+    pub breaker_rejects: AtomicU64,
+}
+
+pub static CLIENT_COUNTERS: WireCounters = WireCounters { breaker_trips: AtomicU64::new(0), breaker_rejects: AtomicU64::new(0) };
 
 impl WireClient {
     /// `addr` is `host:port` (the chunk server's HTTP port; same socket).
@@ -840,7 +976,9 @@ impl WireClient {
             connecting: tokio::sync::Mutex::new(()),
             next: AtomicUsize::new(0),
             ids: AtomicU64::new(1),
-            timeout: Duration::from_secs(10),
+            timeout: WRITE_TIMEOUT,
+            read_timeout: read_timeout_from_env(),
+            breaker: Breaker::default(),
             // RDMA isn't covered by TLS: with data TLS on, only if OWFS_TLS_RDMA=allow.
             policy: if rdma::client_enabled() && owfs_tls::global().rdma_ok() { RdmaPolicy::Auto } else { RdmaPolicy::Off },
             rdma_cfg: rdma::RdmaConfig::from_env(),
@@ -861,6 +999,21 @@ impl WireClient {
     pub fn with_token_source(mut self, source: TokenSource) -> Self {
         self.token = source;
         self
+    }
+
+    /// Override the request timeouts (writes, reads).
+    pub fn with_timeouts(mut self, write: Duration, read: Duration) -> Self {
+        self.timeout = write;
+        self.read_timeout = read;
+        self
+    }
+
+    /// Run one request through the node's circuit breaker.
+    async fn guarded<T>(&self, f: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        let a = self.breaker.admit()?;
+        let r = f.await;
+        self.breaker.done(a, outcome(&r));
+        r
     }
 
     /// Override the RDMA policy (and optionally its configuration).
@@ -888,9 +1041,15 @@ impl WireClient {
         if let Some(c) = live(&self.conns.read().unwrap()) {
             return Ok(c);
         }
+        let queued = std::time::Instant::now();
         let _dialing = self.connecting.lock().await;
         if let Some(c) = live(&self.conns.read().unwrap()) {
             return Ok(c); // someone else just connected it
+        }
+        if self.breaker.failed_since(queued) {
+            // The dial (or a request) ahead of us timed out: don't queue
+            // up one connect timeout per waiting request.
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "chunk server not answering"));
         }
         let token = (self.token)();
         let c = Arc::new(Conn::connect(&self.addr, token.as_deref()).await?);
@@ -999,7 +1158,7 @@ impl WireClient {
             return Ok(None);
         }
         for _ in 0..2 {
-            match rc.call(op, chunk, put, inline, cap, self.timeout).await {
+            match rc.call(op, chunk, put, inline, cap, self.timeout_for(op)).await {
                 // The chunk is bigger than the buffer offered: retry with its size.
                 Ok((Status::TooLarge, b)) if op == Op::Get && b.len() == 8 => {
                     let need = u64::from_le_bytes(b.try_into().unwrap()) as usize;
@@ -1030,11 +1189,18 @@ impl WireClient {
         }
         // Verified in the registered buffer, copied out once.
         let take = |b: &[u8]| verify_range(b).map(|off| RangeData { buf: b[off..].to_vec(), off: 0 });
-        match rc.call_with(Op::GetRange, chunk, &[], args, cap, self.timeout, take).await {
+        match rc.call_with(Op::GetRange, chunk, &[], args, cap, self.read_timeout, take).await {
             Ok((Status::Ok, r)) => Ok(Some(r.ok_or(Status::Corrupt))),
             Ok((s, _)) => Ok(Some(Err(s))),
             Err(e) if e.kind() == io::ErrorKind::ConnectionAborted && self.policy != RdmaPolicy::Require => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    fn timeout_for(&self, op: Op) -> Duration {
+        match op {
+            Op::Get | Op::GetRange => self.read_timeout,
+            _ => self.timeout,
         }
     }
 
@@ -1053,7 +1219,7 @@ impl WireClient {
             conn.pending.lock().unwrap().remove(&id);
             return Err(broken("connection closed"));
         }
-        match tokio::time::timeout(self.timeout, rx).await {
+        match tokio::time::timeout(self.timeout_for(op), rx).await {
             Ok(Ok(r)) => {
                 if let Ok((_, body)) = &r {
                     conn.charge_rx(RESP_HDR + body.len());
@@ -1069,6 +1235,10 @@ impl WireClient {
     }
 
     pub async fn put(&self, chunk: &ChunkId, data: Vec<u8>) -> io::Result<Status> {
+        self.guarded(self.put_inner(chunk, data)).await
+    }
+
+    async fn put_inner(&self, chunk: &ChunkId, data: Vec<u8>) -> io::Result<Status> {
         if let Some((s, _)) = self.try_rdma(Op::Put, chunk, &data, &[], Some(0)).await? {
             return Ok(s);
         }
@@ -1082,6 +1252,10 @@ impl WireClient {
     /// GET with the expected size, so RDMA reserves only that much of its
     /// pool (a bigger chunk still works, at the cost of a retry).
     pub async fn get_sized(&self, chunk: &ChunkId, expect: Option<usize>) -> io::Result<Result<Vec<u8>, Status>> {
+        self.guarded(self.get_sized_inner(chunk, expect)).await
+    }
+
+    async fn get_sized_inner(&self, chunk: &ChunkId, expect: Option<usize>) -> io::Result<Result<Vec<u8>, Status>> {
         let (s, body) = match self.try_rdma(Op::Get, chunk, &[], &[], expect).await? {
             Some(r) => r,
             None => self.call(Op::Get, chunk, vec![]).await?,
@@ -1090,6 +1264,10 @@ impl WireClient {
     }
 
     pub async fn delete(&self, chunk: &ChunkId) -> io::Result<Status> {
+        self.guarded(self.delete_inner(chunk)).await
+    }
+
+    async fn delete_inner(&self, chunk: &ChunkId) -> io::Result<Status> {
         if let Some((s, _)) = self.try_rdma(Op::Delete, chunk, &[], &[], Some(0)).await? {
             return Ok(s);
         }
@@ -1101,6 +1279,10 @@ impl WireClient {
     /// stored with it; a mismatch is `Status::Corrupt`. Against a v1 server
     /// this fetches the whole chunk and slices it.
     pub async fn get_range(&self, chunk: &ChunkId, first: u32, count: u32) -> io::Result<Result<RangeData, Status>> {
+        self.guarded(self.get_range_inner(chunk, first, count)).await
+    }
+
+    async fn get_range_inner(&self, chunk: &ChunkId, first: u32, count: u32) -> io::Result<Result<RangeData, Status>> {
         let mut p = first.to_le_bytes().to_vec();
         p.extend_from_slice(&count.to_le_bytes());
         if let Some(r) = self.try_rdma_range(chunk, &p, count).await? {
@@ -1500,5 +1682,146 @@ mod tests {
         }
         set_tls_record_budget(TLS_RECORD_BUDGET);
         assert!(accepted.load(Ordering::Relaxed) > 2 * POOL, "connections were retired and replaced");
+    }
+
+    /// A host that accepts TCP but never answers the handshake (blackholed,
+    /// wedged) fails the request within the connect timeout instead of
+    /// hanging it forever.
+    #[tokio::test]
+    async fn silent_host_fails_the_handshake_in_time() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let _keep = tokio::spawn(async move {
+            let mut held = vec![];
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                held.push(s); // never read, never write
+            }
+        });
+        let c = WireClient::new(addr, None).with_rdma(RdmaPolicy::Off, None);
+        let t = std::time::Instant::now();
+        let e = c.get(&cid(1)).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        assert!(t.elapsed() < CONNECT_TIMEOUT + Duration::from_secs(1), "{:?}", t.elapsed());
+        // The breaker is open now: the next request fails at once.
+        let t = std::time::Instant::now();
+        assert_eq!(c.get(&cid(1)).await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+    }
+
+    /// A backend that stops answering GETs while `dark` is set.
+    #[derive(Clone, Default)]
+    struct Dark(Mem, Arc<AtomicBool>);
+
+    impl Backend for Dark {
+        async fn put(&self, id: ChunkId, data: Vec<u8>) -> Status {
+            self.0.put(id, data).await
+        }
+        async fn get(&self, id: ChunkId) -> Result<Vec<u8>, Status> {
+            while self.1.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.0.get(id).await
+        }
+        async fn delete(&self, id: ChunkId) -> Status {
+            self.0.delete(id).await
+        }
+    }
+
+    /// One timeout opens the breaker: requests fail at once (no timeout
+    /// each) until the back-off ends; then one probe goes through, and once
+    /// the node answers again the breaker closes.
+    #[tokio::test]
+    async fn breaker_fails_fast_then_probes_and_closes() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let b = Dark::default();
+        let dark = b.1.clone();
+        let bb = b.clone();
+        let _srv = tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(serve_tls(s, bb.clone(), None, 1 << 20));
+            }
+        });
+        let c = WireClient::new(addr, None)
+            .with_rdma(RdmaPolicy::Off, None)
+            .with_timeouts(Duration::from_secs(10), Duration::from_millis(200));
+        let id = cid(0); // index 0: Mem delays it 5 ms, still well inside 200 ms
+        assert_eq!(c.put(&id, b"x".to_vec()).await.unwrap(), Status::Ok);
+        assert_eq!(c.get(&id).await.unwrap().unwrap(), b"x");
+
+        dark.store(true, Ordering::Relaxed);
+        // Many readers at once: each waits one read timeout at most, and the
+        // breaker opens once.
+        let t = std::time::Instant::now();
+        let reads = (0..16).map(|_| c.get(&id));
+        for r in futures_join_all(reads).await {
+            assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+        assert!(t.elapsed() < Duration::from_millis(600), "{:?}", t.elapsed());
+        // Open: instant failures, no request reaches the server.
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(c.get(&id).await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+        assert!(t.elapsed() < Duration::from_millis(100), "{:?}", t.elapsed());
+
+        // Back again; after the back-off the probe succeeds and closes it.
+        dark.store(false, Ordering::Relaxed);
+        tokio::time::sleep(BREAKER_MIN + Duration::from_millis(50)).await;
+        assert_eq!(c.get(&id).await.unwrap().unwrap(), b"x");
+        for _ in 0..10 {
+            assert_eq!(c.get(&id).await.unwrap().unwrap(), b"x");
+        }
+    }
+
+    /// Refused connections (a restarting server) never open the breaker.
+    #[tokio::test]
+    async fn refused_connections_do_not_trip_the_breaker() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        drop(l);
+        let c = WireClient::new(addr.clone(), None).with_rdma(RdmaPolicy::Off, None);
+        for _ in 0..3 {
+            assert_ne!(c.get(&cid(1)).await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+        // The server comes up on that port: the very next request works.
+        let l = tokio::net::TcpListener::bind(&addr).await.unwrap();
+        let m = Mem::default();
+        let mm = m.clone();
+        let _srv = tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(serve_tls(s, mm.clone(), None, 1 << 20));
+            }
+        });
+        assert_eq!(c.get(&cid(1)).await.unwrap(), Err(Status::NotFound));
+    }
+
+    async fn futures_join_all<F: Future>(fs: impl Iterator<Item = F>) -> Vec<F::Output> {
+        let mut set = vec![];
+        for f in fs {
+            set.push(f);
+        }
+        let mut out = Vec::with_capacity(set.len());
+        // Poll all concurrently.
+        let mut pinned: Vec<_> = set.into_iter().map(Box::pin).collect();
+        let mut done: Vec<Option<F::Output>> = (0..pinned.len()).map(|_| None).collect();
+        std::future::poll_fn(|cx| {
+            let mut all = true;
+            for (i, f) in pinned.iter_mut().enumerate() {
+                if done[i].is_none() {
+                    match f.as_mut().poll(cx) {
+                        std::task::Poll::Ready(v) => done[i] = Some(v),
+                        std::task::Poll::Pending => all = false,
+                    }
+                }
+            }
+            if all { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+        .await;
+        out.extend(done.into_iter().map(Option::unwrap));
+        out
     }
 }

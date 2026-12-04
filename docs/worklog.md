@@ -440,3 +440,18 @@ incremental from metadata diffs, restore, verify, prune). Cluster level 12
 ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
 Clients read released data straight from S3 (`owfs_client::tier`, LRU
 cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.
+
+**Wire client timeouts and circuit breaker (perf; W4 / chaos 4a).** A chunk
+server that accepts TCP but never answers (blackholed host, wedged process)
+hung clients forever: the 2 s connect timeout covered TCP+TLS but not the
+OWD1 handshake reads. Now the whole handshake is inside `CONNECT_TIMEOUT`
+(2 s). Reads (GET, GET_RANGE) time out after 3 s (`OWFS_WIRE_READ_TIMEOUT_MS`;
+writes keep 10 s), since a reader can go to other shards. Each `WireClient`
+has a circuit breaker: a timeout opens it, requests then fail at once with
+`TimedOut` for a back-off (1 s doubling to 10 s), then one probe goes
+through and its answer closes the breaker. Requests queued behind a dial
+that timed out give up instead of dialing in turn. Refused connections
+(restarting server) never trip it. Counters: `owfs_wire::CLIENT_COUNTERS`
+(breaker_trips, breaker_rejects). Tests in owfs-wire: silent host fails the
+handshake in time, breaker fails fast/probes/closes, refused connections
+don't trip it.
