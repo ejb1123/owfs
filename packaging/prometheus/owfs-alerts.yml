@@ -183,24 +183,24 @@ groups:
           description: "Data still flows, at TCP speed. Check the RDMA devices, RoCE config and locked-memory limits."
 
   # Drive health and auto-eject (docs/design-drive-health.md). Chunk-server
-  # rules join owfs_drive_info for model, serial and slot.
+  # drive series carry serial, model and slot labels.
   - name: owfs-drives
     rules:
       - alert: OwfsDriveFailing
-        expr: owfs_drive_failing * on(instance) group_left(model, serial, slot) owfs_drive_info == 1
+        expr: owfs_drive_failing == 1
         labels: { severity: critical }
         annotations:
           summary: "Drive {{ $labels.model }} {{ $labels.serial }} (slot {{ $labels.slot }}) on {{ $labels.instance }} reports it is failing"
           description: "NVMe critical warning: spare below threshold, reliability degraded, read-only or backup failed. The manager ejects it if the eject policy allows; plan a replacement."
 
       - alert: OwfsDriveMediaErrors
-        expr: increase(owfs_drive_media_errors_total[1h]) * on(instance) group_left(model, serial, slot) owfs_drive_info > 0
+        expr: increase(owfs_drive_media_errors_total[1h]) > 0
         labels: { severity: warning }
         annotations:
           summary: "Drive {{ $labels.serial }} (slot {{ $labels.slot }}) on {{ $labels.instance }}: {{ $value }} new media errors in an hour"
 
       - alert: OwfsDriveIoErrors
-        expr: (increase(owfs_drive_io_errors_total[10m]) + increase(owfs_drive_checksum_errors_total[10m])) * on(instance) group_left(model, serial, slot) owfs_drive_info > 0
+        expr: increase(owfs_drive_io_errors_total[10m]) + increase(owfs_drive_checksum_errors_total[10m]) > 0
         labels: { severity: warning }
         annotations:
           summary: "Drive {{ $labels.serial }} (slot {{ $labels.slot }}) on {{ $labels.instance }}: {{ $value }} I/O or checksum errors in 10 minutes"
@@ -211,14 +211,14 @@ groups:
         for: 1h
         labels: { severity: warning }
         annotations:
-          summary: "Drive on {{ $labels.instance }} has {{ $value | humanizePercentage }} spare left (under twice its threshold)"
+          summary: "Drive {{ $labels.serial }} (slot {{ $labels.slot }}) on {{ $labels.instance }} has {{ $value | humanizePercentage }} spare left (under twice its threshold)"
 
       - alert: OwfsDriveWornOut
-        expr: owfs_drive_endurance_used_ratio >= 0.9
+        expr: owfs_drive_used_ratio >= 0.9
         for: 1h
         labels: { severity: warning }
         annotations:
-          summary: "Drive on {{ $labels.instance }} used {{ $value | humanizePercentage }} of its rated endurance"
+          summary: "Drive {{ $labels.serial }} (slot {{ $labels.slot }}) on {{ $labels.instance }} used {{ $value | humanizePercentage }} of its rated endurance"
           description: "At 100 % the manager judges it faulty and ejects it. Plan the replacement."
 
       - alert: OwfsDriveHot
@@ -226,7 +226,7 @@ groups:
         for: 10m
         labels: { severity: warning }
         annotations:
-          summary: "Drive on {{ $labels.instance }} has been above its warning temperature for 10 minutes"
+          summary: "Drive {{ $labels.serial }} (slot {{ $labels.slot }}) on {{ $labels.instance }} has been above its warning temperature for 10 minutes"
           description: "Check airflow and fans; NVMe drives throttle when hot, and the slow-drive check may flag it."
 
       - alert: OwfsDriveSuspect

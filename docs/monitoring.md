@@ -32,20 +32,21 @@ not-found), `owfs_chunk_bytes_total`, `owfs_chunk_op_seconds` (histogram),
 `owfs_blockio_flush_requests_total`, `owfs_blockio_device_flushes_total`
 (their ratio is the group-commit factor).
 
-Drive (chunk server, from its drive's latest health reading; see
-[design-drive-health.md](design-drive-health.md)): `owfs_drive_info{kind,dev,model,serial,firmware,slot}`,
-`owfs_drive_size_bytes`, `owfs_drive_health_timestamp_seconds`,
-`owfs_drive_smart_available`, `owfs_drive_errors_total` (classified NVMe
-error-log entries since start). From SMART, when the drive has it (absent
-for image files or without the ioctl, never invented):
-`owfs_drive_critical_warning` (raw bits), `owfs_drive_failing`,
-`owfs_drive_temperature_warning`, `owfs_drive_temperature_celsius`,
-`owfs_drive_available_spare_ratio`, `owfs_drive_spare_threshold_ratio`,
-`owfs_drive_endurance_used_ratio`, `owfs_drive_{media_errors,error_log_entries,unsafe_shutdowns}_total`,
-`owfs_drive_power_on_seconds_total`, `owfs_drive_{read,written}_bytes_total`,
-`owfs_drive_warning_temperature_seconds_total`. From the store:
-`owfs_drive_io_errors_total`, `owfs_drive_checksum_errors_total`,
-`owfs_drive_window_{ops,p50_seconds,p99_seconds}{op=read|write}`,
+Drive (chunk server; see [design-drive-health.md](design-drive-health.md)).
+Every series carries `serial`, `model` and `slot` labels; SMART values are
+as of the last poll (`--drive-poll-secs`), store counters and the LED are
+read at scrape time. Nothing before the first poll.
+`owfs_drive_info{serial,model,slot,firmware,kind}`, `owfs_drive_size_bytes`,
+`owfs_drive_health_timestamp_seconds`, `owfs_drive_smart_ok`,
+`owfs_drive_errors_total` (classified NVMe error-log entries since start).
+From SMART, when the drive has it (absent for image files or without the
+ioctl, never invented): `owfs_drive_critical_warning` (raw bits),
+`owfs_drive_failing`, `owfs_drive_temperature_warning`,
+`owfs_drive_temperature_celsius`, `owfs_drive_available_spare_ratio`,
+`owfs_drive_spare_threshold_ratio`, `owfs_drive_used_ratio` (rated
+endurance used), `owfs_drive_{media_errors,error_log_entries,unsafe_shutdowns,power_on_hours}_total`.
+From the store, once it provides counters: `owfs_drive_io_errors_total`,
+`owfs_drive_checksum_errors_total`, `owfs_drive_window_{ops,p50_seconds,p99_seconds}{op=read|write}`,
 `owfs_drive_window_seconds`. `owfs_drive_locate_led` where the bay has one.
 
 RDMA (any process using it): `owfs_rdma_connections`, `_connections_total`,

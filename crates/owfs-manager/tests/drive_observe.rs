@@ -88,7 +88,7 @@ async fn failing_drive_shows_up_in_metrics_events_and_ui() {
     assert_eq!(p.get("owfs_drive_info", &[("serial", "SN0003"), ("slot", "163"), ("model", "TESTDRIVE")]), 1.0);
     assert_eq!(p.get("owfs_drive_io_errors_total", &[]), 0.0);
     assert_eq!(p.get("owfs_drive_window_ops", &[("op", "read")]), 5000.0);
-    assert_eq!(p.get("owfs_drive_smart_available", &[]), 0.0, "no SMART source in the test");
+    assert_eq!(p.get("owfs_drive_smart_ok", &[]), 0.0, "no SMART source in the test");
 
     // Node 3's drive fails I/O: suspect first (one reading isn't a verdict).
     errors[3].store(50, Ordering::SeqCst);

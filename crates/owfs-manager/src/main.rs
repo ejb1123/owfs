@@ -141,10 +141,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             timed(&obs, Pass::Drain, m.drain_pass()).await?;
             if last_eject.elapsed() >= Duration::from_secs(args.eject_secs) {
-                let e = timed(&obs, Pass::Eject, m.eject_pass()).await?;
-                obs.eject_done(&e).await;
-                if e.ejected.is_some() || !e.removed.is_empty() || !e.swapped.is_empty() {
-                    tracing::warn!(?e, "drive health");
+                // Drive health never blocks the passes after it.
+                match timed(&obs, Pass::Eject, m.eject_pass()).await {
+                    Ok(e) => {
+                        obs.eject_done(&e).await;
+                        if e.ejected.is_some() || !e.removed.is_empty() || !e.swapped.is_empty() {
+                            tracing::warn!(?e, "drive health");
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "drive health pass failed"),
                 }
                 last_eject = tokio::time::Instant::now();
             }

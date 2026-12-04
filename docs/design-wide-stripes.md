@@ -146,7 +146,9 @@ those rows (16 × 4 KiB for the example instead of 1 MiB).
 ### 8. Erasure-coding cost
 
 Measured per core (`cargo test --release -p owfs-ec ec_throughput -- --ignored`);
-numbers in [benchmarks.md](benchmarks.md#erasure-coding). Encode cost grows
+numbers in [benchmarks.md](benchmarks.md#erasure-coding-narrow-and-wide-layouts-2026-12-03).
+16+2 encodes ~10 GiB/s and decodes ~12 GiB/s per core (like 4+2); 16+4 ~6.8
+and ~8. So the existing SIMD codec is fast enough for wide layouts. Encode cost grows
 with `m` (parity rows per byte of data), not `k`; decode and rebuild read
 `k` shards whatever is lost, so wide stripes cost more network per rebuilt
 byte (16+2 reads 16 shards to rebuild one, 4+2 reads 4). Rebuild bandwidth,
