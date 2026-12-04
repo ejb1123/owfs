@@ -6,6 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 BIN=${BIN:-target/release/owfs-s3d}
+BACKEND=${BACKEND:-mem}   # or owfs:<meta url>
 PORT=${PORT:-$((30000 + $(echo -n "$PWD" | cksum | cut -d' ' -f1) % 10000))}
 WORK=$(mktemp -d /tmp/owfs-s3-test.XXXXXX)
 PID=
@@ -16,7 +17,7 @@ cat >"$WORK/creds" <<EOT
 OWFSTESTKEY owfs-test-secret-1234567890 1000 1000
 OTHERKEY other-secret-1234567890 2000 2000
 EOT
-"$BIN" --listen 127.0.0.1:$PORT --credentials "$WORK/creds" --root /s3 >"$WORK/log" 2>&1 &
+"$BIN" --listen 127.0.0.1:$PORT --credentials "$WORK/creds" --root /s3 --backend "$BACKEND" >"$WORK/log" 2>&1 &
 PID=$!
 for _ in $(seq 50); do grep -q serving "$WORK/log" && break; sleep 0.1; done
 grep -q serving "$WORK/log" || { cat "$WORK/log"; exit 1; }

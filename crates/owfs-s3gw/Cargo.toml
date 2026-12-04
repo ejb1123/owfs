@@ -7,6 +7,7 @@ description = "S3 front end for owfs: buckets are directories, objects are files
 
 [dependencies]
 owfs-vfs = { path = "../owfs-vfs" }
+owfs-posixvfs = { path = "../owfs-posixvfs" }
 s3s = "0.17"
 async-trait = "0.1"
 futures = "0.3"
