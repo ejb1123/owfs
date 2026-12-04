@@ -29,7 +29,6 @@ async fn silent_server_fails_requests_in_time() {
 /// write that stopped waiting at k+1), the breaker must not stay open: once
 /// the node answers again, requests to it must succeed (durability.md 4b).
 #[tokio::test]
-#[ignore = "known bug: a dropped half-open probe leaves the breaker open for good (durability.md 4b)"]
 async fn breaker_recovers_after_a_dropped_probe() {
     let dir = tempfile::tempdir().unwrap();
     let store = owfs_chunkserver::store::ChunkStore::create_image(dir.path().join("cs.img"), 16 << 20, 65536).await.unwrap();
