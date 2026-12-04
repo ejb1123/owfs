@@ -2190,6 +2190,7 @@ dependencies = [
  "blake3",
  "crc32c",
  "futures",
+ "libc",
  "lz4_flex",
  "owfs-auth",
  "owfs-blockio",

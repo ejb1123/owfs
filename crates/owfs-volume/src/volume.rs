@@ -16,6 +16,15 @@ use thiserror::Error;
 
 pub const VOLUME_DIR: &str = ".volumes";
 
+/// Extended attribute marking a write-through volume (W11): its sessions
+/// treat every write as FUA, durable before it's acknowledged.
+pub const WRITE_THROUGH_XATTR: &str = "trusted.owfs.write_through";
+
+/// Whether a volume's inode is marked write-through.
+pub fn is_write_through(i: &Inode) -> bool {
+    i.posix.xattrs.get(WRITE_THROUGH_XATTR).is_some_and(|v| v.0 == b"1")
+}
+
 /// Environment variable naming the filesystem `Volumes::connect` uses.
 pub const FS_ENV: &str = "OWFS_FS";
 
@@ -61,6 +70,9 @@ pub struct VolumeInfo {
     /// Data reduction of a segment volume (absent = off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduce: Option<owfs_meta::fs::Reduce>,
+    /// Every write is durable before it's acknowledged (no volatile cache).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write_through: bool,
 }
 
 /// How to create a volume.
@@ -352,7 +364,7 @@ impl Volumes {
             return Err(map_err(full, e));
         }
         let (ec, chunk_size) = ec_of(&created);
-        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout, ec, chunk_size, reduce: None, key_gens })
+        Ok(VolumeInfo { name: name.into(), size, ino, origin: None, layout, ec, chunk_size, reduce: None, key_gens, write_through: false })
     }
 
     /// Key rotation for an encrypted volume. `kek_only`: re-wrap its keys
@@ -375,6 +387,32 @@ impl Volumes {
     /// Set a segment volume's data reduction (compression, zero blocks,
     /// dedup) for new writes. A writer attached now picks it up when it
     /// next reloads (lease handover, migration, `SIGHUP` to `owfs-ublk`).
+    /// Make a volume write-through (every write durable before its ack) or
+    /// write-back (the default: durable at flush/FUA, like a disk with a
+    /// volatile cache). Sessions read it when they open the volume. Stored
+    /// as an extended attribute, so it needs cluster level `LEVEL_POSIX`.
+    pub async fn set_write_through(&self, name: &str, on: bool) -> Result<(), VolumeError> {
+        use owfs_meta::posix_api::PosixReq;
+        let i = self.get(name).await?;
+        let req = if on {
+            PosixReq::SetXattr {
+                ino: i.ino,
+                name: WRITE_THROUGH_XATTR.into(),
+                value: owfs_meta::fs::Xattr(b"1".to_vec()),
+                mode: owfs_meta::fs::XattrMode::Any,
+            }
+        } else {
+            PosixReq::RemoveXattr { ino: i.ino, name: WRITE_THROUGH_XATTR.into() }
+        };
+        match self.meta.posix(req).await {
+            Ok(_) | Err(ClientError::Fs(FsError::NoData)) => Ok(()),
+            Err(ClientError::Fs(FsError::NotSupported)) => Err(VolumeError::Invalid(
+                "write-through volumes need a newer cluster feature level: upgrade every metadata server and client, then `owfsctl cluster upgrade` (or set OWFS_WRITE_THROUGH=1 for owfs-nbd/owfs-ublk)".into(),
+            )),
+            Err(e) => Err(map_err(name, e)),
+        }
+    }
+
     pub async fn set_reduce(&self, name: &str, reduce: owfs_meta::fs::Reduce) -> Result<(), VolumeError> {
         let i = self.get(name).await?;
         if i.seg.is_none() {
@@ -573,6 +611,7 @@ fn info_of(name: &str, i: &Inode, names: &std::collections::HashMap<u64, String>
         ec: ec_of(i).0,
         chunk_size: ec_of(i).1,
         reduce: i.seg.as_ref().map(|s| s.reduce).filter(|r| !r.is_off()),
+        write_through: is_write_through(i),
     }
 }
 

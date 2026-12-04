@@ -8,11 +8,30 @@ use owfs_chunkserver::store::ChunkStore;
 use owfs_client::meta::{data_client, MetaClient};
 use owfs_client::seglog::{SegVolume, BLOCK};
 use owfs_client::ClientError;
-use owfs_meta::fs::{FsError, Layout, ROOT};
+use owfs_core::{ChunkId, StripeId};
+use owfs_meta::fs::{FsError, Layout, ROOT, SEG_STRIPE};
 use owfs_meta::{MetaService, SetAttrReq};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
+
+/// Every test runs its own in-process cluster (6-8 chunk servers and their
+/// connections), all in one process: a 1024 soft limit on open files made
+/// them fail at random with EMFILE. Lift it to the hard limit, once.
+fn raise_nofile() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let mut r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) == 0 {
+            // macOS refuses RLIM_INFINITY here: cap it.
+            let want = r.rlim_max.min(65536);
+            if r.rlim_cur < want {
+                r.rlim_cur = want;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &r);
+            }
+        }
+    });
+}
 
 /// Small shards (16 KiB = 4 blocks) so tests produce many segments and epochs.
 const CS: usize = 16 * 1024;
@@ -26,6 +45,7 @@ struct Cluster {
 
 impl Cluster {
     async fn start(n: usize) -> Self {
+        raise_nofile();
         let dir = tempfile::tempdir().unwrap();
         let (mut urls, mut servers, mut addrs) = (Vec::new(), Vec::new(), Vec::new());
         for i in 0..n {
@@ -154,6 +174,7 @@ async fn node_failure_moves_to_a_new_epoch_and_data_survives() {
     }
     v.flush().await.unwrap();
     let epochs_before = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.len();
+    check_small_reads(&v, &image).await;
 
     // Kill two nodes the current epoch uses: the next segment write fails
     // there, the epoch is abandoned, and the write goes to a new epoch.
@@ -176,6 +197,23 @@ async fn node_failure_moves_to_a_new_epoch_and_data_survives() {
     // in this writer and after a fresh replay.
     assert_eq!(v.read(0, size).await.unwrap(), image);
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image);
+    check_small_reads(&v, &image).await;
+}
+
+/// Every block on its own (one run in one shard: the read returns the
+/// range read's buffer, or falls back to decoding the segment), plus
+/// unaligned and multi-shard ranges.
+async fn check_small_reads(v: &SegVolume, image: &[u8]) {
+    for b in 0..image.len() / BLOCK {
+        let o = b * BLOCK;
+        assert_eq!(v.read(o as u64, BLOCK as u64).await.unwrap(), &image[o..o + BLOCK], "block {b}");
+    }
+    for (off, len) in [(12_345usize, 100usize), (8192, 3 * BLOCK), (5 * BLOCK + 1, 9 * BLOCK), (BLOCK - 1, 2), (100_000, 70_000)] {
+        if off + len > image.len() {
+            continue;
+        }
+        assert_eq!(v.read(off as u64, len as u64).await.unwrap(), &image[off..off + len], "{off}+{len}");
+    }
 }
 
 /// Reference model: after a crash, every block holds either its last
@@ -544,6 +582,32 @@ async fn writes_ride_out_chunk_servers_restarting() {
     assert_eq!(r.read(1_000_000, 300_000).await.unwrap(), b);
 }
 
+/// A slow node (not a dead one): reads of its shards are hedged by
+/// rebuilding the same rows from the other shards, so they return the
+/// right data in milliseconds instead of waiting for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_node_reads_are_hedged() {
+    let c = Cluster::start(6).await;
+    let size = 1 << 20;
+    let ino = c.volume("hedge", size).await;
+    let v = c.open(ino, true).await;
+    let mut image = vec![0u8; size as usize];
+    // Full segments and short (trimmed) ones.
+    for (i, (off, len)) in [(0usize, 300_000usize), (500_000, 9000), (700_000, 4096), (800_000, 200_000)].into_iter().enumerate() {
+        let d = pattern(len, i as u64);
+        v.write(off as u64, &d).await.unwrap();
+        image[off..off + len].copy_from_slice(&d);
+        v.flush().await.unwrap();
+    }
+    let nodes = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().1.clone();
+    v.slow_node_for_test(nodes[0], std::time::Duration::from_secs(3));
+    let t = std::time::Instant::now();
+    check_small_reads(&v, &image).await;
+    assert_eq!(v.read(0, size).await.unwrap(), image);
+    // ~130 single-block reads hit the slow shard: unhedged that's minutes.
+    assert!(t.elapsed() < std::time::Duration::from_secs(15), "hedged reads took {:?}", t.elapsed());
+}
+
 /// Linked clones of a segment volume: the clone reads its origin snapshot
 /// wherever it hasn't written or zeroed itself, its writes never touch the
 /// origin, it replays, it can itself be snapshotted and cloned, and the
@@ -585,7 +649,9 @@ async fn linked_clones_layer_over_the_origin_snapshot() {
     v.zero(100 * 4096, 10 * 4096).await.unwrap();
     image[100 * 4096..110 * 4096].fill(0);
     assert_eq!(v.read(0, size).await.unwrap(), image, "live");
+    check_small_reads(&v, &image).await; // pending blocks over base reads
     v.flush().await.unwrap();
+    check_small_reads(&v, &image).await; // durable runs, gaps and holes
     drop(v);
     assert_eq!(c.open(cl, false).await.read(0, size).await.unwrap(), image, "after replay");
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), base_now, "the origin is untouched");
@@ -596,6 +662,7 @@ async fn linked_clones_layer_over_the_origin_snapshot() {
     v.adopt_size(2 * size);
     image.resize(2 * size as usize, 0);
     assert_eq!(v.read(0, 2 * size).await.unwrap(), image, "grown clone");
+    check_small_reads(&v, &image).await;
 
     // A clone of the clone sees both layers.
     v.snapshot("c1").await.unwrap();
@@ -603,6 +670,7 @@ async fn linked_clones_layer_over_the_origin_snapshot() {
     let cc = clone(cl, "c1", "clone2").await.unwrap();
     let v2 = c.open(cc, true).await;
     assert_eq!(v2.read(0, 2 * size).await.unwrap(), image, "clone of a clone");
+    check_small_reads(&v2, &image).await;
     v2.write(0, &[9u8; 4096]).await.unwrap();
     v2.flush().await.unwrap();
     drop(v2);
@@ -625,6 +693,160 @@ async fn linked_clones_layer_over_the_origin_snapshot() {
     meta.unlink(ROOT, "clone").await.unwrap();
     meta.seg_snapshot_delete(ino, "s1").await.unwrap();
     meta.unlink(ROOT, "base").await.unwrap();
+}
+
+/// An acknowledged segment whose shard holders are unreachable is not the
+/// end of the log (chaos, durability.md 1a/1c). Acked at k+1 with one
+/// holder dead, writer gone, two more holders down (3 of 6 shards left,
+/// k = 4): a fresh reader opens but its reads fail instead of returning the
+/// older version, and a takeover is refused (it would seal the epoch before
+/// the acknowledged segment and lose it for good). When the nodes return,
+/// the blocked reader recovers by itself and a new writer sees the data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreachable_acked_segment_is_not_the_end_of_the_log() {
+    let mut c = Cluster::start(6).await; // 4+2 on 6 nodes: every node holds a shard
+    let ino = c.volume("v", 1 << 20).await;
+    let w = c.open(ino, true).await;
+    let (a, b) = (pattern(8192, 1), pattern(8192, 2));
+    w.write(0, &a).await.unwrap();
+    w.flush().await.unwrap();
+    let nodes = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().1.clone();
+    c.kill(nodes[5] as usize).await;
+    w.write(0, &b).await.unwrap();
+    w.flush().await.expect("acknowledged at k+1");
+    drop(w); // the writer dies right after its ack
+    c.kill(nodes[0] as usize).await;
+    c.kill(nodes[1] as usize).await;
+
+    let r = c.open(ino, false).await; // opens, replay blocked
+    assert!(r.read(0, 8192).await.is_err(), "fewer than k shards reachable: an error, never the older version");
+    let mut t = c.open(ino, false).await;
+    assert!(t.reload(true).await.is_err(), "no takeover past a possibly acknowledged segment");
+    drop(t);
+
+    c.restart(nodes[0] as usize).await;
+    c.restart(nodes[1] as usize).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await; // the blocked reader's retry delay
+    assert_eq!(r.read(0, 8192).await.unwrap(), b, "the blocked reader recovers");
+    let w2 = c.open(ino, true).await;
+    assert_eq!(w2.read(0, 8192).await.unwrap(), b, "the new writer sees the acknowledged write");
+    w2.write(8192, &a).await.unwrap();
+    w2.flush().await.unwrap();
+    let mut want = b.clone();
+    want.extend_from_slice(&a);
+    assert_eq!(c.open(ino, false).await.read(0, 16384).await.unwrap(), want);
+}
+
+/// W1: a shard holding wrong data with valid chunk-server CRCs (a lost or
+/// misdirected write, stored through a normal put) is caught by the
+/// integrity tags in the segment summary: reads rebuild the blocks from the
+/// other shards and the writer repairs them (one bad shard: rewritten in
+/// place; otherwise the blocks are rewritten). Two bad shards (m = 2) are
+/// still corrected; with three, reads fail rather than return wrong data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn integrity_tags_catch_misdirected_writes() {
+    let c = Cluster::start(6).await; // 4+2 on 6 nodes: shard i on nodes[i]
+    let dc = data_client(&c.meta().config().await.unwrap()).unwrap();
+    let a = pattern(32 * BLOCK, 5);
+    // A volume holding `a` in one segment, with `bad` shards replaced by
+    // another shard's bytes (same length; the server's CRCs are valid).
+    let damaged = |name: &'static str, bad: &'static [usize]| {
+        let (c, dc, a) = (&c, dc.clone(), a.clone());
+        async move {
+            let ino = c.volume(name, 1 << 20).await;
+            let w = c.open(ino, true).await;
+            w.write(0, &a).await.unwrap();
+            w.flush().await.unwrap();
+            let (epoch, nodes) = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().clone();
+            let chunk = |i: usize| ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: 1, index: i as u8 };
+            let mut orig = Vec::new();
+            for &i in bad {
+                let from = (i + 3) % 6;
+                let mut b = dc.get_raw(nodes[from], &chunk(from)).await.unwrap();
+                let o = dc.get_raw(nodes[i], &chunk(i)).await.unwrap();
+                b.resize(o.len(), 0x5a);
+                assert!(dc.put_shard(nodes[i], &chunk(i), b).await);
+                orig.push((nodes[i], chunk(i), o));
+            }
+            (ino, w, orig)
+        }
+    };
+
+    // One bad shard: every block right, the bad ones counted and repaired.
+    let (ino, w, orig) = damaged("one", &[1]).await;
+    let r = c.open(ino, false).await;
+    assert_eq!(r.read(0, a.len() as u64).await.unwrap(), a);
+    check_small_reads(&r, &a).await;
+    let (bad, fixed) = r.integrity_counts();
+    assert!(bad >= 8 && bad == fixed, "bad {bad} fixed {fixed}");
+    // The writer reads them too and rewrites them: nothing left to find.
+    // A read only checks the shard it got its bytes from, and a hedged
+    // rebuild can beat the bad shard, so a pass may miss some: allow a few.
+    let mut left = u64::MAX;
+    for _ in 0..5 {
+        assert_eq!(w.read(0, a.len() as u64).await.unwrap(), a);
+        check_small_reads(&w, &a).await;
+        w.flush().await.unwrap();
+        let r2 = c.open(ino, false).await;
+        assert_eq!(r2.read(0, a.len() as u64).await.unwrap(), a);
+        check_small_reads(&r2, &a).await;
+        left = r2.integrity_counts().0;
+        if left == 0 {
+            break;
+        }
+    }
+    assert_eq!(left, 0, "repaired by rewrite");
+    // One bad shard is rewritten in place (every reference fixed), byte
+    // for byte what the writer stored.
+    for (node, id, o) in &orig {
+        assert_eq!(&dc.get_raw(*node, id).await.unwrap(), o, "shard rewritten in place");
+    }
+
+    // Two bad shards: m = 2 still corrects them.
+    let (ino, _w, _) = damaged("two", &[0, 2]).await;
+    let r = c.open(ino, false).await;
+    assert_eq!(r.read(0, a.len() as u64).await.unwrap(), a);
+    check_small_reads(&r, &a).await;
+
+    // Three: an error, never wrong data.
+    let (ino, _w, _) = damaged("three", &[0, 1, 2]).await;
+    let r = c.open(ino, false).await;
+    assert!(r.read(0, a.len() as u64).await.is_err(), "beyond m bad shards: fail, don't return them");
+}
+
+/// Repair and rebalance switch an epoch's placement to whatever
+/// `rebuild_shard` rebuilt, and rebalance then deletes the source's copies.
+/// So it must rebuild every segment of the epoch or fail: a segment it
+/// can't read (holders unreachable) is not the end of the epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebuild_shard_never_stops_short() {
+    let mut c = Cluster::start(7).await; // 4+2 on 6 of 7 nodes: one spare
+    let ino = c.volume("rb", 1 << 20).await;
+    let w = c.open(ino, true).await;
+    for i in 0..6u64 {
+        w.write(i * 65536, &pattern(65536, i)).await.unwrap();
+        w.flush().await.unwrap(); // a segment each
+    }
+    drop(w);
+    let meta = c.meta();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let (epoch, nodes) = meta.inode(ino).await.unwrap().seg.unwrap().epochs.last().cloned().unwrap();
+    let spare = (0..7u32).find(|n| !nodes.contains(n)).unwrap();
+    let chunk = |seg: u64| ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: seg, index: 1 };
+
+    // All holders up: every segment rebuilt onto the spare.
+    let n = owfs_client::seglog::rebuild_shard(&dc, ino, epoch, &nodes, 1, spare).await.unwrap();
+    assert!(n >= 6, "rebuilt {n} segments");
+    for seg in 1..=n {
+        assert!(dc.get_raw(spare, &chunk(seg)).await.is_some(), "segment {seg} on the spare");
+    }
+
+    // Two more holders unreachable (3 of 6 left, k = 4): nothing decodes,
+    // but the segments exist. An error, not "0 segments, done".
+    c.kill(nodes[0] as usize).await;
+    c.kill(nodes[2] as usize).await;
+    let r = owfs_client::seglog::rebuild_shard(&dc, ino, epoch, &nodes, 1, spare).await;
+    assert!(r.is_err(), "unreachable holders must fail the rebuild, got {r:?}");
 }
 
 /// The background cleaner's steps (plan, relocate in batches, finish, free)

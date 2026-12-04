@@ -762,6 +762,29 @@ CCDs 5–7: randread qd64 331k → 347k, owfs 56 → 50 µs/IO; randwrite qd16
 581k → 410k (the ublk servers are short of CPU). Per read at qd1 the ublk
 server costs 67 µs of CPU and the chunk servers 35.
 
+## FUSE mount, with and without the kernel writeback cache (posixfs, 2026-12-04)
+
+`scripts/bench-fuse.sh`: private cluster as above (tmpfs chunk stores,
+4+2, 64 KiB chunks), one owfs-fuse mount, fio psync at queue depth 1, one
+job, 20 s each, page cache dropped before reads, `end_fsync`. Exclusive run.
+The files are big, so they're striped (the first 8 MiB buffer switches a
+new file to stripes).
+
+| fio | default | `--writeback-cache` |
+|---|---|---|
+| 1 MiB seq write | 477 MB/s | 610 MB/s |
+| 1 MiB seq read | 507 MB/s | 525 MB/s |
+| 4 KiB rand write | 1574 IOPS (6.1 MB/s) | 8580 IOPS (33.5 MB/s) |
+| 4 KiB rand read | 10482 IOPS | 10281 IOPS |
+
+- Without writeback every write(2) is a FUSE round trip into the daemon
+  (~0.64 ms per 4 KiB write at qd 1; not yet broken down); with it the kernel collects pages and sends big
+  writes: 5.5× on small random writes.
+- Writeback cache is single-client only (design-posixfs.md §5.1: Linux
+  ignores the server's size for cached files), so it stays opt-in.
+- Reads are the same either way: qd-1 4 KiB reads at ~95 µs each are the
+  daemon plus one range read.
+
 ## qd-1 latency breakdown: where the time goes (live cluster, phase2 ebc931a, RDMA, 2026-12-04)
 
 `sudo LAT=1 TRANSPORTS=rdma scripts/bench-latency.sh` (6 s per job, one
@@ -846,3 +869,88 @@ Drive time is 52 % of a read but only ~19 % of a synced write (dev.write
 
 Together 1–5 are roughly 45–80 µs of a 178 µs synced write, and 20–40 µs
 of a 181 µs read (whose floor is the drive's ~94 µs).
+
+## Stripe volumes, before/after the stripes branch (2026-12-04)
+
+`scripts/bench-stripes.sh 8`: throwaway cluster per run (1 meta, 5 chunk
+servers on tmpfs at 172.16.1.12, 3+2, 64 KiB chunks), 8 stripe volumes,
+one fio job per volume (seq 1M qd32, rand 4k qd64 and qd1), SIZE=1G,
+RUNTIME=8, exclusive, release builds back to back. **base** = phase2
+5ef899e; **this** = stripes 5737714 (copies cut, RMW prefetch, concurrent
+NBD writes, WAL group commit, W11, W1; phase2 9ebdf01 merged, so rdma
+87e7215's shared RDMA pool is in). CPU-s/GiB covers every process of the
+cluster plus fio and kernel time.
+
+| front end | job | base GiB/s or IOPS | CPU-s/GiB | this | CPU-s/GiB |
+|---|---|---|---|---|---|
+| ublk | seq write 1M qd32 | 0.68 GiB/s | 7.19 | 0.70 GiB/s | 7.56 |
+| ublk | seq read 1M qd32 | 3.57 GiB/s | 4.13 | 3.76 GiB/s | 4.38 |
+| ublk | rand read 4k qd64 | 424k | 12.6 | 425k | 13.8 |
+| ublk | rand write 4k qd64 | 10.1k | 412 | 11.6k | 434 |
+| ublk | seq rewrite 1M qd32 | 2.29 GiB/s | 7.76 | 2.10 GiB/s | 8.91 |
+| ublk | rand write 4k qd1 | 9.5k (829 µs) | 413 | 11.1k (706 µs) | 423 |
+| nbd | seq write 1M qd32 | 0.68–0.76 GiB/s | 7.5 | 0.70 GiB/s | 6.1–7.7 |
+| nbd | seq read 1M qd32 | 0.25–0.37 GiB/s | 4.7–5.3 | 0.06–0.08 GiB/s (shared RDMA pool); **1.88 GiB/s with OWFS_RDMA_SHARED=0** | 5.1 |
+| nbd | rand write 4k qd64 | 3.5–5.0k | 421–449 | 1.2–2.5k | 420–448 |
+| nbd | rand write 4k qd1 | 7.2k (1096 µs) | 415 | 9.9k (793 µs) | 432 |
+| nbd write-through | rand write 4k qd1 | – | – | 6.1k (1301 µs) | 563 |
+| nbd write-through | rand write 4k qd64 | – | – | 3.8k | 392 |
+
+Reading:
+- qd1 4k writes: 17% (ublk) to 38% (NBD) more IOPS and lower latency on both front ends
+  (writes take only the cache lock; group commit).
+- Large sequential writes sit at ~0.7 GiB/s in both builds on this setup
+  (8 volumes, 64-stripe dirty limit, 2 batches in flight): the next target.
+- A 4k random write costs ~420 CPU-s/GiB in both builds (~1.7 ms CPU per
+  write): each one rewrites its whole 192 KiB stripe (read 3 shards, write
+  5), ~2.3 CPU-s per GiB moved through the chunk servers. Only partial-stripe
+  updates would change that order of magnitude.
+- NBD seq read: the shared RDMA client pool (rdma 87e7215) starves one NBD
+  server carrying 8 volumes (perf: extent-allocator Mutex + Notify). With
+  per-connection pools it is 5–7× the base. Reported to rdma;
+  bench-stripes.sh now defaults to OWFS_RDMA_SHARED=0.
+- NBD 4k qd64 random writes, follow-up run (same setup, both builds):
+
+  | transport | base | this |
+  |---|---|---|
+  | TCP (`OWFS_RDMA=off`) | 6.7k IOPS, seq read 2.29 GiB/s | **7.7k IOPS**, seq read 2.48 GiB/s |
+  | RDMA, per-connection pools | 3.6k IOPS, seq read 0.31 GiB/s | 2.1k IOPS, seq read **4.13 GiB/s** |
+
+  Over TCP the branch beats base. Over RDMA, small writes from one process
+  carrying 8 volumes are slower than over TCP *in both builds*: 2 RDMA
+  connections per chunk server shared by 8 × 64 concurrent requests.
+  Concurrent NBD writes push harder on it. That is the RDMA client's
+  concurrency, reported to rdma. RDMA uses about 40% less CPU per GiB
+  (400 vs 645 CPU-s/GiB).
+- Write-through (W11) costs 39% of qd1 write IOPS over NBD (one log append
+  per write) and nothing at qd64 (group commit shares appends).
+
+### Write-back knobs (stripes, 2026-12-04, ublk, 8 volumes, same setup)
+
+| setting | seq write 1M qd32 | seq rewrite 1M qd32 |
+|---|---|---|
+| default (2 batches, 32 parallel, 64 dirty stripes) | 0.73 GiB/s | 2.08 GiB/s |
+| `OWFS_WRITEBACK_BATCHES=4` | 0.67 | 2.14 |
+| `OWFS_WRITEBACK_PARALLEL=64` | 0.66 | 2.04 |
+| `MAX_DIRTY=256` | 0.68 | 2.26 |
+| 4 batches + 256 dirty | 0.69 | 2.30 |
+
+The pipeline depth isn't the limit: none of them moves the first write, and
+rewrite gains at most ~10%. The 3× gap between the first write and a
+rewrite of the same data (both write new stripe versions) isn't CPU: the
+two profiles are nearly identical (`kernel_init_pages` 1.3%, so not tmpfs
+page zeroing), and per-write latency is 3× higher. Rewrite frees the old
+versions, so the store reuses space; the first write allocates fresh space.
+Looks like waiting on the chunk store side (reported to perf). **Rewrite is
+this setup's steady-state write number**
+(2.1–2.3 GiB/s on ublk at ~9 CPU-s/GiB), and that is where the remaining
+CPU work is.
+
+### EC encode without zero-filling data shards (stripes, 2026-12-04)
+ublk, 8 volumes, same setup, two rounds, `prev` = before the owfs-ec change:
+front-end (owfs-ublk) CPU on seq rewrite 3.21 / 3.26 → 3.10 / 3.07 CPU-s/GiB
+(~4–5%), on first write 3.36 / 3.03 → 3.12 / 3.10; throughput unchanged
+(rewrite 2.07–2.14 GiB/s). The rest of the front end's ~3.1 CPU-s/GiB is
+mostly copies: ublk buffer → stripe slot, slot → shards, shards → wire/RDMA
+pool. Removing the latter two needs a wire PUT that sends from borrowed
+shards (owfs-wire's API).

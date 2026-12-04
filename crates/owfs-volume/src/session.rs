@@ -24,7 +24,7 @@
 //! acquire/renew *request was sent* plus the TTL, minus a margin.
 
 use crate::volume::{VolumeError, Volumes};
-use owfs_client::cache::StripeCache;
+use owfs_client::cache::{FlushStep, StripeCache};
 use owfs_client::seglog::SegVolume;
 use owfs_client::meta::MetaClient;
 use owfs_client::ClientError;
@@ -51,9 +51,36 @@ impl std::fmt::Display for OpenError {
     }
 }
 
+/// A change to a stripe volume (`Session::stripes_mutate`).
+enum Mutation<'a> {
+    Write(u64, &'a [u8]),
+    Zero(u64, u64),
+}
+
+impl Mutation<'_> {
+    async fn apply(self, c: &mut Data) -> Result<u64, ClientError> {
+        match self {
+            Mutation::Write(off, data) => c.write(off, data).await?,
+            Mutation::Zero(off, len) => c.zero(off, len).await?,
+        }
+        Ok(match c {
+            Data::Stripes(sc) => sc.last_ticket(),
+            Data::Segments(_) => 0,
+        })
+    }
+}
+
 /// Positive errno for a failed request.
+/// How much older than its last successful refresh a passive reader's
+/// view may be when it serves a read (main's decision on the jepsen reader
+/// violations). Past it, reads fail (EIO) until a refresh succeeds. Writer
+/// and snapshot sessions are exempt: they are their own source of truth.
+pub const READER_STALE_MAX: Duration = Duration::from_secs(5);
+
 pub fn errno(e: &ClientError) -> i32 {
     match e {
+        // Logged (rate-limited) by the session, not once per request.
+        ClientError::Stale { .. } => 5, // EIO
         ClientError::OutOfRange { .. } => 22, // EINVAL
         ClientError::ReadOnly(_) => 1,         // EPERM
         // ENOSPC on purpose: QEMU's default werror=enospc pauses the VM
@@ -83,6 +110,13 @@ pub struct Session {
     holding: Arc<AtomicBool>,
     /// `WriteLease::valid_until` (see module docs).
     valid_until: Arc<AtomicU64>,
+    /// `WriteLease::fresh_ms`: when this view was last known current.
+    fresh_ms: Arc<AtomicU64>,
+    /// When a refused stale read was last logged (`now_ms()`).
+    stale_logged_ms: AtomicU64,
+    /// Every write and zeroing is durable before it's acknowledged (W11:
+    /// the volume's write-through flag, or `OWFS_WRITE_THROUGH=1`).
+    write_through: bool,
     stats: Arc<crate::metrics::VolumeStats>,
 }
 
@@ -92,6 +126,13 @@ impl Drop for Session {
             h.abort();
         }
     }
+}
+
+/// `OWFS_WRITE_THROUGH=1`: every volume this process opens is write-through
+/// (for clusters below the level that stores the per-volume flag, and for
+/// benchmarks).
+fn write_through_env() -> bool {
+    std::env::var("OWFS_WRITE_THROUGH").is_ok_and(|v| v == "1" || v == "true")
 }
 
 /// Milliseconds on a process-wide monotonic clock.
@@ -205,6 +246,8 @@ impl Data {
 impl Session {
     /// Open `volume` (read-write) or `volume@snapshot` (read-only).
     pub async fn open(vols: &Volumes, export: &str, max_dirty: usize) -> Result<Self, OpenError> {
+        // The opened view is current as of when opening started (READER_STALE_MAX).
+        let opened_at = now_ms();
         let (name, snap) = match export.split_once('@') {
             Some((v, s)) => (v, Some(s)),
             None => (export, None),
@@ -215,6 +258,7 @@ impl Session {
             Err(e) => return Err(OpenError::Invalid(e.to_string())),
         };
         let (meta, data) = (vols.meta().clone(), vols.data().clone());
+        let write_through = snap.is_none() && (crate::volume::is_write_through(&vol) || write_through_env());
         if vol.seg.is_some() {
             let v = match snap {
                 Some(s) => SegVolume::open_snapshot(meta, data, vol.ino, s).await,
@@ -225,7 +269,8 @@ impl Session {
                 e => OpenError::Invalid(e.to_string()),
             })?;
             let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
-            let (holding, valid_until) = (lease.holding.clone(), lease.valid_until.clone());
+            lease.fresh_ms.store(opened_at, Ordering::Release);
+            let (holding, valid_until, fresh_ms) = (lease.holding.clone(), lease.valid_until.clone(), lease.fresh_ms.clone());
             let read_only = v.read_only();
             return Ok(Self {
                 name: export.to_string(),
@@ -239,6 +284,9 @@ impl Session {
                 lease: Mutex::new(lease),
                 holding,
                 valid_until,
+                fresh_ms,
+                stale_logged_ms: AtomicU64::new(0),
+                write_through,
                 stats: crate::metrics::volume(export),
             });
         }
@@ -254,7 +302,8 @@ impl Session {
             e => OpenError::Invalid(e.to_string()),
         })?;
         let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
-        let (holding, valid_until) = (lease.holding.clone(), lease.valid_until.clone());
+        lease.fresh_ms.store(opened_at, Ordering::Release);
+        let (holding, valid_until, fresh_ms) = (lease.holding.clone(), lease.valid_until.clone(), lease.fresh_ms.clone());
         Ok(Self {
             name: export.to_string(),
             ino: vol.ino,
@@ -267,6 +316,9 @@ impl Session {
             lease: Mutex::new(lease),
             holding,
             valid_until,
+            fresh_ms,
+            stale_logged_ms: AtomicU64::new(0),
+            write_through,
             stats: crate::metrics::volume(export),
         })
     }
@@ -274,6 +326,11 @@ impl Session {
     /// Segment-log counters and space accounting (None for stripe volumes).
     pub async fn seg_stats(&self) -> Option<owfs_client::seglog::SegStats> {
         self.cache.read().await.shared().map(|v| v.stats())
+    }
+
+    /// Writes are acknowledged only once durable (see `write_through`).
+    pub fn write_through(&self) -> bool {
+        self.write_through
     }
 
     pub fn name(&self) -> &str {
@@ -325,9 +382,34 @@ impl Session {
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
         use crate::metrics::Op;
         let op = self.stats.start(Op::Read);
+        if let Err(e) = self.check_fresh() {
+            op.done(len, false);
+            return Err(e);
+        }
         let r = lat::timed(Stage::SessRead, async { self.cache.read().await.read(off, len).await }).await;
         op.done(len, r.is_ok());
         r
+    }
+
+    /// A passive reader may serve its view only while it is at most
+    /// `READER_STALE_MAX` older than its last successful refresh.
+    fn check_fresh(&self) -> Result<(), ClientError> {
+        if self.read_only || self.holding.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let now = now_ms();
+        let age_ms = now.saturating_sub(self.fresh_ms.load(Ordering::Acquire));
+        if age_ms <= READER_STALE_MAX.as_millis() as u64 {
+            return Ok(());
+        }
+        let last = self.stale_logged_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 10_000
+            && self.stale_logged_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            tracing::warn!(volume = %self.name, age_ms, "reader view too old (refreshes failing): refusing reads");
+        }
+        self.stats.reader_stale_refused();
+        Err(ClientError::Stale { age_ms })
     }
 
     /// Write; with `fua`, durable before returning.
@@ -335,7 +417,7 @@ impl Session {
         let op = self.stats.start(crate::metrics::Op::Write);
         // Before any lock: the cleaner may need the exclusive one to free space.
         self.space.wait(data.len() as u64).await;
-        let r = lat::timed(Stage::SessWrite, self.write_inner(off, data, fua)).await;
+        let r = lat::timed(Stage::SessWrite, self.write_inner(off, data, fua || self.write_through)).await;
         let r = self.fenced_off(r);
         op.done(data.len() as u64, r.is_ok());
         r
@@ -344,7 +426,7 @@ impl Session {
     /// Zero a range (TRIM, WRITE_ZEROES, DISCARD).
     pub async fn zero(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
         let op = self.stats.start(crate::metrics::Op::Zero);
-        let r = self.zero_inner(off, len, fua).await;
+        let r = self.zero_inner(off, len, fua || self.write_through).await;
         let r = self.fenced_off(r);
         op.done(len, r.is_ok());
         r
@@ -370,25 +452,84 @@ impl Session {
                     }
                     true
                 }
-                None => false,
+                None => {
+                    // Stripes: fetch what the write must patch (RMW) while
+                    // other requests can still run, not under the exclusive
+                    // lock below, so concurrent partial writes read their
+                    // stripes in parallel.
+                    if let Data::Stripes(sc) = &*c {
+                        sc.prefetch_for_write(off, data.len() as u64).await;
+                    }
+                    false
+                }
             }
         };
         if !shared {
-            let mut l = self.lease.lock().await;
-            let mut c = self.cache.write().await;
-            l.ensure(&mut c).await?;
-            // Just became the writer: the cleaner (and its space watcher)
-            // must run from the first write, not from the next tick.
-            self.ensure_cleaner();
-            c.write(off, data).await?;
+            let ticket = self.stripes_mutate(Mutation::Write(off, data)).await?;
             if fua {
-                c.flush().await?;
+                self.stripes_flush(Some(ticket)).await?;
             }
         }
         if fua {
             self.wait_fenced().await?;
         }
         Ok(())
+    }
+
+    /// Stripe volumes: apply a write or zeroing; returns its ticket. Holding
+    /// the lease (which only changes with the cache locked exclusively), it
+    /// takes the cache lock alone, so writes don't queue behind the lease
+    /// mutex (lease renewals, a flush in progress). Otherwise it becomes the
+    /// writer first (lease, then cache, as always).
+    async fn stripes_mutate(&self, m: Mutation<'_>) -> Result<u64, ClientError> {
+        {
+            let mut c = self.cache.write().await;
+            if self.holding.load(Ordering::Acquire) {
+                return m.apply(&mut c).await;
+            }
+        }
+        let mut l = self.lease.lock().await;
+        let mut c = self.cache.write().await;
+        l.ensure(&mut c).await?;
+        // Just became the writer: a segment volume's cleaner (and its space
+        // watcher) must run from the first write, not from the next tick.
+        self.ensure_cleaner();
+        m.apply(&mut c).await
+    }
+
+    /// Stripe volumes: make writes up to `upto` (default: all so far)
+    /// durable. A log append runs without the cache lock; writes keep
+    /// landing meanwhile and flushes arriving during it wait and then share
+    /// the next append (group commit, `StripeCache::flush_begin`).
+    async fn stripes_flush(&self, upto: Option<u64>) -> Result<(), ClientError> {
+        loop {
+            let step = {
+                let mut c = self.cache.write().await;
+                let Data::Stripes(sc) = &mut *c else { return c.flush().await };
+                if !self.holding.load(Ordering::Acquire) {
+                    // Not (or no longer) the writer: nothing of ours to make
+                    // durable unless writes are still buffered.
+                    return if sc.dirty_stripes() > 0 { Err(lease_lost()) } else { Ok(()) };
+                }
+                let upto = upto.unwrap_or_else(|| sc.last_ticket());
+                sc.flush_begin(upto).await?
+            };
+            match step {
+                FlushStep::Done => return Ok(()),
+                FlushStep::Wait(mut ended) => {
+                    let _ = ended.changed().await;
+                }
+                FlushStep::Append(job) => {
+                    let job = job.run().await;
+                    let mut c = self.cache.write().await;
+                    if let Data::Stripes(sc) = &mut *c {
+                        if let Err(e) = sc.flush_end(job) {
+                            tracing::warn!(volume = %self.name, error = %e, "write-ahead log append failed; writing back instead");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn zero_inner(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
@@ -406,13 +547,9 @@ impl Session {
             }
         };
         if !shared {
-            let mut l = self.lease.lock().await;
-            let mut c = self.cache.write().await;
-            l.ensure(&mut c).await?;
-            self.ensure_cleaner();
-            c.zero(off, len).await?;
+            let ticket = self.stripes_mutate(Mutation::Zero(off, len)).await?;
             if fua {
-                c.flush().await?;
+                self.stripes_flush(Some(ticket)).await?;
             }
         }
         if fua {
@@ -433,11 +570,7 @@ impl Session {
                 lat::timed(Stage::SegFlush, v.flush()).await?;
             } else {
                 drop(c);
-                let mut c = self.cache.write().await;
-                if !self.holding.load(Ordering::Acquire) {
-                    return if c.dirty() { Err(lease_lost()) } else { Ok(()) };
-                }
-                c.flush().await?;
+                self.stripes_flush(None).await?;
             }
         }
         // No locks held here: the renewal tick needs them.
@@ -480,9 +613,29 @@ impl Session {
     }
 
     #[doc(hidden)]
+    /// Test hook: write-ahead-log records this stripe writer has appended.
+    pub async fn wal_records_for_test(&self) -> u64 {
+        match &*self.cache.read().await {
+            Data::Stripes(c) => c.wal_records(),
+            Data::Segments(_) => 0,
+        }
+    }
+
+    #[doc(hidden)]
     /// Test hook: act as if the lease ran out without being renewed.
     pub fn expire_lease_for_test(&self) {
         self.valid_until.store(0, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    /// Test hook: a reader's refreshes fail (as with metadata unreachable).
+    pub async fn fail_refreshes_for_test(&self, on: bool) {
+        self.lease.lock().await.fail_refresh_for_test = on;
+    }
+
+    /// Test hook: make each refresh take `d` longer (a loaded cluster).
+    pub async fn slow_refreshes_for_test(&self, d: Duration) {
+        self.lease.lock().await.slow_refresh_for_test = d;
     }
 
     /// Periodic (every `RENEW_EVERY`): renew the lease, hand over if asked,
@@ -898,6 +1051,16 @@ struct WriteLease {
     /// successful acquire/renew request was sent, plus TTL, minus margin.
     valid_until: Arc<AtomicU64>,
     last_reload: Instant,
+    /// `now_ms()` when the view was last known current: opened, refreshed
+    /// successfully, or the lease changed hands (shared with `Session`).
+    fresh_ms: Arc<AtomicU64>,
+    /// Refreshes that failed in a row, and when that was last logged.
+    refresh_failures: u64,
+    refresh_logged: Option<Instant>,
+    fail_refresh_for_test: bool,
+    slow_refresh_for_test: Duration,
+    /// The volume's metrics (observe's reader-staleness counters).
+    stats: Arc<crate::metrics::VolumeStats>,
 }
 
 impl WriteLease {
@@ -907,7 +1070,20 @@ impl WriteLease {
             .map(|h| h.trim().to_string())
             .unwrap_or_else(|_| "host".into());
         let holder = format!("{host}:{}:{}:{export}", std::process::id(), CONN.fetch_add(1, Ordering::Relaxed));
-        Self { meta, ino, holder, holding: Arc::default(), valid_until: Arc::default(), last_reload: Instant::now() }
+        Self {
+            meta,
+            ino,
+            holder,
+            holding: Arc::default(),
+            valid_until: Arc::default(),
+            last_reload: Instant::now(),
+            fresh_ms: Arc::new(AtomicU64::new(now_ms())), // opening replayed the log
+            refresh_failures: 0,
+            refresh_logged: None,
+            fail_refresh_for_test: false,
+            slow_refresh_for_test: Duration::ZERO,
+            stats: crate::metrics::volume(export),
+        }
     }
 
     fn holding(&self) -> bool {
@@ -924,6 +1100,8 @@ impl WriteLease {
         if !h {
             self.valid_until.store(0, Ordering::Release);
         }
+        // Either way the view is current right now (a writer's always is).
+        self.fresh_ms.store(now_ms(), Ordering::Release);
         self.holding.store(h, Ordering::Release);
     }
 
@@ -1005,11 +1183,37 @@ impl WriteLease {
 
     async fn before_read(&mut self, cache: &mut Data) {
         if !self.holding() && !cache.read_only() && self.last_reload.elapsed() > Duration::from_secs(1) {
-            // A reader that can't refresh keeps serving what it has: say so
-            // (durability.md 5: a reader's staleness is bounded only while
-            // its refreshes succeed).
-            if let Err(e) = cache.reload(false).await {
-                tracing::warn!(error = %e, "reader refresh failed; serving the previous view");
+            // The refreshed view is current as of when the refresh started
+            // (it sees everything acknowledged before then), not when it
+            // ends: a refresh that takes seconds under load must not extend
+            // the READER_STALE_MAX window by its own duration.
+            let started = now_ms();
+            if !self.slow_refresh_for_test.is_zero() {
+                tokio::time::sleep(self.slow_refresh_for_test).await;
+            }
+            let r = match self.fail_refresh_for_test {
+                true => Err(ClientError::Meta("refresh failure injected (test)".into())),
+                false => cache.reload(false).await,
+            };
+            match r {
+                Ok(()) => {
+                    self.fresh_ms.fetch_max(started, Ordering::AcqRel);
+                    self.stats.reader_refresh_ok();
+                    if self.refresh_failures > 0 {
+                        tracing::info!(ino = self.ino, failed = self.refresh_failures, "reader refresh works again");
+                    }
+                    self.refresh_failures = 0;
+                }
+                Err(e) => {
+                    // Reads keep being served from the old view only up to
+                    // READER_STALE_MAX (Session::check_fresh).
+                    self.refresh_failures += 1;
+                    self.stats.reader_refresh_failed();
+                    if self.refresh_logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                        self.refresh_logged = Some(Instant::now());
+                        tracing::warn!(ino = self.ino, failed = self.refresh_failures, error = %e, "reader refresh failed");
+                    }
+                }
             }
             self.last_reload = Instant::now();
         }
