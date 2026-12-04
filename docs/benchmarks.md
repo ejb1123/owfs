@@ -51,6 +51,39 @@ Reads use ~28 cores (saturated). One 100G port (~11 GiB/s) on ~24 cores
 needs ≤ 2 CPU-s/GiB end to end: 3–5× better. Writes use only ~14 cores, so
 they're also limited by latency/serialization, not just CPU.
 
+## TLS on the data path, and volume encryption (2026-12-04)
+
+Security, roadmap #9 ([design](design-security.md)). `scripts/bench-tls.sh`:
+`wirebench` server (chunk store on tmpfs) and client on the same host over
+127.0.0.1, `OWFS_TLS=off` vs `on` (TLS 1.3, kernel TLS after a rustls
+handshake), 8 s per job, 256 keys. AMD EPYC 73F3 (16 cores, 32 threads,
+AES-NI + VAES), kernel 7.0.0-44. CPU-seconds per GiB from each process's
+utime + stime.
+
+| Job | Plain | kTLS | Change | CPU-s/GiB client (plain → TLS) | CPU-s/GiB server (plain → TLS) |
+|---|---|---|---|---|---|
+| PUT 1 MiB, qd 16 | 2.38 GiB/s | 1.72 GiB/s | −28% | 0.70 → 1.68 | 1.44 → 2.23 |
+| GET 1 MiB, qd 16 | 4.94 GiB/s | 2.27 GiB/s | −54% | 0.45 → 1.02 | 1.36 → 2.39 |
+| GET_RANGE 4 KiB, qd 64 | 156k IOPS | 139k IOPS | −11% | 5.87 → 7.63 | 9.80 → 11.82 |
+
+TLS adds about 0.6–1.0 CPU-s per GiB on each end for large I/O, roughly
+doubling the client's cost per byte. Small I/O pays less in relative terms,
+because per-request overhead already dominates. On loopback both ends share
+one host's CPUs. With client and server on separate machines each side
+pays only its own share, so the throughput loss should be smaller (not yet
+measured: there's no second host).
+
+Volume encryption (`xtsbench`, one core): XTS-AES-256 encrypt 3.44 GiB/s,
+decrypt 3.46 GiB/s (0.29 CPU-s per GiB, client only, no server cost); WAL
+sealing (AES-256-GCM) 6.51 GiB/s.
+
+Conclusion: `OWFS_TLS_DATA` stays `on` by default. Turning TLS on should
+encrypt everything, with no plaintext surprises. On a dedicated storage
+network that's trusted, `OWFS_TLS_DATA=off` gets the throughput back.
+Encrypted volumes keep their contents confidential even then, for about a
+third of TLS's client CPU and nothing on the server. See
+design-security.md for what that combination leaves exposed.
+
 ## Erasure coding, narrow and wide layouts (2026-12-03)
 
 Per core on the dev server (AMD EPYC 73F3), `reed-solomon-erasure` with
@@ -305,6 +338,31 @@ Setup: 6 chunk servers, 4+2, 64 KiB chunks, 1 metadata server, `owfs-nbd`,
 `qemu-img bench` / `qemu-io` against the NBD export.
 Script: `scripts/bench-single-node.sh`.
 
+### In-process, perf round 3 vs phase2 (2026-12-04)
+Server, in-process cluster (`scripts/volbench-ab-server.sh 9ebdf01`,
+CLIENT_THREADS=4 SERVER_THREADS=8, 4 GiB volume, tmpfs drive images, 10 s
+per job, base and head alternating in one exclusive-lock session). Base =
+phase2 9ebdf01; head = the same plus perf round 3 (reads submitted on the
+caller's own io_uring, range bodies from the store buffer). CPU-s/GiB, or
+µs per I/O for 4k:
+
+| Job | segments base | segments head | stripes base | stripes head |
+|---|---|---|---|---|
+| seq read 512k qd32 | 3072 MiB/s, 3.53 | 3084 MiB/s, **3.32** | 2216 MiB/s, 5.24 | 2312 MiB/s, **4.71** |
+| rand read 64k qd32 | 2113 MiB/s, 6.15 | 2042 MiB/s, 5.98 | 943 MiB/s, 12.60 | 1019 MiB/s, **11.47** |
+| rand read 4k qd128 | 127k IOPS, 83.6 µs | 132k IOPS, 84.3 µs | 148k IOPS, 79.7 µs | 141k IOPS, 81.4 µs |
+| seq write 512k qd32 | 1458 MiB/s, 7.10 | 1498 MiB/s, 6.87 | 1435 MiB/s, 7.31 | 1256 MiB/s, 7.23 |
+| rand write 4k qd128 | 179k IOPS, 34.3 µs | 184k IOPS, 33.2 µs | (stripe RMW, ~2.3k IOPS both) | |
+
+The io-thread CPU drops to 0 on every read job (reads no longer pass through
+the driver thread), but most of it reappears in the chunk-server runtime.
+Large reads save 6–10% CPU. 4k random reads are unchanged within noise: the
+per-request cost is in loopback TCP and wakeups, not the drive hand-off.
+Writes are unchanged, as expected; the stripes seq-write dip is one run, and
+CPU per GiB is flat. On tmpfs, io_uring reads complete inline. On NVMe with
+O_DIRECT, each read waits for the device, so the saved driver hop is one
+cross-thread wakeup per read; that needs the live-cluster run to measure.
+
 ## Large I/O
 
 | Test | HTTP data path | Binary protocol + fixes |
@@ -459,6 +517,53 @@ segments  rand read 4k qd128               319 MiB/s     81563 IOPS   p50    139
 segments  rand read 64k qd32              2750 MiB/s     43997 IOPS   p50     624 us  p99    1752 us   cpu   5.61 s/GiB  342.3 us/IO (client 36.6 server 32.8 io 0.0 other 5.8 s)
 ```
 
+## ublk write-back vs write-through (W11, 2026-12-04)
+
+`owfs-ublk map --write-through` vs the default (volatile write cache, the
+kernel sends FLUSH/FUA). Throwaway cluster on the dev server
+(`scripts/bench-cpu-rdma.sh 4`: 5 chunk servers on tmpfs images, 3+2, 64 KiB
+chunks, RDMA on rocep65s0f0), 4 volumes, fio direct io_uring, SIZE=2G; QD1 rows
+on one volume. CPU-s/GiB covers the ublk servers plus the chunk servers.
+Branch rdma at a090318 (phase2 9ebdf01 + W11). Stripes' Session-side W11 is not
+merged yet, so write-through here is the ublk side: every write goes to the
+session as FUA.
+
+| Segment volumes | write-back | write-through |
+|---|---|---|
+| seq write 1M qd32 | 0.68 GiB/s, 5.6 CPU-s/GiB | 0.66 GiB/s, 5.6 |
+| seq read 1M qd32 | 6.23 GiB/s | 5.71 GiB/s |
+| rand write 4k qd1 | 29.5k IOPS, 30 µs, 13.7 CPU-s/GiB | 5.8k IOPS, 166 µs, 146 |
+| rand write 4k qd64 | 455k IOPS (1.74 GiB/s), 9.1 CPU-s/GiB | 76k IOPS (0.29 GiB/s), 49.6 |
+| rand read 4k qd1 / qd64 | 93 µs / 348k IOPS | 90 µs / 360k IOPS |
+
+| Stripe volumes | write-back | write-through |
+|---|---|---|
+| seq write 1M qd32 | 0.67 GiB/s, 6.3 CPU-s/GiB | 0.42 GiB/s, 10.7 |
+| seq read 1M qd32 | 3.68 GiB/s | 3.44 GiB/s |
+| rand write 4k qd1 | 3.8k IOPS, 259 µs | 2.4k IOPS, 416 µs |
+| rand write 4k qd64 | 9.8k IOPS, 436 CPU-s/GiB | 5.6k IOPS, 558 CPU-s/GiB |
+| rand read 4k qd1 / qd64 | 85 µs / 372k IOPS | 87 µs / 376k IOPS |
+
+Reading:
+- Reads don't change. Large sequential writes cost little on segments
+  (1 MiB writes fill segments anyway) and about 40% on stripes.
+- Small writes pay one durable round trip each: segment write-through at qd1
+  is 166 µs (vs 30 µs buffered), and at qd64 a sixth of write-back's IOPS. The
+  chunk servers' CPU per GiB rises 10× because every 4 KiB FUA write becomes
+  its own small segment write. Group commit of concurrent FUA writes (stripes'
+  WAL group commit, the same idea for the segment log) is where this improves.
+- Stripe random writes are slow in both modes (read-modify-write of whole
+  stripes, about 440 CPU-s/GiB even buffered). That's the stripe layout, not
+  write-through.
+- Sequential writes at 0.68 GiB/s are the tmpfs/64 KiB-chunk throwaway
+  cluster's limit with 4 volumes, the same in both modes; compare with the
+  live cluster's rows above, not with this table.
+- Run with chunk server images ≥ 24G (the script's default). With 12G the
+  write-back qd64 run filled the cluster (26 GiB in 15 s). Segment write-back
+  then retried forever ("only 0 of 4 required shards were written",
+  new epoch, repeat) instead of failing the writes, and its ublk servers
+  couldn't finish their write-back to unmap.
+
 ## Clients on their own CPUs (offbox, 2026-12-03)
 
 `scripts/bench-cpu.sh 8` on the live shared cluster (5 chunk servers, 3+2,
@@ -513,3 +618,42 @@ What the two pairs say together:
   firmware step or the netns plan, docs/hardware.md). Here the client kernel
   work for io_uring/ublk counts with the client because it runs on the
   client's CPUs, and the NIC still loops back.
+
+## Small I/O: placement and polling (poll, 2026-12-04)
+
+`scripts/bench-poll.sh 8`: 5 chunk servers each on a 16 GiB polled null_blk
+RAM device (`CS_DEV=nullb`; no drive in the way), 1 meta, 3+2, 64K chunks,
+8 segment volumes, RDMA, 4 KiB random I/O at qd per volume. `FRONT=direct`:
+8 polldrive clients (same Session and runtime as owfs-ublk, no ublk).
+CPU = utime+stime of every owfs thread, per I/O ("owfs"), plus the whole box.
+Writes ack from the client buffer (7–9 µs at qd1), so read numbers are the
+cleaner signal; write IOPS vary ±15% run to run.
+
+**Per-CCD chunk servers** (EPYC 73F3, CCD k = CPUs 2k,2k+1,2k+16,2k+17;
+chunk server k on CCD k, clients on CCDs 5–7), two alternating runs, mean:
+
+| randread 4k ×8 | default IOPS / owfs µs/IO | per-CCD | change |
+|---|---|---|---|
+| qd1 | 108k / 74.6 | 110k / 72.2 | −3% CPU |
+| qd16 | 312k / 54.5 | 376k / 46.5 | +21% IOPS, −15% CPU |
+| qd64 | 434k / 47.7 | 655k / 32.3 | +51% IOPS, −32% CPU |
+
+randwrite owfs µs/IO −15% / −17% / −10% (qd1/16/64). Use
+`OWFS_CPUS=l3:<k>` for chunk server k.
+
+**Polling modes** (default placement, one run, Run A):
+
+| randread 4k ×8 | default | spin 50 µs | SQPOLL |
+|---|---|---|---|
+| qd1 IOPS / µs / box CPU-µs/IO | 111.5k / 71 / 112 | 118.8k / 67 / 123 | 97.4k / 82 / 149 |
+| qd16 | 310k / 412 / 63 | 348k / 367 / 70 | 323k / 396 / 75 |
+| qd64 | 496k / 1029 / 47 | 489k / 1047 / 54 | 350k / 1458 / 69 |
+
+IOPOLL (`OWFS_IO_IOPOLL=1`) on null_blk: within noise of default.
+Pinning every thread (`OWFS_PIN=1`, 3 workers) on top of per-CCD: a few µs
+less CPU at low qd, −35% write IOPS at qd64.
+
+**ublk front end** (busy box), per-CCD chunk servers + 8 ublk servers on
+CCDs 5–7: randread qd64 331k → 347k, owfs 56 → 50 µs/IO; randwrite qd16
+581k → 410k (the ublk servers are short of CPU). Per read at qd1 the ublk
+server costs 67 µs of CPU and the chunk servers 35.

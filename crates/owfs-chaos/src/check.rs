@@ -16,7 +16,7 @@
 //!   last version that session acknowledged before the read;
 //! - monotonic per session.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -48,7 +48,7 @@ pub fn encode(vol: u32, block: u64, version: u64, session: u32) -> Vec<u8> {
 }
 
 /// What a read of one block saw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Seen {
     /// All zero: never written, or zeroed.
     Zero,
@@ -72,14 +72,14 @@ pub fn decode(vol: u32, block: u64, b: &[u8]) -> Seen {
     Seen::Version { version: u64_at(16), session: u32_at(24) }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Ok,
     /// Unknown: error, timeout or abandoned. May or may not have happened.
     Info,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Op {
     /// `zero`: a WRITE_ZEROES of the block (content all zero).
     Write { block: u64, version: u64, fua: bool, zero: bool },
@@ -91,7 +91,7 @@ pub enum Op {
     Nemesis { what: String },
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
     pub vol: u32,
     pub session: u32,
@@ -157,6 +157,13 @@ impl History {
         self.events.lock().unwrap().clone()
     }
 
+    /// Read back a history written by [`History::dump`].
+    pub fn load(path: &std::path::Path) -> std::io::Result<Vec<Event>> {
+        use std::io::BufRead;
+        let f = std::io::BufReader::new(std::fs::File::open(path)?);
+        f.lines().filter(|l| !matches!(l, Ok(l) if l.is_empty())).map(|l| Ok(serde_json::from_str(&l?)?)).collect()
+    }
+
     /// One JSON object per line.
     pub fn dump(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
@@ -174,6 +181,8 @@ pub struct Violation {
     pub vol: u32,
     pub block: u64,
     pub session: u32,
+    /// The read came from the writer session (else a reader, which may lag).
+    pub writer: bool,
     pub read_invoke: Ts,
     pub read_complete: Ts,
     pub seen: Seen,
@@ -294,6 +303,7 @@ pub fn check(events: &[Event], staleness: Duration) -> Report {
                 vol: e.vol,
                 block: *block,
                 session: e.session,
+                writer: e.writer,
                 read_invoke: ri,
                 read_complete: rc,
                 seen: *seen,

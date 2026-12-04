@@ -29,6 +29,9 @@
 
 pub mod metrics;
 pub mod limits;
+pub mod owx;
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+pub mod xdp;
 pub mod rdma;
 
 use owfs_core::lat::{self, Stage};
@@ -1509,7 +1512,7 @@ mod tests {
         tokio::spawn(async move {
             loop {
                 let (s, _) = l.accept().await.unwrap();
-                tokio::spawn(serve_conn(s, Slow, Some(Arc::new("secret".into())), 1 << 20));
+                tokio::spawn(serve_tls(s, Slow, Some(Arc::new("secret".into())), 1 << 20));
             }
         });
         let token = crate::limits::test_caps::token(3, false, 2);

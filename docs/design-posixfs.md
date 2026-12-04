@@ -308,6 +308,46 @@ finds a freed epoch re-fetches the file's extents and retries.
 Idle flogs (their client gone) are adopted by a client that needs a flog or
 by a cleaning pass in the manager, so they don't accumulate garbage.
 
+### 3.4a As built (round 3, first slice)
+
+Metadata (`fs/files.rs`, `files_api.rs`), the client file log
+(`owfs-client::flog`) and `owfs-posix` writing new files packed
+(`packed.rs`) are in; the cleaner and big files on their own log are not.
+
+- `FlogCreate` makes an nlink-0 hidden inode with a `SegLog` in the
+  filesystem's layout, numbered in its filesystem (tenancy).
+- `Files` state: `flogs`, per-file `maps` (block -> `FExt`), and the derived
+  `live[(log, epoch)]` and reverse index, rebuilt on snapshot load.
+  `FileWrite` splits and replaces overlapped runs; `FilePunch` and truncate
+  drop them; unlinking the last name frees them. `FileWrite` names a log of
+  the same filesystem (EXDEV otherwise) and a live epoch (ESTALE).
+- `FileLog` (client) holds the log's write lease (renewed every 3 s, fenced
+  by the lease generation), appends one segment per `append` holding runs
+  of many files, requires all k+m shard puts and otherwise retries in a
+  fresh epoch avoiding the failed nodes. On adopting an idle log it finds
+  the previous writer's last decodable segment and seals that epoch there
+  with its first new epoch.
+- `read_run` range-reads the slots of an extent and falls back to a
+  degraded segment decode; `rebuild_shard` repairs file-log epochs
+  unchanged (the summary decoder understands `FEAT_FILE_ENTRIES`).
+- A segment holds `k × chunk_size / 4 KiB` slots, as a volume's does (one
+  shard is at most one chunk).
+- `owfs-posix`: a file opens packed when it's empty or already packed and
+  has no stripes, log, WAL, origin or encryption; otherwise striped, as
+  before (`Options.packed = false`: always striped). Dirty data is
+  buffered in 4 KiB blocks (2048 per file, then written back); partial
+  blocks are read-modify-written. Flushes go through one `Packer` per
+  client: a caller queues its runs and whoever holds the turn writes
+  everything queued, so files flushed at the same time share segments
+  (group commit, no timer). A run that fits a fresh segment whole is
+  never split. Then one `FileWrite` per file; its `size` only grows the
+  file (two writers of disjoint ranges can't cut each other off).
+  Truncate zeroes the tail of the new last block first, then `SetAttrs`.
+- Caching: a packed file keeps its extent map while it holds a cache grant
+  (W7). Without one, while grants are in use, it re-reads the map before
+  each read (otherwise a revoked reader would keep reading old extents);
+  with grants off, close-to-open revalidation as for striped files.
+
 ### 3.5 Big files: own log
 
 When a packed file crosses the threshold, the writing client takes the
