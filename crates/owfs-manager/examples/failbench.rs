@@ -25,7 +25,9 @@
 //! the node Down.
 //!
 //! Env: `FAULT` (blackhole|refuse), `NODES` (6), `K` (3), `M` (2), `QD`
-//! (16), `PRE` (2), `POST` (20), `INTERVAL` (2), `JOBS` (read,write), `DIR`.
+//! (16), `PRE` (2), `POST` (20), `INTERVAL` (2), `JOBS` (read,write), `DIR`,
+//! `DRIVE_MB` (4096 per chunk server: synced 4k writes are whole segments,
+//! so small drives fill and the cleaner, not failover, sets the pace).
 
 use owfs_blockio::blockdev::FileDevice;
 use owfs_blockio::ioq::{IoEngine, IoOptions};
@@ -143,7 +145,7 @@ fn start(nodes: usize, k: u8, m: u8, dir: &std::path::Path) -> Cluster {
         let mut urls = Vec::new();
         let mut proxies = Vec::new();
         for i in 0..nodes {
-            let store = ChunkStore::create_image(dir.join(format!("cs{i}.img")), 1 << 30, 65536).await.unwrap();
+            let store = ChunkStore::create_image(dir.join(format!("cs{i}.img")), env::<u64>("DRIVE_MB", 4096) << 20, 65536).await.unwrap();
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let real = l.local_addr().unwrap().to_string();
             tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() });
@@ -285,6 +287,10 @@ async fn run(cluster: &Cluster, name: &str, write: bool, fault: &str, qd: usize,
 }
 
 fn main() {
+    // RUST_LOG=warn shows what a stalled operation was waiting on.
+    if std::env::var_os("RUST_LOG").is_some() {
+        tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
+    }
     let (nodes, k, m) = (env("NODES", 6), env("K", 3u8), env("M", 2u8));
     let (qd, pre, post, interval) = (env("QD", 16), env("PRE", 2.0), env("POST", 20.0), env("INTERVAL", 2.0));
     let fault = std::env::var("FAULT").unwrap_or_else(|_| "blackhole".into());

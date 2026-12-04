@@ -833,11 +833,14 @@ pub struct RebuildOpts {
     pub window: usize,
     /// Shared rate limit on bytes written by rebuilds.
     pub pace: Option<std::sync::Arc<crate::pace::Pacer>>,
+    /// Rebuild exactly these segments (shards missed by a node that is up
+    /// again); every one must decode. `last` is ignored then.
+    pub only: Option<Vec<u64>>,
 }
 
 impl Default for RebuildOpts {
     fn default() -> Self {
-        Self { last: None, avoid: Vec::new(), window: 8, pace: None }
+        Self { last: None, avoid: Vec::new(), window: 8, pace: None, only: None }
     }
 }
 
@@ -899,6 +902,15 @@ pub async fn rebuild_shards(data: &Client, ino: u64, epoch: u64, nodes: &[u32], 
         Ok(true)
     };
     let window = opts.window.max(1) as u64;
+    if let Some(list) = &opts.only {
+        let mut each = futures::stream::iter(list.iter().copied().map(|seg| async move { (seg, one(seg).await) })).buffer_unordered(window as usize);
+        while let Some((_, r)) = each.next().await {
+            if !r? {
+                return Err(ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: k });
+            }
+        }
+        return Ok(list.len() as u64);
+    }
     let mut next = 1u64; // first segment not yet started
     let mut inflight = FuturesUnordered::new();
     let mut end: Option<u64> = None; // first segment that doesn't decode

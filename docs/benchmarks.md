@@ -382,6 +382,30 @@ refresh node states in sessions) are on the coordination board; the
 manager's health probes now run in parallel (a dead 12-drive server took
 24 s to mark Down, now one probe timeout).
 
+**After perf's wire timeouts + circuit breaker** (phase2 31fbb1c, resil
+5cf6ab2, same bench, 4 GiB drives, exclusive, 2026-12-04):
+
+| Fault | Job | Worst op (W4 → now) | Errors | Throughput 25 s after |
+|---|---|---|---|---|
+| blackhole | random 4k read | 20 s → **3.0 s** | 0 | 443k of 768k IOPS (degraded) |
+| blackhole | synced 4k write | 80 s → **10.0 s** | 0 | 3.1k of 13.6k IOPS |
+| refuse | random 4k read | 0.06 s → 0.01 s | 0 | 191k of 683k (degraded) |
+| refuse | synced 4k write | 0.55 s → 0.19 s | 0 | 11.6k of 13.6k |
+
+Reads meet the 5 s target. Writes to a dead host still wait one request
+timeout (10 s): a segment write waits for every shard, not just the
+k + 1 quorum. And 25 s after the fault the writer runs at a quarter of
+its rate: every 15 s its avoid entry for the dead node expires and new
+epochs try it again, because sessions don't learn the manager's Down
+state. Both are on the seglog write path (proposals to @reduce).
+
+An earlier run with 1 GiB chunk-server drives showed synced writes
+hanging 60 s and failing (16 errors) even for `refuse`: synced 4k writes
+are whole segments, at 13k/s the drives live on the cleaner, and with a
+node gone the survivors ran out of space (4 GiB drives: 0.17–0.32 s, 0
+errors, three runs). The writer then retries for the full write patience
+instead of failing fast with ENOSPC.
+
 ## Rebuild, degraded reads, metadata op rate (2026-12-03, branch resil)
 
 In-process cluster on the dev server, drives in /dev/shm, release build,

@@ -77,8 +77,9 @@ impl Default for ManagerConfig {
 enum Work {
     Stripe { ino: u64, stripe: u64, loc: StripeLoc, bad: Vec<usize> },
     /// `lost`: (shard index, target node); `avoid`: other shards on nodes
-    /// that are down (don't read them).
-    Epoch { ino: u64, epoch: u64, nodes: Vec<u32>, lost: Vec<(usize, u32)>, avoid: Vec<usize>, last: Option<u64> },
+    /// that are down (don't read them); `only`: just these segments (shards
+    /// a node that is up again missed: rebuilt in place, same placement).
+    Epoch { ino: u64, epoch: u64, nodes: Vec<u32>, lost: Vec<(usize, u32)>, avoid: Vec<usize>, last: Option<u64>, only: Option<Vec<u64>> },
 }
 
 enum Done {
@@ -105,6 +106,10 @@ pub struct RepairReport {
     /// Segment-volume epochs moved off out nodes, and segment shards rebuilt.
     pub epochs_repaired: usize,
     pub segments_rebuilt: u64,
+    /// Segment shards missing on nodes that are up (a node that was down
+    /// while they were written, or a degraded epoch's empty position):
+    /// found this pass, and queued for rebuild.
+    pub segment_holes: u64,
     /// Degraded stripes that couldn't be repaired this pass (no spare healthy
     /// node, or too few survivors to reconstruct).
     pub stuck: usize,
@@ -238,7 +243,7 @@ impl Manager {
         // Missing records for stripe versions that no longer exist (rewritten
         // or deleted since scrub saw them) are moot.
         self.missing.retain(|&(ino, stripe, version, _)| live.contains(&(ino, stripe, version)));
-        self.segment_work(&state, &mut work, &mut report).await?;
+        self.segment_work(&cfg.nodes, &state, &mut work, &mut report).await?;
 
         // Most lost first; stable, so otherwise in metadata order.
         work.sort_by_key(|(lost, _)| std::cmp::Reverse(*lost));
@@ -282,27 +287,44 @@ impl Manager {
                 let result = self.repair_stripe(ino, stripe, &loc, &bad, state).await;
                 Done::Stripe { key: (ino, stripe, loc.version), bad, result }
             }
-            Work::Epoch { ino, epoch, nodes, lost, avoid, last } => {
-                Done::Epoch { result: self.repair_epoch(ino, epoch, nodes, lost, avoid, last).await }
+            Work::Epoch { ino, epoch, nodes, lost, avoid, last, only } => {
+                Done::Epoch { result: self.repair_epoch(ino, epoch, nodes, lost, avoid, last, only).await }
             }
         }
     }
 
-    /// Segment-log volumes: every epoch with a shard on an out node, with a
-    /// target chosen for each such shard. The newest epoch of each volume
-    /// is skipped: its writer may still be appending, and a writer abandons
-    /// an epoch as soon as a shard write fails, so the epoch it moves to is
-    /// healthy and this one becomes repairable.
+    /// Segment-log volumes, every epoch (the newest included):
+    /// - shards on out nodes and empty (`NO_NODE`) positions of a degraded
+    ///   epoch: rebuilt onto a target, then the placement switches. Sealed
+    ///   epochs up to their sealed segment; the newest one (its writer may
+    ///   still append) up to its first segment that doesn't decode: what it
+    ///   appends later lacks that shard and shows up as holes below once the
+    ///   epoch is sealed. Nothing is deleted, so racing the writer is safe.
+    /// - holes: segments of a sealed epoch missing from a node that is up
+    ///   (it was down while they were written, the writer acknowledged at
+    ///   k + 1 and moved on), from the chunk servers' inventories: rebuilt
+    ///   in place, just those segments.
+    /// Without the second kind, one brief outage left shards missing for
+    /// good, and two later failures lost the volume (chaos, durability 1d).
     ///
     /// Targets: a healthy node not in the epoch, in the failure domain
     /// holding the fewest of its other shards, then the node with the
     /// fewest epoch shards (counting the ones assigned in this pass), so a
     /// rebuild writes to every spare drive instead of the lowest-numbered.
-    async fn segment_work(&self, state: &HashMap<u32, NodeState>, work: &mut Vec<(usize, Work)>, report: &mut RepairReport) -> Result<(), ClientError> {
+    async fn segment_work(
+        &self,
+        all: &[NodeInfo],
+        state: &HashMap<u32, NodeState>,
+        work: &mut Vec<(usize, Work)>,
+        report: &mut RepairReport,
+    ) -> Result<(), ClientError> {
         // Draining nodes (fsck) take no new shards.
         let up: Vec<u32> =
             state.iter().filter(|(n, s)| **s == NodeState::Up && !self.data.is_draining(**n)).map(|(&n, _)| n).collect();
         let seglogs = self.meta.seglogs().await?;
+        if seglogs.is_empty() {
+            return Ok(());
+        }
         let mut load: HashMap<u32, usize> = up.iter().map(|&n| (n, 0)).collect();
         for (_, seg) in &seglogs {
             for (_, nodes) in &seg.epochs {
@@ -313,50 +335,121 @@ impl Manager {
                 }
             }
         }
+        let have = self.segment_inventory(all).await;
         for (ino, seg) in &seglogs {
             let Some(newest) = seg.epochs.last().map(|e| e.0) else { continue };
-            for (epoch, nodes) in seg.epochs.iter().filter(|(e, _)| *e != newest) {
-                let out = |n: &u32| state.get(n).is_none_or(|s| *s == NodeState::Out);
+            for (epoch, nodes) in &seg.epochs {
+                if nodes.is_empty() {
+                    continue; // tiered: its data is in the object store
+                }
+                let last = seg.sealed(*epoch);
+                if *epoch != newest && last.is_none() {
+                    continue; // not sealed yet (the writer is between epochs)
+                }
+                let out = |n: &u32| *n == NO_NODE || state.get(n).is_none_or(|s| *s == NodeState::Out);
                 let bad: Vec<usize> = (0..nodes.len()).filter(|&i| out(&nodes[i])).collect();
-                if bad.is_empty() {
-                    continue;
-                }
-                let mut planned = nodes.clone();
-                let mut lost = Vec::new();
-                for &i in &bad {
-                    let others = self.domain_counts(planned.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &n)| n));
-                    let target = up
-                        .iter()
-                        .copied()
-                        .filter(|n| !planned.contains(n))
-                        .min_by_key(|&n| (others.get(&self.data.domain_key(n)).copied().unwrap_or(0), load[&n], n));
-                    let Some(target) = target else {
-                        report.stuck += 1;
-                        continue;
-                    };
-                    planned[i] = target;
-                    *load.get_mut(&target).unwrap() += 1;
-                    lost.push((i, target));
-                }
-                if lost.is_empty() {
-                    continue;
-                }
                 // Down (not yet out) shards: readable later, not now.
                 let avoid: Vec<usize> =
                     (0..nodes.len()).filter(|&i| !bad.contains(&i) && state.get(&nodes[i]) != Some(&NodeState::Up)).collect();
-                work.push((
-                    bad.len() + avoid.len(),
-                    Work::Epoch { ino: *ino, epoch: *epoch, nodes: nodes.clone(), lost, avoid, last: seg.sealed(*epoch) },
-                ));
+                if !bad.is_empty() {
+                    let mut planned = nodes.clone();
+                    let mut lost = Vec::new();
+                    for &i in &bad {
+                        let others = self.domain_counts(planned.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &n)| n));
+                        let target = up
+                            .iter()
+                            .copied()
+                            .filter(|n| !planned.contains(n))
+                            .min_by_key(|&n| (others.get(&self.data.domain_key(n)).copied().unwrap_or(0), load[&n], n));
+                        let Some(target) = target else {
+                            report.stuck += 1;
+                            continue;
+                        };
+                        planned[i] = target;
+                        *load.get_mut(&target).unwrap() += 1;
+                        lost.push((i, target));
+                    }
+                    if !lost.is_empty() {
+                        work.push((
+                            bad.len() + avoid.len(),
+                            Work::Epoch { ino: *ino, epoch: *epoch, nodes: nodes.clone(), lost, avoid: avoid.clone(), last, only: None },
+                        ));
+                    }
+                }
+                // Holes on up nodes, sealed epochs only (the newest may still
+                // be written). Positions rebuilt whole above are skipped.
+                let Some(last) = last.filter(|_| *epoch != newest) else { continue };
+                let stripe = owfs_meta::fs::SEG_STRIPE | epoch;
+                let mut holes: Vec<(usize, Vec<u64>)> = Vec::new();
+                for (i, &n) in nodes.iter().enumerate() {
+                    if bad.contains(&i) || avoid.contains(&i) {
+                        continue;
+                    }
+                    let Some(set) = have.get(&n) else { continue }; // not scanned
+                    let missing: Vec<u64> = (1..=last).filter(|&v| !set.contains(&(*ino, stripe, v, i as u8))).collect();
+                    if !missing.is_empty() {
+                        holes.push((i, missing));
+                    }
+                }
+                // Priority: how many shards the worst segment is missing.
+                let mut per_seg: HashMap<u64, usize> = HashMap::new();
+                for (_, missing) in &holes {
+                    for &v in missing {
+                        *per_seg.entry(v).or_insert(0) += 1;
+                    }
+                }
+                let worst = per_seg.values().copied().max().unwrap_or(0) + bad.len() + avoid.len();
+                for (i, missing) in holes {
+                    report.segment_holes += missing.len() as u64;
+                    work.push((
+                        worst,
+                        Work::Epoch {
+                            ino: *ino,
+                            epoch: *epoch,
+                            nodes: nodes.clone(),
+                            lost: vec![(i, nodes[i])],
+                            avoid: avoid.clone(),
+                            last: Some(last),
+                            only: Some(missing),
+                        },
+                    ));
+                }
             }
         }
         Ok(())
     }
 
+    /// Segment chunks each up node holds, from its inventory (nodes that
+    /// don't answer are left out: no holes are inferred for them).
+    async fn segment_inventory(&self, all: &[NodeInfo]) -> HashMap<u32, HashSet<ShardKey>> {
+        let scan = all.iter().filter(|n| n.state == NodeState::Up).map(|n| async move {
+            let r = self.http.get(format!("{}/inventory", owfs_auth::url(&n.url))).send().await.ok()?;
+            let inv = r.json::<Vec<[u64; 4]>>().await.ok()?;
+            let set: HashSet<ShardKey> = inv
+                .into_iter()
+                .filter(|[_, stripe, _, _]| stripe & owfs_meta::fs::SEG_STRIPE != 0 && stripe & owfs_meta::fs::WAL_STRIPE == 0)
+                .map(|[ino, stripe, version, index]| (ino, stripe, version, index as u8))
+                .collect();
+            Some((n.id, set))
+        });
+        futures::future::join_all(scan).await.into_iter().flatten().collect()
+    }
+
     /// Rebuild the lost shards of one epoch onto their targets and switch
     /// the placement (conditional). Errors: metadata failures only.
-    async fn repair_epoch(&self, ino: u64, epoch: u64, nodes: Vec<u32>, lost: Vec<(usize, u32)>, avoid: Vec<usize>, last: Option<u64>) -> Result<EpochOutcome, ClientError> {
-        let opts = RebuildOpts { last, avoid, window: self.cfg.segment_window, pace: Some(self.pace.clone()) };
+    #[allow(clippy::too_many_arguments)]
+    async fn repair_epoch(
+        &self,
+        ino: u64,
+        epoch: u64,
+        nodes: Vec<u32>,
+        lost: Vec<(usize, u32)>,
+        avoid: Vec<usize>,
+        last: Option<u64>,
+        only: Option<Vec<u64>>,
+    ) -> Result<EpochOutcome, ClientError> {
+        let in_place = only.is_some();
+        let opts = RebuildOpts { last, avoid, window: self.cfg.segment_window, pace: Some(self.pace.clone()), only };
         // The volume's own layout (16+2 next to 4+2).
         let dc = match self.file_client(ino, nodes.len()).await {
             Ok(dc) => dc,
@@ -372,6 +465,10 @@ impl Manager {
                 return Ok(EpochOutcome::Failed);
             }
         };
+        if in_place {
+            tracing::info!(ino, epoch, ?lost, segments = n, "filled segment holes");
+            return Ok(EpochOutcome::Repaired(n));
+        }
         let mut next = nodes.clone();
         for &(i, t) in &lost {
             next[i] = t;
@@ -655,8 +752,21 @@ impl Manager {
                 return Ok(false);
             }
         };
-        let rebuilt = match owfs_client::seglog::rebuild_shard(&dc, ino, epoch, nodes, i, dst).await {
-            Ok(n) => n,
+        // Every segment up to the sealed last one must be rebuilt before the
+        // placement switches and the source copies go: stopping at the first
+        // segment that doesn't decode (without the source shard) and then
+        // deleting up to `segs` dropped a shard of a degraded segment for
+        // good. An undecodable segment fails the move instead.
+        let opts = RebuildOpts { last: Some(segs), ..Default::default() };
+        let rebuilt = match owfs_client::seglog::rebuild_shards(&dc, ino, epoch, nodes, &[(i, dst)], &opts).await {
+            Ok(n) if n == segs => n,
+            Ok(n) => {
+                tracing::warn!(ino, epoch, shard = i, rebuilt = n, last = segs, "epoch move incomplete; keeping the source");
+                for seg in 1..=n {
+                    self.data.delete_shard(dst, &ChunkId { stripe: StripeId { inode: ino, stripe: owfs_meta::fs::SEG_STRIPE | epoch }, version: seg, index: i as u8 }).await;
+                }
+                return Ok(false);
+            }
             Err(e) => {
                 tracing::warn!(ino, epoch, shard = i, error = %e, "epoch move failed");
                 return Ok(false);
@@ -668,7 +778,7 @@ impl Manager {
         match self.meta.update_epoch_placement(ino, epoch, nodes.clone(), next.clone()).await {
             Ok(()) => {
                 if src != NO_NODE {
-                    for seg in 1..=segs.max(rebuilt) {
+                    for seg in 1..=segs {
                         self.data.delete_shard(src, &chunk(seg)).await;
                     }
                 }
