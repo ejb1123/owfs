@@ -2070,6 +2070,7 @@ name = "owfs-capi"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "owfs-posixvfs",
  "owfs-vfs",
  "tokio",
 ]
@@ -2331,6 +2332,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "hex",
+ "owfs-posixvfs",
  "owfs-vfs",
  "rand 0.8.8",
  "tokio",
@@ -2348,6 +2350,26 @@ dependencies = [
  "owfs-chunkserver",
  "owfs-client",
  "owfs-meta",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "owfs-posixvfs"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "libc",
+ "owfs-blockio",
+ "owfs-chunkserver",
+ "owfs-client",
+ "owfs-meta",
+ "owfs-nfs",
+ "owfs-posix",
+ "owfs-s3gw",
+ "owfs-vfs",
+ "reqwest",
  "tempfile",
  "tokio",
  "tracing",
@@ -2379,6 +2401,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md-5",
+ "owfs-posixvfs",
  "owfs-vfs",
  "rand 0.8.8",
  "reqwest",

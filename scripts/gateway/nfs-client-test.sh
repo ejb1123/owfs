@@ -9,6 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 BIN=${BIN:-target/release/owfs-nfsd}
+BACKEND=${BACKEND:-mem}   # or owfs:<meta url> (scripts/gateway/cluster-e2e.sh)
 PORT=${PORT:-$((20000 + $(echo -n "$PWD" | cksum | cut -d' ' -f1) % 10000))}
 WORK=$(mktemp -d /tmp/owfs-nfs-test.XXXXXX); chmod 755 "$WORK"
 MNT=$WORK/mnt
@@ -26,7 +27,7 @@ modprobe nfs 2>/dev/null || true
 modprobe nfsv3 2>/dev/null || true
 modprobe nfsv4 2>/dev/null || true
 
-RUST_LOG=${RUST_LOG:-info} "$BIN" --listen 127.0.0.1:$PORT --export /:no_root_squash >"$LOG" 2>&1 &
+RUST_LOG=${RUST_LOG:-info} "$BIN" --listen 127.0.0.1:$PORT --export /:no_root_squash --backend "$BACKEND" >"$LOG" 2>&1 &
 PID=$!
 for _ in $(seq 50); do grep -q serving "$LOG" && break; sleep 0.1; done
 grep -q serving "$LOG" || { cat "$LOG"; fail "owfs-nfsd didn't start"; }
