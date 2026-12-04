@@ -62,7 +62,18 @@ impl Cluster {
         let img = self.dir.path().join(format!("cs{i}.img"));
         let io = IoEngine::start(FileDevice::open_with_wait(&img, Duration::from_secs(5)).unwrap(), IoOptions::default()).unwrap();
         let store = ChunkStore::open(io).await.unwrap();
-        let l = tokio::net::TcpListener::bind(&addr).await.unwrap();
+        // The killed listener may take a moment to go away.
+        let mut tries = 0;
+        let l = loop {
+            match tokio::net::TcpListener::bind(&addr).await {
+                Ok(l) => break l,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 50 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => panic!("bind {addr}: {e}"),
+            }
+        };
         self.servers[i].1 = tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() });
     }
 

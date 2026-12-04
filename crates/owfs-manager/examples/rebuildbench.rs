@@ -24,6 +24,7 @@
 //! /dev/shm on Linux), `LAYOUT` (`segments` (default) or `stripes`),
 //! `NODES` (9), `K` (3), `M` (2), `CS` (65536), `VOL_MB` (4096),
 //! `DRIVE_MB` (auto), `SECS` (5), `QD_RAND` (64), `QD_SEQ` (32),
+//! `WRITE_SPAN_MB` (64: random writes stay in the first this much),
 //! `PHASES` (comma list of `healthy,degraded,rebuild,load,two`; default all).
 //! Numbers are only meaningful as before/after on the same machine.
 
@@ -128,7 +129,14 @@ fn rng(seed: u64) -> impl FnMut() -> u64 {
 /// `qd` workers until `stop` (or the cursor runs past `limit` blocks for
 /// sequential jobs; sequential jobs wrap around otherwise).
 async fn run(s: Arc<Session>, kind: Kind, bs: usize, qd: usize, random: bool, limit: Option<u64>, stop: Arc<AtomicBool>) -> Stats {
-    let blocks = s.size().await / bs as u64;
+    let mut blocks = s.size().await / bs as u64;
+    if random && kind == Kind::Write {
+        // Random overwrites of the whole volume leave every epoch mostly
+        // dead: the cleaner then relocates the degraded epochs' live data
+        // and frees them while the rebuild phase runs, so it would time
+        // that race, not the rebuild. Keep them to the first WRITE_SPAN_MB.
+        blocks = blocks.min((env::<u64>("WRITE_SPAN_MB", 64) << 20) / bs as u64).max(1);
+    }
     let cursor = Arc::new(AtomicU64::new(0));
     let errors = Arc::new(AtomicU64::new(0));
     let t0 = Instant::now();
@@ -266,7 +274,23 @@ async fn rebuild(meta_url: &str, dead: &[u32], cs: usize) -> (RepairReport, Opti
         total.segments_rebuilt += r.segments_rebuilt;
         total.stuck = r.stuck;
         let left = exposure(&meta, dead).await;
-        if left == (0, 0) || progress == 0 {
+        if left == (0, 0) {
+            break;
+        }
+        if progress == 0 {
+            // Say what's left and why the manager passed it over.
+            for (ino, seg) in meta.seglogs().await.unwrap() {
+                let newest = seg.epochs.last().map(|e| e.0);
+                for (epoch, nodes) in &seg.epochs {
+                    if nodes.iter().any(|n| *n == NO_NODE || dead.contains(n)) {
+                        println!(
+                            "rebuild    left: ino {ino} epoch {epoch} nodes {nodes:?} sealed {:?}{}",
+                            seg.sealed(*epoch),
+                            if Some(*epoch) == newest { " (newest)" } else { "" }
+                        );
+                    }
+                }
+            }
             break;
         }
     }
