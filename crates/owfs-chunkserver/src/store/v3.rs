@@ -475,6 +475,14 @@ impl ExtentStore {
         // Clear hard state, start region 0 at generation 1, superblock last:
         // a crash mid-format leaves an unformatted device, not a broken one.
         io.write(BLOCK as u64, AlignedBuf::zeroed(2 * BLOCK)).await?;
+        // The record chain is seeded from the generation alone, so a device
+        // formatted before (region 0, generation 1, never compacted) would
+        // replay its old records under the new hard state: every old chunk
+        // comes back and no space is free. Replay stops at the first record
+        // that doesn't decode, so clearing each region's first block is enough.
+        for r in 0..2u8 {
+            io.write(geo.region_off(r), AlignedBuf::zeroed(BLOCK)).await?;
+        }
         io.write(BLOCK as u64, encode_hs(1, 0, 1)).await?;
         io.flush().await?;
         io.write(0, geo.encode()).await?;
@@ -1084,6 +1092,28 @@ mod tests {
             let s = reopen(&p, b).await;
             assert!(matches!(s.get(&id(1, 3, 0)).await, Err(StoreError::NotFound)), "delete is durable");
             assert_eq!(s.chunks(), sizes.len() - 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn reformat_forgets_every_old_chunk() {
+        for b in backends() {
+            let dir = tempfile::tempdir().unwrap();
+            let (s, p) = fresh(&dir, 4 << 20, b).await;
+            let (_, total) = s.usage();
+            for i in 0..50u64 {
+                s.put(&id(7, i, 0), &pattern(20_000, i as u8)).await.unwrap();
+            }
+            assert!(s.usage().0 > 0);
+            drop(s);
+            let s = ExtentStore::format(engine(&p, b), MAX).await.unwrap();
+            assert_eq!(s.usage(), (0, total), "{b:?}: a reformatted store starts empty");
+            assert!(s.get(&id(7, 3, 0)).await.is_err());
+            s.put(&id(8, 0, 0), &pattern(100, 1)).await.unwrap();
+            drop(s);
+            let s = reopen(&p, b).await;
+            assert_eq!(s.get(&id(8, 0, 0)).await.unwrap(), pattern(100, 1));
+            assert!(s.get(&id(7, 3, 0)).await.is_err(), "{b:?}: old chunks stay gone after reopen");
         }
     }
 
