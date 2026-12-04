@@ -411,3 +411,30 @@ What the two pairs say together:
   firmware step or the netns plan, docs/hardware.md). Here the client kernel
   work for io_uring/ublk counts with the client because it runs on the
   client's CPUs, and the NIC still loops back.
+
+## Small files: packed vs striped (posixfs P3, 2026-12-04)
+
+`scripts/bench-smallfiles.sh` (owfs-posix, no FUSE): a private cluster of
+6 chunk servers on image files in /tmp (tmpfs), 4+2, default 64 KiB
+chunks; 4000 files, 16 concurrent writers; then a fresh client reads them
+all. Exclusive run, kernel 7.0.0-44, 32 cores. Chunk stores on tmpfs, so
+this compares software paths, not drives.
+
+| per file | striped | packed (file logs) |
+|---|---|---|
+| 4 KiB create+write+close | 3411 files/s | 3881 files/s (+14%) |
+| 4 KiB open+read+close | 6775 files/s | 8011 files/s (+18%) |
+| 64 KiB create+write+close | 3726 files/s | 3040 files/s (−18%) |
+| 64 KiB open+read+close | 7172 files/s | 5768 files/s (−20%) |
+
+- Both are bound by metadata round trips (~4 ms per file per writer for
+  create, commit, close), not by data.
+- At 64 KiB chunks a file-log segment holds 63 data blocks (one shard is
+  one chunk, as for volumes), so group commit has little room: about 3
+  files of 64 KiB per segment, and each file's run is read as k range
+  reads. Larger segments for file logs (shards of several chunks' size)
+  are the next lever; then fewer round trips per file (create+open,
+  commit-on-close in one call).
+- The first packed write after a metadata leader change waits out the
+  leader's lease grace (10 s) to take its file log's lease; the bench
+  warms up untimed.
