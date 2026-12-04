@@ -157,11 +157,16 @@ impl EjectState {
                 t.readings.pop_front();
             }
             let Some(io) = loaded(h) else { continue };
-            let peers: Vec<_> = readings
-                .iter()
-                .filter(|(pid, pm, _)| pid != id && (pm == model || model.is_none()))
-                .filter_map(|(_, _, ph)| loaded(ph))
-                .collect();
+            // Same-model peers when there are enough; else every loaded
+            // drive. Model strings differ within one product line (this
+            // server's slow KIOXIA reports KCD61LUL7T68, its peers
+            // KCD6XLUL7T68), and a drive without peers must still be judged.
+            let others = || readings.iter().filter(|(pid, _, _)| pid != id);
+            let mut peers: Vec<_> =
+                others().filter(|(_, pm, _)| pm == model && model.is_some()).filter_map(|(_, _, ph)| loaded(ph)).collect();
+            if peers.len() < 2 {
+                peers = others().filter_map(|(_, _, ph)| loaded(ph)).collect();
+            }
             if peers.len() < 2 {
                 continue; // no peer verdict with fewer than 3 comparable drives
             }
@@ -571,6 +576,27 @@ mod tests {
             hs.push(quick.clone());
             assert_eq!(feed(&mut s, t * 10, hs)[&3], Verdict::Healthy);
         }
+    }
+
+    /// This server's real mix: the slow KIOXIA reports a different model
+    /// string (KCD61LUL7T68) from its five peers (KCD6XLUL7T68), next to two
+    /// Microns. Without same-model peers it is judged against all drives.
+    #[test]
+    fn a_drive_without_same_model_peers_is_judged_against_all() {
+        let models = ["KCD61LUL7T68", "KCD6XLUL7T68", "KCD6XLUL7T68", "KCD6XLUL7T68", "Micron_9300", "Micron_9300"];
+        let mut slow = healthy();
+        slow.io.as_mut().unwrap().read_p99_us = 40_000;
+        let mut s = EjectState::default();
+        let mut v = HashMap::new();
+        for t in 0..3 {
+            let mut hs = vec![slow.clone()];
+            hs.extend(std::iter::repeat_n(healthy(), 5));
+            let r: Vec<_> = hs.into_iter().enumerate().map(|(i, h)| (i as u32, Some(models[i].to_string()), h)).collect();
+            s.observe(&cfg(), t * 10, &r);
+            v = s.assess(&cfg());
+        }
+        assert!(matches!(&v[&0], Verdict::Slow(_)), "{v:?}");
+        assert!(v.iter().filter(|(id, _)| **id != 0).all(|(_, v)| *v == Verdict::Healthy), "{v:?}");
     }
 
     fn node(id: u32) -> NodeInfo {
