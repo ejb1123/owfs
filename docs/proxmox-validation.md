@@ -276,3 +276,9 @@ resize on `owfs` refused as designed**, no leaks. phase2 `d5173ff` (offbox,
 spdk) changes no owfs-nbd/ublk/volume/client/packaging/plugin code since, so
 this result stands for it. Raw logs: `/var/lib/pvelab/results/20261204-101608/`.
 
+### Round 9: 2026-12-04 12:01, phase2 `97bc45d`, full matrix
+
+Packages built from 97bc45d (owfs-client flog/seglog, owfs-volume ublk and
+owfs-nbd changes). **51 PASS + online resize on `owfs` refused as
+designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261204-120128/`.
+
