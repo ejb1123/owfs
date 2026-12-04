@@ -314,9 +314,11 @@ journal on another node ([research notes](../../owfs-coord/research/weka/NOTES.m
   lease round trip to the root on every takeover, and the root's
   availability on that path. Raft groups pay with 3× replication of a
   small, cheap log instead. Decision: keep Raft per group. Revisit if
-  metadata CPU or network on the servers shows up in profiles. A
-  measurement of one group vs. three groups follows when the server allows
-  exclusive benchmarks.
+  metadata CPU or network on the servers shows up in profiles.
+  Measured (docs/benchmarks.md, "Metadata groups"): the same 3 servers do
+  18–19k creates+setattrs/s with one group and 23–25.5k/s with three
+  (1.24–1.37×, 4 runs), all in one test process. More groups pay off
+  when they spread over more servers' CPUs and journals.
 - **Sharding inside a file (8 MB ranges): later.** One huge stripe volume's
   map lives in one bucket. Segment volumes keep their block map in the log,
   so their metadata is tiny. If stripe volumes need it, the stripe map can be
