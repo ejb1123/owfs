@@ -921,3 +921,16 @@ the lease (a running writer hands over, writing back), fold any log left
 behind into stripes (`reload(true)`), then snapshot / roll back. Test
 `snap_rollback::snapshot_after_rollback_attached_small_writes` (fails
 without the fix: the snapshot reads the pre-write contents).
+
+**Stripes: a reader opening during the writer's log commit saw neither copy
+(metashard's snapshot-after-rollback reproducer, "read after reconnect").**
+`StripeCache::open`/`reload` read the stripe map, then the inode again for
+the log state. The previous writer's close could commit in between: old map,
+plus a log whose `applied` mark already covers the records, so nothing was
+replayed and the write was invisible. Usually the reader then failed over to
+a fresh map when the old version's shards were deleted, but after a rollback
+(or with any snapshot) the old versions stay referenced and readable, so the
+stale read stuck. Now `consistent_view` reads the log state on both sides of
+the map and retries until they match. Failpoint `cache.view.after_map`; test
+`writeback::reader_opening_during_a_log_commit_sees_the_write` (fails
+without the check).
