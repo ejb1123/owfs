@@ -360,3 +360,16 @@ the parent's snapshot is still the same one (creation time recorded).
 Reads go through the volume session, so backups work for both layouts and
 need no cluster level. Rejected: shipping raw chunk-server shards (ties
 the backup to the layout and node set: useless for DR into another cluster).
+
+### 2026-12-03 — ublk: the server never stops its own device
+STOP_DEV (and DEL_DEV) wait for every in-flight request of the device to be
+answered. If the process that serves the device issues the stop and then
+exits or is killed while it waits, its open /dev/ublkcN keeps the kernel from
+aborting those requests, and nothing answers them either: the device wedges
+in the kernel (D state in `ublk_stop_dev` → `blk_mq_freeze_queue_wait`) and
+takes udev and every `sync()` on the host with it, until a reboot. So, as
+in ublksrv (`ublk del` stops from the CLI process): `owfs-ublk unmap` issues
+the stop from its own process and waits for the server to write back and
+exit; on SIGTERM the server starts a helper process (`owfs-ublk stop-dev N`)
+and keeps serving until its queues abort; nobody SIGKILLs a server; a tag
+never drops a request it holds. Test: `scripts/stress-ublk-unmap.sh`.

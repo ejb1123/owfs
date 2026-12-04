@@ -1,0 +1,118 @@
+# Design: AF_XDP transport (then DPDK) for links without RDMA
+
+Status: **proposed** (2026-12-03), board task K3. Owner: rdma.
+
+## Why
+
+RDMA needs RoCE/InfiniBand NICs on both ends. Clouds and plain Ethernet
+don't have them, and there the data path is TCP: two kernel copies and a
+syscall per message on each side, which is what made the TCP path cost
+2–4× the CPU per GiB of RDMA (benchmarks.md). AF_XDP lets a process send
+and receive raw frames through rings shared with the NIC driver (zero-copy
+on drivers that support it, mlx5 among them), while **the kernel keeps the
+NIC**: an XDP program steers only owfs's frames to the socket and passes
+everything else (SSH, ZeroTier, routes) to the kernel as usual. DPDK goes
+further (the NIC belongs to the process) and comes second, behind a cargo
+feature, for dedicated storage NICs or VFs only.
+
+## Shape
+
+Same requests as TCP and RDMA (PUT, GET, GET_RANGE, DELETE), same `Backend`
+on the chunk server, same client API: a third transport in owfs-wire
+(`src/xdp/`), chosen like RDMA. The server advertises an XDP endpoint
+(`ip:udp-port`, interface/queue chosen at startup), the client uses it when
+it can open an XSK on the route to that address, and TCP is the fallback.
+
+### Frames
+
+UDP/IPv4 (IPv6 later) to a dedicated port, so the frames are ordinary
+routable packets, firewalls see UDP, and the XDP program's filter is one
+port compare:
+
+```
+eth | ipv4 | udp | owx header (24 B) | payload (≤ MTU − 70)
+owx header: magic u16 | flags u8 | kind u8 | conn u32 | seq u32 | ack u32 | sack u32 | len u16 | 0u16
+```
+
+`kind`: CONNECT (handshake, carries the same token digest + version range as
+the RDMA private data), ACCEPT/REJECT, DATA, ACK, CLOSE. A message (request
+or response, as on TCP: header + body) is split into DATA frames; `seq`
+counts frames per direction per connection.
+
+### Reliability and congestion
+
+Per connection, both directions: selective repeat. Cumulative `ack` plus a
+32-frame `sack` bitmap; retransmit on RTO (smoothed RTT + 4×var, min 200 µs,
+backoff) and on 3 duplicate acks; window in frames with AIMD (start 64,
+halve on loss, +1 per RTT, capped by the receiver's advertised free
+buffers). Acks are piggybacked on reverse DATA when there is any, otherwise
+sent after 16 frames or 50 µs. This is TCP's design in miniature; the point
+isn't a better TCP, it's no syscalls and no copies on the data path. For
+the same-rack links this is for, loss is rare and the window simple.
+
+### Memory and copies
+
+One UMEM per process and interface queue, carved into 4 KiB frames (2 KiB
+with standard MTU). Senders build DATA frames straight in UMEM (one copy
+from the caller's buffer, the same as RDMA's copy into its pool); receivers
+reassemble payloads from RX frames into the message buffer (one copy; GET
+bodies could later be handed out as frame lists). The fill/completion rings
+recycle frames.
+
+### Threads
+
+One task per XSK (per interface queue) on the tokio runtime, woken through
+the socket's fd (`AsyncFd`, using `XDP_USE_NEED_WAKEUP` so idle sockets
+cost no syscalls), plus an optional busy-poll mode on a pinned core (poll's
+knobs). Completions hand off to request futures exactly as the RDMA code
+does (oneshot), and server requests are spawned straight from the RX path.
+
+### XDP program
+
+About 40 lines of C (`src/xdp/owx.bpf.c`), compiled by build.rs with
+`clang -O2 -target bpf`, loaded and attached with the `aya` crate (pure
+Rust, no libbpf/libxdp packages): if it's IPv4/UDP to the owx port, redirect
+to the XSK in `xsks_map[rx_queue]`; otherwise `XDP_PASS`. Attached in
+native (driver) mode when the driver supports it, else generic mode. Owfs
+traffic needs the NIC's flow steering (ethtool ntuple) to land on the
+queue(s) that have sockets; the server configures that for its port only
+when allowed (see NIC rules).
+
+## Rollout and NIC rules
+
+- The server's two ConnectX ports carry its routes: **no XDP program, MTU
+  change or flow rule on ens3f0np0/ens3f1np1 without an OK from main.**
+- Development and tests: veth pairs in network namespaces (native XDP on
+  veth; copy mode) and in-process tests; loss and reordering injected with
+  `tc netem` on the veth.
+- Real numbers: an SR-IOV VF of a ConnectX port (asked for first), or the
+  second card's ports (ens2f*, currently down) if main agrees.
+
+## Tests
+
+Same matrix as RDMA (PUT/GET/GET_RANGE/DELETE with out-of-order replies,
+token and version handshake, server death and reconnect, fallback to TCP),
+plus transport ones: 1% loss + reordering (netem) with all data intact,
+retransmission and window behaviour, many connections, frame recycling under
+load (no UMEM leak). Benchmarks: veth and VF, against TCP and RDMA,
+throughput and CPU-s/GiB per process.
+
+## DPDK (second)
+
+Cargo feature `dpdk` (off by default; needs DPDK libs at build time): the
+same owx protocol and reliability layer over a DPDK port instead of an XSK
+(mbufs instead of UMEM frames). Only on a dedicated port/VF bound to
+vfio-pci (never the server's routed ports), with hugepages. Tests use
+DPDK's `net_af_xdp` / `net_af_packet` PMDs on veth so they don't need a
+NIC.
+
+## Steps
+
+1. owx protocol + reliability layer as a pure, transport-independent state
+   machine with unit tests (loss, reorder, duplicate, window) on any OS.
+2. AF_XDP socket + UMEM + XDP program (aya), veth tests.
+3. owfs-wire integration: advert (wire handshake extension: announced on
+   the board first, it's a hot spot), client selection and fallback,
+   chunk server `--xdp-listen`.
+4. Benchmarks on veth, then a VF with main's OK.
+5. DPDK behind the feature.
