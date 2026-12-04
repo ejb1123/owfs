@@ -24,7 +24,7 @@
 //! acquire/renew *request was sent* plus the TTL, minus a margin.
 
 use crate::volume::{VolumeError, Volumes};
-use owfs_client::cache::StripeCache;
+use owfs_client::cache::{FlushStep, StripeCache};
 use owfs_client::seglog::SegVolume;
 use owfs_client::meta::MetaClient;
 use owfs_client::ClientError;
@@ -48,6 +48,25 @@ impl std::fmt::Display for OpenError {
         match self {
             OpenError::Unknown(m) | OpenError::Invalid(m) => f.write_str(m),
         }
+    }
+}
+
+/// A change to a stripe volume (`Session::stripes_mutate`).
+enum Mutation<'a> {
+    Write(u64, &'a [u8]),
+    Zero(u64, u64),
+}
+
+impl Mutation<'_> {
+    async fn apply(self, c: &mut Data) -> Result<u64, ClientError> {
+        match self {
+            Mutation::Write(off, data) => c.write(off, data).await?,
+            Mutation::Zero(off, len) => c.zero(off, len).await?,
+        }
+        Ok(match c {
+            Data::Stripes(sc) => sc.last_ticket(),
+            Data::Segments(_) => 0,
+        })
     }
 }
 
@@ -95,6 +114,9 @@ pub struct Session {
     fresh_ms: Arc<AtomicU64>,
     /// When a refused stale read was last logged (`now_ms()`).
     stale_logged_ms: AtomicU64,
+    /// Every write and zeroing is durable before it's acknowledged (W11:
+    /// the volume's write-through flag, or `OWFS_WRITE_THROUGH=1`).
+    write_through: bool,
     stats: Arc<crate::metrics::VolumeStats>,
 }
 
@@ -104,6 +126,13 @@ impl Drop for Session {
             h.abort();
         }
     }
+}
+
+/// `OWFS_WRITE_THROUGH=1`: every volume this process opens is write-through
+/// (for clusters below the level that stores the per-volume flag, and for
+/// benchmarks).
+fn write_through_env() -> bool {
+    std::env::var("OWFS_WRITE_THROUGH").is_ok_and(|v| v == "1" || v == "true")
 }
 
 /// Milliseconds on a process-wide monotonic clock.
@@ -229,6 +258,7 @@ impl Session {
             Err(e) => return Err(OpenError::Invalid(e.to_string())),
         };
         let (meta, data) = (vols.meta().clone(), vols.data().clone());
+        let write_through = snap.is_none() && (crate::volume::is_write_through(&vol) || write_through_env());
         if vol.seg.is_some() {
             let v = match snap {
                 Some(s) => SegVolume::open_snapshot(meta, data, vol.ino, s).await,
@@ -256,6 +286,7 @@ impl Session {
                 valid_until,
                 fresh_ms,
                 stale_logged_ms: AtomicU64::new(0),
+                write_through,
                 stats: crate::metrics::volume(export),
             });
         }
@@ -287,6 +318,7 @@ impl Session {
             valid_until,
             fresh_ms,
             stale_logged_ms: AtomicU64::new(0),
+            write_through,
             stats: crate::metrics::volume(export),
         })
     }
@@ -294,6 +326,11 @@ impl Session {
     /// Segment-log counters and space accounting (None for stripe volumes).
     pub async fn seg_stats(&self) -> Option<owfs_client::seglog::SegStats> {
         self.cache.read().await.shared().map(|v| v.stats())
+    }
+
+    /// Writes are acknowledged only once durable (see `write_through`).
+    pub fn write_through(&self) -> bool {
+        self.write_through
     }
 
     pub fn name(&self) -> &str {
@@ -380,7 +417,7 @@ impl Session {
         let op = self.stats.start(crate::metrics::Op::Write);
         // Before any lock: the cleaner may need the exclusive one to free space.
         self.space.wait(data.len() as u64).await;
-        let r = lat::timed(Stage::SessWrite, self.write_inner(off, data, fua)).await;
+        let r = lat::timed(Stage::SessWrite, self.write_inner(off, data, fua || self.write_through)).await;
         let r = self.fenced_off(r);
         op.done(data.len() as u64, r.is_ok());
         r
@@ -389,7 +426,7 @@ impl Session {
     /// Zero a range (TRIM, WRITE_ZEROES, DISCARD).
     pub async fn zero(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
         let op = self.stats.start(crate::metrics::Op::Zero);
-        let r = self.zero_inner(off, len, fua).await;
+        let r = self.zero_inner(off, len, fua || self.write_through).await;
         let r = self.fenced_off(r);
         op.done(len, r.is_ok());
         r
@@ -415,25 +452,84 @@ impl Session {
                     }
                     true
                 }
-                None => false,
+                None => {
+                    // Stripes: fetch what the write must patch (RMW) while
+                    // other requests can still run, not under the exclusive
+                    // lock below, so concurrent partial writes read their
+                    // stripes in parallel.
+                    if let Data::Stripes(sc) = &*c {
+                        sc.prefetch_for_write(off, data.len() as u64).await;
+                    }
+                    false
+                }
             }
         };
         if !shared {
-            let mut l = self.lease.lock().await;
-            let mut c = self.cache.write().await;
-            l.ensure(&mut c).await?;
-            // Just became the writer: the cleaner (and its space watcher)
-            // must run from the first write, not from the next tick.
-            self.ensure_cleaner();
-            c.write(off, data).await?;
+            let ticket = self.stripes_mutate(Mutation::Write(off, data)).await?;
             if fua {
-                c.flush().await?;
+                self.stripes_flush(Some(ticket)).await?;
             }
         }
         if fua {
             self.wait_fenced().await?;
         }
         Ok(())
+    }
+
+    /// Stripe volumes: apply a write or zeroing; returns its ticket. Holding
+    /// the lease (which only changes with the cache locked exclusively), it
+    /// takes the cache lock alone, so writes don't queue behind the lease
+    /// mutex (lease renewals, a flush in progress). Otherwise it becomes the
+    /// writer first (lease, then cache, as always).
+    async fn stripes_mutate(&self, m: Mutation<'_>) -> Result<u64, ClientError> {
+        {
+            let mut c = self.cache.write().await;
+            if self.holding.load(Ordering::Acquire) {
+                return m.apply(&mut c).await;
+            }
+        }
+        let mut l = self.lease.lock().await;
+        let mut c = self.cache.write().await;
+        l.ensure(&mut c).await?;
+        // Just became the writer: a segment volume's cleaner (and its space
+        // watcher) must run from the first write, not from the next tick.
+        self.ensure_cleaner();
+        m.apply(&mut c).await
+    }
+
+    /// Stripe volumes: make writes up to `upto` (default: all so far)
+    /// durable. A log append runs without the cache lock; writes keep
+    /// landing meanwhile and flushes arriving during it wait and then share
+    /// the next append (group commit, `StripeCache::flush_begin`).
+    async fn stripes_flush(&self, upto: Option<u64>) -> Result<(), ClientError> {
+        loop {
+            let step = {
+                let mut c = self.cache.write().await;
+                let Data::Stripes(sc) = &mut *c else { return c.flush().await };
+                if !self.holding.load(Ordering::Acquire) {
+                    // Not (or no longer) the writer: nothing of ours to make
+                    // durable unless writes are still buffered.
+                    return if sc.dirty_stripes() > 0 { Err(lease_lost()) } else { Ok(()) };
+                }
+                let upto = upto.unwrap_or_else(|| sc.last_ticket());
+                sc.flush_begin(upto).await?
+            };
+            match step {
+                FlushStep::Done => return Ok(()),
+                FlushStep::Wait(mut ended) => {
+                    let _ = ended.changed().await;
+                }
+                FlushStep::Append(job) => {
+                    let job = job.run().await;
+                    let mut c = self.cache.write().await;
+                    if let Data::Stripes(sc) = &mut *c {
+                        if let Err(e) = sc.flush_end(job) {
+                            tracing::warn!(volume = %self.name, error = %e, "write-ahead log append failed; writing back instead");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn zero_inner(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
@@ -451,13 +547,9 @@ impl Session {
             }
         };
         if !shared {
-            let mut l = self.lease.lock().await;
-            let mut c = self.cache.write().await;
-            l.ensure(&mut c).await?;
-            self.ensure_cleaner();
-            c.zero(off, len).await?;
+            let ticket = self.stripes_mutate(Mutation::Zero(off, len)).await?;
             if fua {
-                c.flush().await?;
+                self.stripes_flush(Some(ticket)).await?;
             }
         }
         if fua {
@@ -478,11 +570,7 @@ impl Session {
                 lat::timed(Stage::SegFlush, v.flush()).await?;
             } else {
                 drop(c);
-                let mut c = self.cache.write().await;
-                if !self.holding.load(Ordering::Acquire) {
-                    return if c.dirty() { Err(lease_lost()) } else { Ok(()) };
-                }
-                c.flush().await?;
+                self.stripes_flush(None).await?;
             }
         }
         // No locks held here: the renewal tick needs them.
@@ -521,6 +609,15 @@ impl Session {
             Ok(())
         } else {
             Err(lease_lost())
+        }
+    }
+
+    #[doc(hidden)]
+    /// Test hook: write-ahead-log records this stripe writer has appended.
+    pub async fn wal_records_for_test(&self) -> u64 {
+        match &*self.cache.read().await {
+            Data::Stripes(c) => c.wal_records(),
+            Data::Segments(_) => 0,
         }
     }
 

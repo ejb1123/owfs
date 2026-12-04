@@ -479,6 +479,11 @@ pub struct StripeLoc {
     /// stripe is released: only the object has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<TierRef>,
+    /// CRC32C of each shard as written, by shard index (`LEVEL_STRIPE_CRC`;
+    /// empty = not recorded). Kept apart from the data, so a chunk server
+    /// returning the wrong bytes under a valid id is caught (W1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crcs: Vec<u32>,
 }
 
 /// A newly written stripe version to commit (version 0 = make it a hole).
@@ -487,6 +492,10 @@ pub struct StripeWrite {
     pub stripe: u64,
     pub version: u64,
     pub nodes: Vec<u32>,
+    /// Per-shard CRC32C (see `StripeLoc::crcs`); stripped by the leader
+    /// below `LEVEL_STRIPE_CRC`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crcs: Vec<u32>,
 }
 
 /// A stripe version that's no longer referenced and whose shards can be
@@ -999,7 +1008,8 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 16    | `ConfChange` (Raft membership changes; `LEVEL_MEMBERSHIP`) |
 /// | 17    | `GlobalSync`, `Group*`, `Move*`, `Bucket*`, `Txn*` (sharded metadata, cross-group transactions; `LEVEL_METASHARD`) |
 /// | 18    | file logs, packed files (`LEVEL_FILE_SEGS`) |
-pub const MAX_LEVEL: u32 = LEVEL_FILE_SEGS;
+/// | 19    | `CommitStripes` carrying per-shard CRCs (`LEVEL_STRIPE_CRC`) |
+pub const MAX_LEVEL: u32 = LEVEL_STRIPE_CRC;
 
 /// Drive awareness and auto-eject (docs/design-drive-health.md).
 pub const LEVEL_DRIVE: u32 = 15;
@@ -1010,6 +1020,10 @@ pub const LEVEL_MEMBERSHIP: u32 = 16;
 /// Metadata sharding: groups, bucket moves, global sync, cross-group
 /// transactions. Assigned 17 (owfs-coord/LEVELS.md).
 pub const LEVEL_METASHARD: u32 = 17;
+
+/// `CommitStripes` with per-shard CRC32Cs, stored with each stripe version
+/// and returned in stripe maps (W1: checksums apart from the data).
+pub const LEVEL_STRIPE_CRC: u32 = 19;
 
 /// Cluster level of the tiering ops (docs/design-tiering.md).
 pub const LEVEL_TIERING: u32 = 12;
@@ -1058,6 +1072,24 @@ impl Op {
         }
     }
 
+    /// Whether this op records per-shard CRCs (`LEVEL_STRIPE_CRC`).
+    pub fn has_crcs(&self) -> bool {
+        matches!(self, Op::CommitStripes { stripes, .. } if stripes.iter().any(|w| !w.crcs.is_empty()))
+    }
+
+    /// The same op without per-shard CRCs (for clusters below the level).
+    pub fn without_crcs(self) -> Op {
+        match self {
+            Op::CommitStripes { ino, mut stripes, size, now, wal, fence } => {
+                for w in &mut stripes {
+                    w.crcs.clear();
+                }
+                Op::CommitStripes { ino, stripes, size, now, wal, fence }
+            }
+            op => op,
+        }
+    }
+
     /// The same op without its fence.
     pub fn without_fence(self) -> Op {
         match self {
@@ -1102,7 +1134,9 @@ impl Op {
             Op::LeaseFence { .. } => LEVEL_FENCING,
             // A fenced writer op means more than the plain one: only once
             // every server checks fences.
+            op if op.fence().is_some() && op.has_crcs() => LEVEL_FENCING.max(LEVEL_STRIPE_CRC),
             op if op.fence().is_some() => LEVEL_FENCING,
+            op if op.has_crcs() => LEVEL_STRIPE_CRC,
             Op::SetVolumeKeys { .. } => LEVEL_ENCRYPTION,
             Op::FsSetKeys { .. } => LEVEL_FS_KEYS,
             Op::TierTargetSet { .. }
@@ -1318,6 +1352,7 @@ struct Chunk {
     data: u8,
     refs: u32,
     tier: Option<TierRef>,
+    crcs: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1418,6 +1453,10 @@ pub struct FsSnapshot {
     /// Object refs of tiered stripe versions: (owner, stripe, version, ref).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tiered: Vec<(u64, u64, u64, TierRef)>,
+    /// Per-shard CRCs of stripe versions that have them (`LEVEL_STRIPE_CRC`):
+    /// (owner, stripe, version, crcs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stripe_crcs: Vec<(u64, u64, u64, Vec<u32>)>,
     // Sharding state, all absent in older snapshots (= a single group).
     #[serde(default)]
     group: GroupId,
@@ -1468,6 +1507,7 @@ impl Fs {
             files: self.files.state(),
             tier_targets: self.tier_targets.iter().map(|(n, t)| (n.clone(), t.clone())).collect(),
             tiered: self.chunks.iter().filter_map(|(&(o, s, v), c)| c.tier.clone().map(|t| (o, s, v, t))).collect(),
+            stripe_crcs: self.chunks.iter().filter(|(_, c)| !c.crcs.is_empty()).map(|(&(o, s, v), c)| (o, s, v, c.crcs.clone())).collect(),
             group: self.group,
             own: self.own.clone(),
             frozen: self.frozen.iter().map(|(f, b)| (*f, b.clone())).collect(),
@@ -1487,16 +1527,22 @@ impl Fs {
         snap.snaps.sort_by_key(|s| s.0);
         snap.chunks.sort_by_key(|c| (c.0, c.1, c.2));
         snap.tiered.sort_by_key(|c| (c.0, c.1, c.2));
+        snap.stripe_crcs.sort_by_key(|c| (c.0, c.1, c.2));
         snap
     }
 
     pub fn restore(s: FsSnapshot) -> Self {
         let unflat = |v: Vec<(u64, u64, u64)>| v.into_iter().map(|(s, o, ver)| (s, (o, ver))).collect::<BTreeMap<_, _>>();
         let mut chunks: HashMap<ChunkKey, Chunk> =
-            s.chunks.into_iter().map(|(o, st, v, nodes, data, refs)| ((o, st, v), Chunk { nodes, data, refs, tier: None })).collect();
+            s.chunks.into_iter().map(|(o, st, v, nodes, data, refs)| ((o, st, v), Chunk { nodes, data, refs, tier: None, crcs: Vec::new() })).collect();
         for (o, st, v, t) in s.tiered {
             if let Some(c) = chunks.get_mut(&(o, st, v)) {
                 c.tier = Some(t);
+            }
+        }
+        for (o, st, v, crcs) in s.stripe_crcs {
+            if let Some(c) = chunks.get_mut(&(o, st, v)) {
+                c.crcs = crcs;
             }
         }
         Self {
@@ -1729,7 +1775,7 @@ impl Fs {
         map.iter()
             .map(|(&s, &(owner, version))| {
                 let c = &self.chunks[&(owner, s, version)];
-                (s, StripeLoc { ino: owner, version, nodes: c.nodes.clone(), tier: c.tier.clone() })
+                (s, StripeLoc { ino: owner, version, nodes: c.nodes.clone(), tier: c.tier.clone(), crcs: c.crcs.clone() })
             })
             .collect()
     }
@@ -1769,7 +1815,7 @@ impl Fs {
         let mut v: Vec<_> = self
             .chunks
             .iter()
-            .map(|(&(ino, s, version), c)| (ino, s, StripeLoc { ino, version, nodes: c.nodes.clone(), tier: c.tier.clone() }))
+            .map(|(&(ino, s, version), c)| (ino, s, StripeLoc { ino, version, nodes: c.nodes.clone(), tier: c.tier.clone(), crcs: c.crcs.clone() }))
             .collect();
         v.sort_by_key(|(i, s, l)| (*i, *s, l.version));
         v
@@ -2071,7 +2117,7 @@ impl Fs {
             .chunks
             .iter()
             .filter(|(k, _)| owners.contains(&k.0))
-            .map(|(&(ino, s, version), c)| (ino, s, StripeLoc { ino, version, nodes: c.nodes.clone(), tier: c.tier.clone() }))
+            .map(|(&(ino, s, version), c)| (ino, s, StripeLoc { ino, version, nodes: c.nodes.clone(), tier: c.tier.clone(), crcs: c.crcs.clone() }))
             .collect();
         stripes.sort_by_key(|(i, s, l)| (*i, *s, l.version));
         let mut volumes: Vec<TierVolume> = self
@@ -2915,7 +2961,7 @@ impl Fs {
                     } else {
                         let key = (ino, w.stripe, w.version);
                         let old = map.insert(w.stripe, (ino, w.version));
-                        self.chunks.entry(key).or_insert(Chunk { nodes: w.nodes, data, refs: 0, tier: None }).refs += 1;
+                        self.chunks.entry(key).or_insert(Chunk { nodes: w.nodes, data, refs: 0, tier: None, crcs: w.crcs }).refs += 1;
                         old
                     };
                     if let Some((owner, v)) = old {
@@ -3318,7 +3364,7 @@ mod tests {
         fs
     }
     fn w(stripe: u64, version: u64) -> StripeWrite {
-        StripeWrite { stripe, version, nodes: if version == 0 { vec![] } else { (0..6).collect() } }
+        StripeWrite { stripe, version, nodes: if version == 0 { vec![] } else { (0..6).collect() }, crcs: vec![] }
     }
     fn gone(ino: u64, stripe: u64, version: u64) -> FreedStripe {
         FreedStripe { ino, stripe, version, nodes: (0..6).collect() }
@@ -3474,7 +3520,7 @@ mod tests {
         let mut fs = new_fs();
         let f = create(&mut fs, ROOT, "f").unwrap();
         let commit = |fs: &mut Fs, nodes: Vec<u32>| {
-            run(fs, Op::CommitStripes { ino: f, stripes: vec![StripeWrite { stripe: 0, version: 7, nodes }], size: Some(1), now: 1, wal: None, fence: None })
+            run(fs, Op::CommitStripes { ino: f, stripes: vec![StripeWrite { stripe: 0, version: 7, nodes, crcs: vec![] }], size: Some(1), now: 1, wal: None, fence: None })
         };
         assert_eq!(commit(&mut fs, vec![0, 1, 2, 3, 4]), Err(FsError::Invalid), "wrong width");
         assert_eq!(commit(&mut fs, vec![0, 1, 2, 3, 4, 4]), Err(FsError::Invalid), "two shards on one node");
@@ -3521,7 +3567,7 @@ mod tests {
         run(&mut fs, Op::Clone { src: f, snapshot: "s1".into(), parent: ROOT, name: "clone".into(), ino: c, mode: 0o600, now: 4 })
             .unwrap();
         let cm = fs.stripe_map(c).unwrap();
-        assert_eq!(cm[0].1, StripeLoc { ino: f, version: 10, nodes: (0..6).collect(), tier: None }, "clone reads the base's chunks");
+        assert_eq!(cm[0].1, StripeLoc { ino: f, version: 10, nodes: (0..6).collect(), tier: None, crcs: vec![] }, "clone reads the base's chunks");
         assert_eq!(fs.get(c).unwrap().origin, Some(Origin { ino: f, snapshot: "s1".into() }));
         assert!(commit(&mut fs, c, vec![w(1, 31)]).unwrap().is_empty(), "base + s1 still use v11");
         assert_eq!(fs.stripe_map(c).unwrap()[1].1.ino, c, "rewritten stripe is owned by the clone");
@@ -3622,7 +3668,7 @@ mod tests {
         run(&mut fs, Op::SetAttr { ino: f, size: Some(1 << 20), mode: None, mtime_ns: None, now: 1 }).unwrap();
         let commit = |fence: Option<u64>, version: u64| Op::CommitStripes {
             ino: f,
-            stripes: vec![StripeWrite { stripe: 0, version, nodes: (0..6).collect() }],
+            stripes: vec![StripeWrite { stripe: 0, version, nodes: (0..6).collect(), crcs: vec![] }],
             size: None,
             now: 2,
             wal: None,

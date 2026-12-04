@@ -571,3 +571,21 @@ segment as the end, then switching placements and deleting sources, is
 how the D1 eject under load lost an epoch's last segment. Rejected: an
 explicit per-epoch segment count in metadata (open epochs grow without a
 metadata op per segment, by design).
+
+### 2026-12-03 — Stripe volumes: write-ahead-log group commit, appends outside the cache lock
+A FUA write or flush on a stripe volume used to append its own log record
+while holding the volume's cache exclusively: one round trip per durable
+write, and every other request stalled behind it. Now `flush_begin` (under
+the lock) takes everything pending into one append, `WalJob::run` puts it
+without the lock, and `flush_end` records it; flushes arriving meanwhile
+wait for it and then share the next append. Writes carry tickets, so a FUA
+write waits only until its own ticket is durable (a committed batch or a
+completed append). An append starts only with no write-back batch in
+flight (so it never claims writes that only a batch holds); batches cut
+while it runs mark the log only up to the last *completed* record, which
+keeps the replay rule intact (records after the mark are newer than the
+stripes). A cancelled append retires its epoch like a failed one. Stripe
+writes by the lease holder take the cache lock alone, not the lease mutex.
+Rejected: one append per write in parallel (records must stay contiguous
+for replay; parallel puts of separate records already happen within one
+append), and a background flusher thread (adds a hop to every FUA ack).

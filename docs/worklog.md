@@ -843,3 +843,61 @@ deregistering. Affects any process that drops an `IoEngine` and keeps
 running (in-process test clusters for sure). 0 failures in 24
 runs after the fix, against 6 of 8 failed at d5173ff. Also a clippy
 fix in `owfs_core::layout` (`is_multiple_of`).
+
+**Stripes round 1 (stripes agent):** stripe/NBD volumes, the default layout.
+- Stripe cache copies: the clean cache shares buffers with readers (`load`
+  returns `Arc<Vec<u8>>`: one copy fewer per stripe read from the cluster),
+  committed batches move their buffers into the clean cache instead of
+  cloning every written stripe, full-stripe writes skip the zero-fill.
+- Read-modify-write without the exclusive lock: `Session::write` on stripe
+  volumes first calls `StripeCache::prefetch_for_write` under the shared
+  lock, so concurrent partial writes fetch their stripes in parallel instead
+  of one at a time while holding the cache exclusively. Test:
+  `prefetched_read_modify_write_stays_exact`.
+- NBD: WRITEs run as concurrent tasks (64 per connection) instead of one at
+  a time in the command loop; FLUSH and TRIM/WRITE_ZEROES wait for writes in
+  flight first (a flush covers every write already replied to).
+- `scripts/bench-stripes.sh`: 8 stripe volumes on a throwaway tmpfs cluster
+  per build, ublk and/or NBD, CPU-s/GiB by process type, builds back to back.
+**Stripes: write-ahead-log group commit.** FUA writes and flushes on stripe
+volumes no longer append one log record each under the exclusive cache
+lock: `StripeCache::flush_begin` takes everything pending into one append,
+the session runs it without the lock (`WalJob::run`) and records it
+(`flush_end`); flushes arriving meanwhile share the next append. Writes
+carry tickets (durable once a covering batch commits or append completes).
+Stripe writes by the lease holder take only the cache lock. Groundwork for
+W11 (write-through volumes: every write FUA). Test:
+`group_commit::concurrent_fua_writes_share_log_appends_and_survive_a_crash`
+(128 concurrent durable writes, fewer records than writes, all read back
+from the log after a crash). Decision in decisions.md.
+**W11: write-through volumes.** Per-volume flag (xattr
+`trusted.owfs.write_through=1`, needs `LEVEL_POSIX`; `owfsctl volume create
+--write-through`, `owfsctl volume write-through NAME on|off`; env
+`OWFS_WRITE_THROUGH=1` per nbd/ublk process): the session makes every write
+and zeroing FUA, so it is acknowledged only once durable. Group commit keeps
+concurrent ones to one log append per round trip. Test:
+`group_commit::write_through_volume_survives_a_crash_without_flushes`.
+**W1 (stripes): shard checksums apart from the data.** Each committed
+stripe version records the CRC32C of every shard in metadata
+(`LEVEL_STRIPE_CRC`); whole-shard reads drop a shard that doesn't match
+(decoded from parity, logged, counted in `Client::integrity_mismatches`),
+and repair (`reconstruct`) never rebuilds from one. Catches a chunk server
+returning other bytes under a valid id (misdirected or lost writes), which
+the store's own block CRCs can't. Cost: one hardware CRC pass over the
+shards on write and over the shards read. Test:
+`writeback::shard_crcs_in_metadata_catch_misdirected_and_lost_writes`.
+
+**Stripes: an applied commit whose reply was lost no longer loses data
+(durability.md 6a, found by chaos).** `commit_oldest` deleted the batch's
+stripe versions on any commit error; if the commit had been applied (the
+reply lost, or a retried request refused after the first one applied), the
+inode pointed at deleted versions and the log mark had released the log
+records. It now never deletes on a commit error: the versions are orphans
+for the manager unless metadata references them, and the batch is rewritten.
+Failpoint `meta.commit.reply` (applied, then an error); test
+`writeback::applied_commit_with_lost_reply_keeps_its_versions`.
+
+**NBD picks up a grown volume.** A request past the size the server knew
+(the kernel grew the device after `owfsctl volume resize`) refreshes the
+size once before it's served (csi online expansion on NBD). Test
+`nbd::grown_volume_is_served_past_its_old_end`.
