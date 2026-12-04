@@ -32,7 +32,7 @@ for n in "${NODES[@]}"; do
   nssh "$n" 'rm -rf /root/owfs-debs; mkdir -p /root/owfs-debs /etc/owfs'
   nscp "${DEBS[@]}" "root@${NODE_IP[$n]}:/root/owfs-debs/"
   nscp "$TMP/token" "root@${NODE_IP[$n]}:/etc/owfs/token"
-  nssh "$n" bash -s <<SH
+  out=$(nssh "$n" bash -s <<SH
 set -e
 chmod 600 /etc/owfs/token
 # Debian trixie ships an unrelated 1-Wire "owfs" (3.2p4 > our 0.1.0): without
@@ -44,8 +44,12 @@ Pin: release o=Debian
 Pin-Priority: -1
 PIN
 # reinstall even when the version string is unchanged (dev builds)
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall /root/owfs-debs/*.deb >/dev/null 2>&1 || \
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall /root/owfs-debs/*.deb
+# </dev/null and --force-conf*: this script arrives on stdin, and dpkg's conffile
+# prompt (owfs.env changed in the package) used to read the rest of it as
+# answers, so OWFS_META and the owfs-nbd restart below silently never ran.
+APTOPTS=(-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold --reinstall)
+DEBIAN_FRONTEND=noninteractive apt-get install -qq "\${APTOPTS[@]}" /root/owfs-debs/*.deb </dev/null >/dev/null 2>&1 || \
+  DEBIAN_FRONTEND=noninteractive apt-get install "\${APTOPTS[@]}" /root/owfs-debs/*.deb </dev/null
 if grep -q '^OWFS_META=' /etc/owfs/owfs.env; then
   sed -i 's#^OWFS_META=.*#OWFS_META=$OWFS_META_URLS#' /etc/owfs/owfs.env
 else
@@ -61,7 +65,12 @@ for p in 7000 7001 7002 7100 7101 7102 7103 7104; do
 done
 for i in \$(seq 20); do [ -S /run/owfs/nbd.sock ] && break; sleep 0.5; done
 systemctl is-active owfs-nbd >/dev/null && [ -S /run/owfs/nbd.sock ] || { journalctl -u owfs-nbd -n 20 --no-pager; exit 1; }
+grep -qx 'OWFS_META=$OWFS_META_URLS' /etc/owfs/owfs.env || { echo "$n: OWFS_META not set in /etc/owfs/owfs.env" >&2; exit 1; }
+echo INSTALL_OK
 SH
+) || { printf '%s\n' "$out" >&2; exit 1; }
+  printf '%s\n' "$out" | grep -v '^INSTALL_OK$' || true
+  [[ $out == *INSTALL_OK* ]] || { log "$n: install script did not run to the end"; exit 1; }
   log "$n: owfs $(nssh "$n" "dpkg-query -W -f='\${Version}' owfs"), owfs-nbd active, 172.16.1.12:7000-7002,7100-7104 reachable"
 done
 
