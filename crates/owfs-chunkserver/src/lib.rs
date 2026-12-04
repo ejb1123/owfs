@@ -9,6 +9,7 @@
 //!   GET    /health
 //!   GET    /format                            on-disk format of the device, supported versions
 //!   GET    /usage                             {used_bytes, total_bytes}
+//!   GET    /drive/latency                     device latency histograms, I/O errors, checksum mismatches (drive health)
 //!   GET    /rdma                              RDMA endpoint and this process's RDMA counters
 //!   GET    /heat[?drain=1]                    tiering units read recently (see `heat`)
 //!   GET    /metrics                           Prometheus metrics (see `metrics`)
@@ -36,6 +37,7 @@ use axum::{
     routing::get,
     Router,
 };
+use owfs_core::lat::{self, Stage};
 use owfs_core::{ChunkId, StripeId};
 use store::{ChunkStore, StoreError};
 
@@ -123,6 +125,13 @@ pub fn router_full(store: ChunkStore, rdma: Option<String>, drive: Option<std::s
                 let (used, total) = store.usage();
                 axum::Json(serde_json::json!({ "used_bytes": used, "total_bytes": total }))
             }),
+        )
+        .route(
+            "/drive/latency",
+            // Drive health as the store sees it (D1): device latency per op
+            // kind (cumulative log2-us histograms + p50/p99), failed I/Os,
+            // checksum mismatches. Diff two snapshots for a window.
+            get(|State(store): State<ChunkStore>| async move { axum::Json(store.health()) }),
         )
         .route(
             "/chunks/{inode}/{stripe}/{version}/{index}",
@@ -280,29 +289,46 @@ impl owfs_wire::Backend for WireBackend {
     }
     async fn put_ref(&self, id: ChunkId, data: &[u8]) -> owfs_wire::Status {
         let op = self.m.start(self.transport, metrics::Op::Put);
+        let t = lat::start();
         let r = self.store.put(&id, data).await;
+        lat::record(Stage::StorePut, t);
         op.done(data.len(), !failed(&r));
         r.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
     async fn get(&self, id: ChunkId) -> Result<Vec<u8>, owfs_wire::Status> {
         heat::touch(&id);
         let op = self.m.start(self.transport, metrics::Op::Get);
+        let t = lat::start();
         let r = self.store.get(&id).await;
+        lat::record(Stage::StoreGet, t);
         op.done(r.as_ref().map_or(0, |d| d.len()), !failed(&r));
         r.map_err(wire_status)
     }
     async fn delete(&self, id: ChunkId) -> owfs_wire::Status {
         let op = self.m.start(self.transport, metrics::Op::Delete);
+        let t = lat::start();
         let r = self.store.delete(&id).await;
+        lat::record(Stage::StoreDelete, t);
         op.done(0, !failed(&r));
         r.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
     async fn get_range(&self, id: ChunkId, first: u32, count: u32) -> Result<(Vec<u8>, Vec<u32>), owfs_wire::Status> {
         heat::touch(&id);
         let op = self.m.start(self.transport, metrics::Op::GetRange);
+        let t = lat::start();
         let r = self.store.get_range(&id, first, count).await;
+        lat::record(Stage::StoreGetRange, t);
         op.done(r.as_ref().map_or(0, |d| d.data.len()), !failed(&r));
         r.map(|r| (r.data, r.crcs)).map_err(wire_status)
+    }
+    /// The TCP range path: like `get_range`, the data sent from the store's
+    /// read buffer (no copy).
+    async fn get_range_body(&self, id: ChunkId, first: u32, count: u32) -> Result<(owfs_wire::Body, Vec<u32>), owfs_wire::Status> {
+        heat::touch(&id);
+        let op = self.m.start(self.transport, metrics::Op::GetRange);
+        let r = self.store.get_range_body(&id, first, count).await;
+        op.done(r.as_ref().map_or(0, |d| (*d.0).as_ref().len()), !failed(&r));
+        r.map_err(wire_status)
     }
 }
 
@@ -376,6 +402,9 @@ pub async fn serve_full(
     let reg = owfs_metrics::Registry::new();
     m.register(&reg, store.clone());
     owfs_wire::metrics::register();
+    if let Some(d) = drive.clone() {
+        reg.collect(move |o| d.collect(o)).forever();
+    }
     let router = router_full(store.clone(), endpoint.as_ref().map(|e| format!("{}:{}", e.host, e.port)), drive);
     // /metrics follows the token unless OWFS_METRICS_OPEN=1.
     let app = if owfs_metrics::open_metrics() {

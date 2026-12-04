@@ -45,7 +45,8 @@ Notable integration tests:
 
 | Test | Proves |
 |---|---|
-| `owfs-meta/tests/raft.rs` | election, failover with catch-up, no writes without a majority, conflicting entries discarded, lagging follower catches up from a snapshot, feature level waits for every server and old binaries halt |
+| `owfs-meta/tests/raft.rs` | election, failover with catch-up, no writes without a majority, conflicting entries discarded, lagging follower catches up from a snapshot, feature level waits for every server and old binaries halt; membership: grow 3→5 and shrink under writes (leader removes itself), join through a snapshot, leadership transfer, standalone grows into a group |
+| `owfs-client/tests/metashard.rs` | sharded metadata: 3 servers × 2 groups, buckets moved under a namespace, clients follow; cross-group unlink/rename/directory moves (no cycles)/mkdir spread/rmdir/clone as transactions; restart; move back |
 | `owfs-volume/tests/nbd.rs` | NBD protocol, snapshots/clones over NBD, write-lease handover between two clients, WAL survives a writer crash |
 | `owfs-manager/tests/wide.rs` | 16+2 / 16+4 files and segment volumes next to 4+2 on 18-24 chunk servers: parity-many losses, degraded range reads move only their rows, 12 domains of 2 drives survive a server, create-time layout checks, filesystem default layouts, placement prefers emptier nodes (W5) |
 | `owfs-volume/tests/wide.rs` | volumes with their own layout through `Session` (WAL, write-back, snapshot, linked clone) |
@@ -100,6 +101,23 @@ under load (odd rounds `owfs-ublk unmap`, even rounds SIGTERM to the
 servers). Fails on any thread left in D state, any server that doesn't exit,
 or any device left behind. Never test teardown by `kill -9` of an owfs-ublk
 server: an orphaned device wedges the kernel until a reboot.
+
+## Latency: benchmarks and per-stage timing
+
+- `scripts/bench-latency.sh`: qd-1 fio through ublk on the shared cluster
+  (segments and stripes, RDMA and TCP, 4k/64k reads and writes, write+fsync,
+  O_DSYNC, reads of never-written blocks). Run with `remote.sh bench`.
+- `examples/latbench.rs` + `scripts/bench-latency-session.sh`: the same
+  requests against a volume `Session` with no block device in front.
+- `examples/failbench.rs`: what a client sees when a chunk server is killed
+  or goes silent (in-process cluster behind fault proxies; W4).
+- `owfs_core::lat`: per-stage histograms, off by default. On with
+  `OWFS_LATENCY=1`, or in running daemons while `/run/owfs/latency/enable`
+  exists (each process then writes `<comm>.<pid>.json` there every second).
+  `scripts/lat-report.py diff BEFORE AFTER [requests]` prints µs per request
+  per stage and process type; `LAT=1` on the bench scripts does it per job.
+  Tests: `owfs-core` lat unit tests, `owfs-volume/tests/latency.rs` (every
+  layer records; stages nest).
 
 ## End-to-end (real processes)
 
