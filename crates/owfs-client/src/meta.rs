@@ -456,6 +456,36 @@ impl MetaClient {
         root.revoke.dedup();
         Ok(root)
     }
+    // ------------------------------------------------ file logs (P3)
+
+    /// A new file log in filesystem `fs`.
+    pub async fn flog_create(&self, fs: u32) -> Result<Mutated, ClientError> {
+        self.post("/flog/create", &owfs_meta::files_api::FlogCreateReq { fs }).await
+    }
+    pub async fn flogs(&self, fs: u32) -> Result<Vec<u64>, ClientError> {
+        self.get(&format!("/flogs/{fs}")).await
+    }
+    /// A packed file's extents (file block, run).
+    pub async fn file_map(&self, ino: u64) -> Result<Vec<(u64, owfs_meta::fs::FExt)>, ClientError> {
+        self.get(&format!("/fmap/{ino}")).await
+    }
+    pub async fn file_write(&self, req: &owfs_meta::files_api::FileWriteReq) -> Result<Mutated, ClientError> {
+        self.post("/file/write", req).await
+    }
+    pub async fn file_punch(&self, req: &owfs_meta::files_api::FilePunchReq) -> Result<Mutated, ClientError> {
+        self.post("/file/punch", req).await
+    }
+    pub async fn file_relocate(&self, req: &owfs_meta::files_api::FileRelocateReq) -> Result<Mutated, ClientError> {
+        self.post("/file/relocate", req).await
+    }
+    /// Live blocks per epoch of a file log.
+    pub async fn flog_usage(&self, log: u64) -> Result<Vec<(u64, u64)>, ClientError> {
+        self.get(&format!("/flog/{log}/usage")).await
+    }
+    pub async fn flog_live(&self, log: u64, epoch: u64) -> Result<Vec<owfs_meta::fs::LiveRun>, ClientError> {
+        self.get(&format!("/flog/{log}/live/{epoch}")).await
+    }
+
     /// This client has `ino` open (keeps it alive as an orphan if unlinked).
     pub async fn open_ref(&self, session: u64, ino: u64) -> Result<(), ClientError> {
         self.post_at(Key::Ino(ino), "/open", &owfs_meta::lock_api::OpenReq { session, ino }).await
@@ -532,7 +562,7 @@ impl MetaClient {
     }
     /// Open the next segment epoch of a volume; returns the updated inode.
     pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>, seal: Option<(u64, u64)>) -> Result<Mutated, ClientError> {
-        self.epoch_start_fenced(ino, nodes, seal, None).await
+        self.epoch_start_fenced(ino, nodes, seal, None, None).await
     }
     pub async fn epoch_start_fenced(
         &self,
@@ -540,9 +570,10 @@ impl MetaClient {
         nodes: Vec<u32>,
         seal: Option<(u64, u64)>,
         fence: Option<u64>,
+        key_gen: Option<u8>,
     ) -> Result<Mutated, ClientError> {
         owfs_fault::point("meta.epoch_start").map_err(fault)?;
-        self.post_at(Key::Ino(ino), "/seg/epoch", &owfs_meta::EpochStartReq { ino, nodes, seal, fence }).await
+        self.post_at(Key::Ino(ino), "/seg/epoch", &owfs_meta::EpochStartReq { ino, nodes, seal, fence, key_gen }).await
     }
     pub async fn map_checkpoint(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint) -> Result<Mutated, ClientError> {
         self.map_checkpoint_fenced(ino, ckpt, None).await

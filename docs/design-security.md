@@ -119,6 +119,18 @@ the volume benchmark; results in `docs/benchmarks.md`. The default of
 `OWFS_TLS_DATA` follows the numbers: on unless the cost is large, in which
 case the default stays on and the docs say when `off` is reasonable.
 
+Measured 2026-12-04 (loopback, EPYC 73F3): the cost is large for big I/O.
+1 MiB GET drops 4.94 → 2.27 GiB/s, PUT 2.38 → 1.72 GiB/s, 4 KiB reads lose
+11%, and each end pays about 0.6–1.0 extra CPU-s per GiB. **Default: `on`.**
+`off` is reasonable when the storage network is a dedicated, trusted fabric
+(the same assumption as `OWFS_TLS_RDMA=allow`). The control plane (metadata,
+manager, Raft) stays TLS either way, so certificates and tokens are never in
+the clear. To keep data confidential without data TLS, use encrypted
+volumes: XTS costs 0.29 CPU-s per GiB on the client only. What that leaves
+visible on the wire: chunk ids, sizes and timing. It also gives no transport
+integrity for plaintext volumes, although chunk CRCs and (with reduce)
+integrity tags still catch corruption.
+
 ### RDMA
 
 RoCE carries `OWD1` payloads as RDMA READ/WRITE straight from registered
