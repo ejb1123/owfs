@@ -123,7 +123,7 @@ impl OpLatency {
 /// failed I/Os, checksum mismatches. Counters are cumulative since the
 /// chunk server started; diff two snapshots for a window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DriveHealth {
+pub struct DeviceStats {
     pub read: OpLatency,
     pub write: OpLatency,
     pub flush: OpLatency,
@@ -235,10 +235,10 @@ impl ChunkStore {
     }
 
     /// Device latency, failed I/Os and checksum mismatches seen so far.
-    pub fn health(&self) -> DriveHealth {
+    pub fn health(&self) -> DeviceStats {
         use std::sync::atomic::Ordering::Relaxed;
         let st = self.io().stats();
-        DriveHealth {
+        DeviceStats {
             read: OpLatency::of(&st.read_latency),
             write: OpLatency::of(&st.write_latency),
             flush: OpLatency::of(&st.flush_latency),
