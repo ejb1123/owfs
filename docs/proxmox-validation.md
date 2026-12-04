@@ -55,7 +55,7 @@ Notes from building it:
 
 ## Results
 
-**Latest (round 13, 2026-12-04 18:31, phase2 `aee91b7`):
+**Latest (round 14, 2026-12-04 19:12, phase2 `fa5adef`):
 all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
 mode). This build has the fix for round 11's stripe snapshot data loss; the
 container snapshot/rollback reproducers pass on both storages. Linked clones on the segments layout now pass too (cluster level 4,
@@ -324,4 +324,10 @@ round 11 failures (`lxc-owfs-snap`, `lxc-owfs-migrate`) pass. Raw logs:
 Packages built from pvelab `48fd399` (= phase2 aee91b7: +rdma DPDK,
 +latency). **51 PASS + online resize on `owfs` refused as designed**, no
 leaks. Raw logs: `/var/lib/pvelab/results/20261204-184615/`.
+
+### Round 14: 2026-12-04 19:12, phase2 `fa5adef`, full matrix
+
+Packages built from pvelab `e411585` (= phase2 fa5adef: ublk host changes,
+seglog). **51 PASS + online resize on `owfs` refused as designed**, no
+leaks. Raw logs: `/var/lib/pvelab/results/20261204-192227/`.
 
