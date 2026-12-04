@@ -55,7 +55,8 @@ Notes from building it:
 
 ## Results
 
-**Latest (round 7, 2026-12-04 09:44, phase2 `1c3163b`, pvelab `e55165e`):
+**Latest (round 8, 2026-12-04 10:16, phase2 `31fbb1c`, pvelab `3c45524`;
+also covers `d5173ff`, which changes nothing on the Proxmox data path):
 all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
 mode). Linked clones on the segments layout now pass too (cluster level 4,
 phase2 `5ef899e`). Both storages, VMs and containers, no leaked devices or
@@ -266,4 +267,12 @@ print `INSTALL_OK`.
 Packages reinstalled with the fixed script at 09:36 (owfs-nbd restarted,
 OWFS_META verified). **51 PASS + online resize on `owfs` refused as
 designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261204-094436/`.
+
+### Round 8: 2026-12-04 10:16, phase2 `31fbb1c` (pvelab `3c45524`), full matrix
+
+Packages built from 3c45524 (owfs-volume session/ublk/volume changes from
+31fbb1c) and installed at 10:09 with the fixed script. **51 PASS + online
+resize on `owfs` refused as designed**, no leaks. phase2 `d5173ff` (offbox,
+spdk) changes no owfs-nbd/ublk/volume/client/packaging/plugin code since, so
+this result stands for it. Raw logs: `/var/lib/pvelab/results/20261204-101608/`.
 
