@@ -51,7 +51,8 @@ async fn segments_degraded_ack_is_repaired_after_the_node_returns() {
     s.write(2 * BLOCK as u64, &encode(1, 2, 3, 1), true).await.expect("write after cs5 is back");
     s.close().await;
 
-    let mcfg = ManagerConfig { down_out: Duration::from_secs(600), orphan_grace: Duration::ZERO, max_moves: 1000 };
+    // The session is closed: its newest epoch is idle at once.
+    let mcfg = ManagerConfig { down_out: Duration::from_secs(600), orphan_grace: Duration::ZERO, max_moves: 1000, newest_idle: Duration::ZERO, ..Default::default() };
     let mut m = Manager::connect(&meta, mcfg).await.expect("manager");
     for pass in 0..3 {
         let h = m.health_pass().await;
