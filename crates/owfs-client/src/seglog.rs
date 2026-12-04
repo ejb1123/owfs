@@ -2196,6 +2196,15 @@ impl SegVolume {
     /// epochs ago it was opened: freeing `1 - u` costs reading `1` and
     /// writing `u`, and older data is less likely to die soon by itself.
     pub async fn clean_plan(&self, max_live: f64, released_max_live: f64, max_victims: usize) -> Result<Option<CleanPass>, ClientError> {
+        self.clean_plan_within(max_live, released_max_live, max_victims, u64::MAX).await
+    }
+
+    /// `clean_plan`, taking victims (best first) only while their live
+    /// blocks add up to at most `max_live_blocks` (always at least one).
+    /// A pass writes all its relocations before anything is freed, and near
+    /// full guest writes wait meanwhile: so the pass should be sized by what
+    /// it moves, many cheap victims or few costly ones, not by a count.
+    pub async fn clean_plan_within(&self, max_live: f64, released_max_live: f64, max_victims: usize, max_live_blocks: u64) -> Result<Option<CleanPass>, ClientError> {
         if !self.st().is_writer || max_victims == 0 {
             return Ok(None);
         }
@@ -2210,14 +2219,14 @@ impl SegVolume {
         // their own limit: cleaning pulls cold data back onto drives.
         let released: HashSet<u64> = st.epochs.iter().filter(|e| e.1.is_empty()).map(|e| e.0).collect();
         let top = newest.unwrap_or(0);
-        let mut cands: Vec<(f64, u64, u64, u64)> = usage
+        let mut cands: Vec<(f64, u64, u64, u64, u64)> = usage
             .into_iter()
             .filter(|&(e, ..)| Some(e) != newest && Some(e) != ckpt && Some(e) != current && !pinned.contains(&e) && !waiting.contains(&e))
             .filter_map(|(e, live, cap, last)| {
                 let u = if cap == 0 { 0.0 } else { live as f64 / cap as f64 };
                 let age = (top.saturating_sub(e) + 1) as f64;
                 let limit = if released.contains(&e) { released_max_live } else { max_live };
-                (u < limit).then_some(((1.0 - u) * age / (1.0 + u), e, last, cap))
+                (u < limit).then_some(((1.0 - u) * age / (1.0 + u), e, last, cap, live))
             })
             .collect();
         if cands.is_empty() {
@@ -2225,6 +2234,15 @@ impl SegVolume {
         }
         cands.sort_by(|a, b| b.0.total_cmp(&a.0));
         cands.truncate(max_victims);
+        let mut sum = 0u64;
+        let fit = cands
+            .iter()
+            .take_while(|c| {
+                sum = sum.saturating_add(c.4);
+                sum <= max_live_blocks
+            })
+            .count();
+        cands.truncate(fit.max(1));
         let want: HashSet<u64> = cands.iter().map(|c| c.1).collect();
         let mut segs: BTreeMap<(u64, u64), Vec<(u64, Target)>> = BTreeMap::new();
         for (lba, len, t) in st.map.iter() {
@@ -2474,13 +2492,13 @@ impl SegVolume {
         Ok(freed)
     }
 
-    /// Bytes (data + parity, as full segments) the cleaner has made free
-    /// but the chunk servers don't show as free yet: victims waiting for a
-    /// checkpoint, and freed epochs waiting out their grace period.
+    /// Bytes (data + parity, as full segments) certain to come back free
+    /// shortly: freed epochs waiting out their grace period. Victims still
+    /// waiting for a checkpoint don't count: they come back only once one
+    /// covers them, and counting them made the cleaner relax (its pace is
+    /// set from free space) while the drives were full.
     pub fn reclaimable_bytes(&self) -> u64 {
-        let st = self.st();
-        let f = (self.sh.k + self.sh.m) as u64 * BLOCK as u64 / self.sh.k as u64;
-        st.cleaned.iter().map(|c| c.2 * f).sum::<u64>() + st.doomed.iter().map(|d| d.4).sum::<u64>()
+        self.st().doomed.iter().map(|d| d.4).sum::<u64>()
     }
 
     /// Dead blocks (capacity minus live) in sealed epochs: what cleaning

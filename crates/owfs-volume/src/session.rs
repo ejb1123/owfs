@@ -551,11 +551,11 @@ impl Session {
     }
 }
 
-/// Segment cleaner: victim epochs per pass, and when space is short (a
-/// pass writes its relocated blocks before anything is freed, so it must
-/// fit in what's left).
-const CLEAN_VICTIMS: usize = 4;
-const CLEAN_VICTIMS_SHORT: usize = 1;
+/// Segment cleaner: most victim epochs per pass. A pass writes its
+/// relocated blocks before anything is freed, so it takes as many as fit
+/// in the room above the floor, counting each as a full epoch (at least
+/// one; the per-batch room check stops it if that's still too many).
+const CLEAN_VICTIMS: u64 = 8;
 /// Guest writes leave this fraction of the cluster (plus two checkpoints)
 /// free: each space poll grants what's above it as a write budget, and
 /// writes wait while it's spent (or the cleaner has nothing left to free).
@@ -770,7 +770,7 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
             space.total.store(total, Ordering::Relaxed);
         }
         let (used, total) = (space.used.load(Ordering::Relaxed), space.total.load(Ordering::Relaxed));
-        let Some((reclaim, map_bytes)) = with_vol!(|v| (v.reclaimable_bytes(), v.map_bytes())) else {
+        let Some((reclaim, map_bytes, seg_blocks)) = with_vol!(|v| (v.reclaimable_bytes(), v.map_bytes(), v.segment_blocks())) else {
             space.reset();
             return;
         };
@@ -779,11 +779,16 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
         space.ckpt_reserve.store(ckpt, Ordering::Relaxed);
         let free = if total > 0 { (total.saturating_sub(used) + reclaim).saturating_sub(ckpt).min(total) as f64 / total as f64 } else { 1.0 };
         let (max_live, pause) = clean_policy(free);
-        let victims = if free < 0.15 { CLEAN_VICTIMS_SHORT } else { CLEAN_VICTIMS };
+        let epoch_raw = (seg_blocks * owfs_client::seglog::SEGS_PER_EPOCH * 4096 * rk / 1024).max(1);
+        let room = total.saturating_sub(used).saturating_sub((CLEAN_FLOOR * total as f64) as u64 + ckpt);
+        let victims = (room / epoch_raw).clamp(1, CLEAN_VICTIMS) as usize;
         tracing::debug!(ino, used, total, reclaim, ckpt, free, max_live, gate = space.low.load(Ordering::Relaxed), "segment cleaner step");
         let mut idle = false;
         let mut starved = false;
-        match with_vol!(|v| v.clean_plan(max_live, owfs_client::seglog::RELEASED_MAX_LIVE.min(max_live), victims).await) {
+        // What a pass may move: a quarter of the room (so space comes back,
+        // and guest writes resume, every few hundred MB near full).
+        let move_blocks = (room / 4) * 1024 / rk.max(1) / 4096;
+        match with_vol!(|v| v.clean_plan_within(max_live, owfs_client::seglog::RELEASED_MAX_LIVE.min(max_live), victims, move_blocks).await) {
             None => return,
             Some(Ok(Some(mut pass))) => {
                 space.nothing_to_free.store(false, Ordering::Release);
