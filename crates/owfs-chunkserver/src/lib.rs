@@ -36,6 +36,7 @@ use axum::{
     routing::get,
     Router,
 };
+use owfs_core::lat::{self, Stage};
 use owfs_core::{ChunkId, StripeId};
 use store::{ChunkStore, StoreError};
 
@@ -280,27 +281,35 @@ impl owfs_wire::Backend for WireBackend {
     }
     async fn put_ref(&self, id: ChunkId, data: &[u8]) -> owfs_wire::Status {
         let op = self.m.start(self.transport, metrics::Op::Put);
+        let t = lat::start();
         let r = self.store.put(&id, data).await;
+        lat::record(Stage::StorePut, t);
         op.done(data.len(), !failed(&r));
         r.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
     async fn get(&self, id: ChunkId) -> Result<Vec<u8>, owfs_wire::Status> {
         heat::touch(&id);
         let op = self.m.start(self.transport, metrics::Op::Get);
+        let t = lat::start();
         let r = self.store.get(&id).await;
+        lat::record(Stage::StoreGet, t);
         op.done(r.as_ref().map_or(0, |d| d.len()), !failed(&r));
         r.map_err(wire_status)
     }
     async fn delete(&self, id: ChunkId) -> owfs_wire::Status {
         let op = self.m.start(self.transport, metrics::Op::Delete);
+        let t = lat::start();
         let r = self.store.delete(&id).await;
+        lat::record(Stage::StoreDelete, t);
         op.done(0, !failed(&r));
         r.err().map_or(owfs_wire::Status::Ok, wire_status)
     }
     async fn get_range(&self, id: ChunkId, first: u32, count: u32) -> Result<(Vec<u8>, Vec<u32>), owfs_wire::Status> {
         heat::touch(&id);
         let op = self.m.start(self.transport, metrics::Op::GetRange);
+        let t = lat::start();
         let r = self.store.get_range(&id, first, count).await;
+        lat::record(Stage::StoreGetRange, t);
         op.done(r.as_ref().map_or(0, |d| d.data.len()), !failed(&r));
         r.map(|r| (r.data, r.crcs)).map_err(wire_status)
     }
