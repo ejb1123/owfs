@@ -2412,10 +2412,35 @@ impl SegVolume {
     /// Free cleaned victims, right after a checkpoint (which covered
     /// everything cleaned before it).
     async fn free_after_checkpoint(&mut self) -> Result<usize, ClientError> {
+        self.free_waiting(|_| true).await
+    }
+
+    /// Free the cleaned victims the **latest checkpoint already covers**,
+    /// without taking a new one. A victim older than the checkpoint's epoch
+    /// lies wholly before it in the log: the checkpoint's map holds every
+    /// hole (TRIM) written there, and replay starts after the checkpoint,
+    /// so it never needs the victim; the victim's live blocks were relocated
+    /// (and checked empty in the current map), and their new copies are
+    /// either in that map or later in the log. The cleaner picks old epochs
+    /// first, so most victims qualify, and checkpoints (a full map dump,
+    /// tens of MB on a randomly overwritten volume) are left to their own
+    /// schedule instead of costing one per pass.
+    pub async fn free_covered(&mut self) -> Result<usize, ClientError> {
+        let Some(c) = self.st().checkpoint else { return Ok(0) };
+        self.free_waiting(|e| e < c.epoch).await
+    }
+
+    /// Free the waiting victims `which` accepts (the caller guarantees a
+    /// checkpoint covers them).
+    async fn free_waiting(&mut self, which: impl Fn(u64) -> bool) -> Result<usize, ClientError> {
         let cleaned = {
             let mut st = self.st();
-            st.cleaned_moved = 0;
-            std::mem::take(&mut st.cleaned)
+            let (go, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.cleaned).into_iter().partition(|c| which(c.0));
+            // Moved blocks, attributed to what stays by capacity.
+            let (all, kept) = (go.iter().chain(&keep).map(|c| c.2).sum::<u64>(), keep.iter().map(|c| c.2).sum::<u64>());
+            st.cleaned_moved = if all == 0 { 0 } else { (st.cleaned_moved as u128 * kept as u128 / all as u128) as u64 };
+            st.cleaned = keep;
+            go
         };
         if cleaned.is_empty() {
             return Ok(0);

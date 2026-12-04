@@ -634,6 +634,20 @@ async fn linked_clones_layer_over_the_origin_snapshot() {
 /// after every round, against a model).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cleaner_concurrent_with_writes_matches_the_model() {
+    concurrent_cleaner_model(false).await;
+}
+
+/// Same, but victims are freed only when the latest checkpoint already
+/// covers them (`free_covered`, no checkpoint of its own), with a checkpoint
+/// every third round: the victims hold holes (zeroes) and replay starts
+/// after the checkpoint, so a freed victim's holes must come from the
+/// checkpoint's map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleaner_frees_covered_victims_without_a_checkpoint() {
+    concurrent_cleaner_model(true).await;
+}
+
+async fn concurrent_cleaner_model(covered: bool) {
     let c = Cluster::start(8).await;
     let size: u64 = 1 << 20; // 256 blocks
     let nblocks = size / BLOCK as u64;
@@ -649,6 +663,9 @@ async fn cleaner_concurrent_with_writes_matches_the_model() {
     for round in 0..12u64 {
         // A new writer each round: the previous epoch is sealed (a victim).
         let mut w = c.open(ino, true).await;
+        if covered && round % 3 == 2 {
+            w.checkpoint().await.unwrap();
+        }
         let seeds: Vec<u64> = (0..300)
             .map(|_| {
                 x ^= x << 13;
@@ -699,7 +716,13 @@ async fn cleaner_concurrent_with_writes_matches_the_model() {
         let (_, m) = tokio::join!(writer, cleaner);
         moved += m;
         w.flush().await.unwrap();
-        freed += w.free_cleaned().await.unwrap();
+        if covered {
+            let ckpts = w.stats().checkpoints;
+            freed += w.free_covered().await.unwrap();
+            assert_eq!(w.stats().checkpoints, ckpts, "free_covered takes no checkpoint");
+        } else {
+            freed += w.free_cleaned().await.unwrap();
+        }
         w.purge(std::time::Duration::ZERO).await;
         let want = model.lock().unwrap().clone();
         assert_eq!(w.read(0, size).await.unwrap(), want, "round {round}: live");
@@ -707,7 +730,12 @@ async fn cleaner_concurrent_with_writes_matches_the_model() {
         assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), want, "round {round}: replay");
     }
     let epochs = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.len();
-    eprintln!("concurrent cleaner: {freed} epochs freed, {moved} blocks moved, races lost to newer writes: {skipped_any}, {epochs} epochs left");
-    assert!(freed >= 6, "freed {freed}");
-    assert!(epochs <= 8, "{epochs} epochs left: the cleaner keeps up");
+    eprintln!("concurrent cleaner (covered only: {covered}): {freed} epochs freed, {moved} blocks moved, races lost to newer writes: {skipped_any}, {epochs} epochs left");
+    if covered {
+        // Only victims behind a checkpoint (every third round) go.
+        assert!(freed >= 3, "freed {freed}");
+    } else {
+        assert!(freed >= 6, "freed {freed}");
+        assert!(epochs <= 8, "{epochs} epochs left: the cleaner keeps up");
+    }
 }

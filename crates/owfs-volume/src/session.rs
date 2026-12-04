@@ -551,15 +551,15 @@ impl Session {
 /// fit in what's left).
 const CLEAN_VICTIMS: usize = 4;
 const CLEAN_VICTIMS_SHORT: usize = 1;
-/// Guest writes wait while less than this fraction of the cluster is free,
-/// until more than `SPACE_GATE_OFF` is (or the cleaner has nothing left).
-/// (Margin: segments already in flight, and space freed only after the
-/// grace period.) The band is narrow on purpose: the write budget already
-/// keeps writes from overshooting, and near full the cleaner wins back only
-/// a tenth of what it moves, so a wide band starves writes for long
-/// stretches and then lets them through in bursts.
+/// Guest writes leave this fraction of the cluster (plus two checkpoints)
+/// free: each space poll grants what's above it as a write budget, and
+/// writes wait while it's spent (or the cleaner has nothing left to free).
+/// So near full, guest writes are metered by what the cleaner frees, poll
+/// by poll, instead of an open/closed gate with hysteresis (which starved
+/// them for seconds and then let them through in bursts). The reserve is
+/// the cleaner's room to relocate, plus segments in flight and space freed
+/// only after the grace period.
 const SPACE_GATE_ON: f64 = 0.05;
-const SPACE_GATE_OFF: f64 = 0.06;
 /// How often the cleaner's watcher asks the chunk servers about space.
 const SPACE_POLL: Duration = Duration::from_millis(250);
 /// The cleaner never relocates into the last 1% of the cluster plus room
@@ -618,6 +618,8 @@ struct SpaceGate {
     /// randomly overwritten volume's map grows to tens of MB, more than a
     /// fixed percentage of a small cluster.
     ckpt_reserve: AtomicU64,
+    /// When "nearly full" was last logged (ms since the epoch).
+    warned_ms: AtomicU64,
 }
 
 impl Default for SpaceGate {
@@ -631,6 +633,7 @@ impl Default for SpaceGate {
             budget: std::sync::atomic::AtomicI64::new(i64::MAX),
             raw_per_byte_k: AtomicU64::new(2048),
             ckpt_reserve: AtomicU64::new(0),
+            warned_ms: AtomicU64::new(0),
         }
     }
 }
@@ -644,16 +647,22 @@ impl SpaceGate {
 
     fn set(&self, low: bool) {
         if low {
+            // Metered poll by poll near full: log it once a minute, not on
+            // every closing.
             if !self.low.swap(true, Ordering::AcqRel) {
-                tracing::warn!("cluster nearly full: guest writes wait for the segment cleaner");
+                let now = now_ms();
+                let last = self.warned_ms.load(Ordering::Relaxed);
+                if now.saturating_sub(last) >= 60_000 && self.warned_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    tracing::warn!("cluster nearly full: guest writes are paced by the segment cleaner");
+                }
             }
         } else if self.low.swap(false, Ordering::AcqRel) {
             self.freed.notify_waiters();
         }
     }
 
-    /// Space watcher: refresh usage every `SPACE_POLL` and open/close the
-    /// gate with hysteresis, whatever the cleaner is busy with.
+    /// Space watcher: refresh usage every `SPACE_POLL` and grant the next
+    /// write budget, whatever the cleaner is busy with.
     async fn watch(self: Arc<Self>, data: owfs_client::Client) {
         let l = *data.layout();
         let (k, n, blocks) = (l.data_shards() as u64, (l.data_shards() + l.parity_shards()) as u64, (l.chunk_size() / 4096).max(1) as u64);
@@ -673,13 +682,9 @@ impl SpaceGate {
             let free_bytes = total.saturating_sub(used);
             let ckpt = self.ckpt_reserve.load(Ordering::Relaxed);
             let reserve = (SPACE_GATE_ON * total as f64) as u64 + ckpt;
-            let free = free_bytes.saturating_sub(ckpt) as f64 / total as f64;
-            self.budget.store(free_bytes.saturating_sub(reserve).min(i64::MAX as u64) as i64, Ordering::Relaxed);
-            if self.nothing_to_free.load(Ordering::Acquire) || free > SPACE_GATE_OFF {
-                self.set(false);
-            } else if free < SPACE_GATE_ON {
-                self.set(true);
-            }
+            let budget = free_bytes.saturating_sub(reserve).min(i64::MAX as u64) as i64;
+            self.budget.store(budget, Ordering::Relaxed);
+            self.set(budget == 0 && !self.nothing_to_free.load(Ordering::Acquire));
             tokio::time::sleep(SPACE_POLL).await;
         }
     }
@@ -824,17 +829,25 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
                 failing = true;
             }
         }
-        // Free emptied victims: needs a checkpoint, a map dump that can be
-        // larger than what one nearly-full victim wins back (a randomly
-        // overwritten map is tens of MB; a 90%-live victim nets a tenth of
-        // its 48 MiB). So batch until the net gain covers two checkpoints,
-        // unless the cleaner has run out of room or of work.
-        let Some((waiting, _, waiting_net)) = with_vol!(|v| v.cleaned_waiting()) else { return };
-        if waiting > 0 && (idle || starved || waiting_net * rk / 1024 >= ckpt) {
+        // Free emptied victims. Those older than the latest checkpoint need
+        // nothing more (`free_covered`); the rest need a new checkpoint, a
+        // map dump that can be larger than what one nearly-full victim wins
+        // back (a randomly overwritten map is tens of MB; a 90%-live victim
+        // nets a tenth of its 48 MiB). So those wait until their net gain
+        // covers two checkpoints, or the cleaner is out of room or of work
+        // (or a periodic checkpoint covers them first).
+        let Some((waiting, _, _)) = with_vol!(|v| v.cleaned_waiting()) else { return };
+        if waiting > 0 {
             let mut c = cache.write().await;
             if let (Data::Segments(v), true) = (&mut *c, holding.load(Ordering::Acquire)) {
-                if let Err(e) = v.free_cleaned().await {
+                if let Err(e) = v.free_covered().await {
                     tracing::warn!(ino, error = %e, "segment cleaner could not free epochs; will retry");
+                }
+                let (waiting, _, net) = v.cleaned_waiting();
+                if waiting > 0 && (idle || starved || net * rk / 1024 >= ckpt) {
+                    if let Err(e) = v.free_cleaned().await {
+                        tracing::warn!(ino, error = %e, "segment cleaner could not free epochs; will retry");
+                    }
                 }
             }
         }
