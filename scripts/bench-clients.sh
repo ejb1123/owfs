@@ -73,7 +73,7 @@ clients_init() {
       PINNED_UNITS+=("$u")
     done
   fi
-  echo "clients ($CLIENT_DRIVER): ${CLIENT_HOST:-this host}${CLIENT_NETNS:+, netns $CLIENT_NETNS}${CLIENT_CPUS:+, CPUs $CLIENT_CPUS}${CLIENT_VM_PID:+ (VM, qemu pid $CLIENT_VM_PID)}; storage: ${STORAGE_CPUS:+CPUs $STORAGE_CPUS}${STORAGE_CPUS:-all CPUs}"
+  echo "clients ($CLIENT_DRIVER): ${CLIENT_HOST:-this host}${CLIENT_NETNS:+, netns $CLIENT_NETNS}${CLIENT_CPUS:+, CPUs $CLIENT_CPUS}${CLIENT_VM_PID:+ (VM, qemu pid $CLIENT_VM_PID)}; storage: ${STORAGE_CPUS:-all}${STORAGE_CPUS:+ (pinned)} CPUs"
 }
 
 clients_done() {  # stop the client daemon, undo the storage pinning (EXIT trap, after unmapping)

@@ -452,3 +452,8 @@ cores, an SR-IOV VF), `offbox-netns.sh` (macvlan on port 2, so traffic
 crosses the switch). Learned: card 1 has SR-IOV off in firmware, and both
 card-1 PFs carry the default routes that remote access depends on, so whole
 port passthrough is out (docs/hardware.md).
+First numbers (ublk ban lifted): clients pinned to 8 cores and storage to
+the other 8 give the same storage CPU-s/GiB as shared CPUs (about 2.0 for
+large I/O, 2.8 for 4 KiB writes), and throughput rises 1–8%. The client
+side is half the CPU for large I/O and two thirds for 4 KiB writes
+(docs/benchmarks.md, "Clients on their own CPUs").

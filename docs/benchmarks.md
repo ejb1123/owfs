@@ -298,3 +298,35 @@ Reading: the transport matters for large I/O. Small random I/O is the same
 on every path, so the limit there is owfs itself: a 4 KiB read fetches whole
 64 KiB chunks, and random 4 KiB writes rewrite whole stripes. Fixes: partial
 chunk reads, then 4 KiB redirect-on-write placement (roadmap #7).
+
+## Clients on their own CPUs (offbox, 2026-12-03)
+
+`scripts/bench-cpu.sh 8` on the live shared cluster (5 chunk servers, 3+2,
+8 segment volumes, ublk clients, RDMA through the NIC's loopback, 15 s per
+job). Two runs back to back in one exclusive session: shared CPUs, then
+split CPUs (`CLIENT_CPUS=8-15,24-31` for owfs-ublk and fio,
+`STORAGE_CPUS=0-7,16-23` for every owfs-* unit). CPU-s/GiB comes from
+pidstat, split by `bench_cpu_report.py`.
+
+| Job | shared GiB/s | split GiB/s | shared CPU-s/GiB (storage / clients) | split CPU-s/GiB (storage / clients) |
+|---|---|---|---|---|
+| seq write 1M qd32 | 3.99 | 4.18 | 4.35 (2.10 / 2.22) | 4.24 (2.07 / 2.15) |
+| seq read 1M qd32 | 5.84 | 6.31 | 4.12 (1.96 / 2.15) | 4.16 (1.93 / 2.22) |
+| rand write 4k qd64 | 2.09 (549k IOPS) | 2.11 (554k IOPS) | 9.26 (2.86 / 6.37) | 8.40 (2.80 / 5.56) |
+
+What the numbers say:
+- Clients cost as much CPU as storage, or more. For large I/O, about half of
+  each GiB's CPU is the client (owfs-ublk is about 2 CPU-s/GiB). For 4 KiB
+  random writes the client is two thirds (owfs-ublk 4.2–5.0 plus fio 1.4).
+  The same-host totals therefore overstate the storage cost per GiB about 2×
+  for large I/O and 3× for 4 KiB writes.
+- The storage side barely moves when clients get their own cores
+  (2.07–2.10, 1.93–1.96 and 2.80–2.86 CPU-s/GiB). Storage CPU per GiB is
+  therefore a property of the storage code, not of contention.
+- Splitting CPUs helps throughput a little (+5% seq write, +8% seq read, +1%
+  rand write) and cuts the client's 4 KiB cost by 13%. That fits less SMT
+  and cache sharing with the chunk servers; one run each, so treat ±5% as noise.
+- Not yet measured: a separate kernel or a real wire (both need the SR-IOV
+  firmware step or the netns plan, docs/hardware.md). Here the client kernel
+  work for io_uring/ublk counts with the client because it runs on the
+  client's CPUs, and the NIC still loops back.
