@@ -15,6 +15,31 @@ qd32 17.0-17.4k / 17.1-17.5k: no change; 0 straggler events in both runs
 (one earlier run had a single burst of 7). volbench now logs when
 `RUST_LOG` is set (off by default).
 
+**Cleaner v2 in steady state (cleaner agent):** before/after with
+`examples/steadybench` (docs/benchmarks.md): the v1 cleaner wedges within
+3–6 s of random overwrites at every fill; v2 sustains 107.5 / 51.1 / 17.8
+MiB/s of 4k (440 / 204 / 60 MiB/s of 64k) at 50 / 70 / 85% fill. Getting
+85% to hold took: a stripe view of free space (fullest node), a reserve for
+two map checkpoints, the gate opening only when there's no garbage (not
+when no victim qualifies yet), freeing victims an existing checkpoint
+covers without a new one (the checkpoint per batch ate the whole gain),
+budget-paced writes instead of a hysteresis gate, and passes sized by what
+they move. Tests: concurrent cleaner model tests (one frees only
+checkpoint-covered victims, zeroes included, replay every round),
+`stripe_usage`, session gate tests. Also found the D1 eject data loss's
+likely cause in drain (board post).
+
+**CI (ci agent):** GitHub Actions (`ci.yml`: clippy `-D warnings` with a
+curated allow list, build + workspace tests on ubuntu-24.04, Proxmox plugin
+compile + prove, cargo-deny licenses/advisories, `nix flake check`, rustfmt
+report-only; `release.yml`: .debs on Debian 12 for amd64/arm64, static musl
+binaries on Alpine, GitHub release with SHA256SUMS). `flake.nix`: dev shell
+on Linux and macOS, `nix build .#owfs` (crane, rust-overlay from
+rust-toolchain.toml), checks (clippy, unit tests, license policy, plugin,
+package). Toolchain pinned at 1.100.1. phase2 fixes found on the way: a
+stale Cargo.lock (`--locked` refused), clippy's deny-level never_loop in
+raft.rs.
+
 **reduce, codec measurements:** `reducebench` on the dev server, first GiB
 of a VM image / a pgbench-shaped SQLite DB / logs. The VM image is 91 %
 zero blocks (zeros alone ~11×, compression of the rest 1.5-1.6×). The DB
@@ -56,7 +81,9 @@ gauges, Drain and Eject pass timings, health reasons and two UI columns.
 11 alert rules (group owfs-drives). Tested end to end with fsck's
 injected-fault drive: suspect → faulty → eject → drained → removed.
 Also fixed: the manager's node-latency gauges were hidden until the first
-cluster status sample.
+cluster status sample. The manager observe test no longer expects one
+repair pass to rebuild everything: under load (CI's 4 vCPUs) a shard
+timeout leaves a stripe stuck for the next pass, as in the daemon loop.
 
 **posixfs P3: owfs-posix writes new files packed:** small files flushed
 together share segments of the client's file log (group commit), partial
@@ -95,6 +122,22 @@ NBD device (`nbd-client -L`, then `NBD_SET_SIZE`), but owfs-nbd keeps the
 volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
+
+**Segment cleaner v2 + steady-state benchmark (cleaner agent):** new
+`examples/steadybench` (fill a segment volume to 50/70/85% of raw, overwrite
+at random, report throughput, write amplification, cleaner rate, space and
+CPU per interval) and counters (`SegVolume::stats`, `Session::seg_stats`).
+The v1 cleaner ran in the lease tick under the exclusive cache lock, one
+48 MiB epoch per 3.3 s, a full map checkpoint per pass, and read live
+blocks one run at a time: it can't keep up with random writes and stalls
+I/O. v2: background task, relocation under the shared lock with a
+per-block staleness check, cost-benefit victims, whole-shard victim reads,
+cleaner-only segments, frees batched behind (map-size-paced) checkpoints,
+pacing from cluster free space, a write gate under 2% free. Reading the
+code found that freeing without a checkpoint would resurrect TRIMmed data
+on replay (holes live only in the map). New test: cleaner steps
+interleaved with writes/zeroes against a model, replay checked every round
+(10 seeds). Numbers: docs/benchmarks.md once exclusive runs are allowed.
 
 **Proxmox VE lab + plugin validation on real PVE 9 (pvelab):** two nested
 PVE 9.3 nodes on the dev server (`scripts/pvelab/`: unattended install from
@@ -668,6 +711,17 @@ that timed out give up instead of dialing in turn. Refused connections
 handshake in time, breaker fails fast/probes/closes, refused connections
 don't trip it.
 
+## 2026-12-04 latency: W4 rerun after the wire circuit breaker
+- failbench: each case in its own process (leftover servers/proxies of a
+  case had healthy nodes marked Down in the next one); the lease ticker
+  starts before the fill; opt-in task dump of a hung request (`taskdump`
+  feature).
+- The indefinite segments FUA-write hang under a blackholed node is gone
+  since perf's 31fbb1c; blackhole costs are now 3 s (reads) and 10.1 s
+  (writes). Where the 10 s go and the proposals (quorum-and-grace segment
+  puts, no write-back under the cache write lock, hedged reads):
+  benchmarks.md "Node failure as seen by a client".
+
 **Drive health gets the store's counters (perf, D1).** The chunk server
 now feeds `DriveState::set_io_source` from `store::IoWindow`: device read
 and write op counts and p50/p99 over the last minute (diffed from the
@@ -678,3 +732,27 @@ the eject policy's store triggers, now have data outside tests. Test:
 `io_window_reports_only_the_last_window`. Also: `v3::replay_scales` checks
 its 5 s bound only in optimized builds (a debug build on the loaded server
 took 7-8 s).
+
+## 2026-12-04 latency: qd-1 breakdown on the live cluster
+- `LAT=1 scripts/bench-latency.sh` against phase2 ebc931a (which carries
+  owfs_core::lat; nothing deployed). Segments 4k read 181 µs: drive 94,
+  software 87 (wire+network 19, server 17, io engine 16, ublk 17, kernel
+  11, session 7). 4k FUA write 178 µs: store put 60 (write then flush),
+  wire 34, waiting for the 5th shard 32, ublk 20, server 16.
+- Instrumentation overhead within noise (+0.7 % on read4k).
+- Seven proposals routed to owners; benchmarks.md "qd-1 latency breakdown",
+  perf-plan row 7.
+
+**Direct reads no longer deregister someone else's socket (widestripe).**
+`degraded_range_reads_fetch_only_their_rows` failed in most runs
+after the perf merge: a fresh connection to a live chunk server timed out
+after 2 s right after another in-process chunk server was stopped. Cause:
+`DirectReads::shut_down` closes the ring fd at once, while the reaper task
+is still registered with tokio under that fd number; when the reaper
+exits later, its deregistration hits whatever socket got the number in
+between, and that socket never sees readiness again. The reaper now
+registers a `dup` of the ring fd that it owns and closes only after
+deregistering. Affects any process that drops an `IoEngine` and keeps
+running (in-process test clusters for sure). 0 failures in 24
+runs after the fix, against 6 of 8 failed at d5173ff. Also a clippy
+fix in `owfs_core::layout` (`is_multiple_of`).

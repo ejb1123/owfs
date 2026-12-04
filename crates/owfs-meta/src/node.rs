@@ -115,7 +115,7 @@ impl MetaNode {
             FileDevice::open(&path)
         }
         .map_err(|e| MetaError::Upgrade(format!("group {g} journal {}: {e}", path.display())))?;
-        let io = IoEngine::start(dev, self.cfg.io.clone()).map_err(|e| MetaError::Upgrade(format!("group {g} io: {e}")))?;
+        let io = IoEngine::start(dev, self.cfg.io).map_err(|e| MetaError::Upgrade(format!("group {g} io: {e}")))?;
         let mut raft = self.cfg.raft.clone();
         raft.group = g;
         raft.url = Some(group_url(&self.cfg.url, g));

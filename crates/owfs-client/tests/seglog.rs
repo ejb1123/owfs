@@ -626,3 +626,116 @@ async fn linked_clones_layer_over_the_origin_snapshot() {
     meta.seg_snapshot_delete(ino, "s1").await.unwrap();
     meta.unlink(ROOT, "base").await.unwrap();
 }
+
+/// The background cleaner's steps (plan, relocate in batches, finish, free)
+/// interleaved with guest writes and zeroes to the same blocks: relocation
+/// must never bring back an older copy over a newer write or a hole, and
+/// freed epochs must never be needed again (live reads, then a fresh replay
+/// after every round, against a model).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleaner_concurrent_with_writes_matches_the_model() {
+    concurrent_cleaner_model(false).await;
+}
+
+/// Same, but victims are freed only when the latest checkpoint already
+/// covers them (`free_covered`, no checkpoint of its own), with a checkpoint
+/// every third round: the victims hold holes (zeroes) and replay starts
+/// after the checkpoint, so a freed victim's holes must come from the
+/// checkpoint's map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleaner_frees_covered_victims_without_a_checkpoint() {
+    concurrent_cleaner_model(true).await;
+}
+
+async fn concurrent_cleaner_model(covered: bool) {
+    let c = Cluster::start(8).await;
+    let size: u64 = 1 << 20; // 256 blocks
+    let nblocks = size / BLOCK as u64;
+    let ino = c.volume("conc", size).await;
+    let model = std::sync::Mutex::new(pattern(size as usize, 0));
+    {
+        let w = c.open(ino, true).await;
+        w.write(0, &model.lock().unwrap()).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    let mut x = 0x2545f4914f6cdd1du64 ^ std::env::var("OWFS_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let (mut freed, mut moved, mut skipped_any) = (0usize, 0u64, false);
+    for round in 0..12u64 {
+        // A new writer each round: the previous epoch is sealed (a victim).
+        let mut w = c.open(ino, true).await;
+        if covered && round % 3 == 2 {
+            w.checkpoint().await.unwrap();
+        }
+        let seeds: Vec<u64> = (0..300)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            })
+            .collect();
+        let writer = async {
+            for (i, r) in seeds.iter().enumerate() {
+                let b = r % nblocks;
+                let n = 1 + (r >> 20) % 6u64.min(nblocks - b);
+                let (off, len) = (b * BLOCK as u64, n * BLOCK as u64);
+                if (r >> 32) % 10 == 0 {
+                    w.zero(off, len).await.unwrap();
+                    model.lock().unwrap()[off as usize..(off + len) as usize].fill(0);
+                } else {
+                    let d = pattern(len as usize, round * 1000 + i as u64);
+                    w.write(off, &d).await.unwrap();
+                    model.lock().unwrap()[off as usize..(off + len) as usize].copy_from_slice(&d);
+                }
+                if (r >> 40) % 16 == 0 {
+                    w.flush().await.unwrap();
+                }
+                if i % 7 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        let cleaner = async {
+            let mut m = 0;
+            for _ in 0..4 {
+                if let Some(mut pass) = w.clean_plan(1.01, 1.01, 3).await.unwrap() {
+                    let want = pass.remaining();
+                    while !pass.done() {
+                        w.clean_batch(&mut pass, 2).await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                    let got = w.clean_finish(pass).await.unwrap();
+                    m += got;
+                    if got < want {
+                        skipped_any = true; // a newer write won the race
+                    }
+                }
+            }
+            m
+        };
+        let (_, m) = tokio::join!(writer, cleaner);
+        moved += m;
+        w.flush().await.unwrap();
+        if covered {
+            let ckpts = w.stats().checkpoints;
+            freed += w.free_covered().await.unwrap();
+            assert_eq!(w.stats().checkpoints, ckpts, "free_covered takes no checkpoint");
+        } else {
+            freed += w.free_cleaned().await.unwrap();
+        }
+        w.purge(std::time::Duration::ZERO).await;
+        let want = model.lock().unwrap().clone();
+        assert_eq!(w.read(0, size).await.unwrap(), want, "round {round}: live");
+        drop(w);
+        assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), want, "round {round}: replay");
+    }
+    let epochs = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.len();
+    eprintln!("concurrent cleaner (covered only: {covered}): {freed} epochs freed, {moved} blocks moved, races lost to newer writes: {skipped_any}, {epochs} epochs left");
+    if covered {
+        // Only victims behind a checkpoint (every third round) go.
+        assert!(freed >= 3, "freed {freed}");
+    } else {
+        assert!(freed >= 6, "freed {freed}");
+        assert!(epochs <= 8, "{epochs} epochs left: the cleaner keeps up");
+    }
+}

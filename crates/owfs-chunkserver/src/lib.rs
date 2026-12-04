@@ -384,6 +384,13 @@ pub async fn serve_with_rdma(
     serve_full(listener, store, token, rdma, None).await
 }
 
+/// An owx (AF_XDP) listener: `owfs_wire::xdp::server::Server` with the
+/// `xdp` feature on Linux, uninhabited otherwise.
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+pub type XdpServer = owfs_wire::xdp::server::Server;
+#[cfg(not(all(target_os = "linux", feature = "xdp")))]
+pub enum XdpServer {}
+
 /// `serve_with_rdma`, plus the drive's `/drive*` routes.
 pub async fn serve_full(
     listener: tokio::net::TcpListener,
@@ -392,12 +399,30 @@ pub async fn serve_full(
     rdma: Option<owfs_wire::rdma::Server>,
     drive: Option<std::sync::Arc<drive::DriveState>>,
 ) -> std::io::Result<()> {
+    serve_all(listener, store, token, rdma, None, drive).await
+}
+
+/// `serve_full`, plus the data protocol over owx (AF_XDP) on `xdp`
+/// (advertised to v4 clients in the TCP handshake).
+pub async fn serve_all(
+    listener: tokio::net::TcpListener,
+    store: ChunkStore,
+    token: Option<String>,
+    rdma: Option<owfs_wire::rdma::Server>,
+    xdp: Option<XdpServer>,
+    drive: Option<std::sync::Arc<drive::DriveState>>,
+) -> std::io::Result<()> {
     // A wildcard RDMA address means "the host clients reached over TCP".
     let endpoint = rdma.as_ref().map(|r| {
         let a = r.local_addr();
         let host = if a.ip().is_unspecified() { String::new() } else { a.ip().to_string() };
         owfs_wire::RdmaEndpoint { host, port: a.port() }
     });
+    #[cfg(all(target_os = "linux", feature = "xdp"))]
+    let xdp_endpoint = xdp.as_ref().map(|x| owfs_wire::XdpEndpoint { ip: *x.endpoint.local.ip(), port: x.endpoint.local.port() });
+    #[cfg(not(all(target_os = "linux", feature = "xdp")))]
+    let xdp_endpoint: Option<owfs_wire::XdpEndpoint> = None;
+    let adverts = owfs_wire::Adverts { rdma: endpoint.clone(), xdp: xdp_endpoint };
     let m = std::sync::Arc::new(metrics::ChunkMetrics::default());
     let reg = owfs_metrics::Registry::new();
     m.register(&reg, store.clone());
@@ -423,6 +448,18 @@ pub async fn serve_full(
     };
     tokio::pin!(rdma_serve);
     let mut rdma_stopped = false;
+    let xdp_serve = async {
+        let r: std::io::Result<()> = match xdp {
+            #[cfg(all(target_os = "linux", feature = "xdp"))]
+            Some(x) => x.serve(backend(metrics::Transport::Xdp), token.clone(), max_payload).await,
+            #[cfg(not(all(target_os = "linux", feature = "xdp")))]
+            Some(x) => match x {},
+            None => std::future::pending().await,
+        };
+        r
+    };
+    tokio::pin!(xdp_serve);
+    let mut xdp_stopped = false;
     let mut conns = tokio::task::JoinSet::new();
     loop {
         let (stream, _) = tokio::select! {
@@ -433,9 +470,14 @@ pub async fn serve_full(
                 rdma_stopped = true;
                 continue;
             }
+            r = &mut xdp_serve, if !xdp_stopped => {
+                tracing::error!(error = ?r.err(), "owx (AF_XDP) listener stopped");
+                xdp_stopped = true;
+                continue;
+            }
             Some(_) = conns.join_next(), if !conns.is_empty() => continue,
         };
-        let (app, tcp, token, endpoint) = (app.clone(), backend(metrics::Transport::Tcp), token.clone(), endpoint.clone());
+        let (app, tcp, token, endpoint) = (app.clone(), backend(metrics::Transport::Tcp), token.clone(), adverts.clone());
         conns.spawn(async move {
             // Peek (don't consume) the first bytes to pick the protocol.
             let mut magic = [0u8; 4];
@@ -488,9 +530,9 @@ async fn serve_wire(
     backend: WireBackend,
     token: Option<std::sync::Arc<String>>,
     max_payload: usize,
-    endpoint: Option<owfs_wire::RdmaEndpoint>,
+    adverts: owfs_wire::Adverts,
 ) {
-    if let Err(e) = owfs_wire::serve_conn_advertising(stream, backend, token, max_payload, endpoint).await {
+    if let Err(e) = owfs_wire::serve_conn_with(stream, backend, token, max_payload, adverts).await {
         tracing::debug!(error = %e, "wire connection closed");
     }
 }
