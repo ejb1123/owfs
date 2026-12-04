@@ -20,6 +20,7 @@
 //! ```text
 //! cargo run --release -p owfs-volume --example failbench
 //! ```
+//! Each case runs in its own process (a fresh cluster, nothing left over).
 //! Env: `LAYOUTS` ("segments stripes"), `OPS` ("read write"; write = 4k
 //! FUA), `FAULTS` ("kill blackhole"), `HEALTHY_SECS` (3), `OBSERVE_SECS`
 //! (75: longest wait after the fault), `QUIET_SECS` (5: stop once this long
@@ -188,16 +189,9 @@ async fn case(layout: &str, op: &str, fault: &str) {
     let lay = if layout == "segments" { VolumeLayout::Segments } else { VolumeLayout::Stripes };
     vols.create_with("fail", 1 << 30, lay).await.unwrap();
     let s = Arc::new(Session::open(&vols, "fail", 64).await.unwrap());
-    let region = 64u64 << 20;
-    let fill = vec![0x3cu8; 512 << 10];
-    let mut off = 0;
-    while off < region {
-        s.write(off, &fill, false).await.unwrap();
-        off += fill.len() as u64;
-    }
-    s.flush().await.unwrap();
     // Renew the write lease as the front ends do (ublk/NBD tick every
-    // RENEW_EVERY); without it durable writes stop being acknowledged.
+    // RENEW_EVERY); without it durable writes stop being acknowledged. From
+    // the start: a slow fill would otherwise outlive the lease.
     let ticker = {
         let s = s.clone();
         tokio::spawn(async move {
@@ -208,6 +202,14 @@ async fn case(layout: &str, op: &str, fault: &str) {
             }
         })
     };
+    let region = 64u64 << 20;
+    let fill = vec![0x3cu8; 512 << 10];
+    let mut off = 0;
+    while off < region {
+        s.write(off, &fill, false).await.unwrap();
+        off += fill.len() as u64;
+    }
+    s.flush().await.unwrap();
 
     let (healthy, observe, quiet) = (env("HEALTHY_SECS", 3.0f64), env("OBSERVE_SECS", 75.0f64), env("QUIET_SECS", 5.0f64));
     let t0 = Instant::now();
@@ -322,15 +324,40 @@ fn main() {
     let layouts: String = env("LAYOUTS", "segments stripes".to_string());
     let ops: String = env("OPS", "read write".to_string());
     let faults: String = env("FAULTS", "kill blackhole".to_string());
-    println!("failbench: 6 chunk servers (3+2), manager every 2 s, write patience {:?}", owfs_client::write_patience());
-    for layout in layouts.split_whitespace() {
-        for op in ops.split_whitespace() {
-            for fault in faults.split_whitespace() {
-                rt.block_on(case(layout, op, fault));
+    let mut cases: Vec<(&str, &str, &str)> = Vec::new();
+    for l in layouts.split_whitespace() {
+        for o in ops.split_whitespace() {
+            for f in faults.split_whitespace() {
+                cases.push((l, o, f));
             }
         }
     }
-    rt.shutdown_timeout(Duration::from_secs(1));
+    if std::env::var_os("FAILBENCH_CHILD").is_none() {
+        println!("failbench: 6 chunk servers (3+2), manager every 2 s, write patience {:?}", owfs_client::write_patience());
+    }
+    if cases.len() == 1 {
+        let (l, o, f) = cases[0];
+        rt.block_on(case(l, o, f));
+        rt.shutdown_timeout(Duration::from_secs(1));
+        return;
+    }
+    // One process per case: a case leaves aborted servers, proxies and
+    // half-open connections behind, which skewed the next case's cluster
+    // (healthy nodes marked Down, a fill outliving its lease).
+    drop(rt);
+    let exe = std::env::current_exe().expect("own path");
+    for (l, o, f) in cases {
+        let st = std::process::Command::new(&exe)
+            .env("LAYOUTS", l)
+            .env("OPS", o)
+            .env("FAULTS", f)
+            .env("FAILBENCH_CHILD", "1")
+            .status()
+            .expect("run a case");
+        if !st.success() {
+            println!("{l:<8} {o:<5} {f:<9} FAILED ({st})");
+        }
+    }
 }
 
 /// Async backtraces of every task when one request hangs (see the header).

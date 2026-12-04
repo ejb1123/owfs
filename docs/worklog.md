@@ -549,3 +549,14 @@ that timed out give up instead of dialing in turn. Refused connections
 (breaker_trips, breaker_rejects). Tests in owfs-wire: silent host fails the
 handshake in time, breaker fails fast/probes/closes, refused connections
 don't trip it.
+
+## 2026-12-04 latency: W4 rerun after the wire circuit breaker
+- failbench: each case in its own process (leftover servers/proxies of a
+  case had healthy nodes marked Down in the next one); the lease ticker
+  starts before the fill; opt-in task dump of a hung request (`taskdump`
+  feature).
+- The indefinite segments FUA-write hang under a blackholed node is gone
+  since perf's 31fbb1c; blackhole costs are now 3 s (reads) and 10.1 s
+  (writes). Where the 10 s go and the proposals (quorum-and-grace segment
+  puts, no write-back under the cache write lock, hedged reads):
+  benchmarks.md "Node failure as seen by a client".

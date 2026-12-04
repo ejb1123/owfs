@@ -411,3 +411,24 @@ What the two pairs say together:
   firmware step or the netns plan, docs/hardware.md). Here the client kernel
   work for io_uring/ublk counts with the client because it runs on the
   client's CPUs, and the NIC still loops back.
+
+## Node failure as seen by a client (W4, failbench, 2026-12-04)
+
+`cargo run --release -p owfs-volume --example failbench` (in-process: 6
+chunk servers on tmpfs behind fault proxies, 3+2, manager health loop every
+2 s, one session at qd 1; node 2 fails 3 s in; each case in its own
+process). `kill` = process gone, `blackhole` = host silent. Branch latency
+on phase2 d5173ff (perf's wire timeouts + circuit breaker); before = phase2
+2df2436. 0 errors in every case now.
+
+| case | longest request, before | now | the remaining wait |
+|---|---|---|---|
+| segments read, blackhole | 20 s | 3.0 s | 3 s read timeout, then parity |
+| segments write (FUA), blackhole | hung (5 of 6 runs) | 10.1 s | `put_segment` waits for the 5th shard's 10 s put timeout after quorum |
+| stripes read, blackhole | 10 s | 3.0 s | 3 s read timeout |
+| stripes write (FUA), blackhole | 20 s | 10.1 s | idle write-back in the session tick, under the cache write lock |
+| all `kill` cases | ≤ 0.11 s | ≤ 0.12 s | reconnects |
+
+A request pending 20 s can dump every task's async backtrace: build with
+`RUSTFLAGS="--cfg tokio_unstable"` and `--features taskdump` (Linux; use a
+`CARGO_TARGET_DIR` outside the tree, remote.sh's rsync deletes others).
