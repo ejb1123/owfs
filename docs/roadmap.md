@@ -46,9 +46,9 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 | 9 | in progress | Security | TLS between nodes, encryption at rest, key management | docs/design-security.md |
 | 10 | wip | Data | Wider stripes (16+2, 16+4), per-filesystem layout ([design](design-wide-stripes.md)) | capacity efficiency at scale. **Per-file layouts done** (`owfsctl volume create --ec 16+2`, cluster level `LEVEL_FILE_LAYOUT`): stripes and segment volumes, degraded and partial reads, snapshots/clones, domain-aware placement, tested on 18-24 chunk servers; next: manager repair per file (with resil), EC numbers, per-filesystem default (tenancy) |
 | 11 | later | Healing | Rebuild priority (2-lost before 1-lost) | shortens the window of risk |
-| 12 | later | Metadata | Raft membership changes (add/remove servers online) | |
-| 13 | later | Metadata | Metadata sharded over many Raft groups | scale past ~10 nodes; WEKA uses thousands of buckets |
-| 14 | later | Metadata | Cross-shard rename (distributed transaction) | needed once #13 lands |
+| 12 | done | Metadata | Raft membership changes (add/remove servers online) | learners, one voter at a time, leadership transfer; `owfsctl meta add/remove/transfer` (level 16) |
+| 13 | done | Metadata | Metadata sharded over many Raft groups | groups per server, 4096 buckets per filesystem moved between groups by the root, clients route by key (level 17); design-metashard.md |
+| 14 | done | Metadata | Cross-shard rename (distributed transaction) | 2PC with the root group as coordinator: rename, unlink, rmdir, mkdir, clone across groups |
 | 15 | wip | Features | S3 tiering, snapshot-to-object ([design](design-tiering.md)) | cold data and backup/DR. Written on branch `tiering`: S3 client (SigV4), cluster level 12 ops, copy/release/rehydrate of sealed epochs and stripe groups, read-back with cache, mover daemon `owfs-tier` (heat from chunk servers, compaction, GC), `owfsctl tier`, `owfsctl backup push/restore/list/verify/prune` (full + incremental) |
 | 16 | wip | Clients | NFS v3/v4, SMB, S3 front ends ([design](design-gateways.md)); full POSIX (locks, xattrs, ACLs) ([design](design-posixfs.md)) | POSIX metadata (owners, symlinks, special files, hard links, xattrs, POSIX ACLs, rename flags, stable readdir cookies), cluster-wide byte-range/flock locks with sessions and failover grace, open-unlinked files, `owfs-posix` library shared by FUSE and the gateways, concurrent FUSE (cluster level `LEVEL_POSIX`). Next: pjdfstest/xfstests through FUSE, files on segment logs (P3), FUSE writeback cache. Gateways: gateway agent Gateways: `owfs-nfsd` (NFSv3 + v4.1/4.2) and `owfs-s3d` (S3) pass the Linux kernel client and boto3 on an in-memory backend; SMB (`vfs_owfs` for Samba) written, build pending; next: the `owfs-posix` backend (posixfs), then cross-protocol tests on a cluster |
 | 17 | wip | Features | Multiple filesystems, quotas, tenants, encryption at rest | filesystems, quotas (provisioned bytes + inodes, per fs and tenant), tenants with scoped tokens and per-route isolation: branch tenancy, [design](design-tenancy.md); data-path capabilities next; encryption at rest: security |
@@ -64,7 +64,7 @@ The reasoning behind each open item is in [weka-gap.md](weka-gap.md).
 - Chunk store slot table is held in RAM: about 1/1024 of capacity with 64 KiB
   slots. Fine for testing, too much for large drives; the 4 KiB allocator (#7)
   replaces it.
-- Metadata is one Raft group: every metadata change goes through one leader.
+- Metadata starts as one Raft group; spreading it needs `owfsctl meta group-create` and `meta move` (no automatic rebalancing of buckets yet).
 - TLS and encryption at rest are in progress (docs/design-security.md); until
   they land, keep the storage network private. RDMA is never encrypted by
   the transport.

@@ -62,6 +62,21 @@ lock routes authorize like the rest (a tenant token could reach other
 tenants' files through them), MkNode/Link/Rename2/SetAttrs/Reap follow
 filesystems and quotas, fsck understands filesystems and checks tenancy
 state.
+**Metadata at scale (metashard):** Raft membership changes (stable member
+ids, learners, single-voter changes, leader self-removal, leadership
+transfer; `owfs-meta --join --url`, `owfsctl meta members|add|remove|transfer`,
+level 16). Sharded metadata (level 17): `MetaNode` hosts many groups per
+process (`/g/<g>/`, journals in `--group-dir`), the root group holds the
+routing table and global state (synced into every group through its log),
+buckets of 4096 per filesystem move between groups under live traffic
+(freeze, export, import, commit, activate, drop; clone families kept
+whole), `MetaClient` routes by key and fans scans out. Cross-group rename,
+unlink, rmdir, mkdir and clone run as 2PC with the root as coordinator
+(replicated locks, presumed abort, recovery by the next root leader).
+Found: serde can't read integer map keys inside an internally tagged
+enum (every `GlobalSync` was rejected, groups churned elections at term
+587); axum leaks outer path params into nested routers' extractors. Also
+the meta side of write-lease fencing (level 13), merged first.
 
 **Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
 servers can be drained (`owfsctl node drain ID --wait --remove`): new data

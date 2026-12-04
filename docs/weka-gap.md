@@ -31,10 +31,11 @@ then a cluster) it's much shorter.
 ### 2. Metadata at scale
 
 - **Split metadata across many Raft groups.** WEKA uses thousands of shards.
-  We have one group: fine for one server, the limit at around 10+ nodes.
-- **Raft membership changes**, so metadata servers can be added or removed online.
+  *(Done: groups hosted per server, 4096 buckets per filesystem moved
+  between groups, clients route by key. Bucket placement is manual so far.)*
+- **Raft membership changes**, so metadata servers can be added or removed online. *(Done.)*
 - **Rename across shards.** Once metadata is split, a rename touches two
-  shards, so it needs a distributed transaction.
+  shards, so it needs a distributed transaction. *(Done: 2PC, root group coordinates.)*
 
 ### 3. Data protection and layout
 
