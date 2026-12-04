@@ -92,6 +92,10 @@ impl From<FsError> for Errno {
             FsError::Deadlock => Errno::EDEADLK,
             FsError::CrossDevice => Errno::EXDEV,
             FsError::QuotaExceeded => Errno::EDQUOT,
+            // MetaClient retries these (refreshed routing / a transaction);
+            // they only surface if that gave up.
+            FsError::WrongGroup => Errno::EAGAIN,
+            FsError::CrossGroup => Errno::EXDEV,
         }
     }
 }
