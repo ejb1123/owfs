@@ -1474,7 +1474,9 @@ struct Shared {
     read_lat_ns: std::sync::atomic::AtomicU64,
     /// Per-node moving mean of shard-read latency (ns), including reads
     /// abandoned to a hedge (their age when dropped): the slow-node signal.
-    node_lat: Mutex<HashMap<u32, u64>>,
+    /// Every shard read updates it, from every worker: atomics under a
+    /// read lock (the write lock only adds a node), never a mutex.
+    node_lat: std::sync::RwLock<HashMap<u32, std::sync::atomic::AtomicU64>>,
     /// Hedge budget in thousandths of a hedge: each primary shard read earns
     /// `HEDGE_EARN`, a hedge costs 1000, capped at `HEDGE_BURST`.
     hedge_milli: std::sync::atomic::AtomicI64,
@@ -1649,7 +1651,7 @@ impl SegVolume {
         let sh = Shared {
             patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
             read_lat_ns: Default::default(),
-            node_lat: Mutex::default(),
+            node_lat: Default::default(),
             hedge_milli: std::sync::atomic::AtomicI64::new(HEDGE_BURST),
             slow_probe: Default::default(),
             slow_node_for_test: Default::default(),
@@ -3403,22 +3405,39 @@ impl Shared {
 
     fn note_node_latency(&self, node: u32, d: Duration) {
         let new = d.as_nanos().min(u64::MAX as u128) as u64;
-        let mut m = self.node_lat.lock().unwrap();
-        let e = m.entry(node).or_insert(new);
-        *e = *e - *e / 8 + new / 8;
+        if let Some(e) = self.node_lat.read().unwrap().get(&node) {
+            // Racy on purpose, like `read_lat_ns`.
+            let old = e.load(Relaxed);
+            e.store(old - old / 8 + new / 8, Relaxed);
+            return;
+        }
+        self.node_lat.write().unwrap().entry(node).or_insert_with(|| new.into());
     }
 
     /// `node`'s mean shard-read latency against the median of its peers'
     /// (None: not enough samples to compare).
     fn node_vs_peers(&self, node: u32) -> Option<(u64, u64)> {
-        let m = self.node_lat.lock().unwrap();
-        let &mine = m.get(&node)?;
-        let mut others: Vec<u64> = m.iter().filter(|(&n, _)| n != node).map(|(_, &v)| v).collect();
+        let m = self.node_lat.read().unwrap();
+        let mine = m.get(&node)?.load(Relaxed);
+        // On every shard read: no allocation for clusters up to 64 nodes.
+        let mut buf = [0u64; 64];
+        let mut big = Vec::new();
+        let others: &mut [u64] = if m.len() <= buf.len() {
+            let mut n = 0;
+            for (_, v) in m.iter().filter(|(&n, _)| n != node) {
+                buf[n] = v.load(Relaxed);
+                n += 1;
+            }
+            &mut buf[..n]
+        } else {
+            big.extend(m.iter().filter(|(&n, _)| n != node).map(|(_, v)| v.load(Relaxed)));
+            &mut big
+        };
         if others.len() < 2 {
             return None;
         }
-        others.sort_unstable();
-        Some((mine, others[others.len() / 2]))
+        let mid = others.len() / 2;
+        Some((mine, *others.select_nth_unstable(mid).1))
     }
 
     /// Whether `node` is slow compared with its peers (`SLOW_NODE_FACTOR`).
@@ -3805,25 +3824,29 @@ impl Shared {
             }
         }
         let started = Instant::now();
-        let mut pending: FuturesUnordered<_> = (0..shards)
-            .map(|j| {
-                let i = (s0 + j) % k;
-                let c = seg_chunk(self.ino, epoch, seg, i);
-                async move { (j, self.shard_rows(nodes[i], c, (s0 + j) / k, (n - 1 - j) / k + 1).await) }
-            })
-            .collect();
+        let mut pending = Batch::new((0..shards).map(|j| {
+            let i = (s0 + j) % k;
+            let c = seg_chunk(self.ino, epoch, seg, i);
+            async move { (j, self.shard_rows(nodes[i], c, (s0 + j) / k, (n - 1 - j) / k + 1).await) }
+        }));
         let mut got: Vec<Option<owfs_wire::RangeData>> = (0..shards).map(|_| None).collect();
         let mut failed = false;
-        let mut deadline = self.hedge_after().filter(|_| hedge).map(|d| tokio::time::Instant::now() + d);
+        // One timer for the whole read (registering one costs a lock in
+        // the timer driver; most reads finish long before it fires).
+        let deadline = self.hedge_after().filter(|_| hedge).map(tokio::time::sleep);
+        tokio::pin!(deadline);
         loop {
-            let next = match deadline {
-                Some(d) => match tokio::time::timeout_at(d, pending.next()).await {
-                    Ok(x) => x,
-                    // Slow shard(s): hedge below, if the budget allows;
-                    // else keep waiting for them.
-                    Err(_) if self.should_hedge(&(0..shards).filter(|&j| got[j].is_none()).map(|j| nodes[(s0 + j) % k]).collect::<Vec<_>>()) => break,
-                    Err(_) => {
-                        deadline = None;
+            let next = match deadline.as_mut().as_pin_mut() {
+                Some(d) => tokio::select! {
+                    biased;
+                    x = pending.next() => x,
+                    () = d => {
+                        // Slow shard(s): hedge below, if the budget allows;
+                        // else keep waiting for them.
+                        if self.should_hedge(&(0..shards).filter(|&j| got[j].is_none()).map(|j| nodes[(s0 + j) % k]).collect::<Vec<_>>()) {
+                            break;
+                        }
+                        deadline.set(None);
                         continue;
                     }
                 },
@@ -4966,6 +4989,49 @@ fn packed_bytes(t: Target) -> (usize, usize) {
 /// the same segment whose bytes are adjacent (or the same unit) go into one
 /// group, up to `MAX_GROUP_SLOTS` slots; everything else is a group of one.
 #[allow(clippy::type_complexity)]
+/// A few futures (one per shard of a read) polled together from one
+/// allocation, each output returned as it completes. `FuturesUnordered`
+/// allocates a task per future, freed later by whichever worker drops it;
+/// on a read path doing ~10 shard reads per 512 KiB that was measurable
+/// (contended allocator locks). Every pending future is polled on each wake,
+/// which is cheap for k-sized sets.
+struct Batch<F: std::future::Future> {
+    futs: std::pin::Pin<Box<[futures::future::MaybeDone<F>]>>,
+    left: usize,
+}
+
+impl<F: std::future::Future> Batch<F> {
+    fn new(futs: impl IntoIterator<Item = F>) -> Self {
+        let futs: Box<[_]> = futs.into_iter().map(futures::future::maybe_done).collect();
+        let left = futs.len();
+        Batch { futs: futs.into(), left }
+    }
+
+    /// The next output to complete, None once all are taken.
+    async fn next(&mut self) -> Option<F::Output> {
+        use futures::future::MaybeDone;
+        use std::future::Future;
+        std::future::poll_fn(|cx| {
+            if self.left == 0 {
+                return std::task::Poll::Ready(None);
+            }
+            for i in 0..self.futs.len() {
+                // SAFETY: the slice is pinned in its box and never moved;
+                // this projects to one element without moving it.
+                let mut f = unsafe { self.futs.as_mut().map_unchecked_mut(|s| &mut s[i]) };
+                // Outputs are taken as soon as they are ready, so an element
+                // is either still running or already taken (`Gone`).
+                if matches!(&*f, MaybeDone::Future(_)) && f.as_mut().poll(cx).is_ready() {
+                    self.left -= 1;
+                    return std::task::Poll::Ready(f.take_output());
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+}
+
 fn group_packed<B>(parts: Vec<(B, Target, u64, Vec<u32>)>) -> Vec<(Vec<(B, Target, u64)>, Vec<u32>)> {
     let mut out: Vec<(Vec<(B, Target, u64)>, Vec<u32>)> = Vec::new();
     // Byte span of the open group (only when it is packed).
