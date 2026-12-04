@@ -2357,6 +2357,7 @@ dependencies = [
  "owfs-chunkserver",
  "owfs-client",
  "owfs-core",
+ "owfs-crypt",
  "owfs-meta",
  "owfs-metrics",
  "owfs-tier",

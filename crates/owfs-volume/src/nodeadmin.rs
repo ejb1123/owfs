@@ -341,3 +341,30 @@ pub async fn mark_lost(meta: &MetaClient, lost: &owfs_meta::offline::LostData) -
     }
     Ok(out)
 }
+
+/// A node chosen by id or by its drive's serial: (id, url).
+pub async fn find_node(meta: &MetaClient, target: &str) -> Result<(u32, String), String> {
+    let cfg = meta.config().await.map_err(|e| e.to_string())?;
+    let by_id = target.parse::<u32>().ok().and_then(|id| cfg.nodes.iter().find(|n| n.id == id));
+    let by_serial = || cfg.nodes.iter().find(|n| n.drive.as_ref().and_then(|d| d.serial.as_deref()) == Some(target));
+    by_id.or_else(by_serial).map(|n| (n.id, n.url.trim_end_matches('/').to_string())).ok_or(format!("no node or drive serial {target:?}"))
+}
+
+/// A chunk server's drive identity (`GET /drive`) and health (`/drive/health`).
+pub async fn drive_info(url: &str) -> Result<(serde_json::Value, serde_json::Value), String> {
+    let http = http().map_err(|e| e.to_string())?;
+    let info: serde_json::Value = get_json(&http, &format!("{url}/drive")).await?;
+    let health: serde_json::Value = get_json(&http, &format!("{url}/drive/health")).await?;
+    Ok((info, health))
+}
+
+/// Turn a drive's bay locate LED on or off (through its chunk server).
+pub async fn locate(url: &str, on: bool) -> Result<(), String> {
+    let http = http().map_err(|e| e.to_string())?;
+    let r = http.post(format!("{url}/drive/locate")).json(&serde_json::json!({ "on": on })).send().await.map_err(|e| format!("{url}: {e}"))?;
+    if r.status().is_success() {
+        return Ok(());
+    }
+    let body: serde_json::Value = r.json().await.unwrap_or_default();
+    Err(body["error"].as_str().unwrap_or("locate failed (older chunk server without /drive/locate?)").to_string())
+}
