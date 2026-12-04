@@ -25,6 +25,7 @@
 
 pub use owfs_blockio::{blockdev, ioq};
 pub mod heat;
+pub mod drive;
 pub mod metrics;
 pub mod store;
 
@@ -46,16 +47,25 @@ pub fn router(store: ChunkStore) -> Router {
 /// `router`, with the RDMA endpoint to report in `/format` (`ip:port`, or
 /// `:port` for "the host you reached over TCP").
 pub fn router_with(store: ChunkStore, rdma: Option<String>) -> Router {
+    router_full(store, rdma, None)
+}
+
+/// `router_with`, plus the drive's identity, health and locate LED
+/// (`/drive*`, and `drive` in `/format`).
+pub fn router_full(store: ChunkStore, rdma: Option<String>, drive: Option<std::sync::Arc<drive::DriveState>>) -> Router {
     let max_body = store.max_chunk();
-    Router::new()
+    let drive_info = drive.as_ref().map(|d| d.info.clone());
+    let base = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route(
             "/format",
             get({
                 let rdma = rdma.clone();
+                let drive_info = drive_info.clone();
                 move |State(store): State<ChunkStore>| async move {
                 axum::Json(serde_json::json!({
                     "device": store.format_info(),
+                    "drive": drive_info,
                     "rdma": rdma,
                     "supports": { "oldest": store::SUPPORT.oldest, "current": store::SUPPORT.current },
                     "wire": { "min": owfs_wire::PROTO_MIN, "max": owfs_wire::PROTO_MAX },
@@ -127,7 +137,11 @@ pub fn router_with(store: ChunkStore, rdma: Option<String>) -> Router {
             get(get_chunk).put(put_chunk).delete(delete_chunk),
         )
         .layer(DefaultBodyLimit::max(max_body))
-        .with_state(store)
+        .with_state(store);
+    match drive {
+        Some(d) => base.merge(drive::routes(d)),
+        None => base,
+    }
 }
 
 fn chunk_id((inode, stripe, version, index): (u64, u64, u64, u8)) -> ChunkId {
@@ -358,6 +372,17 @@ pub async fn serve_with_rdma(
     token: Option<String>,
     rdma: Option<owfs_wire::rdma::Server>,
 ) -> std::io::Result<()> {
+    serve_full(listener, store, token, rdma, None).await
+}
+
+/// `serve_with_rdma`, plus the drive's `/drive*` routes.
+pub async fn serve_full(
+    listener: tokio::net::TcpListener,
+    store: ChunkStore,
+    token: Option<String>,
+    rdma: Option<owfs_wire::rdma::Server>,
+    drive: Option<std::sync::Arc<drive::DriveState>>,
+) -> std::io::Result<()> {
     // A wildcard RDMA address means "the host clients reached over TCP".
     let endpoint = rdma.as_ref().map(|r| {
         let a = r.local_addr();
@@ -368,7 +393,7 @@ pub async fn serve_with_rdma(
     let reg = owfs_metrics::Registry::new();
     m.register(&reg, store.clone());
     owfs_wire::metrics::register();
-    let router = router_with(store.clone(), endpoint.as_ref().map(|e| format!("{}:{}", e.host, e.port)));
+    let router = router_full(store.clone(), endpoint.as_ref().map(|e| format!("{}:{}", e.host, e.port)), drive);
     // /metrics follows the token unless OWFS_METRICS_OPEN=1.
     let app = if owfs_metrics::open_metrics() {
         owfs_auth::protect(router, token.clone()).merge(metrics_route(reg))
