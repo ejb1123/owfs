@@ -45,7 +45,8 @@ Notable integration tests:
 
 | Test | Proves |
 |---|---|
-| `owfs-meta/tests/raft.rs` | election, failover with catch-up, no writes without a majority, conflicting entries discarded, lagging follower catches up from a snapshot, feature level waits for every server and old binaries halt |
+| `owfs-meta/tests/raft.rs` | election, failover with catch-up, no writes without a majority, conflicting entries discarded, lagging follower catches up from a snapshot, feature level waits for every server and old binaries halt; membership: grow 3→5 and shrink under writes (leader removes itself), join through a snapshot, leadership transfer, standalone grows into a group |
+| `owfs-client/tests/metashard.rs` | sharded metadata: 3 servers × 2 groups, buckets moved under a namespace, clients follow; cross-group unlink/rename/directory moves (no cycles)/mkdir spread/rmdir/clone as transactions; restart; move back |
 | `owfs-volume/tests/nbd.rs` | NBD protocol, snapshots/clones over NBD, write-lease handover between two clients, WAL survives a writer crash |
 | `owfs-manager/tests/wide.rs` | 16+2 / 16+4 files and segment volumes next to 4+2 on 18-24 chunk servers: parity-many losses, degraded range reads move only their rows, 12 domains of 2 drives survive a server, create-time layout checks, filesystem default layouts, placement prefers emptier nodes (W5) |
 | `owfs-volume/tests/wide.rs` | volumes with their own layout through `Session` (WAL, write-back, snapshot, linked clone) |
