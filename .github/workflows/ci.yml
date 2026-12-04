@@ -165,6 +165,6 @@ jobs:
         with:
           extra_nix_config: |
             accept-flake-config = false
-      - run: nix flake check -L --show-trace
+      - run: nix flake check -L --show-trace --keep-going # report every failing check, not just the first
       - name: Dev shell has the toolchain
         run: nix develop -c bash -c 'rustc --version && cargo clippy --version && cmake --version | head -1 && perl -MJSON -e1'
