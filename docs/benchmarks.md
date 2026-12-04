@@ -1154,3 +1154,28 @@ queue depth under the exclusive lock, in both orders; ranges are over
   when cached.
 - The ublk numbers (8 volumes, RDMA, `scripts/bench-readpath.sh`) are not
   measured yet.
+
+### Reconciling with poll's qd64 −45% (8 volumes, ublk, RDMA; 2026-12-04)
+
+poll measured 4k random reads at qd64 on 8 volumes (512 outstanding)
+falling from 320k to 177k IOPS on phase2 9d4cd6b/262c4bd, which carries
+readpath 7b39071 but neither W1 cache fix. That loss has two causes, and
+both are fixed:
+
+| cause | where it shows | in-process evidence | fix |
+|---|---|---|---|
+| W1 tag cache cleared itself at 16k segments: every miss a *serial* summary read | volumes with more segments than that (poll's) | 8 GiB volume, qd64: 58k vs base 109k, CPU/IO 167 vs 92 µs (poll: 106 vs 57 µs) | 78b1097: byte budget with eviction, misses load alongside the data |
+| hedge storm under load: late reads hedged, each adding k shard reads | many reads outstanding | qd512: hedging costs 14% on 7b39071 (120k vs 137k off) | 3135a4a budget (≤5% of shard reads), then hedge only a node above 1.5x its peers' median |
+
+In-process now (2 GiB volume, 3+2, base phase2 f55270a):
+
+| | base | readpath | readpath, hedging off |
+|---|---|---|---|
+| rand 4k qd64 | 108.9k | 114.9k (+6%) | 116.5k |
+| rand 4k qd512 | 113.6k | 125.7k (+11%) | 129.4k |
+| rand 4k qd64, 8 GiB volume | 108.9k | 118.4k (+9%) | — |
+
+Hedging now costs 1–3% under uniform load (was 6–14%); it still pays off
+against a genuinely slow node (test `slow_node_reads_are_hedged`). poll's
+8-volume ublk rerun on the fixed tree is pending.
+

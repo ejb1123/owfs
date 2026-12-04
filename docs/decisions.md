@@ -679,3 +679,13 @@ block map (about 0.1% of data in client RAM, no extra I/O) is the
 WEKA-like end state. Main's decision: a later, level-gated option, design
 note only.
 
+### 2026-12-04 — A read waits out a brief loss of shards; lost data fails at once
+"Too few shards readable" on a read is usually transient: nodes
+restarting, a request timeout, an open circuit breaker on a loaded host.
+`SegVolume::read` retries it with backoff (100 ms doubling to 2 s) for up
+to 15 s, longer than the wire's request timeout plus the breaker's
+longest back-off. W1's "every shard read, no rebuild matches the tag" is
+a different error (data lost), never retried. Rejected: retrying inside
+every shard read (multiplies the wait by the fan-out) and failing fast
+(a slow CI runner failed reads of data that was all there).
+
