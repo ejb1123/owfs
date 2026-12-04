@@ -504,8 +504,10 @@ impl StripeCache {
             return Ok(vec![0; sb]);
         };
         if let Some(hit) = self.clean.lock().unwrap().get((stripe, loc.version)) {
+            crate::obs::STRIPE_CACHE_HITS.inc();
             return Ok(hit.as_ref().clone());
         }
+        crate::obs::STRIPE_CACHE_MISSES.inc();
         let len = (self.size - start).min(sb as u64) as usize;
         let mut v = match self.data.read_stripe(self.ino, stripe, &loc, len).await {
             Ok(v) => v,
@@ -547,8 +549,10 @@ impl StripeCache {
             return Some(vec![0; b - a]); // hole or past the end
         };
         if let Some(hit) = self.clean.lock().unwrap().get((stripe, loc.version)) {
+            crate::obs::STRIPE_CACHE_HITS.inc();
             return Some(hit[a..b].to_vec());
         }
+        crate::obs::STRIPE_CACHE_MISSES.inc();
         // Bytes at or past the file size read as zeros (a shrink leaves old
         // data behind in the last stripe).
         let hi = b.min((self.size - start) as usize);

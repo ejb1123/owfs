@@ -13,7 +13,7 @@ use owfs_client::meta::MetaClient;
 use owfs_client::tier::{self, IndexEntry, ObjIndex, BLOCK, KIND_EPOCH, KIND_GROUP};
 use owfs_client::{seglog, Client, ClientError};
 use owfs_core::{ChunkId, StripeId};
-use owfs_meta::fs::{FsError, StripeLoc, TierRef, TierTarget, TierUnit, TierView, NO_NODE, SEG_STRIPE, TIER_GROUP_STRIPES};
+use owfs_meta::fs::{FsError, StripeLoc, TierRef, TierTarget, TierUnit, TierView, NO_NODE, SEG_STRIPE};
 use owfs_s3::S3;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -89,8 +89,21 @@ pub struct UnitState {
     pub fp: u64,
 }
 
-/// (inode, 'e' epoch | 'g' stripe group, unit number).
+/// (inode, 'e' epoch | 'u' 1 MiB unit of a stripe volume, number).
 pub type UnitKey = (u64, char, u64);
+
+/// Tiering selection unit of stripe volumes (WEKA's 1 MB): as many
+/// stripes as make about 1 MiB, at least one.
+pub const UNIT_BYTES: u64 = tier::PIECE;
+/// Cold units of a volume are packed into objects of at most this size.
+pub const OBJECT_BYTES: u64 = 64 << 20;
+/// Stripe versions released per metadata op at most.
+const RELEASE_BATCH: usize = 1024;
+
+/// Stripes per selection unit for stripes of `stripe_bytes`.
+pub fn unit_stripes(stripe_bytes: u64) -> u64 {
+    (UNIT_BYTES / stripe_bytes.max(1)).max(1)
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Persisted {
@@ -125,6 +138,8 @@ pub struct Mover {
     /// When the mover itself read a unit (copying it), in wall-clock
     /// seconds: heat from those reads isn't a user's read.
     own_reads: HashMap<UnitKey, (u64, u64)>,
+    /// Stripes per selection unit, per stripe volume (from its layout).
+    unit_size: HashMap<u64, u64>,
 }
 
 impl Mover {
@@ -141,6 +156,7 @@ impl Mover {
             clients: HashMap::new(),
             clock_offset: 0,
             own_reads: HashMap::new(),
+            unit_size: HashMap::new(),
         };
         m.load_state();
         m
@@ -235,7 +251,12 @@ impl Mover {
             overflow |= h.overflow;
             for (ino, unit, secs) in h.keys {
                 // A segment chunk's stripe carries SEG_STRIPE | epoch.
-                let key = if unit & SEG_STRIPE != 0 { (ino, 'e', unit & !SEG_STRIPE) } else { (ino, 'g', unit) };
+                // Segment chunks: SEG_STRIPE | epoch. Stripe chunks: the stripe.
+                let key = if unit & SEG_STRIPE != 0 {
+                    (ino, 'e', unit & !SEG_STRIPE)
+                } else {
+                    (ino, 'u', unit / self.unit_size.get(&ino).copied().unwrap_or(1))
+                };
                 if self.own_reads.get(&key).is_some_and(|&(a, b)| secs + 1 >= a && secs <= b + 1) {
                     continue; // our own copy reading it
                 }
@@ -276,6 +297,11 @@ impl Mover {
         let view = self.meta.tier_view().await?;
         if let Ok(cfg) = self.meta.config().await {
             self.data.update_nodes(&cfg.nodes);
+        }
+        for v in view.volumes.iter().filter(|v| v.seg.is_none()) {
+            if let Some(l) = v.layout {
+                self.unit_size.insert(v.ino, unit_stripes(l.data as u64 * l.chunk_size as u64));
+            }
         }
         let mut budget = self.cfg.max_bytes_per_pass;
         let mut seen: HashSet<UnitKey> = HashSet::new();
@@ -344,7 +370,7 @@ impl Mover {
         // Stripe groups: their unreleased versions.
         enum Cand {
             Epoch { ino: u64, epoch: u64, nodes: Vec<u32>, last: u64, tiered: bool, target: String, width: u64, data: u64 },
-            Group { ino: u64, g: u64, members: Vec<(u64, StripeLoc)>, target: String, width: u64, data: u64 },
+            Unit { ino: u64, members: Vec<(u64, StripeLoc)>, width: u64, data: u64, sb: u64 },
         }
         let mut cands: Vec<(u64, Cand)> = Vec::new();
         for v in &view.volumes {
@@ -365,19 +391,21 @@ impl Mover {
                     }
                 }
                 None => {
-                    let mut groups: BTreeMap<u64, Vec<(u64, StripeLoc)>> = BTreeMap::new();
-                    for (_, stripe, loc) in view.stripes.iter().filter(|(o, _, l)| *o == v.ino && !l.nodes.is_empty()) {
-                        groups.entry(stripe / TIER_GROUP_STRIPES).or_default().push((*stripe, loc.clone()));
-                    }
-                    for (g, members) in groups {
-                        let fp = members.iter().fold(0u64, |a, (s, l)| owfs_core::mix64(a ^ owfs_core::mix64(s ^ l.version.rotate_left(17))));
-                        let cold = self.cold_for((v.ino, 'g', g), fp);
-                        cands.push((cold, Cand::Group { ino: v.ino, g, members, target: p.target.clone(), width, data }));
+                    let sb = v.layout.map_or(1 << 20, |l| l.data as u64 * l.chunk_size as u64);
+                    for (u, members) in self.units_of(&view, v.ino) {
+                        let members: Vec<(u64, StripeLoc)> = members.into_iter().filter(|(_, l)| !l.nodes.is_empty()).collect();
+                        if members.is_empty() {
+                            continue;
+                        }
+                        let fp = Self::fingerprint(&members);
+                        let cold = self.cold_for((v.ino, 'u', u), fp);
+                        cands.push((cold, Cand::Unit { ino: v.ino, members, width, data, sb }));
                     }
                 }
             }
         }
         cands.sort_by(|a, b| b.0.cmp(&a.0)); // coldest first
+        let mut picked: BTreeMap<u64, Vec<(Vec<(u64, StripeLoc)>, u64)>> = BTreeMap::new();
         for (_, c) in cands {
             if need == 0 {
                 break;
@@ -420,46 +448,29 @@ impl Mover {
                         Err(e) => rep.errors.push(format!("evict release volume {ino} epoch {epoch}: {e}")),
                     }
                 }
-                Cand::Group { ino, g, members, target, width, data } => {
-                    let todo: Vec<(u64, StripeLoc)> = members.iter().filter(|(_, l)| l.tier.is_none()).cloned().collect();
-                    if !todo.is_empty() {
-                        match self.copy_group(&view, ino, g, &todo, &target, None).await {
-                            Ok(b) => {
-                                rep.copied_units += todo.len();
-                                rep.objects_written += 1;
-                                rep.copied_bytes += b;
-                            }
-                            Err(e) => {
-                                rep.errors.push(format!("evict volume {ino} group {g}: {e}"));
-                                continue;
-                            }
-                        }
-                    }
-                    let sb = self.client_for(ino).await?.layout().stripe_bytes() as u64;
-                    let rel: Vec<(TierUnit, Vec<u32>)> =
-                        members.iter().map(|(s, l)| (TierUnit::Stripe { ino, stripe: *s, version: l.version }, l.nodes.clone())).collect();
-                    match self.meta.tier_release(rel.clone()).await {
-                        Ok(()) => {
-                            let freed = rel.len() as u64 * sb * width / data.max(1);
-                            let chunks = rel
-                                .iter()
-                                .flat_map(|(u, nodes)| {
-                                    let TierUnit::Stripe { ino, stripe, version } = *u else { unreachable!() };
-                                    nodes.iter().enumerate().filter(|(_, &n)| n != NO_NODE).map(move |(i, &n)| {
-                                        (n, ChunkId { stripe: StripeId { inode: ino, stripe }, version, index: i as u8 })
-                                    })
-                                })
-                                .collect();
-                            self.doomed.push((Instant::now(), chunks, freed));
-                            rep.released_units += rel.len();
-                            rep.evicted_units += rel.len();
-                            need = need.saturating_sub(freed);
-                        }
-                        Err(ClientError::Fs(FsError::Stale | FsError::Busy)) => {}
-                        Err(e) => rep.errors.push(format!("evict release volume {ino} group {g}: {e}")),
-                    }
+                Cand::Unit { ino, members, width, data, sb } => {
+                    // Executed per volume below (packed into objects).
+                    need = need.saturating_sub(members.len() as u64 * sb * width / data.max(1));
+                    picked.entry(ino).or_default().push((members, sb * width / data.max(1)));
                 }
             }
+        }
+        // Stripe units picked: copy what isn't copied yet (packed), release all.
+        let targets: HashMap<u64, String> = view.volumes.iter().filter_map(|v| v.policy.as_ref().map(|p| (v.ino, p.target.clone()))).collect();
+        for (ino, units) in picked {
+            let mut budget = u64::MAX;
+            let all: Vec<(u64, StripeLoc)> = units.iter().flat_map(|(m, _)| m.iter().cloned()).collect();
+            let per = units.first().map_or(0, |u| u.1);
+            let todo: Vec<(u64, StripeLoc)> = all.iter().filter(|(_, l)| l.tier.is_none()).cloned().collect();
+            let errors = rep.errors.len();
+            self.copy_packed(&view, ino, todo, &targets[&ino], &mut budget, rep).await;
+            if rep.errors.len() > errors {
+                continue; // don't release what may not have been copied
+            }
+            let rel: Vec<(TierUnit, Vec<u32>)> = all.iter().map(|(s, l)| (TierUnit::Stripe { ino, stripe: *s, version: l.version }, l.nodes.clone())).collect();
+            let n = self.release_stripes(ino, rel, rep, per).await;
+            rep.released_units += n;
+            rep.evicted_units += n;
         }
         Ok(())
     }
@@ -576,6 +587,20 @@ impl Mover {
         }
     }
 
+    /// A stripe volume's versions grouped by selection unit.
+    fn units_of(&self, view: &TierView, ino: u64) -> BTreeMap<u64, Vec<(u64, StripeLoc)>> {
+        let us = self.unit_size.get(&ino).copied().unwrap_or(1);
+        let mut units: BTreeMap<u64, Vec<(u64, StripeLoc)>> = BTreeMap::new();
+        for (_, stripe, loc) in view.stripes.iter().filter(|(o, _, _)| *o == ino) {
+            units.entry(stripe / us).or_default().push((*stripe, loc.clone()));
+        }
+        units
+    }
+
+    fn fingerprint(members: &[(u64, StripeLoc)]) -> u64 {
+        members.iter().fold(0u64, |a, (s, l)| owfs_core::mix64(a ^ owfs_core::mix64(s ^ l.version.rotate_left(17))))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn stripe_volume(
         &mut self,
@@ -586,62 +611,91 @@ impl Mover {
         rep: &mut PassReport,
         seen: &mut HashSet<UnitKey>,
     ) -> Result<(), TierError> {
-        let mut groups: BTreeMap<u64, Vec<(u64, StripeLoc)>> = BTreeMap::new();
-        for (_, stripe, loc) in view.stripes.iter().filter(|(o, _, _)| *o == ino) {
-            groups.entry(stripe / TIER_GROUP_STRIPES).or_default().push((*stripe, loc.clone()));
-        }
-        for (g, members) in groups {
-            let key = (ino, 'g', g);
+        let mut to_copy: Vec<(u64, StripeLoc)> = Vec::new();
+        let mut to_release: Vec<(TierUnit, Vec<u32>)> = Vec::new();
+        for (u, members) in self.units_of(view, ino) {
+            let key = (ino, 'u', u);
             seen.insert(key);
-            let fp = members.iter().fold(0u64, |a, (s, l)| owfs_core::mix64(a ^ owfs_core::mix64(s ^ l.version.rotate_left(17))));
-            let cold = self.cold_for(key, fp);
-            if cold >= p.copy_after_secs && *budget > 0 {
-                let todo: Vec<(u64, StripeLoc)> = members.iter().filter(|(_, l)| l.tier.is_none() && !l.nodes.is_empty()).cloned().collect();
-                if !todo.is_empty() {
-                    match self.copy_group(view, ino, g, &todo, &p.target, None).await {
-                        Ok(bytes) => {
-                            *budget = budget.saturating_sub(bytes);
-                            rep.copied_units += todo.len();
-                            rep.objects_written += 1;
-                            rep.copied_bytes += bytes;
-                        }
-                        Err(e) => rep.errors.push(format!("volume {ino} group {g}: {e}")),
-                    }
-                }
+            let cold = self.cold_for(key, Self::fingerprint(&members));
+            if cold >= p.copy_after_secs {
+                to_copy.extend(members.iter().filter(|(_, l)| l.tier.is_none() && !l.nodes.is_empty()).cloned());
             }
             if p.release_after_secs > 0 && cold >= p.release_after_secs {
-                let rel: Vec<(TierUnit, Vec<u32>)> = members
-                    .iter()
-                    .filter(|(_, l)| l.tier.is_some() && !l.nodes.is_empty())
-                    .map(|(s, l)| (TierUnit::Stripe { ino, stripe: *s, version: l.version }, l.nodes.clone()))
-                    .collect();
-                if rel.is_empty() {
-                    continue;
-                }
-                match self.meta.tier_release(rel.clone()).await {
-                    Ok(()) => {
-                        rep.released_units += rel.len();
-                        let chunks = rel
-                            .iter()
-                            .flat_map(|(u, nodes)| {
-                                let TierUnit::Stripe { ino, stripe, version } = *u else { unreachable!() };
-                                nodes.iter().enumerate().filter(|(_, &n)| n != NO_NODE).map(move |(i, &n)| {
-                                    (n, ChunkId { stripe: StripeId { inode: ino, stripe }, version, index: i as u8 })
-                                })
-                            })
-                            .collect();
-                        self.doomed.push((Instant::now(), chunks, 0));
-                    }
-                    Err(ClientError::Fs(FsError::Stale | FsError::Busy)) => {}
-                    Err(e) => rep.errors.push(format!("release volume {ino} group {g}: {e}")),
-                }
+                to_release.extend(
+                    members
+                        .iter()
+                        .filter(|(_, l)| l.tier.is_some() && !l.nodes.is_empty())
+                        .map(|(s, l)| (TierUnit::Stripe { ino, stripe: *s, version: l.version }, l.nodes.clone())),
+                );
             }
         }
+        self.copy_packed(view, ino, to_copy, &p.target, budget, rep).await;
+        let n = self.release_stripes(ino, to_release, rep, 0).await;
+        rep.released_units += n;
         Ok(())
     }
 
-    /// Copy stripe versions of one group into one object (`old`: the object
-    /// they're being moved out of, when compacting). Returns bytes uploaded.
+    /// Copy stripe versions of a volume into objects of at most
+    /// `OBJECT_BYTES`, in stripe order, within `budget`.
+    async fn copy_packed(&mut self, view: &TierView, ino: u64, mut members: Vec<(u64, StripeLoc)>, target: &str, budget: &mut u64, rep: &mut PassReport) {
+        if members.is_empty() {
+            return;
+        }
+        let sb = match self.client_for(ino).await {
+            Ok(d) => d.layout().stripe_bytes() as u64,
+            Err(e) => {
+                rep.errors.push(format!("volume {ino}: {e}"));
+                return;
+            }
+        };
+        members.sort_by_key(|(s, l)| (*s, l.version));
+        let per_object = (OBJECT_BYTES / sb).max(1) as usize;
+        for pack in members.chunks(per_object) {
+            if *budget == 0 {
+                break;
+            }
+            match self.copy_group(view, ino, pack[0].0, pack, target, None).await {
+                Ok(bytes) => {
+                    *budget = budget.saturating_sub(bytes);
+                    rep.copied_units += pack.len();
+                    rep.objects_written += 1;
+                    rep.copied_bytes += bytes;
+                }
+                Err(e) => rep.errors.push(format!("volume {ino} stripes from {}: {e}", pack[0].0)),
+            }
+        }
+    }
+
+    /// Release copied stripe versions (batched ops; conditional on their
+    /// nodes). Schedules their chunks for deletion, each version counted as
+    /// `bytes_each` toward pending frees. Returns versions released.
+    async fn release_stripes(&mut self, ino: u64, rel: Vec<(TierUnit, Vec<u32>)>, rep: &mut PassReport, bytes_each: u64) -> usize {
+        let mut done = 0;
+        for batch in rel.chunks(RELEASE_BATCH) {
+            match self.meta.tier_release(batch.to_vec()).await {
+                Ok(()) => {
+                    let chunks = batch
+                        .iter()
+                        .flat_map(|(u, nodes)| {
+                            let TierUnit::Stripe { ino, stripe, version } = *u else { unreachable!() };
+                            nodes.iter().enumerate().filter(|(_, &n)| n != NO_NODE).map(move |(i, &n)| {
+                                (n, ChunkId { stripe: StripeId { inode: ino, stripe }, version, index: i as u8 })
+                            })
+                        })
+                        .collect();
+                    self.doomed.push((Instant::now(), chunks, bytes_each * batch.len() as u64));
+                    done += batch.len();
+                }
+                Err(ClientError::Fs(FsError::Stale | FsError::Busy)) => {} // changed meanwhile: next pass
+                Err(e) => rep.errors.push(format!("release volume {ino}: {e}")),
+            }
+        }
+        done
+    }
+
+    /// Copy stripe versions into one object, named after its first stripe
+    /// `g` (`old`: the object they're being moved out of, when compacting).
+    /// Returns bytes uploaded.
     async fn copy_group(&mut self, view: &TierView, ino: u64, g: u64, members: &[(u64, StripeLoc)], target: &str, old: Option<&str>) -> Result<u64, TierError> {
         let s3 = self.s3(target, &view.targets).await?;
         let t = view.targets.iter().find(|(n, _)| n == target).unwrap().1.clone();
@@ -671,7 +725,11 @@ impl Mover {
             up.abort().await;
             return Err(e);
         }
-        self.own_reads.insert((ino, 'g', g), (started, owfs_s3::time::now_secs()));
+        let us = self.unit_size.get(&ino).copied().unwrap_or(1);
+        let done = owfs_s3::time::now_secs();
+        for (s, _) in members {
+            self.own_reads.insert((ino, 'u', s / us), (started, done));
+        }
         let (tail, _) = idx.encode();
         up.write(&tail).await.map_err(tier::s3_err)?;
         let len = up.finish().await.map_err(tier::s3_err)?;
@@ -727,7 +785,9 @@ impl Mover {
                         let Some(&(owner, stripe, _)) = ms.first() else { continue };
                         // Every member is one owner's group (objects are per group).
                         let locs: Vec<(u64, StripeLoc)> = ms.iter().map(|(_, s, l)| (*s, l.clone())).collect();
-                        match self.copy_group(view, owner, stripe / TIER_GROUP_STRIPES, &locs, &name, Some(&o.key)).await {
+                        let _ = stripe;
+                        let first = locs.iter().map(|(s, _)| *s).min().unwrap_or(0);
+                        match self.copy_group(view, owner, first, &locs, &name, Some(&o.key)).await {
                             Ok(_) => rep.compacted_objects += 1,
                             Err(e) => rep.errors.push(format!("compact {}: {e}", o.key)),
                         }

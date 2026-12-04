@@ -55,6 +55,19 @@ EACCES), volumes in a filesystem (`fs/vol`, `$OWFS_FS`), `owfsctl
 fs|tenant|token|whoami`. One new level (LEVEL_TENANCY). Design agreed with
 metashard ([design-tenancy.md](design-tenancy.md)).
 
+**RDMA, round 4:** one shared receive queue per device on the server and
+one registered payload pool per device and role (was a ring and a 32 MiB
+pool per connection on each side): pinned memory at 32 volumes 10.3 GiB →
+2.1 GiB (clients) and 10.3 GiB → 1.3 GiB (chunk servers), same throughput.
+ublk zero-copy into RDMA memory checked against the kernel 7.0 UAPI and
+ruled out (the server never gets the request pages; see design-rdma.md).
+Mistake: my benchmark script took the deploy lock inside `remote.sh bench`;
+stopping it left its `flock` child holding the dev lock while waiting for
+the deploy lock, deadlocking the server with the Proxmox lab. The MTU
+script now runs on its own and takes deploy lock, then dev lock, with
+bounded waits (remote.sh itself no longer leaks the lock fd: phase2
+5568c27).
+
 **RDMA, round 3 (ublk + metrics):** `owfs-ublk` uses ublk user copy
 (pread/pwrite on the char device into the session's own buffers; tag-buffer
 mode stays as fallback / `OWFS_UBLK_COPY=kernel`), min(4, cores) queues by
@@ -338,6 +351,16 @@ the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
 
+**Observability (observe).** New crate `owfs-metrics` (std only: sharded
+atomic counters, log2 histograms, registries, Prometheus text, tiny HTTP
+server, node_exporter textfile). `/metrics` on the metadata service (Raft
+state, proposal latency by op, HTTP by route), chunk servers (shard ops,
+bytes, latency, errors by op and transport; RDMA counters), the manager
+(passes, repairs, cluster status incl. rebuild progress) and nbd/ublk
+(per-volume I/O, stripe cache hits). Cluster event log in the replicated
+metadata (`Op::Event`, level `LEVEL_EVENTS`, newest 10 000; `owfsctl
+events`). 21 Prometheus alert rules in packaging/prometheus. Web UI on
+`owfs-manager --http` (default 127.0.0.1:7300). Docs: monitoring.md.
 **Protocol gateways, round 1 (agent gateway):** design in
 [design-gateways.md](design-gateways.md). New crates: `owfs-vfs`
 (protocol-neutral inode API + in-memory `MemFs` with POSIX permissions,
