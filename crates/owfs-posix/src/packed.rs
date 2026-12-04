@@ -153,7 +153,15 @@ async fn write_segments(log: &FileLog, ps: &[Pending]) -> Result<Vec<Vec<(u64, F
                     blocks = 0;
                     continue;
                 }
-                let n = (rest.len() / BU).min(cap);
+                // Don't split a run that a fresh segment would hold whole
+                // (one extent instead of two); only bigger runs split.
+                let want = rest.len() / BU;
+                if want > cap && !seg.is_empty() && want <= log.capacity(1) {
+                    append(log, ps, &mut seg, &mut out).await?;
+                    blocks = 0;
+                    continue;
+                }
+                let n = want.min(cap);
                 seg.push((i, blk, &rest[..n * BU]));
                 blocks += n;
                 blk += n as u64;
