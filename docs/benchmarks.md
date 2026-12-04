@@ -1268,3 +1268,22 @@ a second (run-to-run spread is about ±5 %). Decision W6 (keep a Raft log
 per group, docs/design-metashard.md) stands; the gain from sharding comes
 from adding groups and servers, not from a cheaper log.
 
+### Reads right after a burst of random writes (2026-12-04)
+
+poll saw qd64 reads right after random writes at 244k against 339k
+reads-only (8 volumes, ublk). In-process (volbench `randread2`: random
+reads again after `randwrite`; 2 GiB volume, 3+2, qd64):
+
+| | before the writes | after the writes | CPU/IO client / server |
+|---|---|---|---|
+| base phase2 f55270a | 110.1k | 88.0k (−20%) | |
+| readpath | 121–122k | 92.7–95.2k (−23%) | 31 → 36 µs / 50 → 55 µs |
+
+The drop is not readpath's: base shows it too, and readpath stays +5%
+ahead after the writes. Hedging is not it either (same drop with it off).
+Nor is the session tick or cleaner: the tick held the cache lock 5 times,
+0.17 s in all, and no cleaning ran. Both client and server pay about 5 µs
+more per read, consistent with fragmentation: ~1.2M single-block extents
+in the client's map, and many more small chunks for the chunk servers to
+index. Not chased further yet.
+
