@@ -154,8 +154,7 @@ NIC.
      TCP port + 2000). Server and client both refuse loopback and any
      interface carrying the default route unless `--xdp-force` or
      `OWFS_XDP=force` is set; scripts never set either.
-   - Known limits: one RX queue per endpoint (veth/VF; a multi-queue NIC
-     needs one XSK per queue, step 4); IPv4 only; one XDP program per
+   - Known limits: IPv4 only; one XDP program per
      interface, so a client and a chunk server can't both use owx on the same
      interface (the client falls back to TCP); a response is copied into one
      buffer before it is fragmented.
@@ -182,6 +181,14 @@ NIC.
    timeouts: 6 timeouts, 5 spurious, 6 frames resent in a bidirectional
    run that used to resend whole windows), DATA handled straight from the
    UMEM frame, and the payload size follows the interface MTU (up to a UMEM
-   frame). Still open: one XSK per queue for multi-queue NICs, and a VF
-   (zero-copy, real wire) for numbers that mean something.
+   frame). Multi-queue: an endpoint opens one AF_XDP socket per RX queue
+   (all of them by default, `EndpointConfig::queues` to choose; count from
+   ethtool channels), each with its share of the UMEM (frames split over
+   the queues, at least 1024 each). One I/O thread drives them all; a
+   connection sends on the queue its CONNECT arrived on (server) or on
+   `id % queues` (client). Tested on a 4-queue veth pair, where queue i
+   on one end delivers to queue i on the other: 16 connections spread over
+   the queues, and the test fails when the server serves queue 0 only.
+   Still open: a VF (zero-copy, real wire) for numbers that mean something,
+   and an I/O thread per queue if one thread becomes the limit.
 5. DPDK behind the feature.

@@ -48,7 +48,11 @@ pub struct EndpointConfig {
     /// UDP port: 0 picks a free one (clients).
     pub port: u16,
     pub mode: Mode,
-    pub queue: u32,
+    /// Receive queues to serve, one AF_XDP socket each; empty = every RX
+    /// queue of the interface. A NIC spreads flows over its queues (RSS),
+    /// and an owx frame arriving on a queue without a socket goes to the
+    /// kernel instead (ICMP port unreachable).
+    pub queues: Vec<u32>,
     pub xsk: XskConfig,
     /// owx settings. `mtu_payload` is a cap, lowered to what the interface
     /// MTU and a UMEM frame hold (`new` sets no cap: the interface decides,
@@ -67,7 +71,7 @@ impl EndpointConfig {
             ip,
             port,
             mode: Mode::Auto,
-            queue: 0,
+            queues: Vec::new(),
             xsk: XskConfig::default(),
             conn: Config { mtu_payload: u16::MAX as usize, ..Config::default() },
             connect_retry: Duration::from_millis(50),
@@ -174,6 +178,8 @@ pub struct Endpoint {
     pub local: SocketAddrV4,
     pub mac: [u8; 6],
     pub native: bool,
+    /// Receive queues served (one AF_XDP socket each).
+    pub queues: usize,
     /// Reserves the UDP port against kernel users while we own it.
     _port: UdpSocket,
 }
@@ -196,10 +202,20 @@ impl Endpoint {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: MTU {mtu} too small for owx", cfg.ifname)));
         }
         cfg.conn.mtu_payload = cfg.conn.mtu_payload.min(fit);
+        let queues = if cfg.queues.is_empty() { (0..rx_queues(&cfg.ifname)).collect() } else { cfg.queues.clone() };
+        if let Some(q) = queues.iter().find(|&&q| q >= 64) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: queue {q}: owx serves queues 0..63", cfg.ifname)));
+        }
         let mut prog = Program::attach(&cfg.ifname, port, cfg.mode)?;
-        let xsk = Xsk::open(&cfg.ifname, cfg.queue, &cfg.xsk)?;
-        prog.add_socket(cfg.queue, &xsk)?;
+        let xcfg = per_queue(&cfg.xsk, queues.len());
+        let mut xsks = Vec::with_capacity(queues.len());
+        for &q in &queues {
+            let x = Xsk::open(&cfg.ifname, q, &xcfg)?;
+            prog.add_socket(q, &x)?;
+            xsks.push(x);
+        }
         let native = prog.native;
+        let nq = xsks.len();
         let (cmds, cmd_rx) = mpsc::channel();
         let shared = Arc::new(Shared { cmds, wake: EventFd::new()? });
         let stop = Arc::new(AtomicBool::new(false));
@@ -207,7 +223,7 @@ impl Endpoint {
             cfg,
             local,
             mac,
-            xsk,
+            xsks,
             _prog: prog,
             shared: shared.clone(),
             cmd_rx,
@@ -221,7 +237,7 @@ impl Endpoint {
             rng: seed(),
         };
         let thread = std::thread::Builder::new().name(format!("owx-{port}")).spawn(move || io.run())?;
-        Ok(Endpoint { shared, stop, thread: Some(thread), local, mac, native, _port: port_sock })
+        Ok(Endpoint { shared, stop, thread: Some(thread), local, mac, native, queues: nq, _port: port_sock })
     }
 
     /// Open a connection to `peer` (next hop `dst_mac`) with this CONNECT;
@@ -255,6 +271,9 @@ impl Drop for Endpoint {
 struct Slot {
     conn: Conn,
     path: Path,
+    /// The socket (queue) this connection sends on: where its CONNECT came
+    /// in (server), or picked from its id (client).
+    q: usize,
     events: tmpsc::UnboundedSender<Event>,
     last_rx: u64,
     last_ka: u64,
@@ -265,6 +284,7 @@ struct Slot {
 
 struct Opening {
     dst_mac: [u8; 6],
+    q: usize,
     payload: Vec<u8>,
     isn: u32,
     next_try: u64,
@@ -277,7 +297,8 @@ struct Io {
     cfg: EndpointConfig,
     local: SocketAddrV4,
     mac: [u8; 6],
-    xsk: Xsk,
+    /// One per receive queue; a connection sends on one of them (`Slot::q`).
+    xsks: Vec<Xsk>,
     _prog: Program,
     shared: Arc<Shared>,
     cmd_rx: mpsc::Receiver<Cmd>,
@@ -285,8 +306,8 @@ struct Io {
     server: Option<(Authorizer, tmpsc::UnboundedSender<Incoming>)>,
     conns: HashMap<Key, Slot>,
     opening: HashMap<Key, Opening>,
-    /// Control frames waiting for TX room: (path, kind, conn, payload).
-    control_q: Vec<(Path, Kind, u32, Vec<u8>)>,
+    /// Control frames waiting for TX room: (socket, path, kind, conn, payload).
+    control_q: Vec<(usize, Path, Kind, u32, Vec<u8>)>,
     start: Instant,
     ip_id: u16,
     rng: u64,
@@ -313,7 +334,9 @@ impl Io {
             let now = self.now();
             self.timers(now);
             busy |= self.transmit(now);
-            self.xsk.flush();
+            for x in &mut self.xsks {
+                x.flush();
+            }
             if !busy {
                 self.sleep();
             }
@@ -338,12 +361,12 @@ impl Io {
         }
         let wait = next - now;
         let ts = libc::timespec { tv_sec: (wait / 1_000_000) as libc::time_t, tv_nsec: ((wait % 1_000_000) * 1000) as libc::c_long };
-        let mut fds = [
-            libc::pollfd { fd: self.xsk.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: self.shared.wake.0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-        ];
-        unsafe { libc::ppoll(fds.as_mut_ptr(), 2, &ts, std::ptr::null()) };
-        if fds[1].revents != 0 {
+        let mut fds: Vec<libc::pollfd> = std::iter::once(self.shared.wake.0.as_raw_fd())
+            .chain(self.xsks.iter().map(|x| x.as_raw_fd()))
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+            .collect();
+        unsafe { libc::ppoll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, &ts, std::ptr::null()) };
+        if fds[0].revents != 0 {
             self.shared.wake.drain();
         }
     }
@@ -370,7 +393,8 @@ impl Io {
                     let mut payload = req.encode().to_vec();
                     payload.extend_from_slice(&isn.to_le_bytes());
                     let now = self.now();
-                    self.opening.insert(key, Opening { dst_mac, payload, isn, next_try: now, deadline: now + us(timeout), events, reply });
+                    let q = key.1 as usize % self.xsks.len();
+                    self.opening.insert(key, Opening { dst_mac, q, payload, isn, next_try: now, deadline: now + us(timeout), events, reply });
                 }
             }
         }
@@ -384,7 +408,7 @@ impl Io {
         (self.rng >> 16) as u32
     }
 
-    fn receive(&mut self, buf: &mut Vec<(Path, Header, Vec<u8>)>) -> bool {
+    fn receive(&mut self, buf: &mut Vec<(usize, Path, Header, Vec<u8>)>) -> bool {
         // DATA and ACK of open connections go straight from the UMEM frame
         // into `Conn` (which copies a DATA payload once, into its message).
         // Anything else needs all of `self`: copied out and handled after
@@ -394,28 +418,31 @@ impl Io {
         let now = self.now();
         let conns = &mut self.conns;
         let mut touched = Vec::new();
-        let n = self.xsk.recv(|f| {
-            let Some((src_mac, src, dst, payload)) = frame::parse(f) else { return };
-            if dst != local {
-                return;
-            }
-            let Ok((h, p)) = Header::decode(payload) else { return };
-            if matches!(h.kind, Kind::Data | Kind::Ack) && buf.is_empty() {
-                if let Some(s) = conns.get_mut(&(src, h.conn)) {
-                    s.conn.on_frame(&h, p, now);
-                    s.last_rx = now;
-                    if h.kind == Kind::Data && touched.last() != Some(&(src, h.conn)) {
-                        touched.push((src, h.conn));
-                    }
+        let mut n = 0;
+        for (qi, xsk) in self.xsks.iter_mut().enumerate() {
+            n += xsk.recv(|f| {
+                let Some((src_mac, src, dst, payload)) = frame::parse(f) else { return };
+                if dst != local {
+                    return;
                 }
-                return;
-            }
-            buf.push((Path { src_mac: mac, dst_mac: src_mac, src: local, dst: src }, h, p.to_vec()));
-        });
+                let Ok((h, p)) = Header::decode(payload) else { return };
+                if matches!(h.kind, Kind::Data | Kind::Ack) && buf.is_empty() {
+                    if let Some(s) = conns.get_mut(&(src, h.conn)) {
+                        s.conn.on_frame(&h, p, now);
+                        s.last_rx = now;
+                        if h.kind == Kind::Data && touched.last() != Some(&(src, h.conn)) {
+                            touched.push((src, h.conn));
+                        }
+                    }
+                    return;
+                }
+                buf.push((qi, Path { src_mac: mac, dst_mac: src_mac, src: local, dst: src }, h, p.to_vec()));
+            });
+        }
         if n == 0 {
             return false;
         }
-        for (path, h, p) in buf.drain(..) {
+        for (qi, path, h, p) in buf.drain(..) {
             let key = (path.dst, h.conn);
             match h.kind {
                 Kind::Data | Kind::Ack => {
@@ -427,7 +454,7 @@ impl Io {
                         }
                     }
                 }
-                Kind::Connect => self.on_connect(key, path, &p, now),
+                Kind::Connect => self.on_connect(qi, key, path, &p, now),
                 Kind::Accept => {
                     if let Some(o) = self.opening.remove(&key) {
                         if p.len() < 6 {
@@ -438,7 +465,7 @@ impl Io {
                         let peer_isn = u32::from_le_bytes(p[2..6].try_into().unwrap());
                         let conn = Conn::new(self.cfg.conn.clone(), h.conn, o.isn, peer_isn);
                         let path = Path { dst_mac: o.dst_mac, ..path };
-                        self.conns.insert(key, Slot { conn, path, events: o.events, last_rx: now, last_ka: now, closing: false, accept: None });
+                        self.conns.insert(key, Slot { conn, path, q: o.q, events: o.events, last_rx: now, last_ka: now, closing: false, accept: None });
                         let _ = o.reply.send(Ok(version));
                     }
                 }
@@ -470,10 +497,11 @@ impl Io {
         true
     }
 
-    fn on_connect(&mut self, key: Key, path: Path, p: &[u8], now: u64) {
+    fn on_connect(&mut self, q: usize, key: Key, path: Path, p: &[u8], now: u64) {
         if let Some(s) = self.conns.get(&key) {
             if let Some(a) = s.accept {
-                self.control(path, Kind::Accept, key.1, a.to_vec()); // our ACCEPT got lost
+                let q = s.q;
+                self.control(q, path, Kind::Accept, key.1, a.to_vec()); // our ACCEPT got lost
             }
             return;
         }
@@ -494,20 +522,20 @@ impl Io {
                     return; // server going away
                 }
                 let conn = Conn::new(self.cfg.conn.clone(), key.1, isn, peer_isn);
-                self.conns.insert(key, Slot { conn, path, events: etx, last_rx: now, last_ka: now, closing: false, accept: Some(a) });
-                self.control(path, Kind::Accept, key.1, a.to_vec());
+                self.conns.insert(key, Slot { conn, path, q, events: etx, last_rx: now, last_ka: now, closing: false, accept: Some(a) });
+                self.control(q, path, Kind::Accept, key.1, a.to_vec());
             }
             Err(status) => {
                 let mut r = vec![status as u8];
                 r.extend_from_slice(&crate::PROTO_MAX.to_le_bytes());
-                self.control(path, Kind::Reject, key.1, r);
+                self.control(q, path, Kind::Reject, key.1, r);
             }
         }
     }
 
     /// Queue a control frame (sent before data at the next transmit).
-    fn control(&mut self, path: Path, kind: Kind, conn: u32, payload: Vec<u8>) {
-        self.control_q.push((path, kind, conn, payload));
+    fn control(&mut self, q: usize, path: Path, kind: Kind, conn: u32, payload: Vec<u8>) {
+        self.control_q.push((q, path, kind, conn, payload));
     }
 
     fn timers(&mut self, now: u64) {
@@ -530,7 +558,7 @@ impl Io {
         for (key, graceful) in ended {
             let s = self.conns.remove(&key).unwrap();
             if graceful {
-                self.control(s.path, Kind::Close, key.1, vec![]);
+                self.control(s.q, s.path, Kind::Close, key.1, vec![]);
                 let _ = s.events.send(Event::Closed(io::Error::new(io::ErrorKind::ConnectionAborted, "owx connection closed")));
             } else {
                 let _ = s.events.send(Event::Closed(io::Error::new(io::ErrorKind::TimedOut, "owx peer silent")));
@@ -543,26 +571,26 @@ impl Io {
                 expired.push(*key);
             } else if now >= o.next_try {
                 o.next_try = now + us(self.cfg.connect_retry);
-                retry.push((Path { src_mac: self.mac, dst_mac: o.dst_mac, src: self.local, dst: key.0 }, key.1, o.payload.clone()));
+                retry.push((o.q, Path { src_mac: self.mac, dst_mac: o.dst_mac, src: self.local, dst: key.0 }, key.1, o.payload.clone()));
             }
         }
         for key in expired {
             let o = self.opening.remove(&key).unwrap();
             let _ = o.reply.send(Err(io::Error::new(io::ErrorKind::TimedOut, "owx connect timeout")));
         }
-        for (path, conn, payload) in retry {
-            self.control(path, Kind::Connect, conn, payload);
+        for (q, path, conn, payload) in retry {
+            self.control(q, path, Kind::Connect, conn, payload);
         }
     }
 
     fn transmit(&mut self, now: u64) -> bool {
         let mut sent = false;
         // Control frames first.
-        while let Some((path, kind, conn, payload)) = self.control_q.first().cloned() {
+        while let Some((q, path, kind, conn, payload)) = self.control_q.first().cloned() {
             let h = Header { flags: 0, kind, conn, seq: 0, ack: 0, sack: 0, len: payload.len() as u16, win: 0 };
             self.ip_id = self.ip_id.wrapping_add(1);
             let id = self.ip_id;
-            let ok = self.xsk.send_with(|f| {
+            let ok = self.xsks[q].send_with(|f| {
                 h.encode(&mut f[HEADERS..]);
                 f[HEADERS + HEADER_LEN..HEADERS + HEADER_LEN + payload.len()].copy_from_slice(&payload);
                 frame::write_headers(f, &path, HEADER_LEN + payload.len(), id)
@@ -573,17 +601,22 @@ impl Io {
             self.control_q.remove(0);
             sent = true;
         }
-        // Then each connection in turn, a burst at a time, while TX has room.
+        // Then each connection in turn, a burst at a time, while its
+        // socket's TX has room.
         const BURST: usize = 32;
+        let mut full = vec![false; self.xsks.len()];
         let mut progress = true;
         while progress {
             progress = false;
             for s in self.conns.values_mut() {
+                if full[s.q] {
+                    continue;
+                }
                 for _ in 0..BURST {
                     let mut wrote = false;
                     let path = s.path;
                     let id = self.ip_id.wrapping_add(1);
-                    let ok = self.xsk.send_with(|f| match s.conn.poll_transmit(now, &mut f[HEADERS..]) {
+                    let ok = self.xsks[s.q].send_with(|f| match s.conn.poll_transmit(now, &mut f[HEADERS..]) {
                         Some(n) => {
                             wrote = true;
                             frame::write_headers(f, &path, n, id)
@@ -591,7 +624,9 @@ impl Io {
                         None => 0,
                     });
                     if !ok {
-                        return true; // TX full: come back after completions
+                        full[s.q] = true; // TX full: come back after completions
+                        sent = true;
+                        break;
                     }
                     if !wrote {
                         break;
@@ -607,7 +642,7 @@ impl Io {
 
     fn shutdown(&mut self) {
         for (key, s) in std::mem::take(&mut self.conns) {
-            self.control(s.path, Kind::Close, key.1, vec![]);
+            self.control(s.q, s.path, Kind::Close, key.1, vec![]);
             let _ = s.events.send(Event::Closed(io::Error::new(io::ErrorKind::BrokenPipe, "owx endpoint stopped")));
         }
         for (_, o) in std::mem::take(&mut self.opening) {
@@ -615,8 +650,45 @@ impl Io {
         }
         let now = self.now();
         self.transmit(now);
-        self.xsk.flush();
+        for x in &mut self.xsks {
+            x.flush();
+        }
     }
+}
+
+/// Receive queues of `ifname` (ethtool channels: combined + rx-only; 1 when
+/// the driver doesn't say). An ioctl rather than sysfs: it answers for the
+/// calling thread's network namespace.
+pub fn rx_queues(ifname: &str) -> u32 {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Channels {
+        cmd: u32,
+        max_rx: u32,
+        max_tx: u32,
+        max_other: u32,
+        max_combined: u32,
+        rx: u32,
+        tx: u32,
+        other: u32,
+        combined: u32,
+    }
+    const ETHTOOL_GCHANNELS: u32 = 0x3c;
+    let mut ch = Channels { cmd: ETHTOOL_GCHANNELS, ..Default::default() };
+    let mut ifr = ifreq(ifname);
+    ifr.ifr_ifru.ifru_data = &mut ch as *mut Channels as *mut libc::c_char;
+    match ioctl_sock(libc::SIOCETHTOOL, &mut ifr, "ETHTOOL_GCHANNELS") {
+        Ok(()) => (ch.combined + ch.rx).max(1),
+        Err(_) => 1,
+    }
+}
+
+/// One queue's share of the socket memory: the frames split over the
+/// queues (a power of two, at least 1024 each), rings to match.
+fn per_queue(x: &XskConfig, queues: usize) -> XskConfig {
+    let frames = (x.frames / queues.max(1) as u32).max(1024).min(x.frames);
+    let frames = 1u32 << (31 - frames.leading_zeros());
+    XskConfig { frames, ring: x.ring.min(frames / 2), ..x.clone() }
 }
 
 fn seed() -> u64 {
