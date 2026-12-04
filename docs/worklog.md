@@ -2,6 +2,20 @@
 
 ## 2026-12-04
 
+**Cleaner v2 in steady state (cleaner agent):** before/after with
+`examples/steadybench` (docs/benchmarks.md): the v1 cleaner wedges within
+3–6 s of random overwrites at every fill; v2 sustains 107.5 / 51.1 / 17.8
+MiB/s of 4k (440 / 204 / 60 MiB/s of 64k) at 50 / 70 / 85% fill. Getting
+85% to hold took: a stripe view of free space (fullest node), a reserve for
+two map checkpoints, the gate opening only when there's no garbage (not
+when no victim qualifies yet), freeing victims an existing checkpoint
+covers without a new one (the checkpoint per batch ate the whole gain),
+budget-paced writes instead of a hysteresis gate, and passes sized by what
+they move. Tests: concurrent cleaner model tests (one frees only
+checkpoint-covered victims, zeroes included, replay every round),
+`stripe_usage`, session gate tests. Also found the D1 eject data loss's
+likely cause in drain (board post).
+
 **reduce, codec measurements:** `reducebench` on the dev server, first GiB
 of a VM image / a pgbench-shaped SQLite DB / logs. The VM image is 91 %
 zero blocks (zeros alone ~11×, compression of the rest 1.5-1.6×). The DB
@@ -82,6 +96,22 @@ NBD device (`nbd-client -L`, then `NBD_SET_SIZE`), but owfs-nbd keeps the
 volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
+
+**Segment cleaner v2 + steady-state benchmark (cleaner agent):** new
+`examples/steadybench` (fill a segment volume to 50/70/85% of raw, overwrite
+at random, report throughput, write amplification, cleaner rate, space and
+CPU per interval) and counters (`SegVolume::stats`, `Session::seg_stats`).
+The v1 cleaner ran in the lease tick under the exclusive cache lock, one
+48 MiB epoch per 3.3 s, a full map checkpoint per pass, and read live
+blocks one run at a time: it can't keep up with random writes and stalls
+I/O. v2: background task, relocation under the shared lock with a
+per-block staleness check, cost-benefit victims, whole-shard victim reads,
+cleaner-only segments, frees batched behind (map-size-paced) checkpoints,
+pacing from cluster free space, a write gate under 2% free. Reading the
+code found that freeing without a checkpoint would resurrect TRIMmed data
+on replay (holes live only in the map). New test: cleaner steps
+interleaved with writes/zeroes against a model, replay checked every round
+(10 seeds). Numbers: docs/benchmarks.md once exclusive runs are allowed.
 
 **Proxmox VE lab + plugin validation on real PVE 9 (pvelab):** two nested
 PVE 9.3 nodes on the dev server (`scripts/pvelab/`: unattended install from

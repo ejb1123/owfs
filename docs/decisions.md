@@ -366,6 +366,25 @@ Reads go through the volume session, so backups work for both layouts and
 need no cluster level. Rejected: shipping raw chunk-server shards (ties
 the backup to the layout and node set: useless for DR into another cluster).
 
+### 2026-12-03 — Segment cleaner: concurrent relocation, frees behind checkpoints, space-driven pacing
+The v1 cleaner ran inside the lease tick with the cache locked
+exclusively, one epoch per 3.3 s tick (~15 MiB/s of log at 3+2 / 64 KiB),
+so sustained random writes outran it and guest I/O stalled during every
+pass. It now runs as its own task, holding the cache lock shared and only
+per batch. Relocation is made safe against concurrent writes by a check at
+insertion (map still points at the copy read, nothing newer pending, cut or
+zeroed) instead of by excluding writers; relocated blocks get segments of
+their own, so log order still puts later guest writes after them.
+Rejected: skipping the checkpoint before `EpochFree` (looked safe for data
+blocks since replay ends at the newest copy, but TRIM holes exist only in
+the map: replaying from an older checkpoint past a freed hole segment
+resurrects the data under it). Frees wait for a checkpoint instead, and
+checkpoints are paced by map size, not by segment count. Pacing reads
+cluster free space from the chunk servers, not a per-volume budget: space
+is shared, and the cleaner should cost nothing while there's plenty.
+Victim choice is LFS cost-benefit; age is measured in epochs (a log
+position), not wall time, so it needs no new metadata.
+
 ### 2026-12-03 — SPDK: a C shim, static whole-archive linking, a feature on the chunk server
 The SPDK backend (K2) is crate `owfs-spdk` behind feature `spdk`, plugged
 into the existing `IoEngine` as one more `IoQueue` through a new
@@ -438,6 +457,22 @@ for up to one back-off (≤ 10 s); its shards are read degraded meanwhile.
 Reads get a shorter timeout (3 s) than writes (10 s), because a reader can
 fall back to other shards. A put may legitimately wait behind a group commit
 on a loaded drive.
+
+### 2026-12-04 — Cleaner frees victims a checkpoint already covers; writes paced by a budget
+At 85% fill, freeing behind a checkpoint per batch cost as much space as
+cleaning won back: a randomly overwritten map is ~40 B per 4k block
+(20–50 MB per dump) and victims are ~87% live. A victim older than the
+latest checkpoint's epoch needs no new one: that map holds its holes,
+replay starts after it, and its live blocks were relocated and checked
+empty. Those are freed every cleaner step; newer victims wait for a
+checkpoint until their net gain covers two dumps. Guest writes near full
+are metered by a per-poll budget (free above 5% + two checkpoints) rather
+than an open/closed gate with hysteresis: the band starved writes for
+seconds, then released them in bursts. Free space is the fullest node's:
+every epoch puts a shard on each of its nodes. Rejected: re-emitting a
+victim's still-valid holes into the log so any victim can be freed without
+a checkpoint (needs summary reads of every victim segment, even empty
+ones; the age-first victim order makes it unnecessary in practice).
 
 ### 2026-12-04 — Placement by L3 domain; polling modes stay opt-in
 Small-I/O CPU is dominated by tokio-worker hops, not the I/O driver (qd1
