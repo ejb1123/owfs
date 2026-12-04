@@ -415,28 +415,41 @@ impl Host {
 /// Bind the daemon's socket, root-only. A socket file nobody answers on is
 /// left over from a daemon that died: replace it. One that answers means a
 /// daemon already runs.
+///
+/// No window in which others could connect, whatever the umask, and no
+/// process-wide state touched (a temporary umask raced with other threads):
+/// the socket is bound inside a fresh 0700 directory, made 0600, then
+/// hard-linked into place (`link` fails if the path exists, so two daemons
+/// starting at once can't both win).
 fn bind(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let in_use = || {
+        std::io::Error::new(std::io::ErrorKind::AddrInUse, format!("a host daemon already serves {}", path.display()))
+    };
     if path.exists() {
         if UnixStream::connect(path).is_ok() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AddrInUse,
-                format!("a host daemon already serves {}", path.display()),
-            ));
+            return Err(in_use());
         }
         std::fs::remove_file(path)?;
     }
-    // Created root-only (umask 0o177), so there is no window in which
-    // others could connect, whatever umask the daemon was started with
-    // (still single-threaded here); the chmod is a backstop.
-    let old = unsafe { libc::umask(0o177) };
-    let bound = std::os::unix::net::UnixListener::bind(path);
-    unsafe { libc::umask(old) };
-    let l = bound?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let name = path.file_name().map_or_else(|| "sock".into(), |n| n.to_string_lossy().into_owned());
+    let private = dir.join(format!(".{name}.{}.bind", std::process::id()));
+    let _ = std::fs::remove_dir_all(&private); // ours, from an earlier attempt
+    // 0700 and the umask can only take bits away: private from the start.
+    std::fs::DirBuilder::new().mode(0o700).create(&private)?;
+    let inner = private.join("s");
+    let placed = (|| {
+        let l = std::os::unix::net::UnixListener::bind(&inner)?;
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o600))?;
+        match std::fs::hard_link(&inner, path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(in_use()),
+            r => r.map(|()| l),
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&private);
+    let l = placed?;
     l.set_nonblocking(true)?;
     Ok(l)
 }
@@ -597,16 +610,18 @@ mod tests {
         assert!(!is_host_cmdline(&[]));
     }
 
-    fn temp_sock(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("owfs-ublk-host-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        d.join("sub").join("host.sock")
+    /// A socket path in a fresh directory of this test's own (removed with
+    /// the guard); `sub` doesn't exist yet, as /run/owfs may not.
+    fn temp_sock() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub").join("host.sock");
+        (d, p)
     }
 
     #[test]
     fn bind_replaces_a_stale_socket_but_not_a_live_one() {
         use std::os::unix::fs::PermissionsExt;
-        let p = temp_sock("bind");
+        let (_dir, p) = temp_sock();
         let live = bind(&p).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         let e = bind(&p).unwrap_err();
@@ -614,7 +629,32 @@ mod tests {
         drop(live); // the file stays, nobody answers: stale
         assert!(p.exists());
         let _again = bind(&p).unwrap();
-        let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
+        // The private directory it bound in is gone.
+        let left: Vec<_> = std::fs::read_dir(p.parent().unwrap()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, [std::ffi::OsString::from("host.sock")]);
+    }
+
+    /// Many binds at once on other threads (as tests and a busy daemon
+    /// do): none fails, each socket is 0600. A process-wide umask switch
+    /// here once made a parallel test's bind fail with PermissionDenied.
+    #[test]
+    fn binds_on_many_threads_at_once_all_succeed() {
+        use std::os::unix::fs::PermissionsExt;
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..25 {
+                        let (_dir, p) = temp_sock();
+                        let l = bind(&p).unwrap();
+                        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+                        drop(l);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
     }
 
     /// The daemon's socket loop with no ublk devices: list, wait for an
@@ -622,7 +662,7 @@ mod tests {
     #[test]
     fn daemon_answers_list_and_wait() {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let p = temp_sock("daemon");
+        let (_dir, p) = temp_sock();
         let l = bind(&p).unwrap();
         let listener = {
             let _g = rt.enter();
@@ -678,7 +718,6 @@ mod tests {
             write_through: false,
         }));
         assert_eq!(r, Reply::err(CLOSING));
-        let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
     }
 
     #[test]
@@ -712,7 +751,7 @@ mod tests {
     /// after the wait instead of hanging it.
     #[test]
     fn map_falls_back_without_a_daemon_and_gives_up_on_a_wedged_one() {
-        let p = temp_sock("map");
+        let (_dir, p) = temp_sock();
         std::env::set_var(SOCK_ENV, &p);
         let o = MapOpts { meta: "http://m".into(), export: "v".into(), queues: 1, depth: 8, max_io: 4096, max_dirty: 1 };
         assert_eq!(try_map(&o, false), None, "nothing listens: serve it in-process");
@@ -723,6 +762,5 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         drop(wedged);
         std::env::remove_var(SOCK_ENV);
-        let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
     }
 }
