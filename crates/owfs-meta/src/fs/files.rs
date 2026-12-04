@@ -23,9 +23,8 @@ use super::*;
 use crate::tenancy::{fs_of, fs_root};
 use std::collections::BTreeSet;
 
-/// Cluster level of the file-log ops (placeholder: the main session assigns
-/// the real number at merge, see LEVELS.md).
-pub const LEVEL_FILE_SEGS: u32 = 16;
+/// Cluster level of the file-log ops (assigned by main, LEVELS.md).
+pub const LEVEL_FILE_SEGS: u32 = 18;
 
 /// Most extents a packed file may have; past that (or `BIG_FILE` bytes) the
 /// client moves it to its own segment log.

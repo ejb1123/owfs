@@ -6,7 +6,7 @@ use crate::common::{client_status, parse_cap, parse_caps, require, volume_status
 use crate::csi::controller_server::Controller;
 use crate::csi::controller_service_capability::rpc::Type as Rpc;
 use crate::csi::*;
-use crate::names::{owfs_name, pick_size, size_fits, CLONE_SNAP_PREFIX, TOPOLOGY_CLUSTER};
+use crate::names::{clone_snap_name, owfs_name, owfs_snap_name, pick_size, size_fits, TOPOLOGY_CLUSTER};
 use crate::store::{Attachment, Publish, SnapSource, Store};
 use owfs_client::ClientError;
 use owfs_meta::fs::{FsError, Inode, SnapshotInfo};
@@ -220,7 +220,7 @@ impl Controller for ControllerService {
             Src::Snapshot { size, .. } | Src::Volume { size, .. } => *size,
         };
         let size = pick_size(range.required_bytes, range.limit_bytes, floor).map_err(Status::out_of_range)?;
-        let clone_snap = format!("{CLONE_SNAP_PREFIX}{vol}");
+        let clone_snap = clone_snap_name(&vol);
         let (want_origin, src_size) = match &src {
             Src::Empty => (None, 0),
             Src::Snapshot { ino, snap, size } => (Some((*ino, snap.clone())), *size),
@@ -440,7 +440,7 @@ impl Controller for ControllerService {
         let r = req.into_inner();
         let source = require(&r.source_volume_id, "source_volume_id")?;
         let name = require(&r.name, "name")?;
-        let snap = owfs_name(name);
+        let snap = owfs_snap_name(name);
         let _g = self.locks.try_lock(&format!("snapshot:{snap}"))?;
         let i = self.volume(source).await?.ok_or_else(|| Status::not_found(format!("volume {source} not found")))?;
         let src = SnapSource { ino: i.ino, volume: source.to_string() };

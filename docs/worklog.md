@@ -3,7 +3,7 @@
 ## 2026-12-03
 
 **posixfs P3, first slice (files on segment logs):** level placeholder
-`LEVEL_FILE_SEGS` (16). Metadata keeps packed files' extents (`FlogCreate`,
+`LEVEL_FILE_SEGS` (level 18). Metadata keeps packed files' extents (`FlogCreate`,
 `FileWrite`, `FilePunch`, `FileRelocate`, live counts per file-log epoch, a
 reverse index for the cleaner, EpochFree refused while live). Client
 `FileLog`: one segment holds blocks of many files, summary v2 with
