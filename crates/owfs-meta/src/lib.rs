@@ -135,10 +135,17 @@ struct WriteLease {
     /// Another client asked for the lease: the holder should flush and
     /// release (cooperative handover, e.g. VM live migration).
     wanted_by: Option<String>,
+    /// Not taken yet: held for `holder` after a handover it asked for.
+    reserved: bool,
 }
 
 /// How long a lease lives without renewal. Holders renew every TTL/3.
 pub const LEASE_TTL: Duration = Duration::from_secs(10);
+/// After a cooperative handover the lease is kept for the client that asked
+/// for it this long. Without it, the releasing client (whose next write is
+/// usually queued behind the handover) takes it straight back, and a waiter
+/// polling every 200 ms can be starved for good.
+pub const HANDOVER_HOLD: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseReq {
@@ -920,10 +927,10 @@ impl MetaService {
             // holders re-claim theirs before anyone new can take one.
             return Err(FsError::Busy.into());
         }
-        let taken_from = leases.get(&req.ino).filter(|l| l.holder != req.holder).map(|l| l.holder.clone());
+        let taken_from = leases.get(&req.ino).filter(|l| l.holder != req.holder && !l.reserved).map(|l| l.holder.clone());
         let wanted = leases.get(&req.ino).filter(|l| l.holder == req.holder).and_then(|l| l.wanted_by.clone());
         let release_requested = wanted.is_some();
-        leases.insert(req.ino, WriteLease { holder: req.holder.clone(), expires: now + LEASE_TTL, wanted_by: wanted });
+        leases.insert(req.ino, WriteLease { holder: req.holder.clone(), expires: now + LEASE_TTL, wanted_by: wanted, reserved: false });
         drop(leases);
         if let Some(prev) = taken_from {
             // An expired holder (crashed, or partitioned away) lost its lease.
@@ -945,8 +952,16 @@ impl MetaService {
 
     pub fn lease_release(&self, req: &LeaseReq) {
         let mut leases = self.leases.lock().unwrap();
-        if leases.get(&req.ino).is_some_and(|l| l.holder == req.holder) {
-            leases.remove(&req.ino);
+        let Some(l) = leases.get(&req.ino).filter(|l| l.holder == req.holder) else { return };
+        match l.wanted_by.clone() {
+            // A handover: keep it for the client that asked.
+            Some(next) if !l.reserved => {
+                let hold = WriteLease { holder: next, expires: Instant::now() + HANDOVER_HOLD, wanted_by: None, reserved: true };
+                leases.insert(req.ino, hold);
+            }
+            _ => {
+                leases.remove(&req.ino);
+            }
         }
     }
 
@@ -1980,6 +1995,38 @@ mod tests {
         let svc = MetaService::open(engine(&p), L).await.unwrap();
         assert!(matches!(svc.lease_acquire(&req("new", false)).await, Err(MetaError::Fs(FsError::Busy))));
         assert!(svc.lease_acquire(&req("dst", true)).await.is_ok(), "existing holder re-claims");
+    }
+
+    /// A handover goes to the client that asked for it, even when the
+    /// releasing client asks again first (its write queued behind the
+    /// handover); it can then ask for it back. An unclaimed hold lapses.
+    #[tokio::test]
+    async fn handover_goes_to_the_client_that_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("meta.img");
+        drop(FileDevice::create_image(&p, 4 << 20).unwrap());
+        let svc = MetaService::format(engine(&p), L, &seeds()).await.unwrap();
+        let req = |holder: &str, renewal| LeaseReq { ino: 9, holder: holder.into(), renewal };
+        let busy = |r: Result<LeaseResp, MetaError>| matches!(r, Err(MetaError::Fs(FsError::Busy)));
+
+        svc.lease_acquire(&req("a", false)).await.unwrap();
+        assert!(busy(svc.lease_acquire(&req("b", false)).await));
+        assert!(svc.lease_acquire(&req("a", true)).await.unwrap().release_requested);
+        svc.lease_release(&req("a", true));
+        assert!(busy(svc.lease_acquire(&req("a", false)).await), "held for b");
+        assert!(busy(svc.lease_acquire(&req("c", false)).await), "held for b");
+        // B takes it, and is asked to hand it back (A asked meanwhile).
+        assert!(svc.lease_acquire(&req("b", false)).await.unwrap().release_requested);
+        assert!(svc.pending_takeovers.lock().unwrap().is_empty(), "a handover isn't a takeover");
+        svc.lease_release(&req("b", true));
+        // Nobody claims the hold: it lapses, anyone can take the lease.
+        tokio::time::sleep(HANDOVER_HOLD + Duration::from_millis(100)).await;
+        assert!(svc.lease_acquire(&req("c", false)).await.is_ok());
+        // Releasing a hold that isn't yours does nothing; a plain release frees it.
+        svc.lease_release(&req("a", true));
+        assert!(busy(svc.lease_acquire(&req("a", false)).await));
+        svc.lease_release(&req("c", true));
+        assert!(svc.lease_acquire(&req("a", false)).await.is_ok());
     }
 
     /// The lease generation goes up only when the lease changes hands, and
