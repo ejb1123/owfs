@@ -189,7 +189,10 @@ the writer is still mapped.
 AF_XDP (owfs-wire feature `xdp`): `scripts/test-xdp.sh` builds the tests,
 creates a veth pair between two network namespaces (owx-a/owx-b,
 10.234.0.0/30), runs the ignored `xdp::` tests as root and deletes the
-namespaces. It touches no host interface. The owx reliability layer itself is
+namespaces. It touches no host interface. Besides raw frames, it runs an owx
+chunk server (`xdp::server`) in owx-b against `ClientConn` in owx-a:
+PUT/GET/GET_RANGE/DELETE up to 1.5 MiB, a wrong token rejected, and the client
+noticing the server going away. The owx reliability layer itself is
 tested without root or a network (`cargo test -p owfs-wire owx`).
 
 ## Rules for ublk devices on shared hosts
