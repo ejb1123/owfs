@@ -361,6 +361,20 @@ Reads go through the volume session, so backups work for both layouts and
 need no cluster level. Rejected: shipping raw chunk-server shards (ties
 the backup to the layout and node set: useless for DR into another cluster).
 
+### 2026-12-03 — SPDK: a C shim, static whole-archive linking, a feature on the chunk server
+The SPDK backend (K2) is crate `owfs-spdk` behind feature `spdk`, plugged
+into the existing `IoEngine` as one more `IoQueue` through a new
+`IoEngine::start_queue`; the chunk store and everything above are
+unchanged. Bindings are a small C shim compiled against SPDK's headers, so
+Rust never mirrors SPDK's option structs (their layouts change between
+releases): rejected hand-written `#[repr(C)]` copies (silent breakage on an
+SPDK upgrade) and bindgen (libclang on every build host, a huge generated
+surface for ~15 calls). SPDK/DPDK are linked statically as whole archives
+because their transports and drivers register from constructors (dynamic
+linking would need nightly's `as-needed` modifier or an rpath to a build
+tree). Tests run on NVMe/TCP to a malloc bdev with `--no-huge`: the same
+`spdk_nvme_*` code as PCIe, no PCI device, no hugepages, no root.
+
 ### 2026-12-03 — ublk: the server never stops its own device
 STOP_DEV (and DEL_DEV) wait for every in-flight request of the device to be
 answered. If the process that serves the device issues the stop and then

@@ -383,7 +383,30 @@ What the numbers say:
   therefore a property of the storage code, not of contention.
 - Splitting CPUs helps throughput a little (+5% seq write, +8% seq read, +1%
   rand write) and cuts the client's 4 KiB cost by 13%. That fits less SMT
-  and cache sharing with the chunk servers; one run each, so treat ±5% as noise.
+  and cache sharing with the chunk servers; one run each, so treat ±5% as
+  noise (the second pair below repeats it).
+Second pair, 2026-12-04 (phase2 ebc931a deployed, kernel 7.0.0-44, NVMe
+polled queues on; same commands plus 4 KiB random reads):
+
+| Job | shared GiB/s | split GiB/s | shared CPU-s/GiB (storage / clients) | split CPU-s/GiB (storage / clients) |
+|---|---|---|---|---|
+| seq write 1M qd32 | 4.05 | 4.37 | 4.41 (2.09 / 2.30) | 4.11 (1.94 / 2.14) |
+| seq read 1M qd32 | 5.72 | 6.25 | 4.54 (2.11 / 2.41) | 4.20 (1.91 / 2.28) |
+| rand write 4k qd64 | 2.02 (530k IOPS) | 1.96 (515k IOPS) | 9.79 (2.68 / 7.07) | 9.17 (2.86 / 6.26) |
+| rand read 4k qd64 | 0.67 (175k IOPS) | 0.52 (137k IOPS) | 24.32 (10.67 / 13.51) | 27.18 (12.73 / 14.30) |
+
+What the two pairs say together:
+- Large I/O: split CPUs give +5–9% throughput in both pairs, and the storage
+  side stays at about 1.9–2.1 CPU-s/GiB. The client side is half of all CPU.
+- 4 KiB writes: throughput is flat (+1%, −3%); the clients are two thirds
+  of the CPU (owfs-ublk 4.2–5.7 plus fio 1.4 CPU-s/GiB).
+- **4 KiB random reads are the expensive path:** the storage side costs about
+  41 µs of CPU per read (10.67 CPU-s/GiB ÷ 262,144 reads/GiB), four times a 4
+  KiB write (about 10 µs), and owfs-ublk about 45 µs. On 8 storage cores
+  this workload loses 21% of its IOPS while CPU per read rises 19%, so
+  storage needs more than half of this box for small reads. Likely causes to
+  check: whole 64 KiB chunk reads for a 4 KiB request (see "ublk vs NBD"
+  above) and the polled NVMe queues spinning on fewer cores.
 - Not yet measured: a separate kernel or a real wire (both need the SR-IOV
   firmware step or the netns plan, docs/hardware.md). Here the client kernel
   work for io_uring/ublk counts with the client because it runs on the
