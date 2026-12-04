@@ -30,6 +30,32 @@ pub struct VolumeStats {
     ops: [OpStats; 4],
     inflight: Gauge,
     pub(crate) lease_held: Gauge,
+    /// Reader sessions (READER_STALE_MAX rule): refreshes that failed,
+    /// reads refused as too stale, and when the last refresh succeeded
+    /// (unix ms, 0 = never / not a reader).
+    refresh_failures: Counter,
+    stale_refused: Counter,
+    last_refresh_ok_ms: Gauge,
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Hooks for the reader-staleness rule (non-writer, non-snapshot sessions).
+impl VolumeStats {
+    /// A reader's refresh (reload of the volume's map) succeeded.
+    pub fn reader_refresh_ok(&self) {
+        self.last_refresh_ok_ms.set(unix_ms());
+    }
+    /// A reader's refresh failed.
+    pub fn reader_refresh_failed(&self) {
+        self.refresh_failures.inc();
+    }
+    /// A read was refused because the view is older than READER_STALE_MAX.
+    pub fn reader_stale_refused(&self) {
+        self.stale_refused.inc();
+    }
 }
 
 pub struct Started<'a> {
@@ -83,6 +109,13 @@ fn family() -> &'static Family<String, VolumeStats> {
                     let l = [("volume", name.as_str())];
                     o.gauge("owfs_volume_inflight_requests", "Requests in progress", &l, v.inflight.get() as f64);
                     o.gauge("owfs_volume_lease_held", "1 if this process holds the volume's write lease", &l, v.lease_held.get() as f64);
+                    o.counter("owfs_reader_refresh_failures_total", "Reader sessions: refreshes of the volume's view that failed", &l, v.refresh_failures.get());
+                    o.counter("owfs_reader_stale_reads_refused_total", "Reader sessions: reads refused because the view was older than READER_STALE_MAX", &l, v.stale_refused.get());
+                    let last = v.last_refresh_ok_ms.get();
+                    if last > 0 && v.lease_held.get() == 0 {
+                        let age = (unix_ms() - last).max(0) as f64 / 1000.0;
+                        o.gauge("owfs_reader_view_age_seconds", "Reader sessions: seconds since the last successful refresh", &l, age);
+                    }
                 }
             })
             .forever();
