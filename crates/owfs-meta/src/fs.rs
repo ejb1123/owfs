@@ -843,8 +843,7 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 6     | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; new `Kind`s; `change` counting (`LEVEL_POSIX`) |
 /// | 7     | tenants, filesystems, credentials, quotas (`LEVEL_TENANCY`) |
 /// | 8     | `Create` with a non-default layout; `Create.layout` validated (`LEVEL_FILE_LAYOUT`) |
-/// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries and map checkpoints (`LEVEL_REDUCE`) |
-
+/// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries (with integrity tags for every segment volume, `LEVEL_BLOCK_CRC`) and map checkpoints (`LEVEL_REDUCE`) |
 /// | 10    | `SetVolumeKeys`, `Inode.crypt` (encryption at rest; `LEVEL_ENCRYPTION`) |
 /// | 11    | `Event`: cluster event log (`events::LEVEL_EVENTS`) |
 /// | 12    | tiering: `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate` (`LEVEL_TIERING`) |
@@ -873,6 +872,12 @@ pub const LEVEL_FILE_LAYOUT: u32 = 8;
 /// segment summaries and map checkpoints). Placeholder number; the real one
 /// is assigned at merge time (see LEVELS.md).
 pub const LEVEL_REDUCE: u32 = 9;
+
+/// Cluster level from which segment-volume writers store per-block
+/// integrity tags (segment summary v2) in every data segment (W1). No op of
+/// its own: clients check the level. The same level as `LEVEL_REDUCE`: the
+/// tags shipped with summary v2 there.
+pub const LEVEL_BLOCK_CRC: u32 = LEVEL_REDUCE;
 
 /// Write-lease fencing: `LeaseFence`, `Inode.lease_gen`/`lease_holder`, and
 /// `fence` on `CommitStripes`, `WalStart`, `EpochStart`, `MapCheckpoint`,
