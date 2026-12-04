@@ -19,6 +19,10 @@ cleanup() {
   rm -rf "$W"
 }
 trap cleanup EXIT
+# Leftovers of an interrupted run (same names; the EXIT trap would delete them anyway).
+for i in $(seq "$N"); do
+  owfsctl volume delete "$P$i" >/dev/null 2>&1 && echo "removed stale volume $P$i from an earlier run"
+done
 clients_init
 for i in $(seq "$N"); do
   owfsctl volume create "$P$i" --size 32G --layout "$LAYOUT" >/dev/null
