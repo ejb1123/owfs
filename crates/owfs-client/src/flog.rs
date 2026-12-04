@@ -374,7 +374,9 @@ impl FileLog {
         // Seal the epoch we leave (even an empty one: sealed epochs are what
         // repair rebuilds and the cleaner may free).
         let seal = prev.map(|e| (e.epoch, e.last.min(SEGS_PER_EPOCH)));
-        let m = self.meta.epoch_start_fenced(self.ino, nodes.clone(), seal, self.fence).await?;
+        // key_gen None: file logs are not encrypted yet (security round 2 covers
+        // volume segment logs only; follow-up @security @posixfs).
+        let m = self.meta.epoch_start_fenced(self.ino, nodes.clone(), seal, self.fence, None).await?;
         let log = m.inode.and_then(|i| i.seg).ok_or_else(|| ClientError::Meta("epoch start returned no log".into()))?;
         let (epoch, nodes) = log.epochs.last().cloned().ok_or_else(|| ClientError::Meta("no epoch".into()))?;
         Ok(Epoch { epoch, nodes, last: 0, foreign: false })
