@@ -366,6 +366,27 @@ Reads go through the volume session, so backups work for both layouts and
 need no cluster level. Rejected: shipping raw chunk-server shards (ties
 the backup to the layout and node set: useless for DR into another cluster).
 
+### 2026-12-03 — Repair: most-lost first, bounded parallelism, optional pacing
+The manager repairs groups (stripes, sealed epochs) in order of shards lost,
+so the window in which one more failure loses data closes first (WEKA does
+the same). `repair_parallel` (4) groups at once and `segment_window` (8)
+segments per epoch keep several drives busy without a thundering herd;
+`--rebuild-mib-s` caps rebuild writes for clusters where client latency
+matters more than rebuild time. Default unlimited until measurements show
+clients suffer. An epoch's lost shards are rebuilt together (one read of
+each segment for all of them), from k survivors, never from down nodes.
+
+### 2026-12-03 — Small clusters: a witness for metadata, a per-domain cap for epochs
+Two servers can't keep a Raft majority alone; the third voter is a full
+metadata replica on a small box (no new "witness" role in the code: same
+binary, tiny device). Rejected for now: a data-less voter type, leader
+preference. New segment epochs never put more than max(m, ceil(width /
+usable domains)) shards in one domain; when that leaves fewer than width
+nodes the epoch is degraded (filled by repair) rather than concentrated,
+because the manager never moves a newest epoch and a skewed one stays one
+server failure from unavailable. Availability first: if the cap can't meet
+the write quorum, the old unconstrained choice is used.
+
 ### 2026-12-03 — Segment replay ends only where a segment can't have been acknowledged
 Segments are acknowledged at k+1 shards, so "fewer than k shards readable"
 doesn't mean "never written". Replay of an open epoch stops at a segment
@@ -589,3 +610,22 @@ writes by the lease holder take the cache lock alone, not the lease mutex.
 Rejected: one append per write in parallel (records must stay contiguous
 for replay; parallel puts of separate records already happen within one
 append), and a background flusher thread (adds a hop to every FUA ack).
+
+### 2026-12-04 — Repair fills holes; a newest epoch only when idle and under the write lease
+Repair used to rebuild only epochs with a shard on an Out node. A shard a
+node missed while briefly down (the writer acknowledges at k + 1) and the
+empty positions of degraded epochs were never rebuilt, so one outage plus
+two later failures lost data (chaos 1d). Now every pass reads the chunk
+servers' inventories and rebuilds, in place, the segments missing from up
+nodes, and fills empty/Out positions of every epoch. A volume's newest
+epoch is special: its writer keeps its own node list, so changing the
+placement under it leaves every later segment short of the new position,
+a hole nothing shows. So the newest epoch is touched only after it stayed
+the newest for `newest_idle` (20 s), under the volume's write lease
+(`owfs-manager-repair`; a writer holding it means later), and a move
+switches only if the next segment doesn't decode even with every original
+shard. Moves never delete past what they rebuilt; an epoch ends only
+where a segment certainly wasn't written (readpath's rule), never at a
+merely unreadable one. Rejected: repairing the newest epoch while a
+writer appends (unsafe), and a new manager-started epoch to fence the
+writer (needs the writer's cooperation: @reduce's call).

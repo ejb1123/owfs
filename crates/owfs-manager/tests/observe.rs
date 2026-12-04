@@ -132,7 +132,7 @@ async fn status_metrics_events_and_ui_through_a_failure() {
 
     // A node fails: down (event from the metadata service), degraded,
     // rebuild start; then out, repaired, rebuild done.
-    let cfg = ManagerConfig { down_out: Duration::ZERO, orphan_grace: Duration::ZERO, max_moves: 1000 };
+    let cfg = ManagerConfig { down_out: Duration::ZERO, orphan_grace: Duration::ZERO, max_moves: 1000, ..Default::default() };
     let mut m = Manager::connect(&c.meta_url, cfg).await.unwrap();
     c.servers[3].1.abort();
     let _ = (&mut c.servers[3].1).await;
