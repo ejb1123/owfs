@@ -95,6 +95,9 @@ fn lease_lost() -> ClientError {
 
 /// A volume's data path: stripes (write-back cache + write-ahead log) or a
 /// segment log (4 KiB redirect-on-write).
+// One per open volume: size doesn't matter, and a Box would add an
+// indirection on every I/O.
+#[allow(clippy::large_enum_variant)]
 pub enum Data {
     Stripes(StripeCache),
     Segments(SegVolume),
