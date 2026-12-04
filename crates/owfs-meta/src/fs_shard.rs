@@ -788,7 +788,7 @@ mod tests {
             }
             let f = fs.lookup(d, "f0").unwrap().ino;
             run(&mut fs, Op::SetAttr { ino: f, size: Some(1 << 20), mode: None, mtime_ns: None, now: 2 }).unwrap();
-            let stripes = vec![StripeWrite { stripe: 0, version: 5 + k as u64, nodes: (0..6).collect() }];
+            let stripes = vec![StripeWrite { stripe: 0, version: 5 + k as u64, nodes: (0..6).collect(), crcs: vec![] }];
             run(&mut fs, Op::CommitStripes { ino: f, stripes, size: None, now: 3, wal: None, fence: None }).unwrap();
             run(&mut fs, Op::Snapshot { ino: f, name: "s".into(), now: 4 }).unwrap();
             run(&mut fs, Op::Clone { src: f, snapshot: "s".into(), parent: d, name: "c".into(), ino: ALLOCATE, mode: 0o600, now: 5 })
@@ -875,7 +875,7 @@ mod tests {
         run(&mut fs, Op::Create { parent: ROOT, name: "src".into(), ino: ALLOCATE, mode: 0o644, now: 1, layout: L }).unwrap();
         let src = fs.lookup(ROOT, "src").unwrap().ino;
         run(&mut fs, Op::SetAttr { ino: src, size: Some(1 << 20), mode: None, mtime_ns: None, now: 1 }).unwrap();
-        let stripes = vec![StripeWrite { stripe: 0, version: 3, nodes: (0..6).collect() }];
+        let stripes = vec![StripeWrite { stripe: 0, version: 3, nodes: (0..6).collect(), crcs: vec![] }];
         run(&mut fs, Op::CommitStripes { ino: src, stripes, size: None, now: 1, wal: None, fence: None }).unwrap();
         run(&mut fs, Op::Snapshot { ino: src, name: "s".into(), now: 1 }).unwrap();
         run(&mut fs, Op::Clone { src, snapshot: "s".into(), parent: ROOT, name: "c".into(), ino: ALLOCATE, mode: 0o644, now: 1 })

@@ -96,8 +96,20 @@ impl PosixFs {
         }
     }
 
-    /// A revoke: flush, drop every cached byte of `ino`, release.
+    /// A revoke: flush, drop every cached byte of `ino`, release. With a
+    /// kernel writeback cache, first make the kernel write its dirty pages
+    /// back to us (invalidating does), while we still hold the grant, so
+    /// they're in the flush rather than landing after the other client's
+    /// write.
     pub(crate) async fn revoke(&self, ino: u64) {
+        if self.opts.writeback {
+            let inval = self.invalidator.lock().unwrap().clone();
+            if let Some(f) = inval {
+                // The kernel answers with WRITE requests that other workers
+                // serve while this one waits.
+                tokio::task::block_in_place(|| f(ino));
+            }
+        }
         let entry = self.files.lock().await.get(&ino).map(|f| (f.cache.clone(), f.grant));
         if let Some((cache, _)) = &entry {
             let mut c = cache.lock().await;

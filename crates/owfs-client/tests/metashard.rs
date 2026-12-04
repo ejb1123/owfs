@@ -167,7 +167,7 @@ async fn buckets_move_between_groups_and_clients_follow() {
             let ino = m.create(dir, &format!("f{f}"), 0o644).await.unwrap().inode.unwrap().ino;
             if f % 4 == 0 {
                 m.setattr(SetAttrReq { ino, size: Some(1 << 20), ..Default::default() }).await.unwrap();
-                let w = StripeWrite { stripe: 0, version: 10 + f, nodes: (0..6).collect() };
+                let w = StripeWrite { stripe: 0, version: 10 + f, nodes: (0..6).collect(), crcs: vec![] };
                 m.commit(CommitReq { ino, stripes: vec![w], size: None, wal: None, fence: None }).await.unwrap();
             }
         }
@@ -402,7 +402,7 @@ async fn features_work_on_a_sharded_cluster() {
     m.setattr(SetAttrReq { ino: vol, size: Some(1 << 20), ..Default::default() }).await.unwrap();
     let commit = |fence, version| CommitReq {
         ino: vol,
-        stripes: vec![StripeWrite { stripe: 0, version, nodes: (0..6).collect() }],
+        stripes: vec![StripeWrite { stripe: 0, version, nodes: (0..6).collect(), crcs: vec![] }],
         size: None,
         wal: None,
         fence,
