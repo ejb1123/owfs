@@ -989,6 +989,7 @@ impl Op {
             Op::TierCopied { .. } => "tier_copied",
             Op::TierRelease { .. } => "tier_release",
             Op::TierRehydrate { .. } => "tier_rehydrate",
+            Op::SetRemoteBase { .. } => "set_remote_base",
             Op::LeaseFence { .. } => "lease_fence",
             Op::SetVolumeKeys { .. } => "set_volume_keys",
             Op::TenantCreate { .. } => "tenant_create",
@@ -1011,6 +1012,7 @@ impl Op {
             Op::Rename2 { .. } => "rename2",
             Op::Orphan { .. } => "orphan",
             Op::Reap { .. } => "reap",
+            Op::SetRemoteBase { .. } => "set_remote_base",
         }
     }
 }

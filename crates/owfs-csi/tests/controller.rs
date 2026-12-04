@@ -319,6 +319,11 @@ async fn snapshots_restore_and_trash() {
     assert_eq!(t.snapshot("pvc-none", "snapshot-2").await, Err(Code::NotFound));
     t.write("pvc-src", 4096, b"after snapshot!").await;
     assert_eq!(t.snapshots("pvc-src").await, vec!["snapshot-1"]);
+    // CSI allows 128-byte names; owfs snapshot names stop at 64.
+    let long = t.snapshot("pvc-other", &"s".repeat(128)).await.unwrap();
+    assert!(long.snapshot_id.len() <= 64);
+    assert_eq!(t.snapshot("pvc-other", &"s".repeat(128)).await.unwrap().snapshot_id, long.snapshot_id);
+    t.delete_snapshot(&long.snapshot_id).await.unwrap();
     assert_eq!(t.snapshots("pvc-other").await, Vec::<String>::new());
 
     // Restore, larger than the snapshot.
