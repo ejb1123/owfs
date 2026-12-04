@@ -13,8 +13,13 @@ struct Args {
     listen: String,
     /// Export: `path[:opts]`, opts = ro|rw|root_squash|no_root_squash|all_squash|
     /// anonuid=N|anongid=N|clients=CIDR+CIDR. Repeatable.
-    #[arg(long = "export", default_value = "/")]
+    /// Without --export or --exports-file, `/` is exported read-write.
+    #[arg(long = "export")]
     exports: Vec<String>,
+    /// File with one export per line (same syntax as --export); `#` starts
+    /// a comment. Combined with any --export flags.
+    #[arg(long)]
+    exports_file: Option<std::path::PathBuf>,
     /// Serve a portmapper here too (e.g. 127.0.0.1:111) when no system
     /// rpcbind runs, so clients need no port= options and NFSv3 locking works.
     #[arg(long)]
@@ -40,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let threads = std::env::var("OWFS_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
     rt.block_on(async {
-        let exports = args.exports.iter().map(|e| ExportConfig::parse(e)).collect::<Result<Vec<_>, _>>()?;
+        let exports = export_specs(&args)?.iter().map(|e| ExportConfig::parse(e)).collect::<Result<Vec<_>, _>>()?;
         let listener = tokio::net::TcpListener::bind(&args.listen).await?;
         tracing::info!(listen = %listener.local_addr()?, backend = %args.backend, "owfs-nfsd serving");
         match args.backend.as_str() {
@@ -69,9 +74,34 @@ async fn run<V: owfs_vfs::Vfs>(
         owfs_nfs::portmap::register(rb.parse()?, listener.local_addr()?.port()).await?;
         tracing::info!(rpcbind = %rb, "registered with rpcbind");
     }
+    let port = listener.local_addr()?.port();
     tokio::select! {
         r = owfs_nfs::rpc::serve(srv, listener) => r?,
-        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+        _ = owfs_nfs::portmap::shutdown_signal() => tracing::info!("shutting down"),
+    }
+    if let Some(rb) = &args.register {
+        if let Err(e) = owfs_nfs::portmap::unregister(rb.parse()?, port).await {
+            tracing::warn!(rpcbind = %rb, error = %e, "rpcbind unregister failed");
+        }
     }
     Ok(())
+}
+
+/// The export specs from --export and --exports-file, or `/` when neither
+/// names one.
+fn export_specs(args: &Args) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut specs = args.exports.clone();
+    if let Some(path) = &args.exports_file {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if !line.is_empty() {
+                specs.push(line.to_string());
+            }
+        }
+    }
+    if specs.is_empty() {
+        specs.push("/".to_string());
+    }
+    Ok(specs)
 }

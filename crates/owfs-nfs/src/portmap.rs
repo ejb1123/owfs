@@ -120,6 +120,41 @@ pub async fn register(rpcbind: SocketAddr, port: u16) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Remove our registrations from the system rpcbind (v2 UNSET), on
+/// shutdown, so clients don't find a dead port.
+pub async fn unregister(rpcbind: SocketAddr, port: u16) -> std::io::Result<()> {
+    let mut c = Client::connect(rpcbind).await?;
+    for &(p, v) in SERVED {
+        let mut w = Writer::new();
+        w.u32(p).u32(v).u32(IPPROTO_TCP).u32(port as u32);
+        c.call(PROGRAM, 2, 2, &Cred::None, &w.buf).await?;
+    }
+    Ok(())
+}
+
+/// Resolve on SIGINT or SIGTERM (systemd stops services with SIGTERM).
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

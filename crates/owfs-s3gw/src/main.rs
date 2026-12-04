@@ -66,7 +66,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn serve<V: owfs_vfs::Vfs>(gw: Gateway<V>, listener: tokio::net::TcpListener) -> Result<(), Box<dyn std::error::Error>> {
     tokio::select! {
         r = owfs_s3gw::serve(gw, listener) => r?,
-        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+        _ = shutdown_signal() => tracing::info!("shutting down"),
     }
     Ok(())
+}
+
+/// Resolve on SIGINT or SIGTERM (systemd stops services with SIGTERM).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
