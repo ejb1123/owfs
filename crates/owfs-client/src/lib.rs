@@ -144,6 +144,8 @@ pub struct Client {
     http: reqwest::Client,
     /// Shard bytes received from chunk servers (reads), for metrics/tests.
     shard_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Shards that failed their recorded CRC (W1).
+    mismatches: Arc<std::sync::atomic::AtomicU64>,
     /// Reads tiered data back from object storage (installed by the first
     /// volume opened with this client; shared by its clones).
     tier: Arc<RwLock<Option<Arc<tier::TierReader>>>>,
@@ -185,6 +187,7 @@ impl Client {
             quorum: WriteQuorum::All,
             http,
             shard_bytes: Arc::default(),
+            mismatches: Arc::default(),
             ciphers: Arc::default(),
             wire_token: Arc::default(),
             tier: Arc::default(),
@@ -424,8 +427,8 @@ impl Client {
         let mut out = Vec::new();
         for (stripe, chunk) in data.chunks(self.layout.stripe_bytes()).enumerate() {
             let version = self.new_version_for(inode);
-            let nodes = self.write_stripe(inode, stripe as u64, version, chunk).await?;
-            out.push(StripeWrite { stripe: stripe as u64, version, nodes });
+            let (nodes, crcs) = self.write_stripe_crc(inode, stripe as u64, version, chunk).await?;
+            out.push(StripeWrite { stripe: stripe as u64, version, nodes, crcs });
         }
         Ok(out)
     }
@@ -443,6 +446,12 @@ impl Client {
     /// `write_patience()` (default 60 s): a chunk server restarting during a
     /// rolling upgrade stalls writes briefly instead of failing them.
     pub async fn write_stripe(&self, inode: u64, stripe: u64, version: u64, bytes: &[u8]) -> Result<Vec<u32>, ClientError> {
+        Ok(self.write_stripe_crc(inode, stripe, version, bytes).await?.0)
+    }
+
+    /// `write_stripe`, also returning each shard's CRC32C (by shard index)
+    /// for the metadata commit (`StripeWrite::crcs`, W1).
+    pub async fn write_stripe_crc(&self, inode: u64, stripe: u64, version: u64, bytes: &[u8]) -> Result<(Vec<u32>, Vec<u32>), ClientError> {
         let deadline = std::time::Instant::now() + write_patience();
         let mut wait = Duration::from_millis(100);
         loop {
@@ -460,11 +469,14 @@ impl Client {
         }
     }
 
-    async fn write_stripe_once(&self, inode: u64, stripe: u64, version: u64, bytes: &[u8]) -> Result<Vec<u32>, ClientError> {
+    async fn write_stripe_once(&self, inode: u64, stripe: u64, version: u64, bytes: &[u8]) -> Result<(Vec<u32>, Vec<u32>), ClientError> {
         assert_ne!(version, 0, "version 0 means hole");
         let sid = StripeId { inode, stripe };
         let width = self.layout.width();
         let shards = self.encode(inode, stripe, version, bytes)?;
+        // Kept in metadata, apart from the data (verified on whole-shard
+        // reads). Hardware CRC32C: a few % of encoding's cost.
+        let crcs: Vec<u32> = shards.iter().map(|s| crc32c::crc32c(s)).collect();
         let cands = self.candidates(sid);
         let mut placement = vec![NO_NODE; width];
 
@@ -513,13 +525,13 @@ impl Client {
             let _ = self.delete_stripe(inode, stripe, version, &placement).await;
             return Err(ClientError::WriteQuorum { stripe, acked, needed });
         }
-        Ok(placement)
+        Ok((placement, crcs))
     }
 
     /// Read `len` bytes of a file given its stripe map.
     pub async fn read(&self, inode: u64, map: &[(u64, StripeLoc)], len: usize) -> Result<Vec<u8>, ClientError> {
         let locs: HashMap<u64, &StripeLoc> = map.iter().map(|(s, l)| (*s, l)).collect();
-        let hole = StripeLoc { ino: inode, version: 0, nodes: vec![], tier: None };
+        let hole = StripeLoc { ino: inode, version: 0, nodes: vec![], tier: None, crcs: vec![] };
         let sb = self.layout.stripe_bytes();
         let mut out = Vec::with_capacity(len);
         let mut stripe = 0u64;
@@ -529,6 +541,27 @@ impl Client {
             stripe += 1;
         }
         Ok(out)
+    }
+
+    /// A shard's bytes match the CRC recorded for it at commit (W1), or no
+    /// CRC was recorded. A mismatch (a lost, stale or misdirected write or
+    /// read on the chunk server) makes the shard count as missing: the
+    /// stripe is decoded from the others and the mismatch is logged and
+    /// counted (`integrity_mismatches`) for repair.
+    fn shard_intact(&self, sid: StripeId, loc: &StripeLoc, i: usize, node: u32, shard: &[u8]) -> bool {
+        let Some(&want) = loc.crcs.get(i) else { return true };
+        let got = crc32c::crc32c(shard);
+        if got == want {
+            return true;
+        }
+        self.mismatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::error!(ino = sid.inode, stripe = sid.stripe, version = loc.version, shard = i, node, want, got, "shard checksum mismatch: reading it from parity");
+        false
+    }
+
+    /// Shards whose bytes didn't match their recorded CRC (W1), since start.
+    pub fn integrity_mismatches(&self) -> u64 {
+        self.mismatches.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Fetch shards of a stripe version, stopping once `want` have arrived.
@@ -546,7 +579,8 @@ impl Client {
             .filter(|(_, &n)| n != NO_NODE)
             .map(|(i, &node)| async move {
                 let c = ChunkId { stripe: sid, version: loc.version, index: i as u8 };
-                (i, self.get_shard(node, &c).await)
+                let shard = self.get_shard(node, &c).await;
+                (i, shard.filter(|s| self.shard_intact(sid, loc, i, node, s)))
             })
             .collect();
         // Tail latency is set by the `want`-th fastest node, not the slowest.

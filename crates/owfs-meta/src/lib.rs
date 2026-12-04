@@ -420,6 +420,10 @@ impl MetaService {
         if op.fence().is_some() && self.fs.lock().await.level() < fs::LEVEL_FENCING {
             op = op.without_fence();
         }
+        // Same for per-shard CRCs: recorded only once every server keeps them.
+        if op.has_crcs() && self.fs.lock().await.level() < fs::LEVEL_STRIPE_CRC {
+            op = op.without_crcs();
+        }
         self.propose(op).await
     }
 
@@ -1525,7 +1529,7 @@ mod tests {
         let home = svc.mkdir(ROOT, "home", 0o755).await.unwrap().inode.unwrap().ino;
         let f = svc.create(home, "notes.txt", 0o644).await.unwrap().inode.unwrap().ino;
         svc.setattr(SetAttrReq { ino: f, size: Some(12345), ..Default::default() }).await.unwrap();
-        svc.commit(CommitReq { ino: f, stripes: vec![StripeWrite { stripe: 0, version: 77, nodes: (0..6).collect() }], size: None, wal: None, fence: None })
+        svc.commit(CommitReq { ino: f, stripes: vec![StripeWrite { stripe: 0, version: 77, nodes: (0..6).collect(), crcs: vec![] }], size: None, wal: None, fence: None })
             .await
             .unwrap();
         svc.set_node_state(3, NodeState::Down).await.unwrap();
@@ -1610,7 +1614,7 @@ mod tests {
         let req = |holder: &str, renewal| LeaseReq { ino: f, holder: holder.into(), renewal };
         let commit = |fence, version| CommitReq {
             ino: f,
-            stripes: vec![StripeWrite { stripe: 0, version, nodes: (0..6).collect() }],
+            stripes: vec![StripeWrite { stripe: 0, version, nodes: (0..6).collect(), crcs: vec![] }],
             size: None,
             wal: None,
             fence,

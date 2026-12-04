@@ -321,7 +321,7 @@ pub async fn mark_lost(meta: &MetaClient, lost: &owfs_meta::offline::LostData) -
             // have been rewritten since fsck ran).
             let still = current.get(&s.stripe).is_some_and(|l| l.ino == s.owner && l.version == s.version);
             if still {
-                holes.push(owfs_meta::fs::StripeWrite { stripe: s.stripe, version: 0, nodes: vec![] });
+                holes.push(owfs_meta::fs::StripeWrite { stripe: s.stripe, version: 0, nodes: vec![], crcs: vec![] });
             }
             out.push(MarkLost {
                 ino,

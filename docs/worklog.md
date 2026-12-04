@@ -443,3 +443,19 @@ W11 (write-through volumes: every write FUA). Test:
 `group_commit::concurrent_fua_writes_share_log_appends_and_survive_a_crash`
 (128 concurrent durable writes, fewer records than writes, all read back
 from the log after a crash). Decision in decisions.md.
+**W11: write-through volumes.** Per-volume flag (xattr
+`trusted.owfs.write_through=1`, needs `LEVEL_POSIX`; `owfsctl volume create
+--write-through`, `owfsctl volume write-through NAME on|off`; env
+`OWFS_WRITE_THROUGH=1` per nbd/ublk process): the session makes every write
+and zeroing FUA, so it is acknowledged only once durable. Group commit keeps
+concurrent ones to one log append per round trip. Test:
+`group_commit::write_through_volume_survives_a_crash_without_flushes`.
+**W1 (stripes): shard checksums apart from the data.** Each committed
+stripe version records the CRC32C of every shard in metadata
+(`LEVEL_STRIPE_CRC`); whole-shard reads drop a shard that doesn't match
+(decoded from parity, logged, counted in `Client::integrity_mismatches`),
+and repair (`reconstruct`) never rebuilds from one. Catches a chunk server
+returning other bytes under a valid id (misdirected or lost writes), which
+the store's own block CRCs can't. Cost: one hardware CRC pass over the
+shards on write and over the shards read. Test:
+`writeback::shard_crcs_in_metadata_catch_misdirected_and_lost_writes`.

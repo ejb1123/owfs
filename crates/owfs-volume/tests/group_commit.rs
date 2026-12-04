@@ -75,3 +75,42 @@ async fn concurrent_fua_writes_share_log_appends_and_survive_a_crash() {
     }
     assert!(r.read(0, 8 << 20).await.unwrap() == want, "acknowledged writes lost after a crash");
 }
+
+/// W11: a write-through volume acknowledges plain writes (no FUA, no
+/// flush) only once they're durable, so a crash right after loses nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_through_volume_survives_a_crash_without_flushes() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = cluster(&dir).await;
+    let vols = Volumes::connect(&meta).await.unwrap();
+    vols.create_with("wt", 4 << 20, VolumeLayout::Stripes).await.unwrap();
+    vols.set_write_through("wt", true).await.unwrap();
+    assert!(vols.info("wt").await.unwrap().write_through);
+
+    let s = Arc::new(Session::open(&vols, "wt", 4096).await.unwrap());
+    assert!(s.write_through());
+    let tasks: Vec<_> = (0..32usize)
+        .map(|i| {
+            let s = s.clone();
+            tokio::spawn(async move { s.write((i * 98_311) as u64 % ((4 << 20) - 4096), &block(i), false).await.unwrap() })
+        })
+        .collect();
+    for t in tasks {
+        t.await.unwrap();
+    }
+    s.zero(4096 * 7, 4096, false).await.unwrap(); // zeroing too (written back)
+    drop(Arc::try_unwrap(s).ok().expect("no other references")); // crash
+
+    let mut want = vec![0u8; 4 << 20];
+    for i in 0..32usize {
+        let off = (i * 98_311) % ((4 << 20) - 4096);
+        want[off..off + 4096].copy_from_slice(&block(i));
+    }
+    want[4096 * 7..4096 * 8].fill(0);
+    let r = Session::open(&vols, "wt", 16).await.unwrap();
+    assert!(r.read(0, 4 << 20).await.unwrap() == want, "write-through writes lost after a crash");
+
+    // Off again: plain writes go back to write-back.
+    vols.set_write_through("wt", false).await.unwrap();
+    assert!(!Session::open(&vols, "wt", 16).await.unwrap().write_through());
+}

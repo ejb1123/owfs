@@ -381,6 +381,18 @@ enum VolCmd {
         /// master key (data is encrypted in the client before erasure coding).
         #[arg(long)]
         encrypt: bool,
+        /// Write-through: every write is durable before it's acknowledged
+        /// (no volatile write cache; slower small writes). Default:
+        /// write-back, durable at flush/FUA like a disk.
+        #[arg(long)]
+        write_through: bool,
+    },
+    /// Turn a volume's write-through mode on or off (takes effect when it's
+    /// next attached).
+    WriteThrough {
+        name: String,
+        #[arg(value_parser = ["on", "off"])]
+        mode: String,
     },
     /// Set a segment volume's data reduction for new writes (no flags =
     /// off). Existing data keeps its form until rewritten or cleaned.
@@ -812,7 +824,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
     let vols = Volumes::connect_fs(&cli.meta, cli.fs.as_deref()).await?;
     let json = |v: &dyn erased::Json| println!("{}", v.to_json());
     match cli.cmd {
-        Cmd::Volume(VolCmd::Create { name, size, layout, ec, reduce, encrypt }) => {
+        Cmd::Volume(VolCmd::Create { name, size, layout, ec, reduce, encrypt, write_through }) => {
             let layout = match layout {
                 Some(l) => l,
                 None => vols.default_volume_layout(&name).await?,
@@ -828,10 +840,23 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 }
                 v.reduce = Some(reduce.to_reduce());
             }
+            if write_through {
+                if let Err(e) = vols.set_write_through(&name, true).await {
+                    let _ = vols.delete(&name).await;
+                    return Err(e.into());
+                }
+                v.write_through = true;
+            }
             if cli.json {
                 json(&v)
             } else {
                 println!("created {} ({}, {}{})", v.name, human(v.size), ec_text(&v), if encrypt { ", encrypted" } else { "" })
+            }
+        }
+        Cmd::Volume(VolCmd::WriteThrough { name, mode }) => {
+            vols.set_write_through(&name, mode == "on").await?;
+            if !cli.json {
+                println!("{name}: write-through {mode} (takes effect when next attached)");
             }
         }
         Cmd::Volume(VolCmd::Reduce { name, reduce }) => {
@@ -879,6 +904,9 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 println!("{}  {} ({} bytes)  {}", v.name, human(v.size), v.size, ec_text(&v));
                 if !v.key_gens.is_empty() {
                     println!("  encrypted: key generations {:?}", v.key_gens);
+                }
+                if v.write_through {
+                    println!("  write-through: every write durable before it's acknowledged");
                 }
                 if let Some(r) = v.reduce {
                     println!("  reduction: compress {:?}, unit {} blocks, zeros {}, dedup {}", r.compress, r.unit, r.zeros, r.dedup);

@@ -1217,7 +1217,7 @@ impl StripeCache {
                 if w.version == 0 {
                     map.remove(&w.stripe);
                 } else {
-                    map.insert(w.stripe, StripeLoc { ino, version: w.version, nodes: w.nodes, tier: None });
+                    map.insert(w.stripe, StripeLoc { ino, version: w.version, nodes: w.nodes, tier: None, crcs: w.crcs });
                 }
             }
             let first_gone = size.div_ceil(sb);
@@ -1291,7 +1291,7 @@ fn clone_slots(m: &BTreeMap<u64, Slot>) -> BTreeMap<u64, Slot> {
 
 /// Store one dirty slot as a new version (version 0 for holes).
 async fn write_slot(data: &Client, ino: u64, stripe: u64, slot: &Slot, size: u64, sb: u64) -> Result<StripeWrite, ClientError> {
-    let hole = StripeWrite { stripe, version: 0, nodes: vec![] };
+    let hole = StripeWrite { stripe, version: 0, nodes: vec![], crcs: vec![] };
     match slot {
         Slot::Hole => Ok(hole),
         Slot::Data(buf) => {
@@ -1300,8 +1300,8 @@ async fn write_slot(data: &Client, ino: u64, stripe: u64, slot: &Slot, size: u64
                 return Ok(hole); // beyond EOF after a truncate
             }
             let version = data.new_version_for(ino); // carries the key generation if encrypted
-            let nodes = data.write_stripe(ino, stripe, version, &buf[..len]).await?;
-            Ok(StripeWrite { stripe, version, nodes })
+            let (nodes, crcs) = data.write_stripe_crc(ino, stripe, version, &buf[..len]).await?;
+            Ok(StripeWrite { stripe, version, nodes, crcs })
         }
     }
 }

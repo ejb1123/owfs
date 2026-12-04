@@ -148,6 +148,7 @@ leader, and reports why.
 | 7 (`LEVEL_TENANCY`) | `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone`/`Link`/`Rename2` across filesystems |
 | 14* (`LEVEL_FS_KEYS`, placeholder) | `FsSetKeys`; `Filesystem.crypt` = `{fmt: 1, keys: [{gen, provider, kek, wrapped (base64), retired}], encrypt_new}` (per-filesystem keys wrapped by the KMS, W9; omitted when unset) |
 | 12 (`LEVEL_TIERING`) | `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate`; `Inode.tier`, `SegLog.tiered`, `StripeLoc.tier`, `FsSnapshot.tier_targets` and `.tiered` (all serde-default, absent until used). A unit with a tier ref and an **empty node list** is released: its data is only in the object store |
+| 15* (`LEVEL_STRIPE_CRC`, placeholder) | `CommitStripes` whose `StripeWrite`s carry `crcs` (CRC32C of each shard as written, by shard index); stored per stripe version and returned as `StripeLoc.crcs`; `FsSnapshot.stripe_crcs = [(owner, stripe, version, [crc...])]`. All serde-default, omitted when empty; below the level the leader strips them. Clients treat a shard whose bytes don't match as missing (W1) |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 

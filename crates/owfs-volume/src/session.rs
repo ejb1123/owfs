@@ -96,6 +96,16 @@ pub struct Session {
     holding: Arc<AtomicBool>,
     /// `WriteLease::valid_until` (see module docs).
     valid_until: Arc<AtomicU64>,
+    /// Every write and zeroing is durable before it's acknowledged (W11:
+    /// the volume's write-through flag, or `OWFS_WRITE_THROUGH=1`).
+    write_through: bool,
+}
+
+/// `OWFS_WRITE_THROUGH=1`: every volume this process opens is write-through
+/// (for clusters below the level that stores the per-volume flag, and for
+/// benchmarks).
+fn write_through_env() -> bool {
+    std::env::var("OWFS_WRITE_THROUGH").is_ok_and(|v| v == "1" || v == "true")
 }
 
 /// Milliseconds on a process-wide monotonic clock.
@@ -223,6 +233,7 @@ impl Session {
             Err(e) => return Err(OpenError::Invalid(e.to_string())),
         };
         let (meta, data) = (vols.meta().clone(), vols.data().clone());
+        let write_through = snap.is_none() && (crate::volume::is_write_through(&vol) || write_through_env());
         if vol.seg.is_some() {
             let v = match snap {
                 Some(s) => SegVolume::open_snapshot(meta, data, vol.ino, s).await,
@@ -244,6 +255,7 @@ impl Session {
                 lease: Mutex::new(lease),
                 holding,
                 valid_until,
+                write_through,
             });
         }
         let cache = match snap {
@@ -268,7 +280,13 @@ impl Session {
             lease: Mutex::new(lease),
             holding,
             valid_until,
+            write_through,
         })
+    }
+
+    /// Writes are acknowledged only once durable (see `write_through`).
+    pub fn write_through(&self) -> bool {
+        self.write_through
     }
 
     pub fn name(&self) -> &str {
@@ -316,7 +334,7 @@ impl Session {
 
     /// Write; with `fua`, durable before returning.
     pub async fn write(&self, off: u64, data: &[u8], fua: bool) -> Result<(), ClientError> {
-        let r = self.write_inner(off, data, fua).await;
+        let r = self.write_inner(off, data, fua || self.write_through).await;
         self.fenced_off(r)
     }
 
@@ -410,7 +428,7 @@ impl Session {
 
     /// Zero a range (TRIM, WRITE_ZEROES, DISCARD).
     pub async fn zero(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
-        let r = self.zero_inner(off, len, fua).await;
+        let r = self.zero_inner(off, len, fua || self.write_through).await;
         self.fenced_off(r)
     }
 

@@ -11,9 +11,11 @@
 #
 # Env:
 #   BINS     space-separated label=dir pairs (default: this tree, "this=target/release")
-#   FRONTS   "ublk nbd" (default both)
+#   FRONTS   "ublk nbd" (default both); also nbd-wt / ublk-wt: every volume
+#            write-through (OWFS_WRITE_THROUGH=1, W11)
 #   SIZE     bytes per volume for the sequential jobs (2G)
-#   JOBS     subset of "seqwrite seqread randread randwrite rewrite" (default all)
+#   JOBS     subset of "seqwrite seqread randread randwrite rewrite randwrite1"
+#            (default all but randwrite1 = 4k random writes at qd 1)
 #   RUNTIME  seconds per random job (10)
 #   IP       chunk-server address (172.16.1.12: RDMA-capable)
 #   PERF=1   top symbols per job (perf record on this cluster's processes)
@@ -74,11 +76,13 @@ start_cluster() {
 }
 
 attach() {  # $1 front end
+  local wt=0
+  case $1 in *-wt) wt=1 ;; esac
   case $1 in
-    ublk)
-      for i in $(seq "$N"); do DEVS+=("$($BIN/owfs-ublk --meta $META map "st$i" 2>>$W/ublk.log)"); done ;;
-    nbd)
-      $BIN/owfs-nbd --meta $META --socket $W/nbd.sock >$W/nbd.log 2>&1 &
+    ublk*)
+      for i in $(seq "$N"); do DEVS+=("$(OWFS_WRITE_THROUGH=$wt $BIN/owfs-ublk --meta $META map "st$i" 2>>$W/ublk.log)"); done ;;
+    nbd*)
+      OWFS_WRITE_THROUGH=$wt $BIN/owfs-nbd --meta $META --socket $W/nbd.sock >$W/nbd.log 2>&1 &
       NBD_PID=$!
       for _ in $(seq 50); do [ -S $W/nbd.sock ] && break; sleep 0.1; done
       for i in $(seq "$N"); do
@@ -153,6 +157,7 @@ for pair in $BINS; do
     has randwrite && measure "rand write 4k qd64" --rw=randwrite --bs=4k --iodepth=64 --size="$SIZE" --time_based --runtime="$RUNTIME"
     # Overwrite of written data: sequential, but every stripe already exists.
     has rewrite && measure "seq rewrite 1M qd32" --rw=write --bs=1M --iodepth=32 --size="$SIZE"
+    has randwrite1 && measure "rand write 4k qd1" --rw=randwrite --bs=4k --iodepth=1 --size="$SIZE" --time_based --runtime="$RUNTIME"
     stop_cluster
   done
 done
