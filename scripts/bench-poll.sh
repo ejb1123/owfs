@@ -18,10 +18,12 @@
 #   scripts/remote.sh bench 'cargo build --release -q && sudo CONFIGS="base pin=OWFS_PIN=1" scripts/bench-poll.sh 8'
 # Env: QDS (default "1 16 64"), RUNTIME (s per job, default 8), SIZE (per
 # volume, prefilled, default 2G), JOBS (default "randread randwrite"),
-# PERF=1 (top symbols by thread name, qd 64 only), THREADS=1 (per-thread
+# PERF=1 (top symbols by thread name at qd PERF_QD, default 64; PERF_TARGET=ublk
+# records only owfs-ublk; perf.data kept in /tmp/owfs-bench-poll-logs), THREADS=1 (per-thread
 # breakdown, not only per process type), BIN, IP; per config also CS_ARGS
 # (chunk server flags, e.g. --spin), UBLK_ARGS (owfs-ublk map flags, e.g.
-# --queues=1) and UBLK_THREADS (tokio workers per owfs-ublk only).
+# --queues=1), UBLK_THREADS (tokio workers per owfs-ublk only) and UBLK_ENV
+# (comma-separated env for owfs-ublk only, e.g. UBLK_ENV=OWFS_RDMA_SPIN=20).
 set -euo pipefail
 N=${1:-8}
 IP=${IP:-172.16.1.12}
@@ -99,7 +101,7 @@ start_cluster() {  # env for the daemons is already exported
   sleep 1
   for i in $(seq "$N"); do ctl volume create "poll$i" --size 8G --layout segments >/dev/null; done
   [ "$FRONT" = direct ] && return 0  # poll-direct.py opens the volumes itself
-  for i in $(seq "$N"); do DEVS+=("$(env ${UBLK_THREADS:+OWFS_THREADS=$UBLK_THREADS} OWFS_CPUS=$(pick "${UBLK_CPUS:-}" $i) OWFS_RDMA=on $BIN/owfs-ublk --meta $META map "poll$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
+  for i in $(seq "$N"); do DEVS+=("$(env ${UBLK_THREADS:+OWFS_THREADS=$UBLK_THREADS} ${UBLK_ENV:+${UBLK_ENV//,/ }} OWFS_CPUS=$(pick "${UBLK_CPUS:-}" $i) OWFS_RDMA=on $BIN/owfs-ublk --meta $META map "poll$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
 }
 
 pids() { echo "$(pgrep -d' ' -f "owfs-ublk --meta $META" || true) ${CS_PIDS[*]} $META_PID"; }
@@ -110,7 +112,9 @@ measure() {  # $1 label, rest: fio args
   for d in "${DEVS[@]}"; do spec+=(--name="$(basename "$d")" --filename="$d"); done
   python3 "$HERE/cpu-snap.py" snap $W/before.json $(pids)
   if [ -n "${PERF:-}" ] && [[ "$label" == *"qd${PERF_QD:-64}" ]]; then
-    perf record -q -F ${PERF_FREQ:-999} -g -a -o $W/perf.data >/dev/null 2>&1 &
+    # PERF_TARGET=ublk records only the owfs-ublk processes (default: whole box).
+    local tgt=(-a); [ "${PERF_TARGET:-}" = ublk ] && tgt=(-p "$(pgrep -d, -f "owfs-ublk --meta $META")")
+    perf record -q -F ${PERF_FREQ:-999} -g "${tgt[@]}" -o $W/perf.data >/dev/null 2>&1 &
     pf=$!
   fi
   local rc=0
@@ -120,6 +124,7 @@ measure() {  # $1 label, rest: fio args
   python3 "$HERE/cpu-snap.py" snap $W/after.json $(pids)
   if [ -n "$pf" ]; then
     kill -INT "$pf"; wait "$pf" 2>/dev/null || true
+    cp $W/perf.data "$LOGS/perf-${label// /_}.data" 2>/dev/null || true  # kept for deeper reports
     perf report -q -i $W/perf.data --no-children -g none --sort comm,dso,sym --percent-limit 0.7 2>/dev/null \
       | grep -v "^$" | head -${PERF_LINES:-40} | sed "s/^/      /" || true
   fi
