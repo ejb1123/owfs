@@ -150,5 +150,6 @@ for cfg in ${CONFIGS:-base}; do
     done
     echo "   (RDMA connections accepted: $(cat $W/cs*.log | grep -c 'RDMA connection accepted'))"
     stop_cluster
-  )
+  ) || { echo "== $name FAILED (logs in $LOGS); next config"; failed=1; }
 done
+exit ${failed:-0}
