@@ -1112,6 +1112,9 @@ struct State {
     /// Victims the cleaner emptied, waiting for a checkpoint before they
     /// are freed: (epoch, last segment, capacity in blocks).
     cleaned: Vec<(u64, u64, u64)>,
+    /// Blocks the cleaner relocated to empty the victims in `cleaned`
+    /// (their net gain is capacity minus this).
+    cleaned_moved: u64,
     segs_since_ckpt: u64,
     checkpoint: Option<MapCheckpoint>,
     /// Cut, not yet in the map, in log order (`seq` = `applied`, +1, ...).
@@ -1266,6 +1269,7 @@ impl SegVolume {
             close_requested: false,
             doomed: Vec::new(),
             cleaned: Vec::new(),
+            cleaned_moved: 0,
             segs_since_ckpt: 0,
             checkpoint: None,
             cuts: VecDeque::new(),
@@ -2375,6 +2379,7 @@ impl SegVolume {
         r?;
         let usage = self.epoch_usage();
         let mut st = self.st();
+        st.cleaned_moved += pass.moved;
         for &(e, last, cap) in &pass.victims {
             match usage.iter().find(|u| u.0 == e) {
                 Some(u) if u.1 == 0 => st.cleaned.push((e, last, cap)),
@@ -2407,7 +2412,11 @@ impl SegVolume {
     /// Free cleaned victims, right after a checkpoint (which covered
     /// everything cleaned before it).
     async fn free_after_checkpoint(&mut self) -> Result<usize, ClientError> {
-        let cleaned = std::mem::take(&mut self.st().cleaned);
+        let cleaned = {
+            let mut st = self.st();
+            st.cleaned_moved = 0;
+            std::mem::take(&mut st.cleaned)
+        };
         if cleaned.is_empty() {
             return Ok(0);
         }
@@ -2460,10 +2469,13 @@ impl SegVolume {
         self.sh.max_slots as u64
     }
 
-    /// Victims waiting for a checkpoint, and their capacity in bytes.
-    pub fn cleaned_waiting(&self) -> (usize, u64) {
+    /// Victims waiting for a checkpoint: how many, their capacity, and
+    /// their net gain (capacity minus the blocks relocated out of them;
+    /// what freeing them wins back for guest writes), in data bytes.
+    pub fn cleaned_waiting(&self) -> (usize, u64, u64) {
         let st = self.st();
-        (st.cleaned.len(), st.cleaned.iter().map(|c| c.2).sum::<u64>() * BLOCK as u64)
+        let cap = st.cleaned.iter().map(|c| c.2).sum::<u64>();
+        (st.cleaned.len(), cap * BLOCK as u64, cap.saturating_sub(st.cleaned_moved) * BLOCK as u64)
     }
 
     /// Size of a map checkpoint now (bytes).

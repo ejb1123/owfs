@@ -554,13 +554,17 @@ const CLEAN_VICTIMS_SHORT: usize = 1;
 /// Guest writes wait while less than this fraction of the cluster is free,
 /// until more than `SPACE_GATE_OFF` is (or the cleaner has nothing left).
 /// (Margin: segments already in flight, and space freed only after the
-/// grace period.)
+/// grace period.) The band is narrow on purpose: the write budget already
+/// keeps writes from overshooting, and near full the cleaner wins back only
+/// a tenth of what it moves, so a wide band starves writes for long
+/// stretches and then lets them through in bursts.
 const SPACE_GATE_ON: f64 = 0.05;
-const SPACE_GATE_OFF: f64 = 0.08;
+const SPACE_GATE_OFF: f64 = 0.06;
 /// How often the cleaner's watcher asks the chunk servers about space.
 const SPACE_POLL: Duration = Duration::from_millis(250);
-/// The cleaner never relocates into the last 1% of the cluster: freeing
-/// needs a checkpoint, which needs space too.
+/// The cleaner never relocates into the last 1% of the cluster plus room
+/// for two map checkpoints (`SpaceGate::ckpt_reserve`): freeing needs a
+/// checkpoint, and the previous one stays until its epoch is freed too.
 const CLEAN_FLOOR: f64 = 0.01;
 
 /// Freed epochs' chunks are deleted after this grace (readers elsewhere
@@ -609,6 +613,11 @@ struct SpaceGate {
     budget: std::sync::atomic::AtomicI64,
     /// Raw bytes per guest byte (parity and chunk headers), in 1/1024ths.
     raw_per_byte_k: AtomicU64,
+    /// Raw bytes of two map checkpoints (set by the cleaner each step): kept
+    /// free on top of both the guest reserve and the cleaner's floor. A
+    /// randomly overwritten volume's map grows to tens of MB, more than a
+    /// fixed percentage of a small cluster.
+    ckpt_reserve: AtomicU64,
 }
 
 impl Default for SpaceGate {
@@ -621,6 +630,7 @@ impl Default for SpaceGate {
             nothing_to_free: AtomicBool::new(false),
             budget: std::sync::atomic::AtomicI64::new(i64::MAX),
             raw_per_byte_k: AtomicU64::new(2048),
+            ckpt_reserve: AtomicU64::new(0),
         }
     }
 }
@@ -661,8 +671,9 @@ impl SpaceGate {
                 continue;
             }
             let free_bytes = total.saturating_sub(used);
-            let free = free_bytes as f64 / total as f64;
-            let reserve = (SPACE_GATE_ON * total as f64) as u64;
+            let ckpt = self.ckpt_reserve.load(Ordering::Relaxed);
+            let reserve = (SPACE_GATE_ON * total as f64) as u64 + ckpt;
+            let free = free_bytes.saturating_sub(ckpt) as f64 / total as f64;
             self.budget.store(free_bytes.saturating_sub(reserve).min(i64::MAX as u64) as i64, Ordering::Relaxed);
             if self.nothing_to_free.load(Ordering::Acquire) || free > SPACE_GATE_OFF {
                 self.set(false);
@@ -753,10 +764,13 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
             space.reset();
             return;
         };
-        let free = if total > 0 { (total.saturating_sub(used) + reclaim).min(total) as f64 / total as f64 } else { 1.0 };
+        let rk = space.raw_per_byte_k.load(Ordering::Relaxed);
+        let ckpt = 2 * map_bytes * rk / 1024;
+        space.ckpt_reserve.store(ckpt, Ordering::Relaxed);
+        let free = if total > 0 { (total.saturating_sub(used) + reclaim).saturating_sub(ckpt).min(total) as f64 / total as f64 } else { 1.0 };
         let (max_live, pause) = clean_policy(free);
         let victims = if free < 0.15 { CLEAN_VICTIMS_SHORT } else { CLEAN_VICTIMS };
-        tracing::debug!(ino, used, total, reclaim, free, max_live, gate = space.low.load(Ordering::Relaxed), "segment cleaner step");
+        tracing::debug!(ino, used, total, reclaim, ckpt, free, max_live, gate = space.low.load(Ordering::Relaxed), "segment cleaner step");
         let mut idle = false;
         let mut starved = false;
         match with_vol!(|v| v.clean_plan(max_live, owfs_client::seglog::RELEASED_MAX_LIVE.min(max_live), victims).await) {
@@ -769,8 +783,8 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
                     // freed: only go on while they fit above the floor kept
                     // for checkpoints. Otherwise let pending frees land first.
                     let (used, total) = (space.used.load(Ordering::Relaxed), space.total.load(Ordering::Relaxed));
-                    let need = pass.remaining() * 4096 * space.raw_per_byte_k.load(Ordering::Relaxed) / 1024;
-                    if total > 0 && need + (CLEAN_FLOOR * total as f64) as u64 > total.saturating_sub(used) {
+                    let need = pass.remaining() * 4096 * rk / 1024;
+                    if total > 0 && need + (CLEAN_FLOOR * total as f64) as u64 + ckpt > total.saturating_sub(used) {
                         tracing::debug!(ino, need, free = total.saturating_sub(used), "segment cleaner: no room for this pass yet");
                         starved = true;
                         ok = false;
@@ -810,10 +824,13 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
                 failing = true;
             }
         }
-        // Free emptied victims: needs a checkpoint, which costs a map dump,
-        // so batch them unless space is short or there's nothing else to do.
-        let Some((waiting, waiting_bytes)) = with_vol!(|v| v.cleaned_waiting()) else { return };
-        if waiting > 0 && (free < 0.20 || idle || starved || waiting_bytes >= 2 * map_bytes) {
+        // Free emptied victims: needs a checkpoint, a map dump that can be
+        // larger than what one nearly-full victim wins back (a randomly
+        // overwritten map is tens of MB; a 90%-live victim nets a tenth of
+        // its 48 MiB). So batch until the net gain covers two checkpoints,
+        // unless the cleaner has run out of room or of work.
+        let Some((waiting, _, waiting_net)) = with_vol!(|v| v.cleaned_waiting()) else { return };
+        if waiting > 0 && (idle || starved || waiting_net * rk / 1024 >= ckpt) {
             let mut c = cache.write().await;
             if let (Data::Segments(v), true) = (&mut *c, holding.load(Ordering::Acquire)) {
                 if let Err(e) = v.free_cleaned().await {
