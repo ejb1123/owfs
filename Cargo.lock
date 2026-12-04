@@ -2287,6 +2287,7 @@ dependencies = [
  "owfs-meta",
  "owfs-metrics",
  "owfs-volume",
+ "owfs-wire",
  "reqwest",
  "serde",
  "serde_json",
