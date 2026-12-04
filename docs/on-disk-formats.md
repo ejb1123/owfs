@@ -149,6 +149,11 @@ leader, and reports why.
 | 7 (`LEVEL_TENANCY`) | `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone`/`Link`/`Rename2` across filesystems |
 | 14 (`LEVEL_FS_KEYS`) | `FsSetKeys`; `Filesystem.crypt` = `{fmt: 1, keys: [{gen, provider, kek, wrapped (base64), retired}], encrypt_new}` (per-filesystem keys wrapped by the KMS, W9; omitted when unset) |
 | 12 (`LEVEL_TIERING`) | `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate`, `SetRemoteBase` (`SegLog.remote`: a mounted backup); `Inode.tier`, `SegLog.tiered`, `StripeLoc.tier`, `FsSnapshot.tier_targets` and `.tiered` (all serde-default, absent until used). A unit with a tier ref and an **empty node list** is released: its data is only in the object store |
+| 15 (`LEVEL_DRIVE`) | `SetNodeDrive`, `EjectNode`, `SetNodeHold`, `SetEjectPolicy` (drive health, auto-eject; docs/design-drive-health.md). `NodeInfo.drive` = `{model, serial, wwid, slot}`, `NodeInfo.eject` = `{reason, since}`, `NodeInfo.hold`; `FsSnapshot.eject_policy` = `{faulty, slow}`. All serde-default and omitted when unset/default, so existing snapshots encode as before. `EjectNode` with a reason sets `draining` (same `keep` check as `SetNodeDrain`); without one it clears both |
+
+| 13 (`LEVEL_FENCING`) | `LeaseFence { ino, holder }`; `Inode.lease_gen`, `Inode.lease_holder` (absent = 0 / ""); `fence: Option<u64>` on `CommitStripes`, `WalStart`, `EpochStart`, `MapCheckpoint`, `SegSnapshot` and their requests (serialized only when set). A fenced op whose generation isn't the inode's current one is refused (`ESTALE`). The leader fences when a lease goes to a different holder than the recorded one; `LeaseResp.gen` hands out the generation. Below the level the server strips fences. See design-fencing.md |
+| 16 (`LEVEL_MEMBERSHIP`) | `ConfChange { members: [{id, url, voter}] }`: a Raft configuration (takes effect when appended). `SnapshotBlob.members` (absent = the `--peer` bootstrap list); `AppendReq.leader_url`, `VoteReq.transfer`, `RaftStatus.members`/`config_index` (all serde default) |
+| 17 (`LEVEL_METASHARD`) | Sharded metadata: `GlobalSync`, `GroupCreate`, `GroupMembers`, `MoveBegin/Commit/Abort/End` (root), `BucketFreeze/Unfreeze/Drop/Import/Activate`, `TxnPrepare/Commit/Abort` (participants), `TxnBegin/Decide/End` (root). `FsSnapshot` gains `group`, `own`, `frozen`, `importing`, `remote`, `bucket_next`, `global`, `txns`, `coord`, `next_txn` (absent = a single group owning everything). Ops on keys a group doesn't serve are refused (`EWRONGGROUP`, or `ECROSSGROUP` when only some are). Clones get a number in their source's bucket. Integer-keyed maps in `ShardMap`/`Ownership` are lists of pairs. See design-metashard.md |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -344,6 +349,16 @@ visible first). Bodies are the TCP ones (GET_RANGE: `n | crcs | data`). A
 GET whose chunk exceeds the offered capacity gets status 3 with `len` = the
 size needed. The same version range and status codes as TCP apply.
 
+## Metadata group journals (sharded metadata)
+
+The root group (0) keeps its journal on `--device`. Every other group a
+server hosts has its own journal in `--group-dir` as `group-<id>.img`
+(sparse image file, `--group-size`, same format as above). Group `g`'s
+HTTP API is the one below under `/g/<g>/`; group 0 is also served at the
+bare paths. Inode numbers: `fs << 40 | counter << 12 | bucket` once a
+filesystem is split (a bucket is `ino & 0xFFF`); before that sequential, as
+always. Routing table: `GET /shard/map` on the root.
+
 ## Metadata HTTP API
 
 Tiering routes: `GET/POST /tier/targets`, `POST /tier/policy`,
@@ -357,7 +372,9 @@ JSON over HTTP. Additive fields use serde defaults (for example
 (chunk 0 = the default's); older servers ignore it, so clients check the
 returned inode's layout. Requests the server can't honor as asked answer
 422 `EINVAL: <message>`.
-Errors: `{"error": "<ERRNO>", "leader"?: url}`; upgrade problems are HTTP 412
+Errors: `{"error": "<ERRNO>", "leader"?: url, "ino"?: n}` (`ino` with
+`EREMOTE`: the entry's inode lives in another group; `EWRONGGROUP` is HTTP
+421: refresh the routing table); upgrade problems are HTTP 412
 with `EUPGRADE: <message>`. Error names added with `LEVEL_POSIX`: `EPERM`,
 `EACCES`, `ENODATA`, `ERANGE`, `ENOSPC`, `EMLINK`, `EDEADLK` (only new routes
 return them).

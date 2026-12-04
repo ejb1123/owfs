@@ -1,6 +1,6 @@
 # Design: Kubernetes CSI driver (`owfs-csi`)
 
-Status: in progress (branch `csi`). Owner: csi agent.
+Status: done (csi-sanity clean; k3s e2e green on ublk; on NBD everything but online expansion). Owner: csi agent.
 
 ## Goal
 

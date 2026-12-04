@@ -31,6 +31,8 @@ struct Node {
     dev: PathBuf,
     /// Cluster feature level this node's "binary" supports.
     max_level: u32,
+    /// Started with --join (empty configuration, waits to be added).
+    join: bool,
 }
 
 struct Cluster {
@@ -51,7 +53,7 @@ impl Cluster {
         for (i, l) in listeners.into_iter().enumerate() {
             let dev = dir.path().join(format!("meta{i}.img"));
             drop(FileDevice::create_image(&dev, 16 << 20).unwrap());
-            let mut node = Node { svc: None, server: None, listener_addr: peers[i].clone(), dev, max_level: MAX_LEVEL };
+            let mut node = Node { svc: None, server: None, listener_addr: peers[i].clone(), dev, max_level: MAX_LEVEL, join: false };
             node.boot(i as u32, &peers, Some(l), true).await;
             nodes.push(node);
         }
@@ -73,6 +75,28 @@ impl Cluster {
             assert!(Instant::now() < deadline, "no single leader elected: {leaders:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// Start a new, empty server that waits to be added (`--join`).
+    async fn spawn_joiner(&mut self) -> usize {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let dev = self._dir.path().join(format!("meta{}.img", self.nodes.len()));
+        drop(FileDevice::create_image(&dev, 16 << 20).unwrap());
+        let mut node = Node { svc: None, server: None, listener_addr: url, dev, max_level: MAX_LEVEL, join: true };
+        let peers = self.peers.clone();
+        node.boot(0, &peers, Some(l), true).await;
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    fn url(&self, i: usize) -> String {
+        self.nodes[i].listener_addr.clone()
+    }
+
+    /// Index of the node serving `url`.
+    fn index_of(&self, url: &str) -> usize {
+        self.nodes.iter().position(|n| n.listener_addr == url).unwrap()
     }
 
     fn svc(&self, i: usize) -> &Arc<MetaService> {
@@ -118,6 +142,11 @@ impl Node {
         let io = IoEngine::start(FileDevice::open_with_wait(&self.dev, Duration::from_secs(5)).unwrap(), IoOptions::default()).unwrap();
         let mut cfg = cfg(id, peers);
         cfg.max_level = self.max_level;
+        if self.join {
+            cfg.peers.clear();
+            cfg.join = true;
+            cfg.url = Some(self.listener_addr.clone());
+        }
         let svc = MetaService::start(io, L, cfg, format).await?;
         let listener = match listener {
             Some(l) => l,
@@ -236,6 +265,7 @@ async fn follower_discards_conflicting_entries_durably() {
         prev_term,
         entries,
         leader_commit,
+        leader_url: None,
     };
 
     let s = open(&dev, &peers, true).await;
@@ -383,4 +413,203 @@ async fn ops_above_the_cluster_level_are_refused() {
     c.svc(l).raise_level(None).await.unwrap();
     c.svc(l).set_node_domain(0, "rack-a").await.unwrap();
     assert_eq!(c.svc(l).config().await.unwrap().nodes[0].domain, "rack-a");
+}
+
+fn voters(info: &owfs_meta::raft::MembersInfo) -> Vec<String> {
+    let mut v: Vec<String> = info.members.iter().filter(|m| m.voter).map(|m| m.url.clone()).collect();
+    v.sort();
+    v
+}
+
+/// Membership changes need their feature level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn membership_changes_need_their_level() {
+    let mut c = Cluster::start(3).await;
+    let l = c.wait_leader().await;
+    let j = c.spawn_joiner().await;
+    let url = c.url(j);
+    assert!(matches!(c.svc(l).add_member(&url, false).await, Err(MetaError::Fs(FsError::NotSupported))));
+    c.svc(l).raise_level(None).await.unwrap();
+    c.svc(l).add_member(&url, false).await.unwrap();
+}
+
+/// Grow a 3-server group to 4 and 5 online, replace servers, shrink back,
+/// with writes going on throughout; the configuration survives restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn servers_are_added_and_removed_online() {
+    let mut c = Cluster::start(3).await;
+    let l = c.wait_leader().await;
+    c.svc(l).raise_level(None).await.unwrap();
+
+    // Writes keep flowing while the configuration changes.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let urls = c.peers.join(",");
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let http = owfs_auth::http_builder().build().unwrap(); // carries the client feature header
+            let mut n = 0u32;
+            let mut urls: Vec<String> = urls.split(',').map(String::from).collect();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for u in urls.clone() {
+                    let r = http
+                        .post(format!("{u}/mkdir"))
+                        .json(&owfs_meta::NameReq { parent: ROOT, name: format!("w{n}"), mode: 0o755, layout: None })
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await;
+                    if let Ok(r) = r {
+                        if r.status().is_success() {
+                            n += 1;
+                            break;
+                        }
+                        if let Ok(b) = r.json::<owfs_meta::ErrorBody>().await {
+                            if let Some(l) = b.leader {
+                                if !urls.contains(&l) {
+                                    urls.push(l);
+                                }
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            n
+        })
+    };
+
+    // Add two servers: learner, catch up, voter.
+    let a = c.spawn_joiner().await;
+    let b = c.spawn_joiner().await;
+    for j in [a, b] {
+        let l = c.wait_leader().await;
+        let info = c.svc(l).add_member(&c.url(j), false).await.unwrap();
+        assert!(info.members.iter().any(|m| m.url == c.url(j) && m.voter), "{info:?}");
+    }
+    let l = c.wait_leader().await;
+    assert_eq!(voters(&c.svc(l).members()).len(), 5);
+
+    // Remove two of the original servers, one of them the leader itself.
+    let follower = (0..3).find(|&i| i != l).unwrap();
+    let fid = c.svc(l).members().members.iter().find(|m| m.url == c.url(follower)).unwrap().id;
+    c.svc(l).remove_member(fid).await.unwrap();
+    c.kill(follower).await;
+    let lid = c.svc(l).members().members.iter().find(|m| m.url == c.url(l)).unwrap().id;
+    c.svc(l).remove_member(lid).await.unwrap();
+    // The old leader steps down once its removal commits; someone else leads.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while c.svc(l).status().role == Role::Leader {
+        assert!(Instant::now() < deadline, "removed leader kept leading");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    c.kill(l).await;
+    let l2 = c.wait_leader().await;
+    assert_ne!(l2, l);
+    let info = c.svc(l2).members();
+    assert_eq!(voters(&info).len(), 3, "{info:?}");
+    assert!(!voters(&info).contains(&c.url(l)) && !voters(&info).contains(&c.url(follower)));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let written = writer.await.unwrap();
+    assert!(written > 10, "writes went on during the changes: {written}");
+    c.svc(l2).mkdir(ROOT, "after", 0o755).await.unwrap();
+    c.wait_converged(l2).await;
+    let live: Vec<usize> = (0..c.nodes.len()).filter(|&i| c.nodes[i].svc.is_some()).collect();
+    assert_eq!(live.len(), 3);
+    let want = c.svc(l2).dump().await;
+    for &i in &live {
+        assert_eq!(c.svc(i).dump().await, want, "server {i} diverged");
+    }
+    // No acknowledged write was lost.
+    let names = c.svc(l2).readdir(ROOT).await.unwrap();
+    assert!(names.len() as u32 >= written + 1);
+
+    // Restart every live server: the configuration comes from the journal
+    // (bootstrap servers' --peer lists are stale now).
+    for &i in &live {
+        c.kill(i).await;
+    }
+    for &i in &live {
+        c.restart(i).await;
+    }
+    let l3 = c.wait_leader().await;
+    assert_eq!(voters(&c.svc(l3).members()), voters(&info));
+    c.svc(l3).mkdir(ROOT, "after-restart", 0o755).await.unwrap();
+}
+
+/// A new member far behind a compacted log gets the snapshot, which carries
+/// the configuration; leadership can be handed over on request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joining_from_a_snapshot_and_leadership_transfer() {
+    COMPACT_AFTER.store(30, std::sync::atomic::Ordering::Relaxed);
+    let mut c = Cluster::start(3).await;
+    let l = c.wait_leader().await;
+    c.svc(l).raise_level(None).await.unwrap();
+    for i in 0..100 {
+        c.svc(l).create(ROOT, &format!("f{i}"), 0o644).await.unwrap();
+    }
+    assert!(c.svc(l).status().snapshot_index > 30);
+    let j = c.spawn_joiner().await;
+    c.svc(l).add_member(&c.url(j), false).await.unwrap();
+    c.wait_converged(l).await;
+    assert_eq!(c.svc(j).dump().await, c.svc(l).dump().await);
+    assert!(c.svc(j).status().snapshot_index > 0, "joined through a snapshot");
+    assert_eq!(voters(&c.svc(j).members()).len(), 4, "the joiner knows the configuration");
+
+    // Hand leadership to the new server.
+    let jid = c.svc(l).members().members.iter().find(|m| m.url == c.url(j)).unwrap().id;
+    c.svc(l).transfer_leadership(Some(jid)).await.unwrap();
+    let l2 = c.wait_leader().await;
+    assert_eq!(l2, j);
+    c.svc(j).create(ROOT, "from-new-leader", 0o644).await.unwrap();
+
+    // Restart the joined server: its configuration comes from the journal.
+    c.kill(j).await;
+    let l3 = c.wait_leader().await;
+    c.svc(l3).create(ROOT, "meanwhile", 0o644).await.unwrap();
+    let peers = c.peers.clone();
+    c.nodes[j].boot(0, &peers, None, false).await;
+    c.wait_converged(l3).await;
+    assert_eq!(c.svc(j).dump().await, c.svc(l3).dump().await);
+    let _ = c.index_of(&c.url(j));
+}
+
+/// A standalone server becomes a replicated group by adding members.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standalone_grows_into_a_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let l0 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url0 = format!("http://{}", l0.local_addr().unwrap());
+    let dev = dir.path().join("s.img");
+    drop(FileDevice::create_image(&dev, 16 << 20).unwrap());
+    let mut solo = Node { svc: None, server: None, listener_addr: url0.clone(), dev, max_level: MAX_LEVEL, join: false };
+    // Standalone, but with its own URL so it can be named in a configuration.
+    {
+        let io = IoEngine::start(FileDevice::open(&solo.dev).unwrap(), IoOptions::default()).unwrap();
+        let mut cfg = cfg(0, &[]);
+        cfg.url = Some(url0.clone());
+        let svc = MetaService::start(io, L, cfg, true).await.unwrap();
+        let router = owfs_meta::router(svc.clone());
+        solo.server = Some(tokio::spawn(async move { axum::serve(l0, router).await.unwrap() }));
+        solo.svc = Some(svc);
+    }
+    let s = solo.svc.clone().unwrap();
+    s.raise_level(None).await.unwrap();
+    s.mkdir(ROOT, "before", 0o755).await.unwrap();
+    let mut c = Cluster { _dir: dir, peers: vec![], nodes: vec![solo] };
+    let a = c.spawn_joiner().await;
+    let b = c.spawn_joiner().await;
+    s.add_member(&c.url(a), false).await.unwrap();
+    s.add_member(&c.url(b), false).await.unwrap();
+    assert_eq!(voters(&s.members()).len(), 3);
+    s.mkdir(ROOT, "after", 0o755).await.unwrap();
+    c.wait_converged(0).await;
+    assert_eq!(c.svc(a).dump().await, s.dump().await);
+    // It survives losing the original server now. (Drop our handle too:
+    // a live service keeps heartbeating the others even without a listener.)
+    drop(s);
+    c.kill(0).await;
+    let l = c.wait_leader().await;
+    c.svc(l).mkdir(ROOT, "failover", 0o755).await.unwrap();
 }

@@ -268,7 +268,7 @@ pub struct StripeCache {
 
 /// Make `data` encrypt/decrypt file `inode` with its current keys (or not,
 /// for a plain file). Keys are unwrapped only when the generations changed.
-async fn install_keys(data: &Client, inode: &owfs_meta::fs::Inode) -> Result<(), ClientError> {
+async fn install_keys(meta: &MetaClient, data: &Client, inode: &owfs_meta::fs::Inode) -> Result<(), ClientError> {
     match &inode.crypt {
         None => data.set_cipher(inode.ino, None),
         Some(c) => {
@@ -276,7 +276,7 @@ async fn install_keys(data: &Client, inode: &owfs_meta::fs::Inode) -> Result<(),
                 c.keys.iter().all(|k| h.has(k.gen)) && c.keys.iter().map(|k| k.gen).max() == Some(h.current())
             });
             if !fresh {
-                data.set_cipher(inode.ino, Some(crate::crypt::cipher(inode.ino, c).await?));
+                data.set_cipher(inode.ino, Some(crate::crypt::cipher(meta, inode.ino, c).await?));
             }
         }
     }
@@ -299,7 +299,7 @@ impl StripeCache {
         data.ensure_tier(&meta);
         let inode = meta.inode(ino).await?;
         let data = data.for_inode(&inode)?; // the file's own layout
-        install_keys(&data, &inode).await?;
+        install_keys(&meta, &data, &inode).await?;
         let map = std::sync::Mutex::new(meta.stripes(ino).await?.into_iter().collect());
         let mut cache = Self {
             meta,
@@ -337,7 +337,7 @@ impl StripeCache {
         let inode = meta.inode(ino).await?;
         let data = data.for_inode(&inode)?; // the file's own layout
         let snap = meta.snapshot_map(ino, name).await?;
-        install_keys(&data, &inode).await?;
+        install_keys(&meta, &data, &inode).await?;
         Ok(Self {
             meta,
             data,
@@ -371,7 +371,7 @@ impl StripeCache {
             return Ok(());
         }
         let inode = self.meta.inode(self.ino).await?;
-        install_keys(&self.data, &inode).await?; // picks up a rekey
+        install_keys(&self.meta, &self.data, &inode).await?; // picks up a rekey
         let map = self.meta.stripes(self.ino).await?;
         self.size = inode.size;
         *self.map.lock().unwrap() = map.into_iter().collect();

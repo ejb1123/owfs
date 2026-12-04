@@ -90,6 +90,15 @@ append-only, self-checksummed log that compacts into a second region. v2
 - The journal has two regions; compaction writes a snapshot into the inactive
   region and flips an atomic pointer.
 - Clients take a list of metadata URLs and follow `421 ENOTLEADER` redirects.
+- Membership changes go through the log (`ConfChange`, one voter at a time;
+  new servers join as learners and get promoted once caught up).
+- **Sharding** ([design-metashard.md](design-metashard.md)): one process
+  hosts replicas of several Raft groups. The root group (0) holds the
+  routing table and cluster-global state, and coordinates cross-group
+  transactions. A filesystem lives in one group unless split into buckets
+  (`ino & 0xFFF`); `MetaClient` routes each request to the group owning its
+  key. Ops spanning groups (rename, mkdir in a split filesystem, ...) run as
+  two-phase commits with locks in the replicated state.
 
 ## Healing
 

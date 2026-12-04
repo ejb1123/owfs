@@ -232,7 +232,7 @@ pub(super) struct SlotStore {
 impl SlotStore {
     /// Write a fresh owfs layout to the device. Destroys whatever was there.
     pub async fn format(io: IoEngine, slot_size: usize) -> Result<Self, StoreError> {
-        if slot_size == 0 || slot_size % BLOCK != 0 {
+        if slot_size == 0 || !slot_size.is_multiple_of(BLOCK) {
             return Err(StoreError::BadDevice(format!("slot size must be a multiple of {BLOCK}")));
         }
         let geo = Geometry::compute(io.len(), slot_size as u64)
