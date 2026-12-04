@@ -1,0 +1,166 @@
+# Every push and pull request: format (report only), clippy, the workspace
+# tests, the Proxmox plugin tests, cargo-deny and `nix flake check`.
+# Actions are pinned by commit SHA (the tag is in the comment). No secrets.
+# docs/testing.md ("CI") describes what runs where and how to reproduce it.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Same as scripts/remote.sh: no debug info keeps target/ small enough for
+  # the runner's disk; backtraces still have function names.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fmt:
+    name: rustfmt (report only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install # the release in rust-toolchain.toml
+      # Not enforced yet (the tree predates rustfmt; a one-time reformat is
+      # planned). Reports how far off it is without failing the run.
+      - name: cargo fmt --check
+        run: |
+          n=$(cargo fmt --all --check 2>/dev/null | grep -c '^Diff in' || true)
+          echo "rustfmt: $n hunks differ" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$n" -gt 0 ]; then echo "::warning title=rustfmt::$n hunks differ from rustfmt (not enforced yet)"; fi
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build dependencies (cmake, libclang for rdma-mummy-sys and libublk)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends cmake libclang-dev pkg-config
+      - run: rustup toolchain install # the release in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: scripts/ci/clippy.sh
+
+  test:
+    name: build + test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space (the workspace's test binaries need ~15 GB)
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift && df -h /
+      - name: Build dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends cmake libclang-dev pkg-config
+      - name: Kernel TLS (owfs-tls's kTLS test offloads to the tls module)
+        run: sudo modprobe tls
+      - run: rustup toolchain install # the release in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: cargo build (all binaries)
+        run: cargo build --workspace --locked --bins
+      - name: cargo test
+        # Tests that need root, ublk, RDMA, a raw device, Vault or the dev
+        # server skip themselves when those are missing (docs/testing.md).
+        run: |
+          ulimit -n "$(ulimit -Hn)"
+          scripts/ci/test.sh --exclude owfs-chaos
+
+  chaos:
+    name: chaos tests (owfs-chaos)
+    # Fault-injection and Jepsen-style suites: slow (minutes), so they run
+    # next to the main test job instead of after it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+      - name: Build dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends cmake libclang-dev pkg-config
+      - run: rustup toolchain install # the release in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: chaos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: cargo test -p owfs-chaos
+        run: |
+          ulimit -n "$(ulimit -Hn)"
+          cargo test --locked --no-fail-fast -p owfs-chaos
+
+  proxmox:
+    name: Proxmox plugin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libjson-perl
+      - name: Compile against the stand-in PVE modules
+        working-directory: proxmox
+        run: |
+          perl -c -It/lib -I. PVE/Storage/Custom/OwfsPlugin.pm
+          for t in t/*.t; do perl -c -It/lib -I. "$t"; done
+      - name: prove (the cluster suites skip without OWFS_META)
+        working-directory: proxmox
+        run: prove -It/lib -I. t/
+
+  deny:
+    name: cargo-deny (${{ matrix.checks }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Advisories on their own: a new RUSTSEC entry shouldn't hide the
+        # license result (and vice versa).
+        checks: ["licenses bans sources", "advisories"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check ${{ matrix.checks }}
+
+  nix:
+    name: nix flake check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          extra_nix_config: |
+            accept-flake-config = false
+      - run: nix flake check -L --show-trace
+      - name: Dev shell has the toolchain
+        run: nix develop -c bash -c 'rustc --version && cargo clippy --version && cmake --version | head -1 && perl -MJSON -e1'

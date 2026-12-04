@@ -1008,7 +1008,7 @@ mod tests {
         super::super::testdev::backends()
     }
 
-    fn engine(p: &PathBuf, b: Backend) -> IoEngine {
+    fn engine(p: &std::path::Path, b: Backend) -> IoEngine {
         super::super::testdev::engine(p, b)
     }
 
@@ -1018,7 +1018,7 @@ mod tests {
         (ExtentStore::format(engine(&p, b), MAX).await.unwrap(), p)
     }
 
-    async fn reopen(p: &PathBuf, b: Backend) -> ExtentStore {
+    async fn reopen(p: &std::path::Path, b: Backend) -> ExtentStore {
         ExtentStore::open(engine(p, b)).await.unwrap()
     }
 

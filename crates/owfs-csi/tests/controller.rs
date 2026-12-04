@@ -224,7 +224,7 @@ async fn create_is_idempotent_and_checks_conflicts() {
     // Pagination.
     let r = t.c.list_volumes(Request::new(ListVolumesRequest { max_entries: 2, ..Default::default() })).await.unwrap().into_inner();
     assert_eq!(r.entries.len(), 2);
-    let r2 = ListVolumesRequest { max_entries: 2, starting_token: r.next_token, ..Default::default() };
+    let r2 = ListVolumesRequest { max_entries: 2, starting_token: r.next_token };
     let r2 = t.c.list_volumes(Request::new(r2)).await.unwrap().into_inner();
     assert_eq!((r2.entries.len(), r2.next_token.as_str()), (1, ""));
     let bad = ListVolumesRequest { starting_token: "garbage".into(), ..Default::default() };

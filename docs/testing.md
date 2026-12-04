@@ -246,3 +246,53 @@ expansion, snapshot + restore, clone of an in-use volume, raw block, a
 segment volume on xfs, a node-plugin restart under mounted volumes, and a
 teardown that must leave no PVs, attachments, owfs volumes or ublk/nbd devices. `ATTACH=nbd` (env) runs the nodes on
 NBD instead of ublk.
+
+## Continuous integration
+
+GitHub Actions runs on every push and pull request to github.com/ejb1123/owfs
+(`.github/workflows/ci.yml`; actions pinned by commit SHA, `contents: read`,
+no secrets). Each job has a script you can run on the dev server first:
+
+| job | what | reproduce |
+|---|---|---|
+| clippy | `-D warnings` on every target, minus `scripts/ci/clippy-allow.txt` | `scripts/remote.sh run scripts/ci/clippy.sh` |
+| build + test | `cargo build --bins`, then the workspace tests minus owfs-chaos, on ubuntu-24.04 (4 vCPUs, no RDMA, no ublk, no raw devices; `sudo modprobe tls` for the kTLS test) | `scripts/remote.sh run 'scripts/ci/test.sh --exclude owfs-chaos'` |
+| chaos | `cargo test -p owfs-chaos` (fault injection, Jepsen-style), in parallel with build + test | `scripts/remote.sh test -p owfs-chaos` |
+| Proxmox plugin | `perl -c` of the plugin and `proxmox/t/*.t` against the stand-in PVE modules, then `prove` (the cluster suites skip without `OWFS_META`) | `cd proxmox && prove -It/lib -I. t/` |
+| cargo-deny | licenses/bans/sources (`deny.toml`) and RUSTSEC advisories as two jobs | `cargo deny check` (in `nix develop`, or `cargo install cargo-deny`) |
+| nix flake check | clippy, `cargo test --lib`, the license policy, the plugin check and the package build, all in the Nix sandbox | `nix flake check -L` |
+| rustfmt | **report only**: counts hunks and warns; not enforced until a one-time reformat | `cargo fmt --all --check` |
+
+**Rules for tests, so CI stays green on a plain runner.** A test that needs
+something a GitHub runner doesn't have (root, `/dev/ublk-control`, an RDMA
+device, a raw drive, Vault, the dev server's cluster) must skip by itself:
+check for it at the top and `eprintln!("skipped: <why>")` + return, like
+`owfs-wire` `rdma::tests` and `OWFS_TEST_DEVICE` in the chunk store. If it
+can't detect that cheaply, mark it `#[ignore = "needs <what>"]` and say how
+to run it (`cargo test -- --ignored`). Tests may use loopback ports, temp
+files (O_DIRECT works on the runner's ext4), io_uring and kernel TLS.
+
+**Lints.** The toolchain is pinned in `rust-toolchain.toml`, so a new stable
+release can't make CI red by itself. Raising it is a deliberate commit that
+also fixes what the new clippy finds. Allowing a lint workspace-wide means a line
+with its reason in `scripts/ci/clippy-allow.txt`; for one place, use
+`#[allow(clippy::...)]` with a comment.
+
+**Formatting.** No rustfmt.toml yet; the tree has never been formatted
+(3,314 hunks against defaults at the time CI was added). The fmt job only
+reports. Enforcing it needs one reformat of phase2 at a quiet merge point;
+after that, agents run `cargo fmt` on their branch before merging.
+
+**Release builds** (`.github/workflows/release.yml`, on a tag `v*`):
+`scripts/ci/deb-build.sh` in `debian:bookworm` (glibc 2.36, so the `.deb`s
+install on Debian 12/13, Ubuntu 24.04, Proxmox VE 8/9) for amd64 and arm64,
+and `scripts/ci/static-build.sh` in `alpine:3.22` for static musl binaries.
+Static binaries can't `dlopen` rdma-core, so they use TCP; take the `.deb`s
+for RDMA. The publish job (the only one with `contents: write`) attaches
+everything plus `SHA256SUMS` to a GitHub release; tags with a `-` are
+prereleases.
+
+**Nix without Nix.** `flake.lock` can be refreshed with `nix flake update`
+anywhere Nix runs. Where it doesn't (the dev server has no Nix),
+`scripts/ci/nar-hash.py <github tarball>` computes the same narHash for a
+lock entry. It was checked against hashes `nix` itself wrote.

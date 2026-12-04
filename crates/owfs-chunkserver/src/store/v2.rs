@@ -528,7 +528,7 @@ mod tests {
         super::super::testdev::backends()
     }
 
-    fn engine(p: &PathBuf, b: Backend) -> IoEngine {
+    fn engine(p: &std::path::Path, b: Backend) -> IoEngine {
         super::super::testdev::engine(p, b)
     }
 
@@ -538,13 +538,13 @@ mod tests {
         (SlotStore::format(engine(&p, b), SLOT).await.unwrap(), p)
     }
 
-    async fn reopen(p: &PathBuf, b: Backend) -> SlotStore {
+    async fn reopen(p: &std::path::Path, b: Backend) -> SlotStore {
         SlotStore::open(engine(p, b)).await.unwrap()
     }
 
     /// Rewrite the superblock with `edit` applied (re-checksummed), as an
     /// older or newer owfs would have left it.
-    async fn patch_superblock(p: &PathBuf, edit: impl FnOnce(&mut [u8])) {
+    async fn patch_superblock(p: &std::path::Path, edit: impl FnOnce(&mut [u8])) {
         let io = engine(p, Backend::Threads);
         let mut sb = io.read(0, BLOCK).await.unwrap();
         edit(&mut sb[..]);
