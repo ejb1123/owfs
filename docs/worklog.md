@@ -57,7 +57,9 @@ gauges, Drain and Eject pass timings, health reasons and two UI columns.
 11 alert rules (group owfs-drives). Tested end to end with fsck's
 injected-fault drive: suspect → faulty → eject → drained → removed.
 Also fixed: the manager's node-latency gauges were hidden until the first
-cluster status sample.
+cluster status sample. The manager observe test no longer expects one
+repair pass to rebuild everything: under load (CI's 4 vCPUs) a shard
+timeout leaves a stripe stuck for the next pass, as in the daemon loop.
 
 **posixfs P3: owfs-posix writes new files packed:** small files flushed
 together share segments of the client's file log (group commit), partial
