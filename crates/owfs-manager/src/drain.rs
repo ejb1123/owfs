@@ -221,7 +221,6 @@ impl Manager {
     /// failed shard write, so a source's segments have no gaps but the tail).
     /// Returns whether the shard moved.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn drain_epoch_shard(
         &self,
         ino: u64,

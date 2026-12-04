@@ -902,6 +902,14 @@ Failpoint `meta.commit.reply` (applied, then an error); test
 size once before it's served (csi online expansion on NBD). Test
 `nbd::grown_volume_is_served_past_its_old_end`.
 
+**Breaker fix, durability 4b (perf).** A half-open probe whose future was
+dropped (caller timeout, hedged read, `select!`) left the breaker's
+`probing` flag set, so the node was refused for the client's lifetime even
+after it answered again (chaos found it; likely what kept the D1 segment
+eject drain stuck). The admission is now an RAII guard that frees the probe
+slot on drop. Tests: owfs-wire `breaker_recovers_after_a_dropped_probe`, and
+owfs-chaos `wire::breaker_recovers_after_a_dropped_probe` un-ignored.
+
 **Stripes: snapshots and rollbacks see what's only in the write-ahead log
 (pvelab's ct-snap-loop, stop-the-line).** A flush can make writes durable in
 the volume's log without writing them back; a stripe snapshot copied only
