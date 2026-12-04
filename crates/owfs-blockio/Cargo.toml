@@ -8,6 +8,7 @@ license.workspace = true
 tokio = { version = "1", features = ["sync"] }
 libc = "0.2"
 tracing = "0.1"
+owfs-core.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"
