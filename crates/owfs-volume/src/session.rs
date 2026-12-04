@@ -1053,6 +1053,8 @@ struct WriteLease {
     /// `now_ms()` before which the lease is certainly ours: when the last
     /// successful acquire/renew request was sent, plus TTL, minus margin.
     valid_until: Arc<AtomicU64>,
+    /// The lease generation our writes carry (from the acquire).
+    gen: Option<u64>,
     last_reload: Instant,
     /// `now_ms()` when the view was last known current: opened, refreshed
     /// successfully, or the lease changed hands (shared with `Session`).
@@ -1079,6 +1081,7 @@ impl WriteLease {
             holder,
             holding: Arc::default(),
             valid_until: Arc::default(),
+            gen: None,
             last_reload: Instant::now(),
             fresh_ms: Arc::new(AtomicU64::new(now_ms())), // opening replayed the log
             refresh_failures: 0,
@@ -1125,6 +1128,7 @@ impl WriteLease {
             }
         };
         self.renewed(sent);
+        self.gen = gen;
         // Everything we send as the writer carries the lease generation, so
         // once the lease moves on, metadata refuses us (design-fencing.md).
         cache.set_fence(gen);
@@ -1142,8 +1146,18 @@ impl WriteLease {
         }
         let sent = now_ms();
         let renewal = self.meta.lease_acquire(self.ino, &self.holder, true).await;
-        if renewal.is_ok() {
-            self.renewed(sent);
+        match &renewal {
+            // A new generation: the lease went to another writer and came
+            // back (a renewal held up past a takeover, granted after the
+            // other writer let go). Our view predates that writer's data:
+            // let go, and take it over properly (replay) on the next write.
+            Ok(r) if r.gen.is_some() && self.gen.is_some() && r.gen != self.gen => {
+                tracing::error!(holder = %self.holder, ours = ?self.gen, granted = ?r.gen, "write lease was someone else's in between: dropping it");
+                let _ = self.meta.lease_release(self.ino, &self.holder).await;
+                return Some(Err(ClientError::Fs(FsError::Stale)));
+            }
+            Ok(_) => self.renewed(sent),
+            Err(_) => {}
         }
         Some(renewal)
     }
@@ -1172,7 +1186,7 @@ impl WriteLease {
                     }
                 }
             }
-            Err(ClientError::Fs(FsError::Busy)) => {
+            Err(ClientError::Fs(FsError::Busy | FsError::Stale)) => {
                 tracing::error!(holder = %self.holder, dirty = cache.dirty(), "write lease lost (renewal missed)");
                 self.set_holding(false);
             }

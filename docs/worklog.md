@@ -820,7 +820,13 @@ cuts); k+1 replay bugs 1a/1c fixed on readpath; Jepsen green with readpath's
 READER_STALE_MAX; open: owfs-wire handshake without timeout (4a, perf) and
 stripe write-back deleting the versions of a commit that was applied but
 whose reply was lost (6a, stripes). `owfs-chaos check <history>` re-checks a
-saved Jepsen history.
+saved Jepsen history. By 2026-12-04 every reported violation is fixed and
+its reproducer enabled (1a, 1c, 1d, 2b, 2c, 4a, 4b, 5b, 6a; D1 eject under
+load). Leases, round 3: a leader change during a renewal holds (2d); a
+renewal held up past a takeover was re-granted with a new generation that
+`WriteLease::renew` ignored, so a segment writer acknowledged into an epoch
+the takeover had sealed (2e, fixed in session.rs: a renewal with a new
+generation drops the lease).
 **Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
 new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
 in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
