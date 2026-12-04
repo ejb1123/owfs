@@ -75,6 +75,16 @@ never-written blocks = ublk + session overhead), `UBLK_ARGS`,
 build in `BIN=` for call stacks). Last run (2026-12-03): all RDMA tests pass on rxe and on
 mlx5; whole workspace passes.
 
+## Chaos and durability (owfs-chaos)
+
+`scripts/remote.sh test -p owfs-chaos` runs the fault-injection suites
+(lease fencing, k+1 acknowledgement, wire timeouts, Jepsen-style runs;
+`OWFS_SEED`, `OWFS_CHAOS_SECS`). Tests marked ignored are reproducers of
+open bugs (docs/durability.md has the list and status). Power loss:
+`scripts/remote.sh run 'cargo build --release -p owfs-chaos && sudo scripts/chaos/powerloss.sh segments 15 20 7'`
+(dm-log-writes; logs on brd RAM disks; loop devices under /var/lib/owfs-chaos;
+never touches /dev/nvme*). Design: design-chaos.md.
+
 ## Tiering and backups
 
 ```sh
