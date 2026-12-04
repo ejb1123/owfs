@@ -33,7 +33,7 @@ async fn stripes_over_rdma() {
     // Registered memory counts against `ulimit -l` (often 8 MiB): small pools.
     std::env::set_var("OWFS_RDMA_POOL_KB", "256");
     std::env::set_var("OWFS_RDMA_CONNS", "1");
-    let cfg = RdmaConfig { pool_bytes: 256 << 10, recv_depth: 32, conns: 1, ..RdmaConfig::default() };
+    let cfg = RdmaConfig { pool_bytes: 256 << 10, server_pool_bytes: 1 << 20, srq_depth: 256, recv_depth: 32, conns: 1, ..RdmaConfig::default() };
     let mut nodes = Vec::new();
     let mut dirs = Vec::new();
     for i in 0..6 {
@@ -53,7 +53,7 @@ async fn stripes_over_rdma() {
     let data: Vec<u8> = (0..200_000usize).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
     let writes = client.write(1, &data).await.unwrap();
     let map: Vec<(u64, StripeLoc)> =
-        writes.iter().map(|w| (w.stripe, StripeLoc { ino: 1, version: w.version, nodes: w.nodes.clone() })).collect();
+        writes.iter().map(|w| (w.stripe, StripeLoc { ino: 1, version: w.version, nodes: w.nodes.clone(), tier: None })).collect();
     assert_eq!(client.read(1, &map, data.len()).await.unwrap(), data);
     // GET_RANGE of one shard: verified 4 KiB blocks over RDMA.
     let (stripe, loc) = &map[0];

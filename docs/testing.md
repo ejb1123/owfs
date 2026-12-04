@@ -84,6 +84,33 @@ open bugs (docs/durability.md has the list and status). Power loss:
 (dm-log-writes; logs on brd RAM disks; loop devices under /var/lib/owfs-chaos;
 never touches /dev/nvme*). Design: design-chaos.md.
 
+## Tiering and backups
+
+```sh
+scripts/remote.sh run 'source ~/.cargo/env; CARGO_PROFILE_DEV_DEBUG=0 cargo test -p owfs-s3 -p owfs-tier --features owfs-s3/server'
+scripts/remote.sh run 'source ~/.cargo/env; scripts/e2e-tier.sh'   # real processes, no sudo, ports 17300+ (BASE=...)
+```
+
+`owfs-tier/tests/tier.rs` runs an in-process cluster with the in-process S3
+server (`owfs_s3::testserver`); `tests/heat.rs` is separate because heat is
+per process. `e2e-tier.sh` drives `owfsctl tier ...`, `owfsctl backup ...`
+and the `owfs-tier` daemon against 6 chunk servers, a metadata server and
+the test S3 server as a process (`cargo run -p owfs-s3 --features server
+--example s3server`). `owfs-s3/tests/external.rs` runs the client against a
+real S3 server when `OWFS_S3_TEST_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY`,
+`_SECRET_KEY` are set (skipped otherwise).
+
+## ublk teardown under load
+
+`scripts/stress-ublk-unmap.sh [N] [rounds]` (default 8 devices, 20 rounds,
+run alone: `remote.sh bench 'cargo build --release -q && sudo
+scripts/stress-ublk-unmap.sh'`): a throwaway cluster, N segment volumes
+through owfs-ublk, random reads at qd64 on all, then every device stopped
+under load (odd rounds `owfs-ublk unmap`, even rounds SIGTERM to the
+servers). Fails on any thread left in D state, any server that doesn't exit,
+or any device left behind. Never test teardown by `kill -9` of an owfs-ublk
+server: an orphaned device wedges the kernel until a reboot.
+
 ## End-to-end (real processes)
 
 On the dev server: `scripts/remote.sh e2e volumes|heal|ha|fuse` (release

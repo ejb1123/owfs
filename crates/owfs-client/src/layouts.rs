@@ -94,6 +94,38 @@ impl FileClients {
         Ok(c)
     }
 
+    /// The client for a stripe owned by inode `owner` whose placement has
+    /// `width` shards (manager walks: `all_stripes` names the owner). An
+    /// owner deleted while linked clones still share its stripes has no
+    /// inode left; then the one layout seen so far (or the default) with
+    /// that width is used, and an ambiguous width is an error: never guess.
+    pub async fn for_stripe(&mut self, meta: &MetaClient, owner: u64, width: usize) -> Result<Client, ClientError> {
+        match self.get(meta, owner).await {
+            Ok(c) if c.layout().width() == width => Ok(c),
+            Ok(c) => Err(ClientError::Meta(format!(
+                "inode {owner}: placement has {width} shards but its layout is {}",
+                meta_layout(c.layout())
+            ))),
+            Err(ClientError::Fs(owfs_meta::fs::FsError::NotFound)) => {
+                let base = meta_layout(self.base.layout());
+                let mut seen: Vec<Layout> = self.layouts.values().copied().chain(std::iter::once(base)).filter(|l| l.width() == width).collect();
+                seen.sort_by_key(|l| (l.data, l.parity, l.chunk_size));
+                seen.dedup();
+                match seen.as_slice() {
+                    [l] => {
+                        let l = *l;
+                        self.for_layout(&l)
+                    }
+                    _ => Err(ClientError::Meta(format!(
+                        "inode {owner} is gone and {} known layouts have width {width}: skipping its stripes",
+                        seen.len()
+                    ))),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// The layout of `ino`, if it has been looked up.
     pub fn layout_of(&self, ino: u64) -> Option<Layout> {
         self.layouts.get(&ino).copied()

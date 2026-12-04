@@ -3,6 +3,9 @@
 //! so every command can emit JSON.
 
 use clap::{Parser, Subcommand};
+
+#[path = "../owfsctl_tier.rs"]
+mod tiercmd;
 use owfs_volume::nodeadmin;
 use owfs_client::meta::MetaClient;
 use owfs_volume::volume::{VolumeError, Volumes};
@@ -43,6 +46,36 @@ enum Cmd {
     /// Data protection: how many stripes are degraded (a shard on a node
     /// that isn't Up, or not placed). The manager repairs them.
     Health,
+    /// Tiering cold data to object storage.
+    #[command(subcommand)]
+    Tier(tiercmd::TierCmd),
+    /// Snapshot-to-object backups (push, restore, prune).
+    Backup {
+        #[command(flatten)]
+        to: tiercmd::Where,
+        #[command(subcommand)]
+        cmd: tiercmd::BackupCmd,
+    },
+    /// Cluster event log: node up/down, rebuilds, leader changes...
+    Events {
+        /// Only events after this sequence number.
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+        /// Show at most this many (the newest), or with --since the oldest.
+        #[arg(long, short = 'n', default_value_t = 50)]
+        limit: usize,
+        /// Keep printing new events as they arrive.
+        #[arg(long, short = 'f')]
+        follow: bool,
+        /// Record an event instead (kind, e.g. "maintenance"), with --message.
+        #[arg(long)]
+        post: Option<String>,
+        #[arg(long, default_value = "")]
+        message: String,
+        /// Severity of a posted event: info, warning, critical.
+        #[arg(long, default_value = "info")]
+        severity: String,
+    },
     /// TLS certificates: cluster CA, node certificates, trust bundle.
     #[command(subcommand)]
     Tls(TlsCmd),
@@ -422,8 +455,8 @@ enum VolCmd {
 /// Erasure coding of a new volume.
 #[derive(clap::Args, Clone, Copy)]
 struct EcArgs {
-    /// Erasure coding DATA+PARITY of its own, e.g. 16+2 or 16+4 (3..=16
-    /// data, 2..=4 parity shards; needs at least DATA+PARITY chunk
+    /// Erasure coding DATA+PARITY of its own, e.g. 16+2 or 16+4 (1..=16
+    /// data, 1..=4 parity shards; needs at least DATA+PARITY chunk
     /// servers). Default: the cluster's layout.
     #[arg(long)]
     ec: Option<owfs_meta::fs::Layout>,
@@ -566,6 +599,11 @@ async fn main() {
 
 async fn run(cli: Cli) -> Result<(), VolumeError> {
     let meta = owfs_client::meta::MetaClient::new(&cli.meta)?;
+    match cli.cmd {
+        Cmd::Tier(cmd) => return tiercmd::tier(cmd, &meta, &cli.meta, cli.json).await,
+        Cmd::Backup { to, cmd } => return tiercmd::backup(cmd, &to, &meta, &cli.meta, cli.json).await,
+        _ => {}
+    }
     if let Cmd::Node(cmd) = &cli.cmd {
         use owfs_meta::fs::NodeState;
         match cmd {
@@ -694,6 +732,43 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             }
         }
         return Ok(());
+    }
+    if let Cmd::Events { since, limit, follow, post, message, severity } = &cli.cmd {
+        use owfs_meta::events::{NewEvent, Severity};
+        if let Some(kind) = post {
+            let sev: Severity = severity.parse().map_err(VolumeError::Invalid)?;
+            let who = format!("owfsctl@{}", std::env::var("HOSTNAME").unwrap_or_else(|_| "?".into()));
+            let seq = meta.post_event(&NewEvent::new(sev, kind, &who, message.clone())).await?;
+            if cli.json { println!("{}", serde_json::json!({ "seq": seq })) } else { println!("recorded event {seq}") }
+            return Ok(());
+        }
+        // Without --since: the newest `limit` events.
+        let mut since = *since;
+        if since == 0 {
+            let last = meta.events(u64::MAX, 0).await?.last_seq;
+            since = last.saturating_sub(*limit as u64);
+        }
+        loop {
+            let page = meta.events(since, *limit).await?;
+            if !page.enabled && !cli.json {
+                eprintln!("the event log needs cluster feature level {}: run `owfsctl cluster upgrade`", owfs_meta::events::LEVEL_EVENTS);
+                return Ok(());
+            }
+            for e in &page.events {
+                if cli.json {
+                    println!("{}", serde_json::to_string(e).unwrap());
+                } else {
+                    println!("{}", format_event(e));
+                }
+            }
+            since = page.events.last().map_or(since, |e| e.seq);
+            if !*follow {
+                return Ok(());
+            }
+            if page.events.len() < *limit {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
     }
     if let Cmd::Health = cli.cmd {
         use owfs_meta::fs::{NodeState, NO_NODE};
@@ -900,7 +975,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             import(&vols, &name, size, ec.options(layout, false)).await?
         }
         Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami
-        | Cmd::Tls(_) | Cmd::Kms(_) => {
+        | Cmd::Tls(_) | Cmd::Kms(_) | Cmd::Tier(_) | Cmd::Backup { .. } | Cmd::Events { .. } => {
             unreachable!()
         }
         Cmd::Status => {
@@ -1270,4 +1345,47 @@ async fn import(vols: &Volumes, name: &str, size: Option<u64>, opts: owfs_volume
     s.flush().await?;
     s.close().await;
     Ok(())
+}
+
+/// One line: `seq  2026-12-03 14:10:00Z  WARN  node_down  node=3  meta-0: node 3 is down (was up)`.
+fn format_event(e: &owfs_meta::events::Event) -> String {
+    let (d, t) = utc(e.ev.time);
+    let mut subject = String::new();
+    if let Some(n) = e.ev.node {
+        subject.push_str(&format!(" node={n}"));
+    }
+    if let Some(i) = e.ev.ino {
+        subject.push_str(&format!(" ino={i}"));
+    }
+    let sev = match e.ev.severity {
+        owfs_meta::events::Severity::Info => "INFO",
+        owfs_meta::events::Severity::Warning => "WARN",
+        owfs_meta::events::Severity::Critical => "CRIT",
+    };
+    format!("{:>6}  {d} {t}Z  {sev:<4}  {:<16}{subject}  {}: {}", e.seq, e.ev.kind, e.ev.source, e.ev.message)
+}
+
+/// Unix seconds as ("YYYY-MM-DD", "HH:MM:SS") in UTC (civil-from-days).
+fn utc(secs: i64) -> (String, String) {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + (month <= 2) as i64;
+    (format!("{year:04}-{month:02}-{day:02}"), format!("{:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn utc_dates() {
+        assert_eq!(super::utc(0), ("1970-01-01".into(), "00:00:00".into()));
+        assert_eq!(super::utc(1_796_310_000), ("2026-12-03".into(), "15:00:00".into()));
+        assert_eq!(super::utc(951_782_400), ("2000-02-29".into(), "00:00:00".into()));
+    }
 }

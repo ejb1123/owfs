@@ -10,10 +10,13 @@ Project notes, kept in the repo so they change with the code.
 | [design-4k-placement.md](design-4k-placement.md) | Proposed: 4 KiB redirect-on-write placement (chunk store v3, volume segment log, cleaner) |
 | [design-rdma.md](design-rdma.md) | RDMA (RoCE v2) transport for the data protocol: design and as built |
 | [design-drain-fsck.md](design-drain-fsck.md) | Adding, draining and removing chunk servers online; the offline `owfs-fsck` |
+| [design-afxdp.md](design-afxdp.md) | Proposed: AF_XDP transport (then DPDK) for links without RDMA |
 | [architecture.md](architecture.md) | How owfs works: components, write/read paths, metadata, healing |
 | [on-disk-formats.md](on-disk-formats.md) | Every persisted and wire format, versions, and the compatibility rules |
 | [decisions.md](decisions.md) | Why things are the way they are (dated decision log) |
 | [benchmarks.md](benchmarks.md) | Measured numbers, how they were taken, and their caveats |
+| [monitoring.md](monitoring.md) | Metrics endpoints and names, the event log, alert rules, the web UI |
+| [design-observability.md](design-observability.md) | Metrics crate API and conventions, event log and UI design |
 | [testing.md](testing.md) | Test suites, what each end-to-end script proves, how to run them |
 | [hardware.md](hardware.md) | The target NVMe server and Proxmox network, and the deployment plan for it |
 | [weka-research.md](weka-research.md) | What is publicly known about how WEKA works, with sources |

@@ -262,7 +262,7 @@ async fn layouts_are_checked_at_create() {
     for bad in [
         Layout { data: 16, parity: 4, chunk_size: 0 },
         Layout { data: 17, parity: 2, chunk_size: 0 },
-        Layout { data: 16, parity: 1, chunk_size: 0 },
+        Layout { data: 16, parity: 5, chunk_size: 0 },
         Layout { data: 8, parity: 2, chunk_size: 1000 },
     ] {
         let e = meta.create_with_layout(ROOT, "x", 0o644, bad).await.unwrap_err();
@@ -341,4 +341,79 @@ async fn placement_prefers_emptier_nodes() {
     // Free ~0.25 vs ~1.0: full nodes get well under half the shards each.
     assert!(full * 2 < empty, "full nodes {full} vs empty {empty} shards each: {per_node:?}");
     assert_eq!(c.read_file(ino, 0, data.len() as u64).await, data);
+}
+
+/// The manager repairs every file with that file's own layout (a 4+2 client
+/// indexing an 18-shard placement used to panic the repair pass).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn manager_rebuilds_wide_stripes_with_their_layout() {
+    use owfs_manager::{Manager, ManagerConfig};
+    let mut c = Cluster::start(20).await;
+    let layout = Layout { data: 16, parity: 2, chunk_size: 16384 };
+    let ino = c.create("wide", layout).await;
+    let data = sample(3 * 16 * 16384, 8);
+    c.write_file(ino, 0, &data).await;
+    let victim = c.placements(ino).await[0][4];
+    c.kill(victim).await;
+
+    let cfg = ManagerConfig { down_out: std::time::Duration::ZERO, orphan_grace: std::time::Duration::ZERO, max_moves: 1000 };
+    let mut m = Manager::connect(&c.meta_url, cfg).await.unwrap();
+    m.health_pass().await.unwrap(); // down
+    m.health_pass().await.unwrap(); // out
+    let r = m.repair_pass().await.unwrap();
+    assert!(r.shards_rebuilt > 0 && r.stuck == 0, "{r:?}");
+    let _ = m.rebalance_pass().await.unwrap();
+    let _ = m.scrub_pass().await.unwrap();
+    for p in c.placements(ino).await {
+        assert_eq!(p.len(), 18, "placement keeps its width: {p:?}");
+        assert!(!p.contains(&victim), "rebuilt off the dead node: {p:?}");
+    }
+    assert_eq!(c.read_file(ino, 0, data.len() as u64).await, data, "{r:?}");
+    // Full protection is back: two more failures (parity 2) are survivable.
+    let p0 = c.placements(ino).await[0].clone();
+    c.kill(p0[0]).await;
+    c.kill(p0[9]).await;
+    assert_eq!(c.read_file(ino, 0, data.len() as u64).await, data);
+}
+
+/// Two servers (2 drives each): 1+1 and 2+2 put at most `parity` shards on
+/// a server, so a whole server can fail. Stripes and segment volumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn small_layouts_survive_a_server_of_two() {
+    let mut c = Cluster::start(4).await;
+    let server = |n: u32| format!("server-{}", n / 2);
+    for id in 0..4 {
+        c.meta().set_node_domain(id, &server(id)).await.unwrap();
+    }
+    let mut files = Vec::new();
+    for (name, layout) in [("mirror", Layout { data: 1, parity: 1, chunk_size: 16384 }), ("k2m2", Layout { data: 2, parity: 2, chunk_size: 16384 })] {
+        let ino = c.create(name, layout).await;
+        let data = sample(7 * layout.data as usize * 16384 + 999, name.len() as u8);
+        c.write_file(ino, 0, &data).await;
+        for p in c.placements(ino).await {
+            assert_eq!(p.len(), layout.width());
+            assert!(max_per_domain(p.iter().copied(), server) <= layout.parity as usize, "{layout}: {p:?}");
+        }
+        files.push((ino, data));
+    }
+    let meta = c.meta();
+    let seg = c.create("segs", Layout { data: 2, parity: 2, chunk_size: 16384 }).await;
+    meta.seg_init(seg).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino: seg, size: Some(4 << 20), ..Default::default() }).await.unwrap();
+    let image = sample(4 << 20, 11);
+    {
+        let mut w = SegVolume::open(c.meta(), c.dc().await, seg).await.unwrap();
+        w.reload(true).await.unwrap();
+        w.write(0, &image).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    // Server 1 (nodes 2 and 3) fails.
+    c.kill(2).await;
+    c.kill(3).await;
+    for (ino, data) in &files {
+        assert_eq!(c.read_file(*ino, 0, data.len() as u64).await, *data);
+        assert_eq!(c.read_file(*ino, 5000, 4096).await, &data[5000..9096], "small degraded read");
+    }
+    let r = SegVolume::open(c.meta(), c.dc().await, seg).await.unwrap();
+    assert_eq!(r.read(0, 4 << 20).await.unwrap(), image);
 }

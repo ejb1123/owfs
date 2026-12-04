@@ -2,6 +2,23 @@
 
 ## 2026-12-03
 
+**posixfs W7 (reader caching, revoke on first write):** cache grants in
+the leader (read shared, write exclusive), revokes delivered by long poll,
+FUSE keep_cache while granted + inval_inode on revoke, cached after close
+up to 4096 files, write grants wait out a new leader's grace. First FUSE
+run caught a real bug: the grant was given back at close, so a later write
+revoked nobody and the next open reused stale kernel pages; grants now
+outlive the open. pjdfstest still 8798/8798, two-mount checks pass, 254
+workspace tests green.
+**Tenancy, round 4 (data path) + integration:** chunk servers accept
+tenant capabilities on TCP and RDMA as limited connections (own
+filesystems only, read-only honoured, closed at expiry); clients retire
+capability connections early and reconnect with refreshed ones. POSIX and
+lock routes authorize like the rest (a tenant token could reach other
+tenants' files through them), MkNode/Link/Rename2/SetAttrs/Reap follow
+filesystems and quotas, fsck understands filesystems and checks tenancy
+state.
+
 **Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
 servers can be drained (`owfsctl node drain ID --wait --remove`): new data
 avoids them at once, the manager's drain pass copies stripe shards and
@@ -37,6 +54,19 @@ every metadata route authorized (foreign inodes ENOENT, cluster routes
 EACCES), volumes in a filesystem (`fs/vol`, `$OWFS_FS`), `owfsctl
 fs|tenant|token|whoami`. One new level (LEVEL_TENANCY). Design agreed with
 metashard ([design-tenancy.md](design-tenancy.md)).
+
+**RDMA, round 4:** one shared receive queue per device on the server and
+one registered payload pool per device and role (was a ring and a 32 MiB
+pool per connection on each side): pinned memory at 32 volumes 10.3 GiB →
+2.1 GiB (clients) and 10.3 GiB → 1.3 GiB (chunk servers), same throughput.
+ublk zero-copy into RDMA memory checked against the kernel 7.0 UAPI and
+ruled out (the server never gets the request pages; see design-rdma.md).
+Mistake: my benchmark script took the deploy lock inside `remote.sh bench`;
+stopping it left its `flock` child holding the dev lock while waiting for
+the deploy lock, deadlocking the server with the Proxmox lab. The MTU
+script now runs on its own and takes deploy lock, then dev lock, with
+bounded waits (remote.sh itself no longer leaks the lock fd: phase2
+5568c27).
 
 **RDMA, round 3 (ublk + metrics):** `owfs-ublk` uses ublk user copy
 (pread/pwrite on the char device into the session's own buffers; tag-buffer
@@ -321,6 +351,16 @@ the way: a server's connections outlived it (writer task kept the socket),
 and the in-process benchmark's tmpfs drives filled on fast write runs
 (default drive size now 12 GiB).
 
+**Observability (observe).** New crate `owfs-metrics` (std only: sharded
+atomic counters, log2 histograms, registries, Prometheus text, tiny HTTP
+server, node_exporter textfile). `/metrics` on the metadata service (Raft
+state, proposal latency by op, HTTP by route), chunk servers (shard ops,
+bytes, latency, errors by op and transport; RDMA counters), the manager
+(passes, repairs, cluster status incl. rebuild progress) and nbd/ublk
+(per-volume I/O, stripe cache hits). Cluster event log in the replicated
+metadata (`Op::Event`, level `LEVEL_EVENTS`, newest 10 000; `owfsctl
+events`). 21 Prometheus alert rules in packaging/prometheus. Web UI on
+`owfs-manager --http` (default 127.0.0.1:7300). Docs: monitoring.md.
 **Protocol gateways, round 1 (agent gateway):** design in
 [design-gateways.md](design-gateways.md). New crates: `owfs-vfs`
 (protocol-neutral inode API + in-memory `MemFs` with POSIX permissions,
@@ -389,3 +429,14 @@ a write done" assumption with its test. First findings: a writer frozen
 past its lease TTL could still commit an old stripe write-back over the
 new writer's flushed data (open; fencing proposal in design-fencing.md), and
 `Session::close()` wrote a stale cache back after the lease was lost (fixed).
+**Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
+new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
+in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
+chunk servers' new `/heat`, age state file, copy of sealed epochs and stripe
+groups into one object each, release = empty node list, compaction of
+mostly-dead stripe-group objects, GC of unreferenced objects, rehydrate;
+`owfs-tier` daemon; backups: content-addressed 4 MiB chunks, manifests,
+incremental from metadata diffs, restore, verify, prune). Cluster level 12
+ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
+Clients read released data straight from S3 (`owfs_client::tier`, LRU
+cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.

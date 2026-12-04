@@ -49,6 +49,11 @@ enum Cmd {
     Unmap { device: String },
     /// List ublk devices served by owfs.
     List,
+    /// Internal: stop device N (STOP_DEV) from a separate process. A mapped
+    /// device's server runs this on SIGTERM so that it never blocks in a stop
+    /// itself while it still holds the device.
+    #[command(hide = true)]
+    StopDev { id: i32 },
 }
 
 pub fn main() {
@@ -66,6 +71,7 @@ pub fn main() {
         }
         Cmd::Unmap { device } => unmap(&device),
         Cmd::List => list(),
+        Cmd::StopDev { id } => stop_dev(id),
     };
     std::process::exit(code);
 }
@@ -263,6 +269,8 @@ fn serve(o: MapOpts) -> i32 {
         let s = Session::open(&vols, &o.export, o.max_dirty).await.map_err(|e| e.to_string())?;
         Ok::<_, String>(Arc::new(s))
     });
+    // `OWFS_METRICS_ADDR` / `OWFS_METRICS_TEXTFILE_DIR` (see `metrics::export_from_env`).
+    let _metrics = crate::metrics::export_from_env(&format!("ublk-{}", o.export), None);
     let session = match opened {
         Ok(s) => s,
         Err(e) => {
@@ -395,8 +403,11 @@ fn serve(o: MapOpts) -> i32 {
     tracing::info!(queues = o.queues, depth = o.depth, user_copy, "ublk device created");
     let q_fn = move |qid: u16, dev: &UblkDev| queue(qid, dev, spawner.clone(), user_copy);
 
-    // Unmap (or SIGTERM -> unmap) stops the device; run_target then returns.
+    // Unmap stops the device from its own process; SIGTERM makes us start a
+    // helper process that does. Either way run_target then returns.
     let id = ctrl.dev_info().dev_id as i32;
+    let stopper: Arc<std::sync::Mutex<Option<std::process::Child>>> = Arc::default();
+    let stopper_slot = stopper.clone();
     dev_id.store(id, std::sync::atomic::Ordering::Relaxed);
     rt.spawn(async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
@@ -405,17 +416,29 @@ fn serve(o: MapOpts) -> i32 {
             _ = tokio::signal::ctrl_c() => {}
         }
         tracing::info!("stopping device");
-        // kill_dev blocks until the kernel has drained the device, which
-        // needs in-flight requests answered by this runtime: never block a
-        // worker on it.
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(c) = UblkCtrl::new_simple(id) {
-                let _ = c.kill_dev();
-            }
-        })
-        .await;
+        // The stop runs in a helper process, never here: STOP_DEV waits for
+        // every in-flight request to be answered, and only this process's
+        // queue threads and runtime answer them. Had this process issued the
+        // stop and then exited (or been killed) while it waited, its open
+        // /dev/ublkcN would keep the kernel from aborting those requests: a
+        // circular wait that wedges the device in the kernel. Meanwhile we
+        // keep serving until the queues see ABORT and run_target returns.
+        match std::process::Command::new(std::env::current_exe().expect("own path"))
+            .args(["stop-dev", &id.to_string()])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => *stopper_slot.lock().unwrap() = Some(child),
+            Err(e) => tracing::error!("can't start the stop helper: {e} (stop with owfs-ublk unmap)"),
+        }
     });
     let result = ctrl.run_target(tgt_init, q_fn, on_ready);
+    // Every queue has unwound (each tag answered its request before it saw
+    // ABORT) and the device's char file is closed. Let the stop helper (if
+    // a signal started one) finish before deleting the device.
+    if let Some(mut child) = stopper.lock().unwrap().take() {
+        let _ = child.wait();
+    }
     drop(ctrl); // deletes the device
 
     ticker.abort();
@@ -537,7 +560,15 @@ async fn tag_task(q: &UblkQueue<'_>, qid: u16, tag: u16, tx: Spawner, user_copy:
         // Wait, through this queue's io_uring, for the eventfd.
         let mut val = [0u8; 8];
         let sqe = opcode::Read::new(types::Fd(efd), val.as_mut_ptr(), 8).build();
-        libublk::uring_async::ublk_submit_sqe_async(sqe, libublk::UblkUringData::Target as u64).await?;
+        if let Err(e) = libublk::uring_async::ublk_submit_sqe_async(sqe, libublk::UblkUringData::Target as u64).await {
+            // Never leave a request unanswered (a stop would wait on it
+            // forever): wait for the reply synchronously, then commit.
+            tracing::warn!(tag, "ublk: waiting for the reply via io_uring failed ({e}); blocking read");
+            let mut v = [0u8; 8];
+            while unsafe { libc::read(efd, v.as_mut_ptr().cast(), 8) } < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {}
+        }
         let res = match rx.try_recv() {
             Ok((res, out)) => {
                 if let (Some(b), true) = (&mut buf, res > 0 && !out.is_empty()) {
@@ -563,31 +594,53 @@ fn unmap(device: &str) -> i32 {
         eprintln!("owfs-ublk: {device:?} isn't /dev/ublkbN or N");
         return 1;
     };
-    // Ask the serving process to stop (it writes back, releases the lease
-    // and deletes the device). If there's no live server (it crashed or was
-    // killed), or it doesn't stop, delete the device here: an orphaned ublk
-    // device blocks udev and every sync() on the host.
     let pid = UblkCtrl::new_simple(id).ok().map(|c| c.dev_info().ublksrv_pid);
-    if let Some(pid) = pid.filter(|&p| p > 0 && unsafe { libc::kill(p, 0) } == 0) {
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        for _ in 0..600 {
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                break;
+    let alive = |p: i32| p > 0 && unsafe { libc::kill(p, 0) } == 0;
+    match pid {
+        Some(pid) if alive(pid) => {
+            // Stop from this process (as ublksrv's `ublk del` does): the
+            // server keeps answering in-flight requests while we wait here,
+            // then sees its queues abort, writes back, releases the lease and
+            // deletes the device. Never kill it: a server blocked or busy in
+            // a stop that dies leaves the device wedged in the kernel.
+            if let Err(e) = UblkCtrl::new_simple(id).and_then(|c| c.kill_dev()) {
+                eprintln!("owfs-ublk: stopping {device}: {e}");
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            for _ in 0..1200 {
+                if !alive(pid) {
+                    return 0;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            eprintln!(
+                "owfs-ublk: device {id} is stopped but its server {pid} hasn't exited after 120s \
+                 (still writing back?); not killing it: see /run/owfs/ublk-*.log"
+            );
+            1
         }
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            eprintln!("owfs-ublk: server {pid} didn't stop within 60s; deleting the device");
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        _ => {
+            // No live server (it crashed or was killed): delete the orphan,
+            // which blocks udev and every sync() on the host otherwise.
+            if !std::path::Path::new(&format!("/dev/ublkc{id}")).exists() {
+                return 0;
+            }
+            match UblkCtrl::new_simple(id).and_then(|c| c.del_dev()) {
+                Ok(_) => 0,
+                Err(e) => {
+                    eprintln!("owfs-ublk: {device}: {e}");
+                    1
+                }
+            }
         }
     }
-    if !std::path::Path::new(&format!("/dev/ublkc{id}")).exists() {
-        return 0; // the server removed it
-    }
-    match UblkCtrl::new_simple(id).and_then(|c| c.del_dev()) {
+}
+
+/// STOP_DEV for device `id`, from this (helper) process.
+fn stop_dev(id: i32) -> i32 {
+    match UblkCtrl::new_simple(id).and_then(|c| c.kill_dev()) {
         Ok(_) => 0,
         Err(e) => {
-            eprintln!("owfs-ublk: {device}: {e}");
+            eprintln!("owfs-ublk: stop device {id}: {e}");
             1
         }
     }

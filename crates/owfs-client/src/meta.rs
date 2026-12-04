@@ -190,6 +190,17 @@ impl MetaClient {
     pub async fn unlock(&self, req: &owfs_meta::lock_api::UnlockReq) -> Result<(), ClientError> {
         self.post("/unlock", req).await
     }
+    /// Ask for a cache grant (W7); waits a few seconds server-side for holders.
+    pub async fn grant(&self, req: &owfs_meta::lock_api::GrantReq) -> Result<owfs_meta::lock_api::GrantResp, ClientError> {
+        self.post("/grant", req).await
+    }
+    pub async fn grant_release(&self, req: &owfs_meta::lock_api::GrantReq) -> Result<(), ClientError> {
+        self.post("/grant/release", req).await
+    }
+    /// Long poll for revokes (also renews the session).
+    pub async fn session_events(&self, id: u64) -> Result<owfs_meta::lock_api::EventsResp, ClientError> {
+        self.post("/session/events", &owfs_meta::lock_api::SessionReq { id }).await
+    }
     /// This client has `ino` open (keeps it alive as an orphan if unlinked).
     pub async fn open_ref(&self, session: u64, ino: u64) -> Result<(), ClientError> {
         self.post("/open", &owfs_meta::lock_api::OpenReq { session, ino }).await
@@ -322,6 +333,43 @@ impl MetaClient {
     pub async fn seglogs(&self) -> Result<Vec<(u64, owfs_meta::fs::SegLog)>, ClientError> {
         self.get("/seglogs").await
     }
+
+    // Tiering (docs/design-tiering.md).
+    pub async fn tier_targets(&self) -> Result<Vec<(String, owfs_meta::fs::TierTarget)>, ClientError> {
+        self.get("/tier/targets").await
+    }
+    /// Add/replace (Some) or remove (None) a tier target.
+    pub async fn tier_target_set(&self, name: &str, target: Option<owfs_meta::fs::TierTarget>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/targets", &owfs_meta::TierTargetReq { name: name.into(), target }).await?;
+        Ok(())
+    }
+    pub async fn tier_policy_set(&self, ino: u64, policy: Option<owfs_meta::fs::TierPolicy>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/policy", &owfs_meta::TierPolicyReq { ino, policy }).await?;
+        Ok(())
+    }
+    /// Record units copied to an object (ESTALE unless their current ref's key is `old`).
+    pub async fn tier_copied(&self, units: Vec<(owfs_meta::fs::TierUnit, owfs_meta::fs::TierRef)>, old: Option<String>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/copied", &owfs_meta::TierCopiedReq { units, old }).await?;
+        Ok(())
+    }
+    /// Drop the SSD copies (ESTALE unless each unit's nodes are still these).
+    pub async fn tier_release(&self, units: Vec<(owfs_meta::fs::TierUnit, Vec<u32>)>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/release", &owfs_meta::TierNodesReq { units }).await?;
+        Ok(())
+    }
+    /// Released units are on these nodes again (ESTALE unless still released).
+    pub async fn tier_rehydrate(&self, units: Vec<(owfs_meta::fs::TierUnit, Vec<u32>)>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/rehydrate", &owfs_meta::TierNodesReq { units }).await?;
+        Ok(())
+    }
+    /// Mount (Some) or detach (None) a pushed snapshot under a segment volume.
+    pub async fn set_remote_base(&self, ino: u64, base: Option<owfs_meta::fs::RemoteBase>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/remote-base", &owfs_meta::RemoteBaseReq { ino, base }).await?;
+        Ok(())
+    }
+    pub async fn tier_view(&self) -> Result<owfs_meta::fs::TierView, ClientError> {
+        self.get("/tier/view").await
+    }
     /// Cluster feature level and what every metadata server supports.
     pub async fn level(&self) -> Result<owfs_meta::LevelInfo, ClientError> {
         self.get("/cluster/level").await
@@ -329,6 +377,14 @@ impl MetaClient {
     /// Raise the cluster feature level (default: highest all servers support).
     pub async fn raise_level(&self, level: Option<u32>) -> Result<owfs_meta::LevelInfo, ClientError> {
         self.post("/cluster/level", &owfs_meta::RaiseLevelReq { level }).await
+    }
+    /// Append to the cluster event log; returns its sequence number.
+    pub async fn post_event(&self, ev: &owfs_meta::events::NewEvent) -> Result<u64, ClientError> {
+        Ok(self.post::<_, owfs_meta::EventAppended>("/events", ev).await?.seq)
+    }
+    /// Events with `seq > since`, oldest first, at most `limit`.
+    pub async fn events(&self, since: u64, limit: usize) -> Result<owfs_meta::events::EventPage, ClientError> {
+        self.get(&format!("/events?since={since}&limit={limit}")).await
     }
     pub async fn add_node(&self, url: &str) -> Result<NodeInfo, ClientError> {
         self.post("/nodes", &AddNodeReq { url: url.into() }).await
@@ -411,6 +467,10 @@ impl MetaClient {
     }
     pub async fn fs_delete(&self, id: u32) -> Result<(), ClientError> {
         self.post(&format!("/fs/{id}/delete"), &()).await
+    }
+    /// Replace a filesystem's keys (W9), conditional on `expect_gens`.
+    pub async fn fs_set_keys(&self, id: u32, req: &access::FsKeysReq) -> Result<access::FsInfo, ClientError> {
+        self.post(&format!("/fs/{id}/keys"), req).await
     }
     pub async fn fs_usage(&self, id: u32) -> Result<access::FsUsage, ClientError> {
         self.get(&format!("/fs/{id}/usage")).await
