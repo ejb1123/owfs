@@ -793,3 +793,66 @@ async fn hung_nodes_go_down_together() {
     }
     assert!(el < Duration::from_millis(3500), "health pass took {el:?} for 4 hung nodes");
 }
+
+/// A newest epoch with an empty position (opened while a node was down),
+/// on a volume whose writer stays open and renews its lease: one repair
+/// pass gets the lease handed over (waiting for the writer's renewal and
+/// claiming the hold metadata keeps for it), fills the position, and lets
+/// go; the writer takes the lease back and carries on. Before, repair asked
+/// once and left: the handover then sat unclaimed and the writer stalled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn newest_epoch_repair_takes_the_lease_from_an_active_writer() {
+    use owfs_volume::session::{Session, RENEW_EVERY};
+    use owfs_volume::volume::{VolumeLayout, Volumes};
+    let mut c = Cluster::start(6).await;
+    let vols = Volumes::connect(&c.meta_url).await.unwrap();
+    vols.create_with("resil-active", 1 << 20, VolumeLayout::Segments).await.unwrap();
+    let s = Arc::new(Session::open(&vols, "resil-active", 16).await.unwrap());
+    let tick = {
+        let s = s.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(RENEW_EVERY);
+            loop {
+                t.tick().await;
+                s.tick().await;
+            }
+        })
+    };
+    let block = |b: u8| vec![b; 4096];
+    s.write(0, &block(1), true).await.unwrap();
+    c.kill(5).await; // acknowledged at k + 1; the next epoch opens without node 5
+    s.write(4096, &block(2), true).await.unwrap();
+    c.restart(5).await;
+    s.write(8192, &block(3), true).await.unwrap();
+
+    let logs = c.meta().seglogs().await.unwrap();
+    assert_eq!(logs.len(), 1);
+    let ino = logs[0].0;
+    let newest = |c: &Cluster| {
+        let meta = c.meta();
+        async move { meta.inode(ino).await.unwrap().seg.unwrap().epochs.last().cloned().unwrap() }
+    };
+    let (epoch, nodes) = newest(&c).await;
+    assert!(nodes.contains(&NO_NODE), "the writer's newest epoch is degraded: {nodes:?}");
+
+    let cfg = ManagerConfig { down_out: Duration::ZERO, orphan_grace: Duration::ZERO, newest_idle: Duration::ZERO, ..Default::default() };
+    let mut m = Manager::connect(&c.meta_url, cfg).await.unwrap();
+    m.health_pass().await.unwrap();
+    let t = std::time::Instant::now();
+    let r = m.repair_pass().await.unwrap();
+    let (e2, n2) = newest(&c).await;
+    assert_eq!(r.stuck, 0, "{r:?}");
+    assert!(e2 == epoch && !n2.contains(&NO_NODE), "one pass repairs it under an active writer: {r:?} {n2:?} ({:?})", t.elapsed());
+
+    // The writer carries on, and everything survives two more failures.
+    s.write(12288, &block(4), true).await.expect("writer gets the lease back");
+    tick.abort();
+    let _ = tick.await;
+    Arc::try_unwrap(s).ok().expect("tick task gone").close().await;
+    c.kill(0).await;
+    c.kill(1).await;
+    let r = Session::open(&vols, "resil-active", 16).await.unwrap();
+    let got = r.read(0, 4 * 4096).await.expect("readable after two more failures");
+    assert_eq!(got, [block(1), block(2), block(3), block(4)].concat());
+    r.close().await;
+}
