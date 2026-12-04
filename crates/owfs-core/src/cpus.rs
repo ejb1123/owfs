@@ -4,13 +4,18 @@
 //!   Applied to the main thread before any other thread starts, so every
 //!   thread (tokio workers, the I/O driver, ublk queues, io_uring workers)
 //!   inherits it. Linux cpulist syntax: `a`, `a-b`, `a-b:stride`, comma
-//!   separated.
+//!   separated. Or by last-level cache: `l3:<n>` is the n-th L3 domain
+//!   (numbered by lowest CPU, wrapping around), `l3:<a>-<b>` domains a..b.
+//!   On an EPYC with 8 CCDs, chunk server instance k with `l3:k` gets its
+//!   own CCD: its workers and I/O driver share one L3 (measured: −32% CPU
+//!   per 4k read at qd64, docs/benchmarks.md).
 //! - `OWFS_PIN=1`: additionally give each tokio worker and each dedicated
 //!   thread (I/O driver, ublk queue, RDMA poller) its own CPU, round robin
 //!   over the set (`OWFS_CPUS`, or every CPU the process may use).
 //!
 //! Linux only; elsewhere everything here is a no-op.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
@@ -53,10 +58,68 @@ pub fn parse_list(s: &str) -> Result<Vec<usize>, String> {
     Ok(out)
 }
 
+/// The L3 cache domains under a sysfs root (`/sys` normally), each a sorted
+/// CPU list, ordered by lowest CPU. Empty if the topology isn't exposed.
+pub fn l3_domains_at(sys: &Path) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let Ok(rd) = std::fs::read_dir(sys.join("devices/system/cpu")) else { return out };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(n) = name.to_str().and_then(|n| n.strip_prefix("cpu")) else { continue };
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        // The cache index whose level is 3 (index3 on x86, but don't assume).
+        let Ok(caches) = std::fs::read_dir(e.path().join("cache")) else { continue };
+        for c in caches.flatten() {
+            let level = std::fs::read_to_string(c.path().join("level")).unwrap_or_default();
+            if level.trim() != "3" {
+                continue;
+            }
+            let list = std::fs::read_to_string(c.path().join("shared_cpu_list")).unwrap_or_default();
+            if let Ok(mut cpus) = parse_list(list.trim()) {
+                cpus.sort_unstable();
+                if !cpus.is_empty() && !out.contains(&cpus) {
+                    out.push(cpus);
+                }
+            }
+        }
+    }
+    out.sort_by_key(|d| d[0]);
+    out
+}
+
+/// Resolve an `OWFS_CPUS` value: a cpulist, or `l3:<n>` / `l3:<a>-<b>`
+/// against the given L3 domains (indexes wrap around).
+pub fn resolve(spec: &str, l3: &[Vec<usize>]) -> Result<Vec<usize>, String> {
+    let spec = spec.trim();
+    let Some(sel) = spec.strip_prefix("l3:") else { return parse_list(spec) };
+    if l3.is_empty() {
+        return Err("no L3 cache topology in sysfs".into());
+    }
+    let num = |x: &str| x.trim().parse::<usize>().map_err(|e| format!("bad L3 domain in {spec:?}: {e}"));
+    let (a, b) = match sel.split_once('-') {
+        Some((a, b)) => (num(a)?, num(b)?),
+        None => (num(sel)?, num(sel)?),
+    };
+    if b < a {
+        return Err(format!("empty range {spec:?}"));
+    }
+    let mut out = Vec::new();
+    for i in a..=b {
+        for &c in &l3[i % l3.len()] {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl Plan {
     fn from_env() -> Self {
         let set = match std::env::var("OWFS_CPUS") {
-            Ok(s) if !s.trim().is_empty() => parse_list(&s).unwrap_or_else(|e| {
+            Ok(s) if !s.trim().is_empty() => resolve(&s, &l3_domains_at(Path::new("/sys"))).unwrap_or_else(|e| {
                 eprintln!("ignoring OWFS_CPUS={s:?}: {e}");
                 Vec::new()
             }),
@@ -175,6 +238,48 @@ mod tests {
         assert!(parse_list("3-1").is_err());
         assert!(parse_list("a").is_err());
         assert!(parse_list("0-4:0").is_err());
+    }
+
+    /// A fake sysfs with the dev server's layout: 8 CCDs, CCD k = CPUs
+    /// {2k, 2k+1, 2k+16, 2k+17}; index2 is a per-core L2 (must be ignored).
+    fn fake_sys() -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("owfs-cpus-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for cpu in 0..32usize {
+            let k = (cpu % 16) / 2;
+            let base = root.join(format!("devices/system/cpu/cpu{cpu}/cache"));
+            for (idx, level, list) in [
+                ("index2", "2", format!("{},{}", cpu % 16, cpu % 16 + 16)),
+                ("index3", "3", format!("{}-{},{}-{}", 2 * k, 2 * k + 1, 2 * k + 16, 2 * k + 17)),
+            ] {
+                let d = base.join(idx);
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("level"), format!("{level}\n")).unwrap();
+                std::fs::write(d.join("shared_cpu_list"), format!("{list}\n")).unwrap();
+            }
+        }
+        // Non-CPU entries sysfs also has.
+        std::fs::create_dir_all(root.join("devices/system/cpu/cpufreq")).unwrap();
+        std::fs::write(root.join("devices/system/cpu/online"), "0-31\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn l3_domains_and_selection() {
+        let root = fake_sys();
+        let l3 = l3_domains_at(&root);
+        assert_eq!(l3.len(), 8);
+        assert_eq!(l3[0], vec![0, 1, 16, 17]);
+        assert_eq!(l3[7], vec![14, 15, 30, 31]);
+        assert_eq!(resolve("l3:2", &l3).unwrap(), vec![4, 5, 20, 21]);
+        assert_eq!(resolve("l3:9", &l3).unwrap(), vec![2, 3, 18, 19], "wraps around");
+        assert_eq!(resolve("l3:5-7", &l3).unwrap(), vec![10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31]);
+        assert_eq!(resolve(" 0-1,16 ", &l3).unwrap(), vec![0, 1, 16], "plain cpulists still work");
+        assert!(resolve("l3:3-1", &l3).is_err());
+        assert!(resolve("l3:x", &l3).is_err());
+        assert!(resolve("l3:0", &[]).is_err(), "no topology");
+        assert!(l3_domains_at(&root.join("missing")).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

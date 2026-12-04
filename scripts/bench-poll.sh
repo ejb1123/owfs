@@ -13,7 +13,8 @@
 # extra env). The env applies to chunk servers, metadata and ublk servers.
 # Per-instance CPU sets: CS_CPUS, UBLK_CPUS, META_CPUS are '/'-separated
 # cpulists, instance i gets entry i (cycling), as its OWFS_CPUS; e.g.
-# UBLK_CPUS=8-9,24-25/10-11,26-27 (two CCDs alternating).
+# UBLK_CPUS=8-9,24-25/10-11,26-27 (two CCDs alternating). Entries may be
+# l3:<n> or l3:<a>-<b> (L3 domains, see owfs_core::cpus): CS_CPUS=l3:0/l3:1/l3:2/l3:3/l3:4.
 #   scripts/remote.sh bench 'cargo build --release -q && sudo CONFIGS="base pin=OWFS_PIN=1" scripts/bench-poll.sh 8'
 # Env: QDS (default "1 16 64"), RUNTIME (s per job, default 8), SIZE (per
 # volume, prefilled, default 2G), JOBS (default "randread randwrite"),
@@ -88,6 +89,9 @@ start_cluster() {  # env for the daemons is already exported
     CS_PIDS+=($!)
     cs+=(--chunkserver http://$IP:750$i)
   done
+  if [ -n "${CS_CPUS:-}" ]; then  # what the daemons really got (l3:<n> resolves in-process)
+    sleep 0.5; for p in "${CS_PIDS[@]}"; do echo "   cs pid $p: $(taskset -cp $p 2>/dev/null | sed 's/.*: //')"; done
+  fi
   OWFS_CPUS=$(pick "${META_CPUS:-}" 1) $BIN/owfs-meta --listen 127.0.0.1:7500 --device $W/meta.img --format "${cs[@]}" --layout 3+2 --chunk-size 64K >$W/meta.log 2>&1 &
   META_PID=$!
   curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null $META/config
