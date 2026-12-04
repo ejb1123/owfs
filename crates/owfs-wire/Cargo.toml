@@ -13,6 +13,11 @@ rdma = ["dep:rdma-mummy-sys", "dep:libc"]
 # AF_XDP transport (docs/design-afxdp.md). Linux only; building needs clang
 # with the BPF target (the XDP program is compiled by build.rs). Off by default.
 xdp = ["dep:aya", "dep:libc"]
+# owx over a DPDK port (docs/design-afxdp.md "DPDK"): the same endpoint as
+# `xdp`, on a DPDK ethdev. Building needs a DPDK build with net drivers
+# (DPDK_PKG_CONFIG_PATH); linked statically. Off by default. Not together
+# with owfs-spdk's `spdk` in one binary (both link DPDK).
+dpdk = ["xdp", "dep:cc"]
 
 [dependencies]
 owfs-core.workspace = true
@@ -27,6 +32,9 @@ tracing = "0.1"
 rdma-mummy-sys = { version = "0.2.4", optional = true }
 libc = { version = "0.2", optional = true }
 aya = { version = "0.13", optional = true, default-features = false }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

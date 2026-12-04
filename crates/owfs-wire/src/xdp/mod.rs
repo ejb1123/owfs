@@ -10,6 +10,8 @@
 //! idle and needs a kick.
 
 pub mod client;
+#[cfg(feature = "dpdk")]
+pub mod dpdk;
 pub mod endpoint;
 pub mod frame;
 pub mod prog;

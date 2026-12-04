@@ -29,6 +29,9 @@ pub mod drive;
 pub mod metrics;
 pub mod store;
 
+#[cfg(all(feature = "spdk", feature = "dpdk"))]
+compile_error!("features `spdk` and `dpdk` both link DPDK: build one or the other");
+
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},

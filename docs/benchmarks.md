@@ -745,6 +745,23 @@ on phase2 d5173ff (perf's wire timeouts + circuit breaker); before = phase2
 | stripes write (FUA), blackhole | 20 s | 10.1 s | idle write-back in the session tick, under the cache write lock |
 | all `kill` cases | ≤ 0.11 s | ≤ 0.12 s | reconnects |
 
+Rerun of the write cases on phase2 7fa7f2a (reduce's quorum + grace in
+`put_segment`, resil's parallel manager probes), `OPS=write OBSERVE_SECS=40`,
+one exclusive session, 0 errors:
+
+| case | longest, d5173ff | 7fa7f2a | stages of the slow requests now |
+|---|---|---|---|
+| segments write, blackhole | 10.1 s | 11.0 s | `session.write` max 10.7 s with `wire.delete` max 9.7 s; `seglog.flush` no longer among them |
+| stripes write, blackhole | 10.1 s | 10.1 s | `session.write` and `wire.put` (9.7 s); `session.tick_locked` no longer among them |
+| segments write, kill | 0.12 s | 0.08 s | |
+| stripes write, kill | 0.10 s | 0.02 s | |
+
+The straggler wait is gone, but the worst write didn't get shorter: the
+segment write now waits behind the session's `purge` deleting freed chunks
+on the silent node under the cache read lock (reduce's diagnosis, @cleaner),
+and the stripe write waits out a 10 s put timeout itself. Healthy stripes
+FUA writes got faster in the meantime: p50 3.0 ms → 0.57 ms.
+
 A request pending 20 s can dump every task's async backtrace: build with
 `RUSTFLAGS="--cfg tokio_unstable"` and `--features taskdump` (Linux; use a
 `CARGO_TARGET_DIR` outside the tree, remote.sh's rsync deletes others).
