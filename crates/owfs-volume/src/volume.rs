@@ -463,10 +463,8 @@ impl Volumes {
         if i.seg.is_some() {
             return self.as_seg_writer(i.ino, |mut v| async move { v.snapshot(snap).await }).await.map_err(|e| map_err(&what, e));
         }
-        // Stripes: hold the write lease, so a writer (an open export, or
-        // one still writing back after its client disconnected) has
-        // destaged everything it acknowledged before the map is captured.
-        self.as_writer(i.ino, || async { self.meta.snapshot(i.ino, snap).await.map(|_| ()) }).await.map_err(|e| map_err(&what, e))
+        self.meta.snapshot(i.ino, snap).await.map_err(|e| map_err(&what, e))?;
+        Ok(())
     }
 
     pub async fn delete_snapshot(&self, name: &str, snap: &str) -> Result<(), VolumeError> {
@@ -492,16 +490,8 @@ impl Volumes {
         if i.seg.is_some() {
             return self.as_seg_writer(i.ino, |mut v| async move { v.rollback(snap).await }).await.map_err(|e| map_err(&what, e));
         }
-        // Under the write lease: taking it fences the previous writer, so
-        // its late write-back can't land over the restored map.
-        let freed = std::sync::Mutex::new(Vec::new());
-        self.as_writer(i.ino, || async {
-            *freed.lock().unwrap() = self.meta.rollback(i.ino, snap).await?.freed;
-            Ok(())
-        })
-        .await
-        .map_err(|e| map_err(&what, e))?;
-        self.data.delete_freed(&freed.into_inner().unwrap()).await?;
+        let m = self.meta.rollback(i.ino, snap).await.map_err(|e| map_err(&what, e))?;
+        self.data.delete_freed(&m.freed).await?;
         Ok(())
     }
 
@@ -511,22 +501,6 @@ impl Volumes {
     async fn as_seg_writer<F, Fut>(&self, ino: u64, f: F) -> Result<(), ClientError>
     where
         F: FnOnce(owfs_client::seglog::SegVolume) -> Fut,
-        Fut: std::future::Future<Output = Result<(), ClientError>>,
-    {
-        self.as_writer(ino, || async {
-            let mut v = owfs_client::seglog::SegVolume::open(self.meta.clone(), self.data.clone(), ino).await?;
-            v.reload(true).await?;
-            f(v).await
-        })
-        .await
-    }
-
-    /// Run `f` holding a volume's write lease (a running writer is asked to
-    /// hand over and does so within a tick; a closing one finishes its
-    /// write-back first), then release it.
-    async fn as_writer<F, Fut>(&self, ino: u64, f: F) -> Result<(), ClientError>
-    where
-        F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), ClientError>>,
     {
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_else(|_| "host".into());
@@ -541,7 +515,12 @@ impl Volumes {
                 Err(e) => return Err(e),
             }
         }
-        let result = f().await;
+        let result = async {
+            let mut v = owfs_client::seglog::SegVolume::open(self.meta.clone(), self.data.clone(), ino).await?;
+            v.reload(true).await?;
+            f(v).await
+        }
+        .await;
         let _ = self.meta.lease_release(ino, &holder).await;
         result
     }
