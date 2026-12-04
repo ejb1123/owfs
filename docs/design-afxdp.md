@@ -45,7 +45,12 @@ frames past `ack` (its buffer less messages the application hasn't read).
 
 Per connection, both directions: selective repeat. Cumulative `ack` plus a
 32-frame `sack` bitmap; retransmit on RTO (smoothed RTT + 4×var, min 200 µs,
-backoff) and on 3 duplicate acks; window in frames with AIMD (start 64,
+backoff) and on 3 duplicate acks. A timeout resends only the oldest frame;
+if the next ack covers frames sent before the timeout and never resent, the
+timeout was spurious (a stalled peer, not a loss: F-RTO, RFC 5682): the
+window is restored and the RTO raised to cover the delay seen (Eifel
+response, RFC 4015). Otherwise everything in flight at the timeout is resent.
+Window in frames with AIMD (start 64,
 halve on loss, +1 per RTT, capped by the receiver's advertised free
 buffers; a shut window is probed once per persist timeout, backing off while
 it stays shut). Acks are piggybacked on reverse DATA when there is any, otherwise
@@ -149,10 +154,41 @@ NIC.
      TCP port + 2000). Server and client both refuse loopback and any
      interface carrying the default route unless `--xdp-force` or
      `OWFS_XDP=force` is set; scripts never set either.
-   - Known limits: one RX queue per endpoint (veth/VF; a multi-queue NIC
-     needs one XSK per queue, step 4); IPv4 only; one XDP program per
+   - Known limits: IPv4 only; one XDP program per
      interface, so a client and a chunk server can't both use owx on the same
      interface (the client falls back to TCP); a response is copied into one
      buffer before it is fragmented.
-4. Benchmarks on veth, then a VF with main's OK.
+4. Benchmarks on veth, then a VF with main's OK. **veth, done**
+   (`scripts/bench-xdp.sh`, wirebench, memory backend, both ends on one
+   host, 5 s runs):
+
+   | MTU  | op            | TCP            | owx            | owx CPU-s/GiB (client / server) | TCP CPU-s/GiB |
+   |------|---------------|----------------|----------------|------|------|
+   | 1500 | PUT 1M qd32   | 0.68 GiB/s     | 0.46 GiB/s     | 2.45 / 1.92 | 0.48 / 2.06 |
+   | 1500 | GET 1M qd32   | 7.96 GiB/s     | 0.46 GiB/s     | 1.96 / 2.40 | 0.32 / 0.72 |
+   | 1500 | RANGE 4K qd64 | 188k IOPS      | 123k IOPS      | 5.24 / 5.63 | 5.88 / 6.69 |
+   | 3498 | PUT 1M qd32   | 1.28 GiB/s     | 0.81 GiB/s     | 1.54 / 1.08 | 0.43 / 1.09 |
+   | 3498 | GET 1M qd32   | 8.10 GiB/s     | 0.83 GiB/s     | 1.04 / 1.44 | 0.45 / 0.65 |
+   | 3498 | RANGE 4K qd64 | 188k IOPS      | 175k IOPS      | 4.55 / 4.79 | 5.86 / 6.63 |
+
+   veth says little about a NIC: it has no zero-copy and no XSK wakeup, so
+   every owx frame goes through the kernel's generic XSK transmit (an skb,
+   `veth_xmit`, the peer's XDP, a copy into its UMEM), about 3 µs of the
+   sender's system time per frame (70–80% sys on the sending side), at most
+   32 frames per `sendto`; TCP moves 64 KiB GSO segments. So bulk owx is
+   capped per frame (doubling the MTU doubles it) and small requests already
+   cost less CPU than TCP. Changes from this step: F-RTO (spurious
+   timeouts: 6 timeouts, 5 spurious, 6 frames resent in a bidirectional
+   run that used to resend whole windows), DATA handled straight from the
+   UMEM frame, and the payload size follows the interface MTU (up to a UMEM
+   frame). Multi-queue: an endpoint opens one AF_XDP socket per RX queue
+   (all of them by default, `EndpointConfig::queues` to choose; count from
+   ethtool channels), each with its share of the UMEM (frames split over
+   the queues, at least 1024 each). One I/O thread drives them all; a
+   connection sends on the queue its CONNECT arrived on (server) or on
+   `id % queues` (client). Tested on a 4-queue veth pair, where queue i
+   on one end delivers to queue i on the other: 16 connections spread over
+   the queues, and the test fails when the server serves queue 0 only.
+   Still open: a VF (zero-copy, real wire) for numbers that mean something,
+   and an I/O thread per queue if one thread becomes the limit.
 5. DPDK behind the feature.

@@ -119,6 +119,21 @@ fn hedge_min() -> Option<Duration> {
 /// Neighbouring compressed units of one segment are fetched with one ranged
 /// read of the slots they span, up to this many slots (1 MiB).
 const MAX_GROUP_SLOTS: usize = 256;
+/// Least time a segment write waits for its remaining shards once the write
+/// quorum is durable (see `straggler_grace`).
+const GRACE_FLOOR: Duration = Duration::from_millis(5);
+
+/// A shard put still out this long after its segment write started gets
+/// its node avoided and the epoch closed (see `put_segment`).
+const STRAGGLER_SUSPECT: Duration = Duration::from_millis(500);
+
+/// How long a segment write waits for the rest of its shards after the
+/// quorum landed `to_quorum` after the start: twice that, at least
+/// `GRACE_FLOOR`. A busy node usually finishes within it; a silent one no
+/// longer holds the write for the whole put timeout.
+fn straggler_grace(to_quorum: Duration) -> Duration {
+    (to_quorum * 2).max(GRACE_FLOOR)
+}
 
 pub(crate) fn seg_chunk(ino: u64, epoch: u64, seg: u64, shard: usize) -> ChunkId {
     ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: seg, index: shard as u8 }
@@ -902,9 +917,6 @@ pub async fn rebuild_shard(data: &Client, ino: u64, epoch: u64, nodes: &[u32], s
 pub async fn rebuild_segment_shard(data: &Client, ino: u64, epoch: u64, seg: u64, nodes: &[u32], shard: usize, target: u32) -> Result<bool, ClientError> {
     let l = *data.layout();
     let (k, m) = (l.data_shards(), l.parity_shards());
-    if nodes.len() != k + m || shard >= nodes.len() {
-        return Err(ClientError::Meta(format!("volume {ino} epoch {epoch}: {} nodes for a {k}+{m} layout", nodes.len())));
-    }
     let quorum = (k + 1).min(k + m); // Shared::write_quorum
     let (got, not_written) = fetch_segment_counted(data, ino, k, m, epoch, seg, nodes, Some(shard)).await;
     let Some(d) = got else {
@@ -919,6 +931,144 @@ pub async fn rebuild_segment_shard(data: &Client, ino: u64, epoch: u64, seg: u64
         return Err(ClientError::Meta(format!("volume {ino} epoch {epoch} segment {seg}: write to node {target} failed")));
     }
     Ok(true)
+}
+
+/// How `rebuild_shards` runs.
+#[derive(Debug, Clone)]
+pub struct RebuildOpts {
+    /// The epoch's last segment if it is sealed (`SegLog::sealed`): every
+    /// segment up to it must decode. `None`: walk until the first segment
+    /// that doesn't (an unacknowledged tail).
+    pub last: Option<u64>,
+    /// Shards not to read (on nodes known to be down): reads go to the
+    /// others without waiting for a dead node first.
+    pub avoid: Vec<usize>,
+    /// Segments rebuilt at once.
+    pub window: usize,
+    /// Shared rate limit on bytes written by rebuilds.
+    pub pace: Option<std::sync::Arc<crate::pace::Pacer>>,
+    /// Rebuild exactly these segments (shards missed by a node that is up
+    /// again); every one must decode. `last` is ignored then.
+    pub only: Option<Vec<u64>>,
+}
+
+impl Default for RebuildOpts {
+    fn default() -> Self {
+        Self { last: None, avoid: Vec::new(), window: 8, pace: None, only: None }
+    }
+}
+
+/// Whether segment `seg` of `epoch` decodes from every shard on `nodes`:
+/// after a rebuild of segments 1..=n while nothing appends, segment n + 1
+/// not decoding proves the rebuild reached the end of the epoch.
+pub async fn segment_decodes(data: &Client, ino: u64, epoch: u64, nodes: &[u32], seg: u64) -> bool {
+    let l = *data.layout();
+    let (k, m) = (l.data_shards(), l.parity_shards());
+    nodes.len() == k + m && fetch_for_rebuild(data, ino, k, m, epoch, seg, nodes, &[]).await.is_some()
+}
+
+/// Read one segment for a rebuild: `k` surviving shards first (data shards
+/// preferred), the remaining survivors only if one of those fails.
+async fn fetch_for_rebuild(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: &[usize]) -> Option<Decoded> {
+    let usable: Vec<usize> = (0..k + m).filter(|i| !skip.contains(i) && nodes[*i] != NO_NODE).collect();
+    let get = |i: usize| async move { (i, data.get_raw(nodes[i], &seg_chunk(ino, epoch, seg, i)).await) };
+    let mut fetched: Vec<Option<Vec<u8>>> = vec![None; k + m];
+    let (first, rest) = usable.split_at(usable.len().min(k));
+    for (i, s) in futures::future::join_all(first.iter().map(|&i| get(i))).await {
+        fetched[i] = s;
+    }
+    if fetched.iter().flatten().count() < k {
+        for (i, s) in futures::future::join_all(rest.iter().map(|&i| get(i))).await {
+            fetched[i] = s;
+        }
+    }
+    decode_fetched(ino, k, m, epoch, seg, fetched)
+}
+
+/// Rebuild shards `lost` (index, target node) of every segment of one epoch
+/// (repair). Each segment is read once from `k` survivors, re-encoded from
+/// its slots (byte-identical shards, trimmed exactly as the writer trimmed
+/// them) and every lost shard stored on its target; `opts.window` segments
+/// are in flight at once. Without `opts.last` it walks segments 1, 2, ...
+/// while they decode (the rule replay uses: nothing after the first
+/// undecodable segment was ever acknowledged). Returns how many segments
+/// were rebuilt. The caller then records the move with a conditional
+/// `UpdateEpochPlacement`.
+pub async fn rebuild_shards(data: &Client, ino: u64, epoch: u64, nodes: &[u32], lost: &[(usize, u32)], opts: &RebuildOpts) -> Result<u64, ClientError> {
+    let l = *data.layout();
+    let (k, m) = (l.data_shards(), l.parity_shards());
+    if nodes.len() != k + m || lost.is_empty() || lost.iter().any(|&(i, _)| i >= nodes.len()) {
+        return Err(ClientError::Meta(format!("volume {ino} epoch {epoch}: {} nodes for a {k}+{m} layout", nodes.len())));
+    }
+    let mut skip: Vec<usize> = lost.iter().map(|&(i, _)| i).collect();
+    skip.extend(opts.avoid.iter().copied());
+    let skip = &skip;
+    // Ok(true): rebuilt; Ok(false): certainly not written (end of the log).
+    let one = |seg: u64| async move {
+        let d = match fetch_for_rebuild(data, ino, k, m, epoch, seg, nodes, skip).await {
+            Some(d) => d,
+            None => {
+                // Ask every holder. The epoch ends here only if the segment
+                // certainly wasn't written (the rule `rebuild_segment_shard`
+                // and replay use); merely unreadable is an error, never the
+                // end (a caller would switch placement past a lost tail).
+                let (got, not_written) = fetch_segment_counted(data, ino, k, m, epoch, seg, nodes, None).await;
+                match got {
+                    Some(d) => d,
+                    None if not_written > k + m - (k + 1).min(k + m) => return Ok(false),
+                    None => return Err(ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: k }),
+                }
+            }
+        };
+        let slots: Vec<u8> = (0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
+        let shards = encode_segment(k, m, &slots)?;
+        let puts = lost.iter().map(|&(i, target)| {
+            let bytes = shards[i].clone();
+            async move {
+                if let Some(p) = &opts.pace {
+                    p.take(bytes.len() as u64).await;
+                }
+                data.put_shard(target, &seg_chunk(ino, epoch, seg, i), bytes).await.then_some(()).ok_or(target)
+            }
+        });
+        for r in futures::future::join_all(puts).await {
+            if let Err(target) = r {
+                return Err(ClientError::Meta(format!("volume {ino} epoch {epoch} segment {seg}: write to node {target} failed")));
+            }
+        }
+        Ok(true)
+    };
+    let window = opts.window.max(1) as u64;
+    if let Some(list) = &opts.only {
+        let mut each = futures::stream::iter(list.iter().copied().map(|seg| async move { (seg, one(seg).await) })).buffer_unordered(window as usize);
+        while let Some((_, r)) = each.next().await {
+            if !r? {
+                return Err(ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: k });
+            }
+        }
+        return Ok(list.len() as u64);
+    }
+    let mut next = 1u64; // first segment not yet started
+    let mut inflight = FuturesUnordered::new();
+    let mut end: Option<u64> = None; // first segment that doesn't decode
+    loop {
+        while inflight.len() < window as usize && end.is_none_or(|e| next < e) && opts.last.is_none_or(|last| next <= last) {
+            let seg = next;
+            inflight.push(async move { (seg, one(seg).await) });
+            next += 1;
+        }
+        let Some((seg, r)) = inflight.next().await else { break };
+        if !r? {
+            end = Some(end.map_or(seg, |e| e.min(seg)));
+        }
+    }
+    if let (Some(last), Some(e)) = (opts.last, end) {
+        if e <= last {
+            return Err(ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: k });
+        }
+    }
+    // Every segment before `end` (or up to `last`) was started and rebuilt.
+    Ok(end.map_or(next - 1, |e| e - 1))
 }
 
 // ---------------------------------------------------------------- cleaner
@@ -3895,8 +4045,51 @@ impl Shared {
                 w.next_seg > SEGS_PER_EPOCH
                     || st.close_requested
                     || (w.nodes.contains(&NO_NODE) && self.usable_nodes(&st.avoid, w.epoch + 1).len() >= self.k + self.m)
+                    || self.spread_improvable(&w.nodes, &st.avoid, w.epoch + 1)
             }
         }
+    }
+
+    /// Most shards of `nodes` in one failure domain (`NO_NODE` skipped).
+    fn worst_domain(&self, nodes: &[u32]) -> usize {
+        owfs_core::placement::max_per_domain(nodes.iter().copied().filter(|&n| n != NO_NODE), |n| self.data.domain_key(n))
+    }
+
+    /// Up to `width` of `usable` (placement order), at most
+    /// max(m, ceil(width / domains)) in any one failure domain, so losing a
+    /// whole domain (a server) never takes more than `m` shards of a new
+    /// epoch when the usable domains allow that. Fewer than `width` means a
+    /// degraded epoch, which the writer leaves once a full spread is usable;
+    /// that beats concentrating shards on one server while a node of
+    /// another is briefly avoided.
+    fn spread_pick(&self, usable: &[u32], width: usize) -> Vec<u32> {
+        let domains: HashSet<String> = usable.iter().map(|&n| self.data.domain_key(n)).collect();
+        let cap = self.m.max(width.div_ceil(domains.len().max(1)));
+        let mut per: HashMap<String, usize> = HashMap::new();
+        let mut out = Vec::with_capacity(width);
+        for &n in usable {
+            if out.len() == width {
+                break;
+            }
+            let c = per.entry(self.data.domain_key(n)).or_insert(0);
+            if *c < cap {
+                *c += 1;
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    /// The current epoch has more than `m` shards in one failure domain,
+    /// and a new one would have fewer: worth moving on (the manager never
+    /// moves the newest epoch, and an idle writer never fills it).
+    fn spread_improvable(&self, nodes: &[u32], avoid: &HashMap<u32, Instant>, next: u64) -> bool {
+        let worst = self.worst_domain(nodes);
+        if worst <= self.m {
+            return false;
+        }
+        let picked = self.spread_pick(&self.usable_nodes(avoid, next), self.k + self.m);
+        picked.len() >= self.write_quorum() && self.worst_domain(&picked) < worst
     }
 
     /// Where the next segment goes (reserving it): the current epoch, or a
@@ -3951,6 +4144,12 @@ impl Shared {
         if nodes.len() < quorum {
             return Err(ClientError::WriteQuorum { stripe: SEG_STRIPE, acked: nodes.len(), needed: quorum });
         }
+        // Spread over failure domains; if the cap leaves too few nodes to
+        // write at all, availability first.
+        let spread = self.spread_pick(&nodes, width);
+        if spread.len() >= quorum {
+            nodes = spread;
+        }
         nodes.truncate(width);
         if nodes.len() < width {
             // Degraded epoch: the missing (parity-end) positions get no node.
@@ -3978,7 +4177,7 @@ impl Shared {
     /// without a node are skipped). Returns (shards acked, nodes failed).
     #[allow(clippy::too_many_arguments)]
     async fn put_segment(
-        &self,
+        self: &Arc<Self>,
         nodes: &[u32],
         epoch: u64,
         seg: u64,
@@ -4026,38 +4225,128 @@ impl Shared {
         let Ok(shards) = encode_segment_parts(self.k, self.m, &parts) else {
             return (0, nodes.iter().copied().filter(|&n| n != NO_NODE).collect());
         };
-        let puts = futures::future::join_all(shards.into_iter().enumerate().filter(|(i, _)| nodes[*i] != NO_NODE).map(|(i, sh)| {
-            let c = seg_chunk(self.ino, epoch, seg, i);
-            let node = nodes[i];
-            let len = sh.len();
-            async move { (i, node, len, self.data.put_shard(node, &c, sh).await) }
-        }))
-        .await;
-        let failed: Vec<u32> = puts.iter().filter(|p| !p.3).map(|p| p.1).collect();
-        let acked = puts.len() - failed.len();
-        let bytes: u64 = puts.iter().filter(|p| p.3).map(|p| p.2 as u64).sum();
+        use futures::StreamExt;
+        let start = Instant::now();
+        // Every shard of a segment is the same size.
+        let shard_len = shards.first().map_or(0, |s| s.len()) as u64;
+        let mut puts: futures::stream::FuturesUnordered<_> = shards
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| nodes[*i] != NO_NODE)
+            .map(|(i, sh)| {
+                let c = seg_chunk(self.ino, epoch, seg, i);
+                let (node, data) = (nodes[i], self.data.clone());
+                async move { (i, node, data.put_shard(node, &c, sh).await) }
+            })
+            .collect();
+        let mut waiting: Vec<u32> = nodes.iter().copied().filter(|&n| n != NO_NODE).collect();
+        let (mut landed, mut failed) = (Vec::new(), Vec::new());
+        // Once the quorum is in, the rest get a grace period (see
+        // `straggler_grace`), not the full put timeout.
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let next = match deadline {
+                None => puts.next().await,
+                Some(d) => match tokio::time::timeout_at(d, puts.next()).await {
+                    Ok(n) => n,
+                    Err(_) => break,
+                },
+            };
+            let Some((i, node, ok)) = next else { break };
+            if let Some(w) = waiting.iter().position(|&n| n == node) {
+                waiting.swap_remove(w);
+            }
+            if ok {
+                landed.push((i, node));
+                if landed.len() == self.write_quorum() {
+                    deadline = Some(tokio::time::Instant::now() + straggler_grace(start.elapsed()));
+                }
+            } else {
+                failed.push(node);
+            }
+        }
+        let acked = landed.len();
         let c = &self.counters;
-        c.shard_bytes.fetch_add(bytes, Relaxed);
+        c.shard_bytes.fetch_add(acked as u64 * shard_len, Relaxed);
         c.shards.fetch_add(acked as u64, Relaxed);
         c.segments.fetch_add(1, Relaxed);
         if kind == KIND_MAP {
-            c.ckpt_shard_bytes.fetch_add(bytes, Relaxed);
+            c.ckpt_shard_bytes.fetch_add(acked as u64 * shard_len, Relaxed);
         }
-        if acked > 0 && acked < self.write_quorum() {
+        if !puts.is_empty() {
+            // Only reached at or above the quorum (below it every put was
+            // waited for). The segment is acknowledged now; the stragglers
+            // keep running. One that lands leaves the segment whole. One
+            // that fails, or is still out after `STRAGGLER_SUSPECT`, gets
+            // its node avoided and the epoch closed, as for any failed
+            // shard (so a silent node stops getting new segments, and the
+            // shards queued for it stay bounded); if it lands after all, the
+            // node is usable again.
+            tracing::debug!(ino = self.ino, epoch, seg, stragglers = ?waiting, acked, "segment at quorum; not waiting for the stragglers");
+            let pending = std::mem::take(&mut puts);
+            let sh = self.clone();
+            let suspect_at = tokio::time::Instant::from_std(start) + STRAGGLER_SUSPECT;
+            tokio::spawn(async move {
+                let mut pending = pending;
+                let mut suspected = false;
+                loop {
+                    let next = if suspected {
+                        pending.next().await
+                    } else {
+                        match tokio::time::timeout_at(suspect_at, pending.next()).await {
+                            Ok(n) => n,
+                            Err(_) => {
+                                suspected = true;
+                                tracing::warn!(ino = sh.ino, epoch, seg, stragglers = ?waiting, "shard puts still out; avoiding the nodes, closing the epoch");
+                                sh.avoid_nodes(&waiting);
+                                sh.request_close(epoch);
+                                continue;
+                            }
+                        }
+                    };
+                    let Some((_, node, ok)) = next else { break };
+                    if ok {
+                        let c = &sh.counters;
+                        c.shard_bytes.fetch_add(shard_len, Relaxed);
+                        c.shards.fetch_add(1, Relaxed);
+                        if kind == KIND_MAP {
+                            c.ckpt_shard_bytes.fetch_add(shard_len, Relaxed);
+                        }
+                        if suspected {
+                            sh.st.lock().unwrap().avoid.remove(&node);
+                        }
+                    } else {
+                        tracing::warn!(ino = sh.ino, epoch, seg, node, "straggling shard put failed; closing the epoch, repair fills it in");
+                        sh.avoid_nodes(&[node]);
+                        sh.request_close(epoch);
+                    }
+                }
+            });
+        } else if acked > 0 && acked < self.write_quorum() {
             // Below the quorum: never acknowledged here (it's written again
             // in a new epoch, or the write fails), so its chunk ids are never
             // used again. Remove the shards that did land, before reporting
             // the failure: replay must see "no such chunk" there to know the
             // log ends before this segment. Left in place with their other
             // holders unreachable, it would look possibly acknowledged and
-            // block readers (replay_forward).
-            futures::future::join_all(puts.iter().filter(|p| p.3).map(|&(i, node, _, _)| {
+            // block readers (replay_forward). Every put has finished here, so
+            // none lands after this.
+            futures::future::join_all(landed.iter().map(|&(i, node)| {
                 let c = seg_chunk(self.ino, epoch, seg, i);
                 async move { self.data.delete_shard(node, &c).await }
             }))
             .await;
         }
         (acked, failed)
+    }
+
+    /// Leave `epoch` if it's still the one being written (a shard of one of
+    /// its segments failed after the segment was acknowledged).
+    fn request_close(&self, epoch: u64) {
+        let mut st = self.st.lock().unwrap();
+        if st.writer.as_ref().is_some_and(|w| w.epoch == epoch) {
+            st.close_requested = true;
+        }
     }
 
     fn avoid_nodes(&self, failed: &[u32]) {
@@ -4072,7 +4361,7 @@ impl Shared {
     /// idle). Succeeds once `write_quorum` shards are durable; a shard
     /// failure also closes the epoch so the next segment goes to healthy
     /// nodes. Below the quorum it retries in a new epoch, with a backoff.
-    async fn write_segment(&self, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> Result<(u64, u64), ClientError> {
+    async fn write_segment(self: &Arc<Self>, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> Result<(u64, u64), ClientError> {
         let deadline = Instant::now() + self.patience();
         let mut attempt = 0;
         loop {
@@ -4631,6 +4920,12 @@ mod tests {
         let n = bad.len();
         bad[n - 10] ^= 1;
         assert_eq!(ExtentMap::decode(&bad), None);
+    }
+
+    #[test]
+    fn straggler_grace_is_twice_the_time_to_quorum_with_a_floor() {
+        assert_eq!(straggler_grace(Duration::from_micros(300)), GRACE_FLOOR);
+        assert_eq!(straggler_grace(Duration::from_millis(20)), Duration::from_millis(40));
     }
 
     #[test]

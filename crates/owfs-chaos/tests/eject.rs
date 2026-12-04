@@ -28,7 +28,7 @@ async fn eject_under_load(test: &str, layout: VolumeLayout) {
     let h = Arc::new(History::new());
     let w = Workload::start(meta.clone(), wcfg.clone(), h.clone());
 
-    let mcfg = ManagerConfig { down_out: Duration::from_secs(600), orphan_grace: Duration::ZERO, max_moves: 1000 };
+    let mcfg = ManagerConfig { down_out: Duration::from_secs(600), orphan_grace: Duration::ZERO, max_moves: 1000, ..Default::default() };
     let mut m = Manager::connect(&meta, mcfg).await.expect("manager");
     m.set_eject_config(EjectConfig { enabled: true, min_gap: Duration::from_secs(60), ..Default::default() });
     let mut now = 1000;

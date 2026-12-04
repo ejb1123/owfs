@@ -60,6 +60,16 @@ struct Args {
 }
 
 fn main() {
+    // `owfs-csi nbd-connect|nbd-disconnect ...`: the node plugin's NBD
+    // helper (forks, so it runs before any runtime starts).
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().is_some_and(|c| c.starts_with("nbd-")) {
+        if let Err(e) = owfs_csi::nbd::main(&argv) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();

@@ -64,7 +64,7 @@ async fn conn<B: Backend>(inc: Incoming, backend: B, limit: Option<limits::Limit
             },
             None => rx.recv().await,
         };
-        let m = match ev {
+        let mut m = match ev {
             Event::Msg(m) => m,
             Event::Closed(_) => break,
         };
@@ -95,7 +95,8 @@ async fn conn<B: Backend>(inc: Incoming, backend: B, limit: Option<limits::Limit
         }
         let permit = sem.clone().acquire_owned().await.expect("semaphore open");
         let (backend, tx) = (backend.clone(), tx.clone());
-        let payload = m[REQ_HDR..].to_vec();
+        m.drain(..REQ_HDR); // in place
+        let payload = m;
         tasks.spawn(async move {
             let (status, head, body) = dispatch(&backend, op, chunk, payload, version).await;
             let body: &[u8] = body.as_ref().map_or(&[], |b| (**b).as_ref());

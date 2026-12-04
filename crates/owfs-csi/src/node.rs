@@ -329,13 +329,13 @@ impl Node for NodeService {
             Err(_) => return Err(Status::not_found(format!("volume {vol} not found"))),
         };
         let required = r.capacity_range.as_ref().map_or(0, |c| c.required_bytes.max(0) as u64);
-        self.attacher.refresh_size(st.kind, &st.device).await.map_err(internal)?;
+        self.attacher.refresh_size(st.kind, &st.device, want).await.map_err(|e| Status::failed_precondition(e))?;
         let size = self.wait_size(&st.device, want).await;
         if size < want || size < required {
             return Err(Status::failed_precondition(format!(
                 "{} is {size} bytes, volume is {want}: {}",
                 st.device.display(),
-                if st.kind == Kind::Nbd { "NBD devices grow when restaged (restart the pod)" } else { "device did not grow" }
+                "device did not grow"
             )));
         }
         let block = r.volume_capability.as_ref().and_then(|c| parse_cap(c).ok()).map_or(st.fs_type.is_none(), |c| c.is_block());

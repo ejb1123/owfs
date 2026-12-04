@@ -66,7 +66,7 @@ then a cluster) it's much shorter.
 - ~~**Kubernetes CSI driver.**~~ Done (`csi.owfs.io`, design-csi.md).
   capabilities (data path), encryption at rest (security).
 - **TLS** between all nodes.
-- ~~**Kubernetes CSI driver.**~~ Done: `csi.owfs.io` ([design](design-csi.md)), csi-sanity clean, k3s end to end on ublk (NBD: all but online expansion).
+- ~~**Kubernetes CSI driver.**~~ Done: `csi.owfs.io` ([design](design-csi.md)), csi-sanity clean, k3s end to end on ublk and NBD.
 
 ### 5. Operations
 

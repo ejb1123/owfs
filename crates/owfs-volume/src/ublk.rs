@@ -305,7 +305,8 @@ fn serve(o: MapOpts) -> i32 {
     };
     let size = rt.block_on(session.size());
     let read_only = session.read_only();
-    let write_through = !read_only && write_through_env();
+    // The volume's own flag (W11), or OWFS_WRITE_THROUGH for this process.
+    let write_through = !read_only && (write_through_env() || session.write_through());
     if write_through {
         tracing::info!(export = %o.export, "write-through: no volatile cache, every write is FUA");
     }
