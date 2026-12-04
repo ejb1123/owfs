@@ -101,6 +101,23 @@ the test S3 server as a process (`cargo run -p owfs-s3 --features server
 real S3 server when `OWFS_S3_TEST_ENDPOINT`, `_BUCKET`, `_ACCESS_KEY`,
 `_SECRET_KEY` are set (skipped otherwise).
 
+## SPDK backend
+
+Default builds and `cargo test` don't touch SPDK (feature `spdk` is off).
+The SPDK tests need the SPDK build tree on the dev server
+(`/var/lib/spdk/src`, override with `SPDK_DIR`) and run against throwaway
+NVMe/TCP targets on 127.0.0.1 (`nvmf_tgt`, malloc bdev, interrupt mode, no
+hugepages, no PCI device):
+
+    scripts/remote.sh run scripts/spdk-test.sh
+
+That runs owfs-spdk's engine tests (incl. killing a second target mid-I/O),
+the whole chunk store suite on `SpdkQueue`, and the chunk server binary on
+`--device spdk:…`. By hand: `export OWFS_TEST_SPDK="$(scripts/spdk-target.sh
+start)"`, then `cargo test -p owfs-chunkserver --features spdk store::`
+(each image path a test creates becomes a zeroed window of the namespace);
+`scripts/spdk-target.sh stop` afterwards.
+
 ## ublk teardown under load
 
 `scripts/stress-ublk-unmap.sh [N] [rounds]` (default 8 devices, 20 rounds,
