@@ -181,7 +181,10 @@ impl Attacher {
                     a.extend(["-E".into(), t]);
                 }
                 if !forking {
-                    a.extend(["-p".into(), "Restart=on-failure".into()]);
+                    // Always: a stray SIGTERM (someone's `pkill owfs-nbd`)
+                    // exits cleanly and on-failure wouldn't bring it back.
+                    // Shutdown stops it for good (no restart on a stop job).
+                    a.extend(["-p".into(), "Restart=always".into(), "-p".into(), "RestartSec=1".into()]);
                 }
                 a.extend(argv.iter().cloned());
                 let a: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
@@ -242,9 +245,13 @@ impl Attacher {
 
     async fn start_nbd_server(&self) -> Result<(), String> {
         let sock = self.nbd_socket();
+        if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+            return Ok(()); // a server is listening
+        }
         if self.launcher == Launcher::Systemd {
             if self.host_cmd(&["systemctl", "is-active", "--quiet", &format!("{NBD_UNIT}.service")]).await.is_ok() {
-                return Ok(());
+                // Active but not listening yet (starting or restarting).
+                return self.wait_nbd_socket().await;
             }
             let _ = self.host_cmd(&["modprobe", "nbd"]).await;
         } else {
@@ -259,17 +266,24 @@ impl Attacher {
             sock.to_string_lossy().into_owned(),
         ];
         self.launch(NBD_UNIT, &argv, false).await?;
+        self.wait_nbd_socket().await
+    }
+
+    async fn wait_nbd_socket(&self) -> Result<(), String> {
+        let sock = self.nbd_socket();
         for _ in 0..100 {
-            if sock.exists() {
+            if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Err("owfs-nbd did not start (no socket)".into())
+        Err("owfs-nbd is not listening on its socket".into())
     }
 
     async fn map_nbd(&self, vol: &str) -> Result<PathBuf, String> {
         let _g = self.nbd_lock.lock().await;
+        // The server may have gone since setup (killed, OOM): bring it back.
+        self.start_nbd_server().await.map_err(|e| format!("mapping {vol}: {e}"))?;
         let sock = self.nbd_socket().to_string_lossy().into_owned();
         // A free device: one without a connected client.
         let mut ids: Vec<u32> = std::fs::read_dir("/sys/block")

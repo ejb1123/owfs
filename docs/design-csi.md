@@ -128,6 +128,10 @@ properties. The units refuse `systemctl stop/restart` (`RefuseManualStop`):
 needrestart on Ubuntu restarts services after `apt upgrade`, which would
 pull a device from under a mounted filesystem. Servers are stopped by
 `owfs-ublk unmap` / `nbd-client -d`; host shutdown still stops them.
+With NBD one `owfs-nbd` unit (`owfs-csi-nbd`, `Restart=always`) serves
+every volume on the node through `/var/lib/owfs-csi/nbd.sock`; a signal
+that ends it cleanly still brings it back, and every NodeStage checks the
+socket answers (and starts the unit) before mapping.
 
 ## Topology
 

@@ -32,9 +32,8 @@ declare -A MAC=([k1]=52:54:00:78:00:11 [k2]=52:54:00:78:00:12)
 declare -A MEM=([k1]=8192 [k2]=4096)
 declare -A CPU=([k1]=4 [k2]=2)
 SNAP_VER=v8.2.1
-# Device attach method on the nodes: nbd while owfs-ublk is banned on the
-# dev server (board, 2026-12-03); ublk is the driver's default.
-ATTACH=${ATTACH:-nbd}
+# Device attach method on the nodes (ublk, the driver's default, or nbd).
+ATTACH=${ATTACH:-ublk}
 REL=$ROOT/target/release
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -205,23 +204,8 @@ cmd_deploy() {
 
 cmd_sanity() {
   say "csi-sanity (owfs-csi --mode all, direct launcher, in csi-k1)"
-  vssh k1 'set -e
-    if [ ! -x ~/go/bin/csi-sanity ]; then
-      command -v go >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq golang-go git >/dev/null; }
-      GOFLAGS=-buildvcs=false go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.3.1
-    fi'
-  vssh k1 "set -e
-    W=/var/lib/csi-sanity; sudo rm -rf \$W; sudo mkdir -p \$W; sudo chown csi \$W
-    sudo env OWFS_TOKEN_FILE=/etc/owfs/token /usr/local/bin/owfs-csi --mode all --node-id sanity-node \
-      --endpoint unix://\$W/csi.sock --meta http://${IP[k1]}:7000 --state-dir \$W/state --bin-dir /usr/local/bin --attach $ATTACH >\$W/driver.log 2>&1 &
-    P=\$!
-    trap 'sudo kill \$P; wait \$P 2>/dev/null; for d in \$(sudo owfs-ublk list | awk \"{print \\\$1}\"); do sudo owfs-ublk unmap \$d; done; for d in /sys/block/nbd*/pid; do [ -e \$d ] && sudo nbd-client -d /dev/\$(basename \$(dirname \$d)); done; sudo pkill -x owfs-nbd || true' EXIT
-    for _ in \$(seq 50); do [ -S \$W/csi.sock ] && break; sleep 0.2; done
-    sudo ~/go/bin/csi-sanity --csi.endpoint \$W/csi.sock --csi.stagingdir \$W/staging --csi.mountdir \$W/target \
-      --csi.testvolumesize 67108864 --csi.testvolumeexpandsize 134217728 --ginkgo.v=false --ginkgo.junit-report=\$W/junit.xml ${SANITY_ARGS:-} 2>&1 | tee \$W/sanity.log | tail -40
-    rc=\${PIPESTATUS[0]}
-    echo \"--- driver log (errors) ---\"; grep -E 'ERROR|WARN' \$W/driver.log | tail -20 || true
-    exit \$rc"
+  vscp k1 '/tmp/' $ROOT/scripts/csi-sanity.sh
+  vssh k1 bash /tmp/csi-sanity.sh http://${IP[k1]}:7000 $ATTACH ${SANITY_ARGS:-}
 }
 
 cmd_e2e() {
