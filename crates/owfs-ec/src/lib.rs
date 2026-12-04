@@ -32,9 +32,12 @@ fn codec(layout: &StripeLayout) -> Result<std::rc::Rc<ReedSolomon>, EcError> {
     codec_km(layout.data_shards(), layout.parity_shards())
 }
 
+/// Per-thread codecs by (data, parity) shard counts.
+type CodecCache = std::cell::RefCell<Vec<((usize, usize), std::rc::Rc<ReedSolomon>)>>;
+
 fn codec_km(k: usize, m: usize) -> Result<std::rc::Rc<ReedSolomon>, EcError> {
     thread_local! {
-        static CODECS: std::cell::RefCell<Vec<((usize, usize), std::rc::Rc<ReedSolomon>)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static CODECS: CodecCache = const { std::cell::RefCell::new(Vec::new()) };
     }
     if let Some(c) = CODECS.with(|c| c.borrow().iter().find(|(km, _)| *km == (k, m)).map(|(_, r)| r.clone())) {
         return Ok(c);

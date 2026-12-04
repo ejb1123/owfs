@@ -203,7 +203,7 @@
               pkgs.jq
               pkgs.rsync
             ]
-            ++ lib.optionals pkgs.stdenv.isLinux [
+            ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.fuse3
               pkgs.nbd
               pkgs.gptfdisk
