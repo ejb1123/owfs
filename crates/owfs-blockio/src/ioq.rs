@@ -700,6 +700,25 @@ impl IoEngine {
             #[cfg(not(target_os = "linux"))]
             Backend::Auto => Box::new(ThreadPoolQueue::new(dev, 8)),
         };
+        #[cfg(target_os = "linux")]
+        let direct_dev = Some(read_dev);
+        #[cfg(not(target_os = "linux"))]
+        let direct_dev = None;
+        Self::start_with(queue, len, opts, direct_dev)
+    }
+
+    /// Drive an already-built queue (e.g. owfs-spdk's `SpdkQueue`) of a
+    /// device `len` bytes long. `opts.backend` is ignored; `opts.poll` applies.
+    /// No direct reads: they need a file for their own ring, so every op
+    /// goes through the queue.
+    pub fn start_queue(queue: Box<dyn IoQueue>, len: u64, opts: IoOptions) -> io::Result<Self> {
+        Self::start_with(queue, len, opts, None)
+    }
+
+    /// `read_dev`: the file behind an io_uring queue, for direct reads.
+    fn start_with(queue: Box<dyn IoQueue>, len: u64, opts: IoOptions, read_dev: Option<Arc<FileDevice>>) -> io::Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = read_dev;
         let backend = queue.name();
         let (tx, rx) = mpsc::channel();
         let stats = Arc::new(IoStats::default());
@@ -718,16 +737,17 @@ impl IoEngine {
         // Reads skip the driver thread when they can: the caller submits
         // to a second ring and a reaper task on its runtime completes them.
         #[cfg(target_os = "linux")]
-        let direct = if opts.poll == PollMode::Adaptive && backend == "io_uring" && std::env::var_os("OWFS_DIRECT_READS").is_none_or(|v| v != "0") {
-            match direct::DirectReads::new(read_dev, DIRECT_DEPTH, stats.clone()) {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    tracing::warn!(%e, "direct reads unavailable; reads go through the driver");
-                    None
+        let direct = match read_dev {
+            Some(read_dev) if opts.poll == PollMode::Adaptive && backend == "io_uring" && std::env::var_os("OWFS_DIRECT_READS").is_none_or(|v| v != "0") => {
+                match direct::DirectReads::new(read_dev, DIRECT_DEPTH, stats.clone()) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        tracing::warn!(%e, "direct reads unavailable; reads go through the driver");
+                        None
+                    }
                 }
             }
-        } else {
-            None
+            _ => None,
         };
         tracing::info!(backend, poll = ?opts.poll, "io engine started");
         Ok(Self {
