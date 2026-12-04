@@ -388,3 +388,58 @@ What the numbers say:
   firmware step or the netns plan, docs/hardware.md). Here the client kernel
   work for io_uring/ublk counts with the client because it runs on the
   client's CPUs, and the NIC still loops back.
+
+## Stripe volumes, before/after the stripes branch (2026-12-04)
+
+`scripts/bench-stripes.sh 8`: throwaway cluster per run (1 meta, 5 chunk
+servers on tmpfs at 172.16.1.12, 3+2, 64 KiB chunks), 8 stripe volumes,
+one fio job per volume (seq 1M qd32, rand 4k qd64 and qd1), SIZE=1G,
+RUNTIME=8, exclusive, release builds back to back. **base** = phase2
+5ef899e; **this** = stripes 5737714 (copies cut, RMW prefetch, concurrent
+NBD writes, WAL group commit, W11, W1; phase2 9ebdf01 merged, so rdma
+87e7215's shared RDMA pool is in). CPU-s/GiB covers every process of the
+cluster plus fio and kernel time.
+
+| front end | job | base GiB/s or IOPS | CPU-s/GiB | this | CPU-s/GiB |
+|---|---|---|---|---|---|
+| ublk | seq write 1M qd32 | 0.68 GiB/s | 7.19 | 0.70 GiB/s | 7.56 |
+| ublk | seq read 1M qd32 | 3.57 GiB/s | 4.13 | 3.76 GiB/s | 4.38 |
+| ublk | rand read 4k qd64 | 424k | 12.6 | 425k | 13.8 |
+| ublk | rand write 4k qd64 | 10.1k | 412 | 11.6k | 434 |
+| ublk | seq rewrite 1M qd32 | 2.29 GiB/s | 7.76 | 2.10 GiB/s | 8.91 |
+| ublk | rand write 4k qd1 | 9.5k (829 µs) | 413 | 11.1k (706 µs) | 423 |
+| nbd | seq write 1M qd32 | 0.68–0.76 GiB/s | 7.5 | 0.70 GiB/s | 6.1–7.7 |
+| nbd | seq read 1M qd32 | 0.25–0.37 GiB/s | 4.7–5.3 | 0.06–0.08 GiB/s (shared RDMA pool); **1.88 GiB/s with OWFS_RDMA_SHARED=0** | 5.1 |
+| nbd | rand write 4k qd64 | 3.5–5.0k | 421–449 | 1.2–2.5k | 420–448 |
+| nbd | rand write 4k qd1 | 7.2k (1096 µs) | 415 | 9.9k (793 µs) | 432 |
+| nbd write-through | rand write 4k qd1 | – | – | 6.1k (1301 µs) | 563 |
+| nbd write-through | rand write 4k qd64 | – | – | 3.8k | 392 |
+
+Reading:
+- qd1 4k writes: 17% (ublk) to 38% (NBD) more IOPS and lower latency on both front ends
+  (writes take only the cache lock; group commit).
+- Large sequential writes sit at ~0.7 GiB/s in both builds on this setup
+  (8 volumes, 64-stripe dirty limit, 2 batches in flight): the next target.
+- A 4k random write costs ~420 CPU-s/GiB in both builds (~1.7 ms CPU per
+  write): each one rewrites its whole 192 KiB stripe (read 3 shards, write
+  5), ~2.3 CPU-s per GiB moved through the chunk servers. Only partial-stripe
+  updates would change that order of magnitude.
+- NBD seq read: the shared RDMA client pool (rdma 87e7215) starves one NBD
+  server carrying 8 volumes (perf: extent-allocator Mutex + Notify). With
+  per-connection pools it is 5–7× the base. Reported to rdma;
+  bench-stripes.sh now defaults to OWFS_RDMA_SHARED=0.
+- NBD 4k qd64 random writes, follow-up run (same setup, both builds):
+
+  | transport | base | this |
+  |---|---|---|
+  | TCP (`OWFS_RDMA=off`) | 6.7k IOPS, seq read 2.29 GiB/s | **7.7k IOPS**, seq read 2.48 GiB/s |
+  | RDMA, per-connection pools | 3.6k IOPS, seq read 0.31 GiB/s | 2.1k IOPS, seq read **4.13 GiB/s** |
+
+  Over TCP the branch beats base. Over RDMA, small writes from one process
+  carrying 8 volumes are slower than over TCP *in both builds*: 2 RDMA
+  connections per chunk server shared by 8 × 64 concurrent requests.
+  Concurrent NBD writes push harder on it. That is the RDMA client's
+  concurrency, reported to rdma. RDMA uses about 40% less CPU per GiB
+  (400 vs 645 CPU-s/GiB).
+- Write-through (W11) costs 39% of qd1 write IOPS over NBD (one log append
+  per write) and nothing at qd64 (group commit shares appends).

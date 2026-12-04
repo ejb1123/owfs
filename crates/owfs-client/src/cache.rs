@@ -36,10 +36,21 @@ use std::time::{Duration, Instant};
 /// How often the node table is refreshed from the metadata service.
 const NODE_REFRESH: Duration = Duration::from_secs(5);
 
-/// Stripes written concurrently by one write-back batch.
-const FLUSH_PARALLELISM: usize = 32;
-/// Write-back batches in flight at once (see `StripeCache::writeback`).
-const MAX_BATCHES: usize = 2;
+/// Stripes written concurrently by one write-back batch
+/// (`OWFS_WRITEBACK_PARALLEL`, default 32).
+fn flush_parallelism() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_count("OWFS_WRITEBACK_PARALLEL", 32))
+}
+/// Write-back batches in flight at once (see `StripeCache::writeback`;
+/// `OWFS_WRITEBACK_BATCHES`, default 2).
+fn max_batches() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| env_count("OWFS_WRITEBACK_BATCHES", 2))
+}
+fn env_count(var: &str, default: usize) -> usize {
+    std::env::var(var).ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &usize| (1..=1024).contains(&n)).unwrap_or(default)
+}
 /// Stripes fetched concurrently for one large read.
 const READ_PARALLELISM: usize = 16;
 /// Clean stripes kept in memory (recently read or written).
@@ -1069,10 +1080,10 @@ impl StripeCache {
     }
 
     /// Too much dirty: start writing it back without waiting for it (at
-    /// most `MAX_BATCHES` in flight), so writers keep going while shards
+    /// most `max_batches()` in flight), so writers keep going while shards
     /// are written. A flush or destage waits for every batch.
     async fn writeback(&mut self) -> Result<(), ClientError> {
-        while self.batches.len() >= MAX_BATCHES {
+        while self.batches.len() >= max_batches() {
             self.commit_oldest().await?;
         }
         self.cut_batch().await;
@@ -1119,7 +1130,7 @@ impl StripeCache {
         let size_dirty = std::mem::take(&mut self.size_dirty);
 
         // New versions for every dirty data stripe (holes need no data), up
-        // to FLUSH_PARALLELISM at a time, each on its own task so encoding
+        // to `flush_parallelism()` at a time, each on its own task so encoding
         // runs on several cores.
         let (data, all) = (self.data.clone(), slots.clone());
         let task = tokio::spawn(async move {
@@ -1128,7 +1139,7 @@ impl StripeCache {
             let mut inflight = tokio::task::JoinSet::new();
             let mut failure = None;
             loop {
-                while failure.is_none() && inflight.len() < FLUSH_PARALLELISM {
+                while failure.is_none() && inflight.len() < flush_parallelism() {
                     let Some(stripe) = stripes.next() else { break };
                     let (data, all) = (data.clone(), all.clone());
                     inflight.spawn(async move { write_slot(&data, ino, stripe, &all[&stripe], size, sb).await });

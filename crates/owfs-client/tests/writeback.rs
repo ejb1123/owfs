@@ -57,6 +57,8 @@ fn pattern(n: usize, seed: u64) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipelined_writeback_keeps_order_and_loses_nothing_on_failure() {
+    // Failpoints are process-wide: tests in this file run one at a time.
+    let _g = owfs_fault::serial();
     let c = Cluster::start().await;
     let meta = MetaClient::new(&c.meta_url).unwrap();
     let ino = meta.create(ROOT, "f", 0o644).await.unwrap().inode.unwrap().ino;
@@ -106,6 +108,8 @@ async fn pipelined_writeback_keeps_order_and_loses_nothing_on_failure() {
 /// never be stale: every read and a fresh reader see exactly what was written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prefetched_read_modify_write_stays_exact() {
+    // Failpoints are process-wide: tests in this file run one at a time.
+    let _g = owfs_fault::serial();
     let c = Cluster::start().await;
     let meta = MetaClient::new(&c.meta_url).unwrap();
     let ino = meta.create(ROOT, "g", 0o644).await.unwrap().inode.unwrap().ino;
@@ -150,6 +154,8 @@ async fn prefetched_read_modify_write_stays_exact() {
 /// the remaining shards and counts the mismatch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shard_crcs_in_metadata_catch_misdirected_and_lost_writes() {
+    // Failpoints are process-wide: tests in this file run one at a time.
+    let _g = owfs_fault::serial();
     use owfs_core::{ChunkId, StripeId};
     let c = Cluster::start().await;
     let meta = MetaClient::new(&c.meta_url).unwrap();

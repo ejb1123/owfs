@@ -18,6 +18,8 @@
 #            (default all but randwrite1 = 4k random writes at qd 1)
 #   RUNTIME  seconds per random job (10)
 #   IP       chunk-server address (172.16.1.12: RDMA-capable)
+#   MAX_DIRTY  write-back buffer per ublk volume in stripes (owfs-ublk --max-dirty)
+#   OWFS_WRITEBACK_BATCHES / OWFS_WRITEBACK_PARALLEL  pass through to the client
 #   PERF=1   top symbols per job (perf record on this cluster's processes)
 set -euo pipefail
 # The shared RDMA client pool (default since rdma 87e7215) starves one NBD
@@ -84,7 +86,7 @@ attach() {  # $1 front end
   case $1 in *-wt) wt=1 ;; esac
   case $1 in
     ublk*)
-      for i in $(seq "$N"); do DEVS+=("$(OWFS_WRITE_THROUGH=$wt $BIN/owfs-ublk --meta $META map "st$i" 2>>$W/ublk.log)"); done ;;
+      for i in $(seq "$N"); do DEVS+=("$(OWFS_WRITE_THROUGH=$wt $BIN/owfs-ublk --meta $META map ${MAX_DIRTY:+--max-dirty $MAX_DIRTY} "st$i" 2>>$W/ublk.log)"); done ;;
     nbd*)
       OWFS_WRITE_THROUGH=$wt $BIN/owfs-nbd --meta $META --socket $W/nbd.sock >$W/nbd.log 2>&1 &
       NBD_PID=$!
