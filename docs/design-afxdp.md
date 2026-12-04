@@ -118,6 +118,16 @@ NIC.
    deadline; `sim.rs` a seeded lossy/reordering link in virtual time for the
    tests). The XSK/UMEM code (step 2) goes in `src/xdp/`, Linux only.
 2. AF_XDP socket + UMEM + XDP program (aya), veth tests.
+   Built (feature `xdp`, off by default): `src/xdp/mod.rs` (UMEM, the four
+   rings, need-wakeup), `prog.rs` (aya loader; native mode with generic
+   fallback), `frame.rs` (eth/IPv4/UDP in place), `owx.bpf.c` (uapi headers
+   only, compiled by `build.rs`). `sudo scripts/test-xdp.sh` (veth pair
+   between namespaces owx-a/owx-b): steering (owx port to the socket,
+   other UDP to the kernel), XSK frames to a kernel socket, and 40 owx
+   messages each way up to 300 KB over real frames, native XDP on veth.
+   First observation for step 4: no frame loss on veth, but a few spurious
+   RTOs under bidirectional bulk load (acks queue behind ~100 data frames
+   for longer than the 200 µs minimum RTO).
 3. owfs-wire integration: advert (wire handshake extension: announced on
    the board first, it's a hot spot), client selection and fallback,
    chunk server `--xdp-listen`.

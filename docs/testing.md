@@ -173,6 +173,12 @@ O_DIRECT and no flush, and reads the data back through a second mapping opened
 afterwards (its own session, so it sees only what reached the cluster) while
 the writer is still mapped.
 
+AF_XDP (owfs-wire feature `xdp`): `scripts/test-xdp.sh` builds the tests,
+creates a veth pair between two network namespaces (owx-a/owx-b,
+10.234.0.0/30), runs the ignored `xdp::` tests as root and deletes the
+namespaces. It touches no host interface. The owx reliability layer itself is
+tested without root or a network (`cargo test -p owfs-wire owx`).
+
 ## Rules for ublk devices on shared hosts
 
 Never `kill -9` an `owfs-ublk map` server. Stop it with `owfs-ublk unmap

@@ -30,6 +30,8 @@
 pub mod metrics;
 pub mod limits;
 pub mod owx;
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+pub mod xdp;
 pub mod rdma;
 
 use owfs_core::lat::{self, Stage};
