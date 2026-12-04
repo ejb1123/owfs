@@ -83,7 +83,7 @@ fn args() -> Args {
     }
     assert!(!a.device.is_empty(), "usage: iobench <device> [options]");
     assert!(["randread", "randwrite", "read", "write"].contains(&a.rw.as_str()), "bad --rw");
-    assert!(a.bs >= 4096 && a.bs % 4096 == 0, "--bs must be a multiple of 4K");
+    assert!(a.bs >= 4096 && a.bs.is_multiple_of(4096), "--bs must be a multiple of 4K");
     a
 }
 

@@ -5,6 +5,11 @@
 #   scripts/spdk-drive.sh bind   /dev/disk/by-id/nvme-...  [HUGE_MB]     # -> vfio-pci
 #   scripts/spdk-drive.sh unbind /dev/disk/by-id/nvme-...                # -> nvme
 #   scripts/spdk-drive.sh status
+#   scripts/spdk-drive.sh run    /dev/disk/by-id/nvme-... HUGE_MB -- CMD...  # bind, run, always unbind
+#
+# `run` is the way to benchmark: CMD sees the spdk: spec in $SPDK_DEV, and
+# the drive goes back to nvme on every exit path (CMD failing or crashing,
+# Ctrl-C, SIGTERM), so a broken bench never leaves it on vfio-pci.
 #
 # ONLY for a drive that was drained and removed from the cluster first
 # (owfsctl node drain ID --wait --remove), with an explicit OK. The drive is
@@ -133,5 +138,23 @@ case "$cmd" in
     done
     echo "hugepages: $(cat $hp_file) x 2 MiB reserved, $(grep HugePages_Free /proc/meminfo | awk '{print $2}') free"
     ;;
-  *) sed -n '2,7p' "$0"; exit 2 ;;
+  run)
+    huge=${3:-1024}
+    [ "${4:-}" = -- ] || die "usage: run BY-ID HUGE_MB -- CMD..."
+    shift 4; [ $# -gt 0 ] || die "run: no command"
+    # Unbind whenever bind got as far as recording the drive (even if it
+    # died after that); nothing to undo otherwise.
+    restore() {
+      rc=$?; trap - EXIT INT TERM
+      sudo grep -qs "^NAME=$(basename "$id")$" "$STATE"/* || exit "$rc"
+      "$0" unbind "$id" || echo "spdk-drive: UNBIND FAILED for $id: fix by hand" >&2
+      exit "$rc"
+    }
+    trap restore EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    SPDK_DEV=$("$0" bind "$id" "$huge"); export SPDK_DEV
+    "$@"
+    ;;
+  *) sed -n '2,8p' "$0"; exit 2 ;;
 esac

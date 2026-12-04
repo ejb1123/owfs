@@ -65,7 +65,7 @@ fn window(path: &Path) -> io::Result<(Arc<SpdkDevice>, u64, u64)> {
         return Ok((w.dev.clone(), x.off, x.len));
     }
     let len = std::fs::metadata(path)?.len();
-    if len == 0 || len % 4096 != 0 {
+    if len == 0 || !len.is_multiple_of(4096) {
         return Err(bad(format!("{}: image size {len} is not a positive multiple of 4096", path.display())));
     }
     let need = len.div_ceil(ALIGN) * ALIGN;

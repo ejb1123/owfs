@@ -176,8 +176,9 @@ same `SpdkQueue` code anyway:
    (vIOMMU) or `uio_pci_generic` and run the chunk server with
    `trtype=PCIe`. That is the real PCIe probe/attach path. Not for
    performance. (Use a fresh VM, not the Proxmox lab VMs.)
-3. **Real hardware**, later: a spare drive (ask first; the sixth KIOXIA is
-   excluded for errors), or a second storage server. Only this measures
+3. **Real hardware**, later: a drained d0–d4 (the user's call via @main),
+   or a second storage server. Not the sixth KIOXIA: it is faulty (3.3k
+   IOPS raw, docs/benchmarks.md) and reserved for read-only health tests. Only this measures
    the gains above: chunk server CPU per I/O and qd-1 latency, SPDK vs
    io_uring (with and without `--spin`), same drive, back to back.
 
@@ -278,7 +279,9 @@ binary formatting, serving and `--inspect`ing an `spdk:` device.
   devices (io_uring/threads) or image files; IOPS, latency percentiles,
   CPU-µs per I/O for the process and for the driver thread alone.
 - `scripts/spdk-drive.sh check|bind|unbind|status <by-id path>`: hands one
-  drained drive to vfio-pci (with hugepages) and back. Refuses non-by-id
+  drained drive to vfio-pci (with hugepages) and back. `run <by-id> MB --
+  CMD` binds, runs CMD with `$SPDK_DEV` set, and unbinds on every exit
+  path (failure, crash, Ctrl-C, SIGTERM): use it for benchmarks. Refuses non-by-id
   names, Micron (boot RAID) drives, and drives that are mounted, held,
   open, named by a running chunk server or /etc/owfs, or that share an
   IOMMU group.
