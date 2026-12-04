@@ -699,3 +699,105 @@ mod metric_tests {
         assert!(!text.contains("owfs_drive_temperature_celsius"), "{text}");
     }
 }
+
+/// Turns the store's cumulative device counters (`ChunkStore::health`,
+/// perf's `DeviceStats`) into the `IoStats` the manager judges: error
+/// counts stay cumulative (the manager diffs its own window), latency is
+/// over the last `window` (bucket differences, so an idle window shows few
+/// ops and gets no verdict).
+pub struct StoreWindow {
+    window: std::time::Duration,
+    hist: std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, crate::store::DeviceStats)>>,
+}
+
+impl StoreWindow {
+    pub fn new(window: std::time::Duration) -> Self {
+        Self { window, hist: Default::default() }
+    }
+
+    /// Feed a fresh snapshot taken at `now`; get the window ending there.
+    pub fn sample(&self, now: std::time::Instant, cur: crate::store::DeviceStats) -> IoStats {
+        use owfs_blockio::ioq::{LatencyHist, LAT_BUCKETS};
+        let mut hist = self.hist.lock().unwrap();
+        // Base: the newest snapshot at least `window` old (else the oldest).
+        while hist.len() > 1 && hist[1].0 + self.window <= now {
+            hist.pop_front();
+        }
+        let (base_at, base) = hist.front().cloned().unwrap_or_else(|| (now, cur.clone()));
+        hist.push_back((now, cur.clone()));
+        let diff = |new: &crate::store::OpLatency, old: &crate::store::OpLatency| {
+            let mut b = [0u64; LAT_BUCKETS];
+            for (i, v) in b.iter_mut().enumerate() {
+                *v = new.buckets.get(i).copied().unwrap_or(0).saturating_sub(old.buckets.get(i).copied().unwrap_or(0));
+            }
+            let ops: u64 = b.iter().sum();
+            let q = |q| LatencyHist::quantile_us(&b, q).map_or(0, |us| us.min(u32::MAX as u64) as u32);
+            (ops, q(0.5), q(0.99))
+        };
+        let (read_ops, read_p50_us, read_p99_us) = diff(&cur.read, &base.read);
+        let (write_ops, write_p50_us, write_p99_us) = diff(&cur.write, &base.write);
+        IoStats {
+            io_errors: cur.read_errors + cur.write_errors + cur.flush_errors,
+            checksum_errors: cur.checksum_mismatches + cur.scrub_dropped,
+            window_secs: now.saturating_duration_since(base_at).as_secs() as u32,
+            read_ops,
+            read_p50_us,
+            read_p99_us,
+            write_ops,
+            write_p50_us,
+            write_p99_us,
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::store::{DeviceStats, OpLatency};
+    use std::time::{Duration, Instant};
+
+    /// `n` ops all in bucket `b` (under 2^b us), added to `l`.
+    fn add(l: &mut OpLatency, b: usize, n: u64) {
+        l.buckets[b] += n;
+        l.count += n;
+    }
+
+    fn empty() -> DeviceStats {
+        let z = || OpLatency { count: 0, sum_us: 0, p50_us: None, p99_us: None, buckets: vec![0; owfs_blockio::ioq::LAT_BUCKETS] };
+        DeviceStats { read: z(), write: z(), flush: z(), read_errors: 0, write_errors: 0, flush_errors: 0, checksum_mismatches: 0, scrub_dropped: 0 }
+    }
+
+    #[test]
+    fn latency_is_over_the_window_and_errors_are_cumulative() {
+        let w = StoreWindow::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let mut s = empty();
+        add(&mut s.read, 7, 10_000); // a fast past: ~128 us
+        s.read_errors = 3;
+        let first = w.sample(t0, s.clone());
+        assert_eq!((first.read_ops, first.window_secs, first.io_errors), (0, 0, 3), "{first:?}");
+
+        // 60 s later the drive turned slow (~16 ms): only the new ops count.
+        add(&mut s.read, 14, 2000);
+        s.write_errors = 2;
+        s.checksum_mismatches = 1;
+        let io = w.sample(t0 + Duration::from_secs(60), s.clone());
+        assert_eq!((io.read_ops, io.window_secs, io.io_errors, io.checksum_errors), (2000, 60, 5, 1), "{io:?}");
+        assert_eq!(io.read_p99_us, 1 << 14, "{io:?}");
+
+        // Idle minute after: no ops in the window, so no latency verdict.
+        let idle = w.sample(t0 + Duration::from_secs(120), s.clone());
+        assert_eq!((idle.read_ops, idle.read_p99_us, idle.window_secs), (0, 0, 60), "{idle:?}");
+
+        // Frequent samples (manager every 10 s) keep a full window.
+        add(&mut s.read, 7, 5000);
+        let io = w.sample(t0 + Duration::from_secs(130), s.clone());
+        assert_eq!((io.read_ops, io.window_secs), (5000, 70), "{io:?}");
+        // Still based on t=60 (the newest snapshot at least 60 s old): a
+        // window is never shorter than asked, at most one sample gap longer.
+        let io = w.sample(t0 + Duration::from_secs(140), s.clone());
+        assert_eq!((io.read_ops, io.window_secs), (5000, 80), "{io:?}");
+        let io = w.sample(t0 + Duration::from_secs(190), s);
+        assert_eq!((io.read_ops, io.window_secs), (0, 60), "t=130 is the base now (the 5000 ops were before it): {io:?}");
+    }
+}
