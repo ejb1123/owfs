@@ -1,5 +1,35 @@
 # Worklog
 
+## 2026-12-04
+
+**Kubernetes CSI driver done (csi, design-csi.md).** `owfs-csi` passes
+csi-sanity v5.3.1: 76 of 76 run specs. The 16 not run are optional
+features: group snapshots, ModifyVolume, the attach-limit test, and one
+spec pending in the suite. On two-node k3s (`scripts/csi-vm.sh`, VMs under
+/var/lib/csi on the dev server) the e2e passes on ublk:
+- an ext4 volume written on one node and read on the other
+- online expansion in a running pod
+- snapshot and restore
+- clone of an in-use volume
+- raw block
+- a segment volume on xfs
+- node plugin restart under mounted volumes
+- clean teardown (no PVs, attachments, owfs volumes or devices left)
+
+Found on the way:
+- owfs caps snapshot names at 64 bytes and CSI allows 128, so longer names
+  use the hash form.
+- needrestart restarted a device-server unit after apt, so the units now
+  refuse manual stop.
+- A clean SIGTERM to the node's NBD server wasn't restarted (on-failure).
+  It is now Restart=always, and every stage checks the socket first.
+- Test pods pinned with nodeName skip the scheduler, so
+  WaitForFirstConsumer PVCs never bind.
+
+NBD passes too, except online expansion. The kernel can grow a connected
+NBD device (`nbd-client -L`, then `NBD_SET_SIZE`), but owfs-nbd keeps the
+volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
+
 ## 2026-12-03
 
 **posixfs W7 (reader caching, revoke on first write):** cache grants in

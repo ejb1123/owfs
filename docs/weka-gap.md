@@ -62,10 +62,10 @@ then a cluster) it's much shorter.
   ([design](design-security.md)); filesystem keys follow (W9, with tenancy).
 - **TLS** between all nodes: in progress (rustls mTLS with a cluster CA;
   kernel TLS on the data path; `owfsctl tls`).
-- **Kubernetes CSI driver.**
+- ~~**Kubernetes CSI driver.**~~ Done (`csi.owfs.io`, design-csi.md).
   capabilities (data path), encryption at rest (security).
 - **TLS** between all nodes.
-- **Kubernetes CSI driver.** *(In progress: `csi.owfs.io`, see design-csi.md.)*
+- ~~**Kubernetes CSI driver.**~~ Done: `csi.owfs.io` ([design](design-csi.md)), csi-sanity clean, k3s end to end on ublk (NBD: all but online expansion).
 
 ### 5. Operations
 
