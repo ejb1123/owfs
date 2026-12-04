@@ -29,7 +29,12 @@ NAME=$(basename "$ROOT")
 DEST="dev/$NAME"
 JOBS=${OWFS_DEV_JOBS:-}
 
-ssh -o BatchMode=yes "$HOST" "mkdir -p dev"
+# One authenticated connection shared by every remote.sh run (and every
+# agent): an SSH agent that asks to approve each signature sees one request
+# per 8 h of activity instead of three per run (user decision 2026-12-04).
+export RSYNC_RSH="ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPath=$HOME/.ssh/cm-%C -o ControlPersist=8h"
+SSH="$RSYNC_RSH"
+$SSH "$HOST" "mkdir -p dev"
 rsync -az --delete --exclude target --exclude .git --exclude .claude "$ROOT/" "$HOST:$DEST/"
 
 cmd=${1:-test}; shift || true
@@ -63,4 +68,4 @@ LOCKED="cd $DEST && . scripts/server-lock.sh $LOCK && cd"
 # lock) can inherit it. An inherited fd 9 once deadlocked the server: an
 # orphaned deploy waiter held the dev lock exclusively while waiting for the
 # deploy lock, which the lab held while waiting for the dev lock.
-exec ssh $TT -o BatchMode=yes "$HOST" "$LOCKED; cd $DEST && source ~/.cargo/env && unset OWFS_TEST_DEVICE && ulimit -n 65536 && export CARGO_PROFILE_DEV_DEBUG=\${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_INCREMENTAL=\${CARGO_INCREMENTAL:-0} && ( exec 9>&-; $remote )"
+exec $SSH $TT "$HOST" "$LOCKED; cd $DEST && source ~/.cargo/env && unset OWFS_TEST_DEVICE && ulimit -n 65536 && export CARGO_PROFILE_DEV_DEBUG=\${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_INCREMENTAL=\${CARGO_INCREMENTAL:-0} && ( exec 9>&-; $remote )"
