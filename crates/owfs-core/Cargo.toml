@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+serde = { version = "1", features = ["derive"] }

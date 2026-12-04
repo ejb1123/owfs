@@ -111,6 +111,10 @@ pub struct Observer {
     totals: Totals,
     status: Mutex<ClusterStatus>,
     samples: Mutex<HashMap<u32, Sample>>,
+    /// Per node: cumulative shard-latency histograms at each sample, oldest
+    /// first, kept for `latency_window` (slow-drive detection).
+    lat_hist: Mutex<HashMap<u32, std::collections::VecDeque<(Instant, LatHist)>>>,
+    latency_window: Mutex<Duration>,
     /// Rebuild in progress since (for rebuild_start/rebuild_done events).
     rebuild_since: Mutex<Option<(Instant, u64)>>,
     stuck: Mutex<bool>,
@@ -133,6 +137,8 @@ impl Observer {
             totals: Default::default(),
             status: Mutex::new(ClusterStatus { health: "unknown".into(), ..Default::default() }),
             samples: Default::default(),
+            lat_hist: Default::default(),
+            latency_window: Mutex::new(Duration::from_secs(300)),
             rebuild_since: Default::default(),
             stuck: Default::default(),
             meta: MetaClient::new(meta_urls)?,
@@ -301,8 +307,10 @@ impl Observer {
                     }
                 }
                 samples.insert(n.id, (now, rb, wb, ro, wo));
+                self.record_latency(n.id, now, LatHist::from_scrape(&p));
             } else {
                 samples.remove(&n.id);
+                self.lat_hist.lock().unwrap().remove(&n.id);
             }
             st.used_bytes += ns.used_bytes;
             st.total_bytes += ns.total_bytes;
@@ -397,6 +405,71 @@ impl Observer {
         }
     }
 
+    /// How far back `node_latency` looks (default 5 minutes).
+    pub fn set_latency_window(&self, w: Duration) {
+        *self.latency_window.lock().unwrap() = w;
+    }
+
+    fn record_latency(&self, node: u32, now: Instant, h: LatHist) {
+        let window = *self.latency_window.lock().unwrap();
+        let mut all = self.lat_hist.lock().unwrap();
+        let q = all.entry(node).or_default();
+        // Counters went backwards: the server restarted, start over.
+        if q.back().is_some_and(|(_, last)| h.total() < last.total()) {
+            q.clear();
+        }
+        q.push_back((now, h));
+        // Keep the newest sample at least `window` old as the baseline.
+        while q.len() > 2 && now.duration_since(q[1].0) >= window {
+            q.pop_front();
+        }
+    }
+
+    /// Shard latency per node over the latency window (bucket deltas of
+    /// `owfs_chunk_op_seconds`, all transports): the input for slow-drive
+    /// detection. Percentiles are bucket upper bounds (log2 buckets, so at
+    /// most 2x high); compare nodes with each other, not with absolutes.
+    /// `ops` tells busy nodes from idle ones (ignore those with few ops).
+    pub fn node_latency(&self) -> Vec<NodeLatency> {
+        let all = self.lat_hist.lock().unwrap();
+        let mut out: Vec<NodeLatency> = all
+            .iter()
+            .filter_map(|(&node, q)| {
+                let ((t0, first), (t1, last)) = (q.front()?, q.back()?);
+                if q.len() < 2 {
+                    return None;
+                }
+                let d = last.minus(first);
+                Some(NodeLatency {
+                    node,
+                    secs: t1.duration_since(*t0).as_secs_f64(),
+                    ops: d.total() as u64,
+                    p50: quantile(&d.all, 0.5),
+                    p99: quantile(&d.all, 0.99),
+                    read_p99: quantile(&d.read, 0.99),
+                    write_p99: quantile(&d.write, 0.99),
+                    peer_ratio: None,
+                })
+            })
+            .collect();
+        out.sort_by_key(|n| n.node);
+        // Ratio to the median p99 of the other busy nodes.
+        let busy: Vec<(u32, f64)> = out.iter().filter(|n| n.ops >= MIN_OPS_FOR_PEERS).filter_map(|n| Some((n.node, n.p99?))).collect();
+        for n in out.iter_mut() {
+            let (Some(p99), true) = (n.p99, n.ops >= MIN_OPS_FOR_PEERS) else { continue };
+            let mut peers: Vec<f64> = busy.iter().filter(|(id, _)| *id != n.node).map(|(_, v)| *v).collect();
+            if peers.is_empty() {
+                continue;
+            }
+            peers.sort_by(f64::total_cmp);
+            let median = peers[peers.len() / 2];
+            if median > 0.0 {
+                n.peer_ratio = Some(p99 / median);
+            }
+        }
+        out
+    }
+
     fn collect(&self, o: &mut Out) {
         for (p, name) in PASSES {
             let s = &self.passes[p as usize];
@@ -419,6 +492,18 @@ impl Observer {
         o.counter("owfs_manager_orphans_deleted_total", "Unreferenced chunks deleted by scrub", &[], t.orphans_deleted.get());
         o.gauge("owfs_manager_repair_stuck", "1 if the last repair pass left stripes it could not repair", &[], *self.stuck.lock().unwrap() as u8 as f64);
 
+        // Latency samples come from node scrapes, not the status snapshot.
+        for n in self.node_latency() {
+            let id = n.node.to_string();
+            let l = [("node", id.as_str())];
+            if let Some(v) = n.p99 {
+                o.gauge("owfs_node_latency_p99_seconds", "Shard op p99 per node over the latency window (bucket bound)", &l, v);
+            }
+            if let Some(v) = n.peer_ratio {
+                o.gauge("owfs_node_latency_peer_ratio", "Node's shard p99 divided by the median p99 of its busy peers", &l, v);
+            }
+            o.gauge("owfs_node_latency_window_ops", "Shard ops counted in the latency window", &l, n.ops as f64);
+        }
         let st = self.status.lock().unwrap();
         if st.time == 0.0 {
             return;
@@ -454,6 +539,86 @@ impl Observer {
         o.gauge("owfs_cluster_meta_reachable", "Metadata servers reachable", &[], st.meta.iter().filter(|m| m.reachable).count() as f64);
         o.gauge("owfs_cluster_meta_servers", "Metadata servers configured", &[], st.meta.len() as f64);
     }
+}
+
+/// Nodes with fewer ops than this in the window don't count as peers and
+/// get no ratio (idle noise).
+pub const MIN_OPS_FOR_PEERS: u64 = 1000;
+
+/// Shard latency of one node over the latency window. See `Observer::node_latency`.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct NodeLatency {
+    pub node: u32,
+    /// Length of the window actually covered.
+    pub secs: f64,
+    pub ops: u64,
+    pub p50: Option<f64>,
+    pub p99: Option<f64>,
+    pub read_p99: Option<f64>,
+    pub write_p99: Option<f64>,
+    /// p99 / median p99 of the other busy nodes (None: idle, or no peers).
+    pub peer_ratio: Option<f64>,
+}
+
+/// Cumulative `owfs_chunk_op_seconds` buckets of one scrape: (le, count),
+/// sorted by le, +Inf last; all ops, reads (get, get_range), writes (put).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LatHist {
+    all: Vec<(f64, f64)>,
+    read: Vec<(f64, f64)>,
+    write: Vec<(f64, f64)>,
+}
+
+impl LatHist {
+    pub fn from_scrape(p: &Scrape) -> Self {
+        let pick = |ops: &[&str]| -> Vec<(f64, f64)> {
+            let mut by: std::collections::BTreeMap<u64, (f64, f64)> = Default::default();
+            for (name, labels, v) in &p.0 {
+                if name != "owfs_chunk_op_seconds_bucket" {
+                    continue;
+                }
+                let op = labels.iter().find(|(k, _)| k == "op").map(|(_, v)| v.as_str()).unwrap_or("");
+                if !ops.is_empty() && !ops.contains(&op) {
+                    continue;
+                }
+                let Some(le) = labels.iter().find(|(k, _)| k == "le").map(|(_, v)| v.as_str()) else { continue };
+                let le: f64 = if le == "+Inf" { f64::INFINITY } else { le.parse().unwrap_or(f64::INFINITY) };
+                let e = by.entry(le.to_bits()).or_insert((le, 0.0));
+                e.1 += v;
+            }
+            let mut v: Vec<(f64, f64)> = by.into_values().collect();
+            v.sort_by(|a, b| a.0.total_cmp(&b.0));
+            v
+        };
+        Self { all: pick(&[]), read: pick(&["get", "get_range"]), write: pick(&["put"]) }
+    }
+    fn total(&self) -> f64 {
+        self.all.last().map_or(0.0, |b| b.1)
+    }
+    /// `self - earlier`, bucket by bucket (same bucket bounds).
+    fn minus(&self, earlier: &LatHist) -> LatHist {
+        let sub = |a: &[(f64, f64)], b: &[(f64, f64)]| -> Vec<(f64, f64)> {
+            a.iter().map(|&(le, c)| (le, (c - b.iter().find(|x| x.0 == le).map_or(0.0, |x| x.1)).max(0.0))).collect()
+        };
+        LatHist { all: sub(&self.all, &earlier.all), read: sub(&self.read, &earlier.read), write: sub(&self.write, &earlier.write) }
+    }
+}
+
+/// Upper bound of the bucket holding quantile `q` of cumulative buckets.
+/// None when empty; the largest finite bound when it falls in +Inf.
+fn quantile(cum: &[(f64, f64)], q: f64) -> Option<f64> {
+    let total = cum.last()?.1;
+    if total <= 0.0 {
+        return None;
+    }
+    let rank = (q * total).ceil().max(1.0);
+    let finite_max = cum.iter().rev().find(|b| b.0.is_finite()).map(|b| b.0);
+    cum.iter().find(|b| b.1 >= rank).map(|b| if b.0.is_finite() { b.0 } else { finite_max.unwrap_or(b.0) })
+}
+
+#[cfg(test)]
+pub(crate) fn render_for_test(o: &Observer) -> String {
+    owfs_metrics::render(&[&o.registry])
 }
 
 fn hostname() -> String {
@@ -547,5 +712,60 @@ mod tests {
         assert_eq!(p.label("owfs_build_info", "build").as_deref(), Some("a \"b\""));
         assert_eq!(p.get("h_bucket", &[("le", "+Inf")]), 3.0);
         assert_eq!(p.get("missing", &[]), 0.0);
+    }
+
+    fn scrape(op: &str, buckets: &[(&str, f64)]) -> Scrape {
+        let mut t = String::new();
+        for (le, c) in buckets {
+            t.push_str(&format!("owfs_chunk_op_seconds_bucket{{op=\"{op}\",transport=\"tcp\",le=\"{le}\"}} {c}\n"));
+        }
+        parse_prometheus(&t)
+    }
+
+    #[test]
+    fn latency_quantiles_from_bucket_deltas() {
+        // 1000 ops, 990 under 1 ms, 10 between 1 and 2 ms.
+        let a = LatHist::from_scrape(&scrape("get", &[("0.001", 100.0), ("0.002", 100.0), ("+Inf", 100.0)]));
+        let b = LatHist::from_scrape(&scrape("get", &[("0.001", 1090.0), ("0.002", 1100.0), ("+Inf", 1100.0)]));
+        let d = b.minus(&a);
+        assert_eq!(d.total(), 1000.0);
+        assert_eq!(quantile(&d.all, 0.5), Some(0.001));
+        assert_eq!(quantile(&d.read, 0.99), Some(0.001));
+        assert_eq!(quantile(&d.read, 0.995), Some(0.002));
+        assert_eq!(quantile(&d.write, 0.99), None, "no puts");
+        // Everything past the last finite bound reports that bound.
+        let slow = LatHist::from_scrape(&scrape("put", &[("0.001", 0.0), ("+Inf", 5.0)]));
+        assert_eq!(quantile(&slow.write, 0.5), Some(0.001));
+    }
+
+    #[test]
+    fn slow_node_stands_out_from_its_peers() {
+        let o = Observer::new("http://127.0.0.1:1").unwrap();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(60);
+        let fast = |n: f64| LatHist::from_scrape(&scrape("get", &[("0.0005", n), ("0.004", n), ("+Inf", n)]));
+        // Node 3: p99 between 2 and 4 ms; the others under 0.5 ms; node 4 idle.
+        let slow = |n: f64| LatHist::from_scrape(&scrape("get", &[("0.0005", n * 0.5), ("0.004", n), ("+Inf", n)]));
+        for id in 0..3 {
+            o.record_latency(id, t0, fast(0.0));
+            o.record_latency(id, t1, fast(5000.0));
+        }
+        o.record_latency(3, t0, slow(0.0));
+        o.record_latency(3, t1, slow(5000.0));
+        o.record_latency(4, t0, slow(0.0));
+        o.record_latency(4, t1, slow(10.0));
+        let l = o.node_latency();
+        let by = |id: u32| l.iter().find(|n| n.node == id).unwrap().clone();
+        assert_eq!(by(0).p99, Some(0.0005));
+        assert_eq!(by(3).p99, Some(0.004));
+        assert_eq!(by(3).peer_ratio, Some(8.0));
+        assert_eq!(by(0).peer_ratio, Some(1.0));
+        assert_eq!(by(4).peer_ratio, None, "idle: no ratio");
+        assert_eq!(by(3).ops, 5000);
+        // A restart (counters drop) starts the window over.
+        o.record_latency(3, t1 + Duration::from_secs(5), slow(10.0));
+        assert!(o.node_latency().iter().all(|n| n.node != 3), "one sample: no window yet");
+        let text = render_for_test(&o);
+        assert!(text.contains("owfs_node_latency_peer_ratio{node=\"0\"} 1"), "{text}");
     }
 }
