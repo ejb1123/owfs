@@ -242,7 +242,7 @@ GitHub Actions (`.github/workflows/`), on every push and pull request:
 | job | runs |
 |---|---|
 | clippy | `scripts/ci/clippy.sh`: warnings are errors except the short list in `scripts/ci/clippy-allow.txt` |
-| build + test | `cargo build --bins` and `scripts/ci/test.sh` (the workspace tests) on ubuntu-24.04 |
+| build + test, chaos | `cargo build --bins`, `scripts/ci/test.sh --exclude owfs-chaos` on ubuntu-24.04; the slow owfs-chaos suites in a parallel job |
 | Proxmox plugin | the plugin and `proxmox/t` compile against the stand-in PVE modules; `prove` |
 | cargo-deny | licenses compatible with LGPL-3.0 (`deny.toml`), banned sources, RUSTSEC advisories |
 | nix flake check | the flake's checks, and the dev shell starts |

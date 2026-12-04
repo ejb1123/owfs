@@ -87,7 +87,31 @@ jobs:
         # server skip themselves when those are missing (docs/testing.md).
         run: |
           ulimit -n "$(ulimit -Hn)"
-          scripts/ci/test.sh
+          scripts/ci/test.sh --exclude owfs-chaos
+
+  chaos:
+    name: chaos tests (owfs-chaos)
+    # Fault-injection and Jepsen-style suites: slow (minutes), so they run
+    # next to the main test job instead of after it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+      - name: Build dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends cmake libclang-dev pkg-config
+      - run: rustup toolchain install # the release in rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: chaos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: cargo test -p owfs-chaos
+        run: |
+          ulimit -n "$(ulimit -Hn)"
+          cargo test --locked --no-fail-fast -p owfs-chaos
 
   proxmox:
     name: Proxmox plugin

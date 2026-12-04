@@ -228,7 +228,8 @@ no secrets). Each job has a script you can run on the dev server first:
 | job | what | reproduce |
 |---|---|---|
 | clippy | `-D warnings` on every target, minus `scripts/ci/clippy-allow.txt` | `scripts/remote.sh run scripts/ci/clippy.sh` |
-| build + test | `cargo build --bins`, then the workspace tests, on ubuntu-24.04 (4 vCPUs, no RDMA, no ublk, no raw devices; `sudo modprobe tls` for the kTLS test) | `scripts/remote.sh run scripts/ci/test.sh` |
+| build + test | `cargo build --bins`, then the workspace tests minus owfs-chaos, on ubuntu-24.04 (4 vCPUs, no RDMA, no ublk, no raw devices; `sudo modprobe tls` for the kTLS test) | `scripts/remote.sh run 'scripts/ci/test.sh --exclude owfs-chaos'` |
+| chaos | `cargo test -p owfs-chaos` (fault injection, Jepsen-style), in parallel with build + test | `scripts/remote.sh test -p owfs-chaos` |
 | Proxmox plugin | `perl -c` of the plugin and `proxmox/t/*.t` against the stand-in PVE modules, then `prove` (the cluster suites skip without `OWFS_META`) | `cd proxmox && prove -It/lib -I. t/` |
 | cargo-deny | licenses/bans/sources (`deny.toml`) and RUSTSEC advisories as two jobs | `cargo deny check` (in `nix develop`, or `cargo install cargo-deny`) |
 | nix flake check | clippy, `cargo test --lib`, the license policy, the plugin check and the package build, all in the Nix sandbox | `nix flake check -L` |
