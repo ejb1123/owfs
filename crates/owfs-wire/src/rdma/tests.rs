@@ -44,10 +44,12 @@ fn small() -> RdmaConfig {
     RdmaConfig { pool_bytes: 512 << 10, server_pool_bytes: 1 << 20, srq_depth: 512, recv_depth: 32, conns: 1, ..RdmaConfig::default() }
 }
 
-#[derive(Clone, Default)]
-struct Mem(Arc<Mutex<HashMap<(u64, u64, u64, u8), Vec<u8>>>>);
+type Key = (u64, u64, u64, u8);
 
-fn key(c: &ChunkId) -> (u64, u64, u64, u8) {
+#[derive(Clone, Default)]
+struct Mem(Arc<Mutex<HashMap<Key, Vec<u8>>>>);
+
+fn key(c: &ChunkId) -> Key {
     (c.stripe.inode, c.stripe.stripe, c.version, c.index)
 }
 
@@ -57,7 +59,7 @@ impl Backend for Mem {
         Status::Ok
     }
     async fn get(&self, id: ChunkId) -> Result<Vec<u8>, Status> {
-        if id.index % 3 == 0 {
+        if id.index.is_multiple_of(3) {
             tokio::time::sleep(Duration::from_millis(5)).await; // out-of-order replies
         }
         self.0.lock().unwrap().get(&key(&id)).cloned().ok_or(Status::NotFound)
