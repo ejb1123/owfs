@@ -7,6 +7,11 @@
  *
  * Copyright (C) 2026 the owfs authors
  *
+ * This file is a separate Samba module and is licensed under the GPL
+ * version 3 or later (Samba's licence), unlike the rest of owfs
+ * (LGPL-3.0-only). It talks to owfs only through the C ABI in
+ * crates/owfs-capi/include/owfs_gw.h.
+ *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation; either version 3 of the License, or
@@ -1433,6 +1438,7 @@ static NTSTATUS vfs_owfs_create_dfs_pathat(struct vfs_handle_struct *handle,
 }
 
 static NTSTATUS vfs_owfs_read_dfs_pathat(struct vfs_handle_struct *handle,
+					 TALLOC_CTX *mem_ctx,
 					 struct files_struct *dirfsp,
 					 struct smb_filename *smb_fname,
 					 struct referral **ppreflist,

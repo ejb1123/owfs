@@ -11,5 +11,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 owfs-vfs = { path = "../owfs-vfs" }
+owfs-posixvfs = { path = "../owfs-posixvfs" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 libc = "0.2"
