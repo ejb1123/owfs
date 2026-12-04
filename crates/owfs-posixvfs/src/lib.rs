@@ -247,6 +247,30 @@ impl PosixVfs {
     }
 }
 
+/// Open the cluster a backend spec names: `owfs:<meta urls>[#<filesystem>]`
+/// (comma-separated metadata URLs; a filesystem name for tenancy, default
+/// the cluster's default filesystem). Auth: the cluster or tenant token
+/// from `$OWFS_TOKEN`, `$OWFS_TOKEN_FILE` or /etc/owfs/token.
+pub async fn connect(spec: &str) -> std::result::Result<Arc<PosixVfs>, String> {
+    let rest = spec.strip_prefix("owfs:").ok_or_else(|| format!("backend {spec:?}: want owfs:<meta url>[#fs]"))?;
+    let (urls, fsname) = match rest.split_once('#') {
+        Some((u, f)) => (u, Some(f)),
+        None => (rest, None),
+    };
+    let fs = PosixFs::connect(urls, owfs_posix::Options::default()).await.map_err(|e| format!("{urls}: {e}"))?;
+    let root = match fsname {
+        None | Some("") | Some("default") => owfs_meta::fs::ROOT,
+        Some(name) => {
+            let all = fs.meta().filesystems().await.map_err(|e| format!("listing filesystems: {e}"))?;
+            all.iter().find(|f| f.fs.name == name).map(|f| f.root).ok_or_else(|| format!("no filesystem {name:?}"))?
+        }
+    };
+    if !fs.posix_enabled() {
+        tracing::warn!("cluster feature level below POSIX: no uid/gid, symlinks, xattrs or locks until `owfsctl cluster upgrade`");
+    }
+    Ok(PosixVfs::new(Arc::new(fs), root))
+}
+
 async fn reaper(me: Weak<PosixVfs>) {
     loop {
         tokio::time::sleep(IDLE / 2).await;
