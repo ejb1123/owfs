@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn connect_fits_rdma_cm_private_data() {
         // rdma_cm leaves 56 bytes for a REQ, 196 for a REP, 148 for a REJ.
-        assert!(CONNECT_LEN <= 56 && ACCEPT_LEN <= 196 && REJECT_LEN <= 148);
+        const _: () = assert!(CONNECT_LEN <= 56 && ACCEPT_LEN <= 196 && REJECT_LEN <= 148);
         let c = ConnectReq { min: 1, max: 3, digest: token_digest(Some("s3cret")) };
         assert_eq!(ConnectReq::decode(&c.encode()), Some(c));
         assert_eq!(ConnectReq::decode(b"HTTP/1.1 GET / and more bytes than forty-two..."), None);

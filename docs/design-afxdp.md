@@ -114,6 +114,42 @@ vfio-pci (never the server's routed ports), with hugepages. Tests use
 DPDK's `net_af_xdp` / `net_af_packet` PMDs on veth so they don't need a
 NIC.
 
+Plan (step 5):
+
+- **One endpoint, two ports.** The endpoint's I/O thread (connections,
+  handshake, timers, keepalive) moves behind a small `Port` trait: receive
+  a burst (frames handed out by reference), build a frame in place and queue
+  it, flush, and an fd to sleep on (if any). `Xsk` implements it as today;
+  `DpdkPort` implements it with `rte_eth_rx_burst`/`tx_burst` through a C
+  shim (those are inline functions, and the shim keeps DPDK's struct layouts
+  out of Rust, as owfs-spdk does).
+- **The port is not the kernel's.** A DPDK port has its own IPv4 address
+  (`--dpdk-ip`), which the kernel doesn't know about. The endpoint answers ARP
+  for it and resolves peers itself (one subnet, no gateway, in v1). The TCP
+  handshake still goes over the kernel's network; the owx advert carries
+  the DPDK address (`XdpEndpoint.ip`, non-zero), so clients need no change:
+  an XSK or DPDK client reaches a DPDK server alike.
+- **Polling.** DPDK has no receive fd. The I/O thread spins while busy, then
+  for `idle_spin` (default 50 µs) after the last frame, then sleeps in ppoll
+  on the command eventfd with a short timeout (`idle_sleep`, default 200 µs).
+  Idle costs ~nothing; the first frame after idling waits up to
+  `idle_sleep`. Dedicated cores (no sleeping) are an option for benchmarks.
+- **EAL.** One per process, `--in-memory --file-prefix owfs-<pid>` (no
+  clash with SPDK runs or other processes), `--no-pci` plus a vdev for tests
+  and `--no-huge -m 256`, hugepages + a vfio-pci VF for real use (only with
+  main's OK, like owfs-spdk's drive). Chunk server: `--dpdk-port DEVARGS
+  --dpdk-ip A.B.C.D[:PORT]`.
+- **Build.** DPDK as packaged on the dev server (SPDK's 26.03 under
+  /var/lib/spdk/src) has no net drivers, so owfs-wire's build.rs takes
+  `DPDK_PKG_CONFIG_PATH` (a DPDK build with bus/vdev, mempool/ring,
+  net/af_packet; net/mlx5 when rdma-core headers exist). On the dev server
+  that build lives in the rdma worktree's `target/dpdk`.
+- **Tests** (root, `scripts/test-dpdk.sh`): one namespace with a veth pair;
+  a DPDK chunk server on one end (`net_af_packet`, its own IP) and an XSK
+  `ClientConn` on the other (the kernel ARPs, the DPDK endpoint answers),
+  then DPDK client to DPDK server. Same PUT/GET/GET_RANGE/DELETE checks as
+  the XSK tests.
+
 ## Steps
 
 1. owx protocol + reliability layer as a pure, transport-independent state
@@ -191,4 +227,33 @@ NIC.
    the queues, and the test fails when the server serves queue 0 only.
    Still open: a VF (zero-copy, real wire) for numbers that mean something,
    and an I/O thread per queue if one thread becomes the limit.
-5. DPDK behind the feature.
+5. DPDK behind the feature. **Built** (feature `dpdk`, implies `xdp`):
+   - `xdp::endpoint::Port`: the I/O thread drives ports through it. `Xsk` and
+     the DPDK queue (`xdp::dpdk`) implement it. Ports without a wakeup fd
+     are polled: spin `idle_spin` (50 µs) after the last activity, then
+     sleep up to `idle_sleep` (200 µs) at a time, waking at once for
+     commands.
+   - `src/xdp/owx_dpdk.c`, the C shim (EAL init, port setup with RSS over
+     the queue pairs, rx/tx burst, mbufs). It's linked statically from the
+     DPDK build in `DPDK_PKG_CONFIG_PATH`, drivers as whole archives.
+     owfs-spdk also links DPDK, so a binary can't have both.
+   - The EAL starts once per process on a throwaway thread, so its CPU
+     pinning doesn't hit the caller, with `--in-memory`, a per-process
+     `--file-prefix`, `-l 0` and `--no-telemetry`.
+   - ARP: an endpoint whose ports own their address answers requests for it
+     and resolves peers (`Endpoint::connect_resolving`). The XSK endpoint
+     leaves both to the kernel, as before.
+   - `Server::bind_dpdk`; `xdp::client::use_endpoint` makes a process's owx
+     connections use a DPDK endpoint. Chunk server: `--dpdk-device`,
+     `--dpdk-ip IP[:PORT]`, `--dpdk-eal "ARGS"`.
+   - `scripts/test-dpdk.sh`: one namespace with a veth pair. A DPDK chunk
+     server runs as `net_af_packet0` on one end. It's reached first by an
+     AF_XDP client (the kernel ARPs, the DPDK port answers), then by a DPDK
+     client (`net_af_packet1`) that resolves it itself. Both do PUT, GET,
+     GET_RANGE and DELETE, and a wrong token is rejected. No PCI, no
+     hugepages.
+   - The DPDK build on the dev server is 26.03 with bus/vdev, mempool/ring
+     and net/af_packet, in `target/dpdk` of the rdma worktree. net/mlx5
+     needs rdma-core headers (libibverbs-dev, waiting for an OK).
+   - Not measured: af_packet goes through the kernel, so a veth benchmark
+     says nothing about DPDK. Numbers wait for a VF with mlx5.
