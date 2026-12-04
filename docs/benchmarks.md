@@ -493,6 +493,21 @@ exclusive lock, baseline (phase2 cce400c) and resil back to back.
   reads 5×, on both trees and still on phase2 a717a62 (17k). phase2 cce400c reads a whole segment to recover
   a missing block; readpath e755ca2 (not yet on phase2) range-reads only
   the needed rows of k other shards. Rerun against it once merged.
+- **Rerun on phase2 d9527ba (2026-12-04)**, with readpath's row-wise
+  degraded reads and hedge budget, same bench and settings (healthy and
+  degraded phases only):
+
+  | Phase | phase2 cce400c | phase2 d9527ba |
+  |---|---|---|
+  | healthy seq read 512k qd32 | 3653 MiB/s | 3623 MiB/s |
+  | healthy rand read 4k qd64 | 156k IOPS, p99 1.1 ms | 151k IOPS, p99 1.3 ms |
+  | 1 node down: seq read 512k qd32 | 757 MiB/s | 1920 MiB/s, p99 34 ms |
+  | 1 node down: rand read 4k qd64 | 18.9k IOPS, p99 19 ms | **115k IOPS, p99 1.6 ms** |
+  | 1 node down: rand write 4k qd64 | 158k IOPS | 173k IOPS |
+
+  One node down now costs 24% of 4k random reads instead of 88%, and
+  sequential reads 47% instead of 79%: a degraded 4k read touches k rows
+  instead of a whole segment.
 - Two more nodes at once (4 of 9 down at 3+2, 50 groups 2-lost, rerun
   on resil fa6e6bc): 92 epochs (~1.4 GiB) rebuilt in 21.4 s, 65 MiB/s.
   The first try reported 88 groups stuck: the bench's drives were sized
