@@ -438,3 +438,10 @@ this compares software paths, not drives.
 - The first packed write after a metadata leader change waits out the
   leader's lease grace (10 s) to take its file log's lease; the bench
   warms up untimed.
+
+Rerun after reusing the inode a create/open just fetched (no second
+`inode` call, no `file_map` for an empty packed file; 3 of ~9 round trips
+per small file): 4 KiB create 3686 striped / 4183 packed files/s, read
+7649 / 8758; 64 KiB create 3963 / 3473, read 7858 / 5284. About +8% on
+creates for both layouts; the rest of the ~4 ms per file is the commit
+(Raft) and the data puts.
