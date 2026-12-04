@@ -466,3 +466,22 @@ Reading:
   (400 vs 645 CPU-s/GiB).
 - Write-through (W11) costs 39% of qd1 write IOPS over NBD (one log append
   per write) and nothing at qd64 (group commit shares appends).
+
+### Write-back knobs (stripes, 2026-12-04, ublk, 8 volumes, same setup)
+
+| setting | seq write 1M qd32 | seq rewrite 1M qd32 |
+|---|---|---|
+| default (2 batches, 32 parallel, 64 dirty stripes) | 0.73 GiB/s | 2.08 GiB/s |
+| `OWFS_WRITEBACK_BATCHES=4` | 0.67 | 2.14 |
+| `OWFS_WRITEBACK_PARALLEL=64` | 0.66 | 2.04 |
+| `MAX_DIRTY=256` | 0.68 | 2.26 |
+| 4 batches + 256 dirty | 0.69 | 2.30 |
+
+The pipeline depth isn't the limit: none of them moves the first write, and
+rewrite gains at most ~10%. The 3× gap between the first write and a
+rewrite of the same data (both write new stripe versions) points at the
+chunk servers' sparse 24 GiB images on tmpfs: first touches allocate and
+zero pages (`kernel_init_pages` in the profile). On drives the first write
+doesn't pay that. So **rewrite is this setup's steady-state write number**
+(2.1–2.3 GiB/s on ublk at ~9 CPU-s/GiB), and that is where the remaining
+CPU work is.
