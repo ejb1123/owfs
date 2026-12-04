@@ -663,3 +663,17 @@ the eject policy's store triggers, now have data outside tests. Test:
 `io_window_reports_only_the_last_window`. Also: `v3::replay_scales` checks
 its 5 s bound only in optimized builds (a debug build on the loaded server
 took 7-8 s).
+
+**Direct reads no longer deregister someone else's socket (widestripe).**
+`degraded_range_reads_fetch_only_their_rows` failed in most runs
+after the perf merge: a fresh connection to a live chunk server timed out
+after 2 s right after another in-process chunk server was stopped. Cause:
+`DirectReads::shut_down` closes the ring fd at once, while the reaper task
+is still registered with tokio under that fd number; when the reaper
+exits later, its deregistration hits whatever socket got the number in
+between, and that socket never sees readiness again. The reaper now
+registers a `dup` of the ring fd that it owns and closes only after
+deregistering. Affects any process that drops an `IoEngine` and keeps
+running (in-process test clusters for sure). 0 failures in 24
+runs after the fix, against 6 of 8 failed at d5173ff. Also a clippy
+fix in `owfs_core::layout` (`is_multiple_of`).

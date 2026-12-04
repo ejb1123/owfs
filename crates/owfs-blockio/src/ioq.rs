@@ -401,7 +401,7 @@ mod direct {
     //! Writes and flushes stay with the driver (group commit).
     use super::*;
     use io_uring::{opcode, types, IoUring};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use tokio::io::unix::AsyncFd;
 
     type Waiter = oneshot::Sender<io::Result<AlignedBuf>>;
@@ -524,10 +524,25 @@ mod direct {
         }
 
         async fn reap(self: Arc<Self>) {
-            // SAFETY: the ring fd stays open until `shut_down`, which takes
-            // the ring only after waking us; we deregister (drop `afd`) on
-            // the way out before touching anything else.
-            let Ok(afd) = (unsafe { AsyncFd::register_with_interest(self.ring_fd, tokio::io::Interest::READABLE) }) else {
+            // Watch a dup of the ring fd that only this task owns. `shut_down`
+            // closes the ring's own fd at once, while we may still be
+            // registered; had we registered that fd number, our later
+            // deregistration (dropping `afd`) could hit whatever socket got
+            // the number in between, and that socket would never see
+            // readiness again (seen as connects timing out after a chunk
+            // server stopped in-process).
+            // SAFETY: dup of an fd that is open (the ring is ours until
+            // `shut_down`, which wakes us first); the result is owned here.
+            let dup = unsafe { libc::dup(self.ring_fd) };
+            if dup < 0 {
+                tracing::error!(error = %io::Error::last_os_error(), "direct reads: cannot watch the ring");
+                return;
+            }
+            // Declared before `afd`, so it is dropped (closed) after `afd`
+            // has deregistered.
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) };
+            // SAFETY: `fd` outlives `afd` (see above).
+            let Ok(afd) = (unsafe { AsyncFd::register_with_interest(fd.as_raw_fd(), tokio::io::Interest::READABLE) }) else {
                 tracing::error!("direct reads: cannot watch the ring");
                 return;
             };
