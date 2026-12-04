@@ -41,7 +41,7 @@ fn test_ip() -> Option<IpAddr> {
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn small() -> RdmaConfig {
-    RdmaConfig { pool_bytes: 512 << 10, recv_depth: 32, conns: 1, ..RdmaConfig::default() }
+    RdmaConfig { pool_bytes: 512 << 10, server_pool_bytes: 1 << 20, srq_depth: 512, recv_depth: 32, conns: 1, ..RdmaConfig::default() }
 }
 
 #[derive(Clone, Default)]
@@ -416,4 +416,48 @@ async fn polling_thread_modes() {
             r.unwrap();
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_connections_share_one_receive_queue_and_pool() {
+    let (ip, _g) = rdma_test!();
+    let srv = start(ip, None, Mem::default(), 0, 0, 1 << 20).await;
+    // Many clients x 1 connection, all receiving through one SRQ of 512
+    // buffers (24 x 32 credits would exceed it: flow control by RNR retry).
+    // Each QP and CQ pins some memory of its own on real NICs: under a
+    // small `ulimit -l` (8 MiB for a normal login) use fewer connections.
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut lim) };
+    let n = if lim.rlim_cur == libc::RLIM_INFINITY || lim.rlim_cur >= 256 << 20 { 24 } else { 8 };
+    let mut clients = Vec::new();
+    for _ in 0..n {
+        let c = Arc::new(client(&srv.tcp, None, RdmaPolicy::Require));
+        assert_eq!(c.transport().await.unwrap(), Transport::Rdma);
+        clients.push(c);
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (n, c) in clients.iter().enumerate() {
+        for i in 0..40u64 {
+            let c = c.clone();
+            let k = n as u64 * 1000 + i;
+            set.spawn(async move {
+                let data = vec![(k % 251) as u8; 3000 + (k as usize % 9000)];
+                assert_eq!(c.put(&cid(k), data.clone()).await.unwrap(), Status::Ok);
+                assert_eq!(c.get(&cid(k)).await.unwrap().unwrap(), data);
+            });
+        }
+    }
+    while let Some(r) = set.join_next().await {
+        r.unwrap();
+    }
+    // Connections come and go: the shared queue keeps its buffers.
+    drop(clients);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let c = client(&srv.tcp, None, RdmaPolicy::Require);
+    for i in 0..600u64 {
+        // More requests than the queue has buffers: they must keep coming back.
+        assert_eq!(c.put(&cid(90_000 + i % 7), vec![1; 100]).await.unwrap(), Status::Ok);
+    }
+    let s = super::stats();
+    assert!(s.pool_in_use == 0 || s.pool_in_use < s.pool_bytes, "{s:?}");
 }

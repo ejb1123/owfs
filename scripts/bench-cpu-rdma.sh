@@ -5,6 +5,7 @@
 # RDMA-capable address; each run maps the volumes with OWFS_RDMA=off (TCP)
 # or on. Prints throughput and CPU-seconds per GiB by process type, sampled
 # with pidstat for this cluster's processes only (method of bench-cpu.sh).
+# IMG_SIZE: per chunk server image (tmpfs, default 24G).
 # QD1=1 adds queue-depth-1 4k random read/write latency on one volume.
 # VERIFY=1 first writes and CRC-verifies 512 MiB through each device.
 # PERF=1 adds the top symbols (perf record) of each run.
@@ -31,7 +32,7 @@ start_cluster() {
   truncate -s 256M $W/meta.img
   CS=(); CS_PIDS=()
   for i in 1 2 3 4 5; do
-    RUST_LOG=info,owfs_wire=debug $BIN/owfs-chunkserver --listen $IP:740$i --device $W/cs$i.img --create-size 24G --max-chunk 1M >$W/cs$i.log 2>&1 &
+    RUST_LOG=info,owfs_wire=debug $BIN/owfs-chunkserver --listen $IP:740$i --device $W/cs$i.img --create-size ${IMG_SIZE:-24G} --max-chunk 1M >$W/cs$i.log 2>&1 &
     CS_PIDS+=($!)
     CS+=(--chunkserver http://$IP:740$i)
   done
@@ -98,6 +99,12 @@ for transport in ${TRANSPORTS:-tcp rdma}; do
   start_cluster  # fresh for each transport: same free space, no leftovers
   for i in $(seq "$N"); do DEVS+=("$(OWFS_RDMA=$rdma RUST_LOG=info,owfs_wire=debug $BIN/owfs-ublk --meta $META map "rb$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
   echo "== $transport: $N segment volumes, chunk servers on $IP"
+  pinned() {  # registered (pinned) memory, MiB, per process type
+    local u=0 c=0 p
+    for p in $(pgrep -f "owfs-ublk --meta $META"); do u=$((u + $(awk '/VmPin/{print $2}' /proc/$p/status 2>/dev/null || echo 0))); done
+    for p in "${CS_PIDS[@]}"; do c=$((c + $(awk '/VmPin/{print $2}' /proc/$p/status 2>/dev/null || echo 0))); done
+    echo "   pinned memory: ublk clients $((u / 1024)) MiB, chunk servers $((c / 1024)) MiB"
+  }
   if [ -n "${VERIFY:-}" ]; then  # data integrity through ublk (mixed sizes, CRC-checked reads)
     for d in "${DEVS[@]}"; do
       fio --name=verify --filename="$d" --direct=1 --ioengine=io_uring --rw=randwrite --bsrange=4k-256k \
@@ -106,6 +113,7 @@ for transport in ${TRANSPORTS:-tcp rdma}; do
     done
   fi
   measure "$transport seq write 1M qd32" --rw=write --bs=1M --iodepth=32 --size="$SIZE"
+  pinned
   measure "$transport seq read 1M qd32" --rw=read --bs=1M --iodepth=32 --size="$SIZE"
   if [ -n "${QD1:-}" ]; then  # latency: one request at a time on one volume
     one=("${DEVS[@]}"); DEVS=("${one[0]}")
