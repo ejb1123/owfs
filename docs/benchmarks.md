@@ -1179,3 +1179,29 @@ Hedging now costs 1–3% under uniform load (was 6–14%); it still pays off
 against a genuinely slow node (test `slow_node_reads_are_hedged`). poll's
 8-volume ublk rerun on the fixed tree is pending.
 
+## Metadata groups: one vs. three on the same servers (metashard, W6, 2026-12-04)
+
+`scripts/remote.sh bench 'cargo test --release -p owfs-client --test metashard bench_groups -- --ignored --nocapture'`
+on dev-server (phase2 d9527ba + metashard 0401100), exclusive. 3 metadata
+servers in one test process on 127.0.0.1, journals on sparse 1 GiB image
+files in a tempdir. 64 clients in parallel, each doing 200 × (create +
+setattr to 4 KiB) in its own directory of filesystem 0 = 25 600 metadata
+ops per round. Round 1: everything in the root group. Round 2: buckets
+spread over the root and two more groups (1/3 each; the 64 directories
+hash across them), same servers.
+
+| run | 1 group (ops/s) | 3 groups (ops/s) | gain |
+|---|---|---|---|
+| 1 | 17 926 | 23 050 | 1.29× |
+| 2 | 18 517 | 25 220 | 1.36× |
+| 3 | 18 984 | 23 509 | 1.24× |
+| 4 | 18 599 | 25 541 | 1.37× |
+
+Three groups give 1.24–1.37×: three journals and three apply loops in
+parallel instead of one. The servers, clients and all groups share one
+process and one 16-worker runtime, so this is a floor: on real servers
+each group's leader can sit on a different machine. Each round is under
+a second (run-to-run spread is about ±5 %). Decision W6 (keep a Raft log
+per group, docs/design-metashard.md) stands; the gain from sharding comes
+from adding groups and servers, not from a cheaper log.
+
