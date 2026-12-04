@@ -29,6 +29,7 @@
 
 pub mod metrics;
 pub mod limits;
+pub mod owx;
 pub mod rdma;
 
 use owfs_core::{ChunkId, StripeId};

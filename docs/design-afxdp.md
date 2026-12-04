@@ -31,13 +31,15 @@ port compare:
 
 ```
 eth | ipv4 | udp | owx header (24 B) | payload (≤ MTU − 70)
-owx header: magic u16 | flags u8 | kind u8 | conn u32 | seq u32 | ack u32 | sack u32 | len u16 | 0u16
+owx header: magic u16 | flags u8 | kind u8 | conn u32 | seq u32 | ack u32 | sack u32 | len u16 | win u16
 ```
 
 `kind`: CONNECT (handshake, carries the same token digest + version range as
 the RDMA private data), ACCEPT/REJECT, DATA, ACK, CLOSE. A message (request
 or response, as on TCP: header + body) is split into DATA frames; `seq`
-counts frames per direction per connection.
+counts frames per direction per connection (serial arithmetic across the u32
+wrap); flag END marks a message's last frame; `win` is the receiver's free
+frames past `ack` (its buffer less messages the application hasn't read).
 
 ### Reliability and congestion
 
@@ -45,7 +47,8 @@ Per connection, both directions: selective repeat. Cumulative `ack` plus a
 32-frame `sack` bitmap; retransmit on RTO (smoothed RTT + 4×var, min 200 µs,
 backoff) and on 3 duplicate acks; window in frames with AIMD (start 64,
 halve on loss, +1 per RTT, capped by the receiver's advertised free
-buffers). Acks are piggybacked on reverse DATA when there is any, otherwise
+buffers; a shut window is probed once per persist timeout, backing off while
+it stays shut). Acks are piggybacked on reverse DATA when there is any, otherwise
 sent after 16 frames or 50 µs. This is TCP's design in miniature; the point
 isn't a better TCP, it's no syscalls and no copies on the data path. For
 the same-rack links this is for, loss is rare and the window simple.
@@ -110,6 +113,10 @@ NIC.
 
 1. owx protocol + reliability layer as a pure, transport-independent state
    machine with unit tests (loss, reorder, duplicate, window) on any OS.
+   Built: `owfs-wire/src/owx/` (`proto.rs` header, `conn.rs` the sans-IO
+   `Conn`: frames in, frames out into the caller's buffer, messages, next
+   deadline; `sim.rs` a seeded lossy/reordering link in virtual time for the
+   tests). The XSK/UMEM code (step 2) goes in `src/xdp/`, Linux only.
 2. AF_XDP socket + UMEM + XDP program (aya), veth tests.
 3. owfs-wire integration: advert (wire handshake extension: announced on
    the board first, it's a hot spot), client selection and fallback,
