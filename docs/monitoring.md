@@ -53,11 +53,21 @@ Manager: `owfs_manager_pass_runs_total{pass}`, `_pass_failures_total`,
 `owfs_node_up{node,url}`, `owfs_cluster_{stripes,degraded_stripes,unavailable_stripes,degraded_epochs}`
 (rebuild progress: degraded falls to 0), `owfs_cluster_rebuild_seconds`,
 `owfs_cluster_{used,capacity}_bytes`, `owfs_cluster_meta_{leaders,reachable,servers}`.
+Slow-drive input (one chunk server = one drive): `owfs_node_latency_p99_seconds{node}`,
+`owfs_node_latency_peer_ratio{node}` (p99 over the median p99 of the other
+busy nodes) and `owfs_node_latency_window_ops{node}`, from bucket deltas of
+each node's `owfs_chunk_op_seconds` over a sliding 5-minute window; nodes
+with fewer than 1000 ops in the window get no ratio. The eject policy reads
+the same numbers through `Observer::node_latency()`.
 
 Volumes (nbd/ublk; labels `volume`, `op`: read/write/zero/flush):
 `owfs_volume_requests_total`, `_request_errors_total`, `_bytes_total`,
 `_request_seconds`, `owfs_volume_inflight_requests`, `owfs_volume_lease_held`;
 `owfs_client_stripe_cache_lookups_total{result=hit|miss}`.
+Reader sessions (not the writer, not a snapshot), which may serve a view at
+most `READER_STALE_MAX` (5 s) older than their last successful refresh:
+`owfs_reader_refresh_failures_total`, `owfs_reader_stale_reads_refused_total`,
+`owfs_reader_view_age_seconds` (label `volume`).
 
 ## Events
 
@@ -101,6 +111,8 @@ clusters start there; upgraded ones after `owfsctl cluster upgrade`.
 | OwfsChunkLatencyHigh | p99 shard latency > 100 ms | warning |
 | OwfsVolumeErrors | a volume returns I/O errors | critical |
 | OwfsVolumeLatencyHigh | p99 volume latency > 250 ms | warning |
+| OwfsReaderRefreshFailing | a reader keeps failing to refresh its view | warning |
+| OwfsReaderStaleReadsRefused | a reader refused reads (view older than 5 s) | critical |
 | OwfsRdmaFallback | RDMA fell back to TCP | info |
 
 Check the file with `promtool check rules packaging/prometheus/owfs-alerts.yml`.
