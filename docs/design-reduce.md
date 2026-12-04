@@ -368,9 +368,23 @@ What it says:
 - **Sync writes (FUA qd1)** add ~40 µs at p50 (206 → 245 µs), the hop
   to the blocking pool that builds the segment. At qd32 the hop is hidden.
 
+**Grouped unit reads (543f599).** Neighbouring compressed units of one
+segment are now fetched with one ranged read of the slots they span (up to
+1 MiB), then decompressed one by one. Rerun of the read jobs (same
+settings, lz4, unit 8):
+
+| job | off | lz4 before | lz4 grouped |
+|---|---|---|---|
+| seq read 512k qd32 | 3921 MiB/s, 4.6 s/GiB | 1585 MiB/s, 7.0 s/GiB | **5030 MiB/s, 3.2 s/GiB** |
+| rand read 64k qd32 | 34.2k IOPS | 32.6k IOPS | **44.0k IOPS** |
+| rand read 4k qd128 | 187k IOPS | 89k IOPS | 82k IOPS |
+
+Large reads of compressed data are now faster and cheaper than of plain
+data (fewer bytes from the drives and over the wire). Random 4k reads are
+the remaining cost.
+
 Next steps, in order:
-1. Coalesce adjacent packed units into one ranged read (sequential and
-   large reads).
+1. ~~Coalesce adjacent packed units into one ranged read~~ (done, above).
 2. A small per-volume cache of decompressed units, so neighbouring 4k
    reads hit the same unit once.
 3. Smaller units (`--unit 2` or 4) for volumes dominated by random 4k

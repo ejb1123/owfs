@@ -11,7 +11,9 @@ gains 0-4 % for 20-35 % more CPU. Volume level (volbench,
 DB data): sequential writes +22-32 % with 23-35 % less CPU per GiB; reads of
 compressed data pay: sequential read about half, random 4k reads 89-99k vs
 201k IOPS (each fetches and decompresses its whole 32 KiB unit), FUA qd1
-+40 µs. Next: coalesced unit reads, a decompressed-unit cache. Numbers in
++40 µs. Then grouped unit reads (one ranged read for neighbouring units of a segment): seq read
+with lz4 1585 → 5030 MiB/s (plain: 3921), 64k random 44k vs 34k IOPS plain; random
+4k reads remain the cost. Numbers in
 design-reduce.md "Measurements" and benchmarks.md.
 
 **Small-I/O placement and polling modes measured (poll).** A ublk-free
