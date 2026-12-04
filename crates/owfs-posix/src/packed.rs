@@ -18,7 +18,7 @@ use owfs_client::flog::{read_run, EpochCache, FileLog, Run};
 use owfs_client::meta::MetaClient;
 use owfs_client::Client;
 use owfs_meta::files_api::FileWriteReq;
-use owfs_meta::fs::FExt;
+use owfs_meta::fs::{FExt, Inode};
 use owfs_meta::posix_api::PosixReq;
 use owfs_meta::tenancy::fs_of;
 use std::collections::{BTreeMap, HashMap};
@@ -226,7 +226,9 @@ pub(crate) struct PackedFile {
 
 impl PackedFile {
     async fn open(p: Arc<Packer>, ino: u64, size: u64) -> Result<Self> {
-        let map = p.meta.file_map(ino).await?.into_iter().collect();
+        // Size 0: no extents (truncate drops them all, every FileWrite sets
+        // the size), so no map to fetch: a create costs one round trip less.
+        let map = if size == 0 { BTreeMap::new() } else { p.meta.file_map(ino).await?.into_iter().collect() };
         Ok(Self { p, ino, size, map, dirty: BTreeMap::new(), refetch: false })
     }
 
@@ -406,9 +408,13 @@ pub(crate) enum FileData {
 impl FileData {
     /// Open `ino`'s data: packed when `packer` is given and the file can be
     /// (empty or already packed; not encrypted, no stripes/log/WAL/origin).
-    pub(crate) async fn open(meta: &MetaClient, data: &Client, packer: Option<&Arc<Packer>>, ino: u64, max_dirty: usize) -> Result<Self> {
+    /// `known`: the inode, if the caller just fetched it (saves a round trip).
+    pub(crate) async fn open(meta: &MetaClient, data: &Client, packer: Option<&Arc<Packer>>, ino: u64, max_dirty: usize, known: Option<&Inode>) -> Result<Self> {
         if let Some(p) = packer {
-            let i = meta.inode(ino).await?;
+            let i = match known {
+                Some(i) => i.clone(),
+                None => meta.inode(ino).await?,
+            };
             if i.seg.is_none() && i.wal.is_none() && i.origin.is_none() && i.crypt.is_none() {
                 let f = PackedFile::open(p.clone(), ino, i.size).await?;
                 // An empty map with a size: a striped file (or a sparse one,
