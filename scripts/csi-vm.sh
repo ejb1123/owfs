@@ -218,7 +218,7 @@ cmd_sanity() {
     trap 'sudo kill \$P; wait \$P 2>/dev/null; for d in \$(sudo owfs-ublk list | awk \"{print \\\$1}\"); do sudo owfs-ublk unmap \$d; done; for d in /sys/block/nbd*/pid; do [ -e \$d ] && sudo nbd-client -d /dev/\$(basename \$(dirname \$d)); done; sudo pkill -x owfs-nbd || true' EXIT
     for _ in \$(seq 50); do [ -S \$W/csi.sock ] && break; sleep 0.2; done
     sudo ~/go/bin/csi-sanity --csi.endpoint \$W/csi.sock --csi.stagingdir \$W/staging --csi.mountdir \$W/target \
-      --csi.testvolumesize 67108864 --csi.testvolumeexpandsize 134217728 --ginkgo.v=false ${SANITY_ARGS:-} 2>&1 | tail -40
+      --csi.testvolumesize 67108864 --csi.testvolumeexpandsize 134217728 --ginkgo.v=false --ginkgo.junit-report=\$W/junit.xml ${SANITY_ARGS:-} 2>&1 | tee \$W/sanity.log | tail -40
     rc=\${PIPESTATUS[0]}
     echo \"--- driver log (errors) ---\"; grep -E 'ERROR|WARN' \$W/driver.log | tail -20 || true
     exit \$rc"
