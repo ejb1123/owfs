@@ -22,7 +22,9 @@ pub use txn::{CoordTxn, Prepared, TxnId, TxnOp};
 #[path = "fs_check.rs"]
 mod check;
 pub use check::{Problem, StripeUsers};
+mod files;
 mod posix;
+pub use files::*;
 pub use posix::*;
 use crate::tenancy::{self, fs_of, fs_root, FsCrypt, Quota, Role, Tenancy, TenancyState, Usage, VolumeLayout, LEVEL_FS_KEYS, LEVEL_TENANCY};
 
@@ -828,6 +830,25 @@ pub enum Op {
     Orphan { parent: u64, name: String, now: i64 },
     /// Free an orphan nobody has open any more. `LEVEL_POSIX`.
     Reap { ino: u64 },
+    /// Create a file log: a hidden inode with a segment log that clients
+    /// pack file blocks into (fs/files.rs). `LEVEL_FILE_SEGS`.
+    /// `fs`: the filesystem it belongs to (its inode number comes from
+    /// there, and only that filesystem's files may point into it).
+    FlogCreate {
+        ino: u64,
+        layout: Layout,
+        #[serde(default)]
+        fs: u32,
+    },
+    /// Point blocks of a file at runs in a file log (the commit of a
+    /// packed write; the segments are already durable). `size`: the file
+    /// grows to at least this (never shrinks; truncate does). `LEVEL_FILE_SEGS`.
+    FileWrite { ino: u64, log: u64, exts: Vec<(u64, FExt)>, size: Option<u64>, now: i64 },
+    /// Unmap blocks (reads as zeros). `LEVEL_FILE_SEGS`.
+    FilePunch { ino: u64, start: u64, len: u64, now: i64 },
+    /// The cleaner moved runs of a file to new segments; each move applies
+    /// only if the file still points at the old run. `LEVEL_FILE_SEGS`.
+    FileRelocate { ino: u64, log: u64, moves: Vec<FMove> },
     /// New tenant (`id` = ALLOCATE_ID: next free). LEVEL_TENANCY.
     TenantCreate { id: u32, name: String, quota: Quota, now: i64 },
     /// Rename a tenant and/or change its quota. LEVEL_TENANCY.
@@ -977,7 +998,8 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 15    | `SetNodeDrive`, `EjectNode`, `SetNodeHold`, `SetEjectPolicy`; `NodeInfo.drive/eject/hold` (drive health, auto-eject; `LEVEL_DRIVE`) |
 /// | 16    | `ConfChange` (Raft membership changes; `LEVEL_MEMBERSHIP`) |
 /// | 17    | `GlobalSync`, `Group*`, `Move*`, `Bucket*`, `Txn*` (sharded metadata, cross-group transactions; `LEVEL_METASHARD`) |
-pub const MAX_LEVEL: u32 = LEVEL_METASHARD;
+/// | 18    | file logs, packed files (`LEVEL_FILE_SEGS`) |
+pub const MAX_LEVEL: u32 = LEVEL_FILE_SEGS;
 
 /// Drive awareness and auto-eject (docs/design-drive-health.md).
 pub const LEVEL_DRIVE: u32 = 15;
@@ -1067,6 +1089,7 @@ impl Op {
             | Op::Rename2 { .. }
             | Op::Orphan { .. }
             | Op::Reap { .. } => LEVEL_POSIX,
+            Op::FlogCreate { .. } | Op::FileWrite { .. } | Op::FilePunch { .. } | Op::FileRelocate { .. } => LEVEL_FILE_SEGS,
             Op::TenantCreate { .. }
             | Op::TenantUpdate { .. }
             | Op::TenantDelete { .. }
@@ -1173,6 +1196,10 @@ impl Op {
             Op::Rename2 { .. } => "rename2",
             Op::Orphan { .. } => "orphan",
             Op::Reap { .. } => "reap",
+            Op::FlogCreate { .. } => "flog_create",
+            Op::FileWrite { .. } => "file_write",
+            Op::FilePunch { .. } => "file_punch",
+            Op::FileRelocate { .. } => "file_relocate",
             Op::SetNodeDrive { .. } => "set_node_drive",
             Op::EjectNode { .. } => "eject_node",
             Op::SetNodeHold { .. } => "set_node_hold",
@@ -1324,6 +1351,8 @@ pub struct Fs {
     /// Next local inode number per filesystem other than 0 (filesystem 0
     /// uses `next_ino`). See `alloc_ino`.
     fs_next: BTreeMap<u32, u64>,
+    /// File logs and packed files' extents (fs/files.rs).
+    files: Files,
     tier_targets: BTreeMap<String, TierTarget>,
     // ---- sharding (fs_shard.rs)
     /// Which group this state machine is (fixed for its lifetime).
@@ -1380,6 +1409,9 @@ pub struct FsSnapshot {
     tenancy: TenancyState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     fs_next: Vec<(u32, u64)>,
+    /// File logs and packed files (absent before `LEVEL_FILE_SEGS`).
+    #[serde(default, skip_serializing_if = "FilesState::is_empty")]
+    files: FilesState,
     /// Tier targets (level 12; absent before).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tier_targets: Vec<(String, TierTarget)>,
@@ -1433,6 +1465,7 @@ impl Fs {
             eject_policy: self.eject_policy,
             tenancy: self.tenancy.state(),
             fs_next: self.fs_next.iter().map(|(&f, &n)| (f, n)).collect(),
+            files: self.files.state(),
             tier_targets: self.tier_targets.iter().map(|(n, t)| (n.clone(), t.clone())).collect(),
             tiered: self.chunks.iter().filter_map(|(&(o, s, v), c)| c.tier.clone().map(|t| (o, s, v, t))).collect(),
             group: self.group,
@@ -1488,6 +1521,7 @@ impl Fs {
             eject_policy: s.eject_policy,
             tenancy: Tenancy::restore(s.tenancy),
             fs_next: s.fs_next.into_iter().collect(),
+            files: Files::restore(s.files),
             tier_targets: s.tier_targets.into_iter().collect(),
             group: s.group,
             own: s.own,
@@ -1590,6 +1624,7 @@ impl Fs {
             eject_policy: EjectPolicy::default(),
             tenancy: Tenancy::default(),
             fs_next: BTreeMap::new(),
+            files: Files::default(),
         }
         .with_usage()
     }
@@ -1860,6 +1895,7 @@ impl Fs {
     /// Drop a deleted file's map and snapshots. Stripes still referenced
     /// elsewhere (e.g. by linked clones) survive.
     fn free_all(&mut self, ino: u64) -> Vec<FreedStripe> {
+        self.drop_file_data(ino);
         let mut freed = self.maps.remove(&ino).map(|m| self.unref_map(m)).unwrap_or_default();
         for (_, snap) in self.snaps.remove(&ino).unwrap_or_default() {
             freed.extend(self.unref_map(snap.map));
@@ -1869,6 +1905,7 @@ impl Fs {
 
     /// Drop stripes that lie entirely at or beyond `size` (truncate).
     fn free_beyond(&mut self, ino: u64, size: u64) -> Vec<FreedStripe> {
+        self.truncate_file_data(ino, size);
         let first = size.div_ceil(Self::stripe_bytes(&self.inodes[&ino]));
         let gone = self.maps.get_mut(&ino).map(|m| m.split_off(&first)).unwrap_or_default();
         self.unref_map(gone)
@@ -1926,6 +1963,7 @@ impl Fs {
             Op::MkNode { parent, name, ino: ALLOCATE, kind, mode, umask, uid, gid, rdev, target, now, layout } => {
                 Op::MkNode { ino: self.alloc_ino(fs_of(parent), parent), parent, name, kind, mode, umask, uid, gid, rdev, target, now, layout }
             }
+            Op::FlogCreate { ino: ALLOCATE, layout, fs } => Op::FlogCreate { ino: self.alloc_ino(fs, fs_root(fs)), layout, fs },
             op if op.is_shard_op() => self.resolve_shard_ids(op),
             op if op.is_txn_op() => self.resolve_txn_ids(op),
             Op::AddNode { id: ALLOCATE_NODE, url } => Op::AddNode { id: self.next_node_id(), url },
@@ -2067,6 +2105,7 @@ impl Fs {
             | Op::Rollback { ino, .. }
             | Op::MkNode { ino, .. }
             | Op::SetAttrs { ino, .. }
+            | Op::FileWrite { ino, .. }
             | Op::Reap { ino } => vec![*ino],
             // A replaced target goes (or becomes an orphan, still counted
             // until reaped); an exchange changes nothing.
@@ -2133,6 +2172,13 @@ impl Fs {
             | Op::Rename2 { .. }
             | Op::Orphan { .. }
             | Op::Reap { .. } => return self.check_posix(op),
+            Op::FlogCreate { .. } | Op::FileWrite { .. } | Op::FilePunch { .. } | Op::FileRelocate { .. } => {
+                self.check_files(op)?;
+                if let Op::FileWrite { ino, size, .. } = op {
+                    self.check_grow(self.get(*ino)?, *size)?;
+                }
+                return Ok(());
+            }
             // Validated by the leader before proposing (see raft): it's
             // already in effect by the time it's applied.
             Op::Noop | Op::ConfChange { .. } => {}
@@ -2251,7 +2297,7 @@ impl Fs {
                 if i.kind == Kind::Dir {
                     return Err(FsError::IsDir);
                 }
-                if i.seg.is_some() {
+                if i.seg.is_some() || self.is_packed(*ino) {
                     return Err(FsError::Invalid);
                 }
                 let final_size = size.unwrap_or(i.size);
@@ -2483,7 +2529,7 @@ impl Fs {
                     return Err(FsError::Exists);
                 }
                 // Only an empty file: no stripes, no log, not a clone.
-                if i.wal.is_some() || i.origin.is_some() || self.maps.get(ino).is_some_and(|m| !m.is_empty()) {
+                if i.wal.is_some() || i.origin.is_some() || self.maps.get(ino).is_some_and(|m| !m.is_empty()) || self.is_packed(*ino) {
                     return Err(FsError::Invalid);
                 }
             }
@@ -2520,6 +2566,7 @@ impl Fs {
                     || seg.epochs.last().is_some_and(|(e, _)| e == epoch)
                     || seg.checkpoint.is_some_and(|c| c.epoch == *epoch)
                     || seg.snapshots.iter().any(|s| s.ckpt.epoch == *epoch)
+                    || self.flog_usage(*ino).iter().any(|(e, _)| e == epoch)
                 {
                     return Err(FsError::Busy);
                 }
@@ -2714,6 +2761,7 @@ impl Fs {
             | Op::Rename2 { .. }
             | Op::Orphan { .. }
             | Op::Reap { .. } => return self.apply_posix(op),
+            Op::FlogCreate { .. } | Op::FileWrite { .. } | Op::FilePunch { .. } | Op::FileRelocate { .. } => return self.apply_files(op),
             Op::Noop | Op::ConfChange { .. } => {}
             Op::GlobalSync { .. }
             | Op::GroupCreate { .. }

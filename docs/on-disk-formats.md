@@ -145,6 +145,9 @@ leader, and reports why.
 | 8 (`LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), filesystem default layouts, and `Create.layout` validated (1..=16 data, 1..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
 | 8 (`LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), and `Create.layout` validated (3..=16 data, 2..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
 | 9 (`LEVEL_REDUCE`) | `SetReduce`: per-volume data reduction (`SegLog.reduce`; packed units, references, map checkpoint v2). From this level writers emit segment summary v2 with per-block integrity tags for every segment volume (`LEVEL_BLOCK_CRC` = the same level) |
+| 18 (`LEVEL_FILE_SEGS`) | `FlogCreate`, `FileWrite`, `FilePunch`, `FileRelocate` (packed files in shared file logs, P3); `FsSnapshot.files = {flogs, maps}` (absent = none); `EpochFree` of a file-log epoch refused while it holds live blocks; `CommitStripes`/`SegInit` refused on a packed file |
+| 10 (`LEVEL_ENCRYPTION`) | `SetVolumeKeys`; `Inode.crypt` (encrypted volumes); `CommitStripes` on an encrypted inode requires each version's low byte to be a live key generation. At this level the metadata service refuses requests without `x-owfs-features: crypt1` (412 `EUPGRADE`), except `/health`, `/config`, `/raft/*`, `/cluster/*` |
+
 | 10 (`LEVEL_ENCRYPTION`) | `SetVolumeKeys`; `Inode.crypt` (encrypted volumes); `CommitStripes` on an encrypted inode requires each version's low byte to be a live key generation. `EpochStart.key_gen` / `SegLog.epoch_keys` (encrypted segment volumes). At this level the metadata service refuses requests without `x-owfs-features: crypt1` (412 `EUPGRADE`), except `/health`, `/config`, `/raft/*`, `/cluster/*` |
 | 7 (`LEVEL_TENANCY`) | `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone`/`Link`/`Rename2` across filesystems |
 | 14 (`LEVEL_FS_KEYS`) | `FsSetKeys`; `Filesystem.crypt` = `{fmt: 1, keys: [{gen, provider, kek, wrapped (base64), retired}], encrypt_new}` (per-filesystem keys wrapped by the KMS, W9; omitted when unset) |
@@ -256,6 +259,17 @@ the v1 fields plus `aux u64`; kind 2 = packed, `slot` field = byte position,
 `aux = clen | alg << 16 | ulen << 24 | idx << 32`. After the records,
 `ntags u64 | ntags × u32` (integrity tags of live blocks; currently 0),
 then the CRC.
+
+**File-log segments** (`LEVEL_FILE_SEGS`, `owfs-client::flog`, see
+[design-posixfs.md](design-posixfs.md) §3): the chunk ids, slots and
+summary header of a segment volume, with `ino` = the file log's inode,
+version 2 and `features` bit 1 (`FEAT_FILE_ENTRIES`). Each entry is two
+words: `file block u64 | count u32 | flags u32 (0)`, then `file ino u64 |
+0 u64`. Entries take consecutive data slots in order, as plain data entries
+do; no holes, no packing, no tags yet. A file log has no checkpoints and is
+never replayed: the mapping is in metadata (`FsSnapshot.files.maps`: per
+file, `[(file block, {len, log, epoch, seg, slot})]`), and the summary only
+lets repair, scrub and fsck decode the segment and name its owners.
 
 Replay: checkpoint (if any), then every later segment in (epoch, segment)
 order, moving to the next epoch at the first segment with fewer than k

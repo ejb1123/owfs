@@ -86,16 +86,14 @@ pub async fn retire(meta: &MetaClient, fs: u32, gen: u8) -> Result<FsInfo, Clien
 /// Unwrap every generation of filesystem `fs`'s key through the KMS into
 /// `kms.fs`, so volume keys wrapped by them open without further KMS calls.
 /// Returns the kek name of the newest generation still in use (the one new
-/// volume keys should wrap with), if any.
+/// volume keys should wrap with), if any. Each generation goes through the
+/// client's own loader (`owfs_client::crypt::load_fs_key`, what volume
+/// open uses), so there is one way filesystem keys enter the keyring.
 pub async fn load(meta: &MetaClient, kms: &Kms, fs: u32) -> Result<Option<String>, ClientError> {
     let info = meta.filesystem(fs).await?;
     let Some(c) = &info.fs.crypt else { return Ok(None) };
     for k in &c.keys {
-        let name = fs_kek(fs, k.gen);
-        if !kms.fs.has(&name) {
-            let key = kms.unwrap(fs_key_ino(fs), &to_wrapped(k)?).await.map_err(err)?;
-            kms.fs.insert(&name, &key).map_err(err)?;
-        }
+        owfs_client::crypt::load_fs_key(kms, meta, fs, k.gen).await?;
     }
     Ok(c.keys.iter().filter(|k| !k.retired).map(|k| k.gen).max().map(|g| fs_kek(fs, g)))
 }
