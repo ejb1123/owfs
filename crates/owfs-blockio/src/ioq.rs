@@ -746,6 +746,9 @@ impl IoEngine {
     pub fn len(&self) -> u64 {
         self.inner.len
     }
+    pub fn is_empty(&self) -> bool {
+        self.inner.len == 0
+    }
     pub fn backend(&self) -> &'static str {
         self.inner.backend
     }

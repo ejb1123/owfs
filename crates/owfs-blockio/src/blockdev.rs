@@ -25,6 +25,9 @@ pub const BLOCK: usize = 4096;
 pub trait BlockDevice: Send + Sync {
     /// Usable size in bytes.
     fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     /// Read `buf.len()` bytes at `off`. `off`, `buf.len()` and the buffer
     /// address must all be multiples of `BLOCK`.
     fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<()>;
@@ -36,7 +39,7 @@ pub trait BlockDevice: Send + Sync {
 }
 
 pub(crate) fn check_aligned(ptr: *const u8, len: usize, off: u64) -> io::Result<()> {
-    if (ptr as usize) % BLOCK != 0 || len % BLOCK != 0 || off % BLOCK as u64 != 0 {
+    if !(ptr as usize).is_multiple_of(BLOCK) || !len.is_multiple_of(BLOCK) || !off.is_multiple_of(BLOCK as u64) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unaligned I/O: ptr={ptr:p} len={len} off={off}"),

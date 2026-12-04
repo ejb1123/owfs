@@ -464,7 +464,7 @@ pub(super) struct ExtentStore {
 
 impl ExtentStore {
     pub async fn format(io: IoEngine, max_chunk: usize) -> Result<Self, StoreError> {
-        if max_chunk == 0 || max_chunk % BLOCK != 0 || max_chunk / BLOCK > MAX_BLOCKS {
+        if max_chunk == 0 || !max_chunk.is_multiple_of(BLOCK) || max_chunk / BLOCK > MAX_BLOCKS {
             return Err(StoreError::BadDevice(format!(
                 "max chunk size must be a multiple of {BLOCK} up to {}",
                 MAX_BLOCKS * BLOCK
