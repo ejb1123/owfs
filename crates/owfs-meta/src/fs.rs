@@ -1103,6 +1103,20 @@ impl Op {
     }
 
     pub fn min_level(&self) -> u32 {
+        // A fenced writer op means more than the plain one (only once every
+        // server checks fences), and so do per-shard CRCs: both raise the
+        // op's own level, whichever arm below gives it.
+        let mut level = self.base_level();
+        if self.fence().is_some() {
+            level = level.max(LEVEL_FENCING);
+        }
+        if self.has_crcs() {
+            level = level.max(LEVEL_STRIPE_CRC);
+        }
+        level
+    }
+
+    fn base_level(&self) -> u32 {
         match self {
             Op::SetNodeDomain { .. } => 2,
             Op::EpochStart { key_gen: Some(_), .. } => LEVEL_ENCRYPTION,
@@ -1132,11 +1146,6 @@ impl Op {
             | Op::CredDelete { .. } => LEVEL_TENANCY,
             Op::SetReduce { .. } => LEVEL_REDUCE,
             Op::LeaseFence { .. } => LEVEL_FENCING,
-            // A fenced writer op means more than the plain one: only once
-            // every server checks fences.
-            op if op.fence().is_some() && op.has_crcs() => LEVEL_FENCING.max(LEVEL_STRIPE_CRC),
-            op if op.fence().is_some() => LEVEL_FENCING,
-            op if op.has_crcs() => LEVEL_STRIPE_CRC,
             Op::SetVolumeKeys { .. } => LEVEL_ENCRYPTION,
             Op::FsSetKeys { .. } => LEVEL_FS_KEYS,
             Op::TierTargetSet { .. }
@@ -3719,6 +3728,12 @@ mod tests {
         assert_eq!(Fs::restore(old).level(), 1);
         assert_eq!(Op::Noop.min_level(), 1);
         assert_eq!(Op::SetNodeDomain { id: 0, domain: "a".into() }.min_level(), 2);
+        // A fence raises any writer op to LEVEL_FENCING, whatever its own level.
+        let es = |fence, key_gen| Op::EpochStart { ino: 9, nodes: vec![], seal: None, fence, key_gen };
+        assert_eq!(es(None, None).min_level(), 3);
+        assert_eq!(es(Some(1), None).min_level(), LEVEL_FENCING);
+        assert_eq!(es(Some(1), Some(2)).min_level(), LEVEL_FENCING.max(LEVEL_ENCRYPTION));
+        assert_eq!(Op::CommitStripes { ino: 9, stripes: vec![], size: None, now: 0, wal: None, fence: Some(1) }.min_level(), LEVEL_FENCING);
     }
 
     #[test]
