@@ -1151,7 +1151,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             if write_through {
                 if let Err(e) = vols.set_write_through(&name, true).await {
                     let _ = vols.delete(&name).await;
-                    return Err(e.into());
+                    return Err(e);
                 }
                 v.write_through = true;
             }
