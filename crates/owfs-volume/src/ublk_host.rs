@@ -56,6 +56,9 @@ const CLOSING: &str = "the host daemon is shutting down";
 
 /// How long `unmap` waits for a device's write-back (as for a volume process).
 const UNMAP_WAIT: Duration = Duration::from_secs(120);
+/// How long `map` waits for the daemon to open and create a device (a large
+/// volume's log replay can take a while); past it the daemon is wedged.
+const MAP_WAIT: Duration = Duration::from_secs(600);
 
 pub fn sock_path() -> PathBuf {
     std::env::var_os(SOCK_ENV).filter(|p| !p.is_empty()).map_or_else(|| PathBuf::from(DEFAULT_SOCK), PathBuf::from)
@@ -135,6 +138,10 @@ fn request(req: &Request, timeout: Option<Duration>) -> std::io::Result<Reply> {
 /// switched off), so the caller serves the volume itself exactly as before;
 /// otherwise the exit code, having printed the device path or the error.
 pub(crate) fn try_map(o: &MapOpts, write_through: bool) -> Option<i32> {
+    try_map_within(o, write_through, MAP_WAIT)
+}
+
+fn try_map_within(o: &MapOpts, write_through: bool, wait: Duration) -> Option<i32> {
     if host_disabled() {
         return None;
     }
@@ -150,13 +157,22 @@ pub(crate) fn try_map(o: &MapOpts, write_through: bool) -> Option<i32> {
         write_through,
     };
     // Connected: the daemon owns the request from here, even if it fails.
-    Some(match send(s, &req, None) {
+    Some(match send(s, &req, Some(wait)) {
         Ok(r) if r.ok => {
             println!("{}", r.path);
             0
         }
         Ok(r) => {
             eprintln!("owfs-ublk: failed to map {}: {}", o.export, r.error);
+            1
+        }
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+            eprintln!(
+                "owfs-ublk: failed to map {}: the host daemon ({}) didn't answer within {} s; see its log",
+                o.export,
+                sock_path().display(),
+                wait.as_secs()
+            );
             1
         }
         Err(e) => {
@@ -413,7 +429,13 @@ fn bind(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
         }
         std::fs::remove_file(path)?;
     }
-    let l = std::os::unix::net::UnixListener::bind(path)?;
+    // Created root-only (umask 0o177), so there is no window in which
+    // others could connect, whatever umask the daemon was started with
+    // (still single-threaded here); the chmod is a backstop.
+    let old = unsafe { libc::umask(0o177) };
+    let bound = std::os::unix::net::UnixListener::bind(path);
+    unsafe { libc::umask(old) };
+    let l = bound?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     l.set_nonblocking(true)?;
     Ok(l)
@@ -685,13 +707,22 @@ mod tests {
         }
     }
 
+    /// Both cases share the socket env, so one test: no daemon falls back to
+    /// a process of its own; a daemon that never answers fails the map
+    /// after the wait instead of hanging it.
     #[test]
-    fn map_without_a_daemon_falls_back() {
-        // Nothing listens on this path: map serves the volume itself.
-        let p = temp_sock("none");
+    fn map_falls_back_without_a_daemon_and_gives_up_on_a_wedged_one() {
+        let p = temp_sock("map");
         std::env::set_var(SOCK_ENV, &p);
         let o = MapOpts { meta: "http://m".into(), export: "v".into(), queues: 1, depth: 8, max_io: 4096, max_dirty: 1 };
-        assert_eq!(try_map(&o, false), None);
+        assert_eq!(try_map(&o, false), None, "nothing listens: serve it in-process");
+
+        let wedged = bind(&p).unwrap(); // accepts (backlog), never answers
+        let t = std::time::Instant::now();
+        assert_eq!(try_map_within(&o, false, Duration::from_millis(300)), Some(1));
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        drop(wedged);
         std::env::remove_var(SOCK_ENV);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
     }
 }
