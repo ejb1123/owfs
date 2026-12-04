@@ -451,6 +451,18 @@ Each setting is measured on the server (fio seq/rand, small-file
 create/stat/unlink rates, untar/compile) and the numbers go in
 docs/benchmarks.md.
 
+### 5.1 Kernel writeback cache (opt-in)
+
+`owfs-fuse --writeback-cache` lets the kernel buffer writes in the page
+cache. pjdfstest passes with it (8798/8798). It is not coherent between
+clients: Linux keeps a cached regular file's size while the writeback cache
+is on and ignores the size the server reports (`fuse_change_attributes`),
+so a rewrite by another client is read at the old size, and neither inode
+invalidation nor `NOTIFY_STORE` (grow only) fixes that. So it's for a mount
+that is the only client of the files it uses (scratch, build trees). A
+revoke still makes the kernel write its dirty pages back first
+(invalidate while holding the grant, then flush, then release).
+
 ## 6. Testing
 
 - Unit tests of the state machine for every op (check/apply, replay
