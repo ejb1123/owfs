@@ -362,6 +362,11 @@ impl MetaClient {
         let _: Mutated = self.post("/tier/rehydrate", &owfs_meta::TierNodesReq { units }).await?;
         Ok(())
     }
+    /// Mount (Some) or detach (None) a pushed snapshot under a segment volume.
+    pub async fn set_remote_base(&self, ino: u64, base: Option<owfs_meta::fs::RemoteBase>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/remote-base", &owfs_meta::RemoteBaseReq { ino, base }).await?;
+        Ok(())
+    }
     pub async fn tier_view(&self) -> Result<owfs_meta::fs::TierView, ClientError> {
         self.get("/tier/view").await
     }
@@ -372,6 +377,14 @@ impl MetaClient {
     /// Raise the cluster feature level (default: highest all servers support).
     pub async fn raise_level(&self, level: Option<u32>) -> Result<owfs_meta::LevelInfo, ClientError> {
         self.post("/cluster/level", &owfs_meta::RaiseLevelReq { level }).await
+    }
+    /// Append to the cluster event log; returns its sequence number.
+    pub async fn post_event(&self, ev: &owfs_meta::events::NewEvent) -> Result<u64, ClientError> {
+        Ok(self.post::<_, owfs_meta::EventAppended>("/events", ev).await?.seq)
+    }
+    /// Events with `seq > since`, oldest first, at most `limit`.
+    pub async fn events(&self, since: u64, limit: usize) -> Result<owfs_meta::events::EventPage, ClientError> {
+        self.get(&format!("/events?since={since}&limit={limit}")).await
     }
     pub async fn add_node(&self, url: &str) -> Result<NodeInfo, ClientError> {
         self.post("/nodes", &AddNodeReq { url: url.into() }).await

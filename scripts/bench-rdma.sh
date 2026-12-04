@@ -5,7 +5,7 @@
 # Run it alone, as root (registered memory needs an unlimited memlock):
 #   scripts/remote.sh bench 'cargo build --release -q -p owfs-chunkserver --example wirebench \
 #       && sudo scripts/bench-rdma.sh [ip] [mem|store]'
-# ip: an address on an RDMA device (default 172.16.1.12, mlx5_0).
+# ip: an address on an RDMA device (default 172.16.1.12, ens3f0np0 = rocep65s0f0).
 # mem: in-memory chunks (transport cost only); store: a real chunk store on
 # an image file in /var/tmp (adds the store's own CPU).
 set -euo pipefail

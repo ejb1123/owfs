@@ -10,7 +10,7 @@
   riser), which caps each drive near 3 GB/s.
 - Boot: 2 × Micron 9300 3.84 TB in md RAID1 + LVM (never used by owfs).
 - Network: 2 × ConnectX-5 dual-port 100G (user: all four ports cabled).
-  - Card 1 (PCIe 41:00.x): ens3f0np0 / ens3f1np1 = mlx5_0 / mlx5_1, link up
+  - Card 1 (PCIe 41:00.x): ens3f0np0 / ens3f1np1 = rocep65s0f0 / rocep65s0f1 (udev names; `mlx5_0` / `mlx5_1` on some boots: use `rdma link` to map netdev to device), link up
     at 100G over QSFP28 DAC (100G Base-CR4), 172.16.1.12 / .20 by DHCP,
     RoCE v2 works (ib_write_bw between the two ports: 111 Gb/s).
   - Card 2 (PCIe c4:00.x): ens2f0np0 / ens2f1np1 = mlx5_2 / mlx5_3 report
