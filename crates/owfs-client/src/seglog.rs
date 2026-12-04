@@ -107,6 +107,20 @@ const READ_PARALLELISM: usize = 32;
 /// `OWFS_READ_HEDGE_MS` overrides it; 0 turns hedging off.
 const HEDGE_MIN: Duration = Duration::from_millis(2);
 
+/// Hedges are at most 5% of primary shard reads (each earns 50/1000 of a
+/// hedge), with a burst of 32: under load that slows every shard, hedging
+/// would add k shard reads per slow read and feed the queueing it reacts
+/// to (poll: qd64 x 8 volumes went 320k -> 177k IOPS with hedging on).
+const HEDGE_EARN: i64 = 50;
+const HEDGE_BURST: i64 = 32_000;
+/// A node is slow when its mean shard-read latency is this many times the
+/// median of the other nodes' (and at least `SLOW_NODE_MIN`): its reads are
+/// rebuilt from the other shards up front, without waiting or hedging.
+const SLOW_NODE_FACTOR: u64 = 4;
+const SLOW_NODE_MIN: Duration = Duration::from_millis(1);
+/// One read in this many still goes to a slow node, so it can recover.
+const SLOW_PROBE_EVERY: u64 = 16;
+
 fn hedge_min() -> Option<Duration> {
     static V: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *V.get_or_init(|| match std::env::var("OWFS_READ_HEDGE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -136,14 +150,18 @@ fn straggler_grace(to_quorum: Duration) -> Duration {
 }
 
 /// Memory for segment summaries (integrity tags) kept for read
-/// verification, per volume. A miss costs one extra summary read (issued
-/// alongside the data read), so this decides how much of a volume is
-/// verified without extra I/O: 64 MiB holds the tags of about 16 GiB of
-/// 4 KiB blocks.
-const TAG_CACHE_BYTES: usize = 64 << 20;
+/// verification, per volume: `OWFS_TAG_CACHE_MB` (default 64). A miss
+/// costs one extra summary read, issued alongside the data read, so this
+/// decides how much of a volume is verified without extra I/O: 64 MiB holds
+/// the tags of about 16 GiB of 4 KiB blocks (4 bytes per block plus about
+/// 100 bytes per segment).
+fn tag_cache_bytes() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OWFS_TAG_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64) << 20)
+}
 
 /// Segment summaries (integrity tags; None = untagged segment) by
-/// (epoch, segment), bounded by `TAG_CACHE_BYTES`: the oldest insertions
+/// (epoch, segment), bounded by `tag_cache_bytes()`: the oldest insertions
 /// go first. (Clearing everything when full, as before, made every read of
 /// a volume with more segments than fit pay a summary read.)
 #[derive(Default)]
@@ -166,7 +184,7 @@ impl TagCache {
             self.order.push_back(k);
         }
         self.bytes += size;
-        while self.bytes > TAG_CACHE_BYTES {
+        while self.bytes > tag_cache_bytes() {
             let Some(old) = self.order.pop_front() else { break };
             if let Some((_, n)) = self.map.remove(&old) {
                 self.bytes -= n;
@@ -1448,6 +1466,14 @@ struct Shared {
     /// Recent mean shard-read latency (ns, moving average): sets when a
     /// read gets hedged.
     read_lat_ns: std::sync::atomic::AtomicU64,
+    /// Per-node moving mean of shard-read latency (ns), including reads
+    /// abandoned to a hedge (their age when dropped): the slow-node signal.
+    node_lat: Mutex<HashMap<u32, u64>>,
+    /// Hedge budget in thousandths of a hedge: each primary shard read earns
+    /// `HEDGE_EARN`, a hedge costs 1000, capped at `HEDGE_BURST`.
+    hedge_milli: std::sync::atomic::AtomicI64,
+    /// Reads to a slow node: every `SLOW_PROBE_EVERY`th still goes to it.
+    slow_probe: std::sync::atomic::AtomicU64,
     /// Test hook: reads from this node (+1; 0 = none) take this long (ms).
     slow_node_for_test: std::sync::atomic::AtomicU64,
     /// Blocks whose data didn't match their integrity tag / of those, ones
@@ -1617,6 +1643,9 @@ impl SegVolume {
         let sh = Shared {
             patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
             read_lat_ns: Default::default(),
+            node_lat: Mutex::default(),
+            hedge_milli: std::sync::atomic::AtomicI64::new(HEDGE_BURST),
+            slow_probe: Default::default(),
             slow_node_for_test: Default::default(),
             bad_blocks: Default::default(),
             tags: Mutex::default(),
@@ -2075,7 +2104,7 @@ impl SegVolume {
             .collect();
         tracing::info!(ino = self.sh.ino, segments = segs.len(), runs = runs.len(), "re-protecting segments a previous writer left incomplete");
         for (lba, n) in runs {
-            let d = self.read_blocks(lba, n).await?;
+            let d = Box::pin(self.read_blocks(lba, n)).await?; // cold: takeover only
             self.write(lba * BLOCK as u64, &d).await?;
         }
         self.flush().await
@@ -2262,7 +2291,8 @@ impl SegVolume {
         let mut edges: HashMap<u64, Vec<u8>> = HashMap::new();
         for b in [first, last] {
             if partial(b) && !edges.contains_key(&b) {
-                edges.insert(b, self.read_blocks(b, 1).await?);
+                // Boxed: keeps the read path out of every write future.
+                edges.insert(b, Box::pin(self.read_blocks(b, 1)).await?);
             }
         }
         // Whole blocks: one slab, one copy of the caller's data.
@@ -2841,7 +2871,7 @@ impl SegVolume {
             while j < other.len() && other[j].0 == other[j - 1].0 + 1 && j - i < 256 {
                 j += 1;
             }
-            let d: Arc<[u8]> = self.read_blocks(other[i].0, (j - i) as u64).await.ok()?.into();
+            let d: Arc<[u8]> = Box::pin(self.read_blocks(other[i].0, (j - i) as u64)).await.ok()?.into();
             out.extend(other[i..j].iter().zip(BlockRef::split(d)).map(|((lba, t), r)| (*lba, *t, r)));
             i = j;
         }
@@ -3316,23 +3346,74 @@ impl Shared {
         Some(min.max(mean * 4))
     }
 
-    fn note_read_latency(&self, d: Duration) {
+    /// A primary shard read of `node` took `d`: the moving means, and the
+    /// hedge budget it earns.
+    fn note_read_latency(&self, node: u32, d: Duration) {
         use std::sync::atomic::Ordering::Relaxed;
         let (old, new) = (self.read_lat_ns.load(Relaxed), d.as_nanos().min(u64::MAX as u128) as u64);
         // Racy on purpose: a lost update only nudges a moving average.
         self.read_lat_ns.store(if old == 0 { new } else { old - old / 8 + new / 8 }, Relaxed);
+        self.note_node_latency(node, d);
+        let mut m = self.hedge_milli.load(Relaxed);
+        while m < HEDGE_BURST {
+            match self.hedge_milli.compare_exchange_weak(m, (m + HEDGE_EARN).min(HEDGE_BURST), Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(now) => m = now,
+            }
+        }
+    }
+
+    fn note_node_latency(&self, node: u32, d: Duration) {
+        let new = d.as_nanos().min(u64::MAX as u128) as u64;
+        let mut m = self.node_lat.lock().unwrap();
+        let e = m.entry(node).or_insert(new);
+        *e = *e - *e / 8 + new / 8;
+    }
+
+    /// Whether `node` is slow compared with its peers (`SLOW_NODE_FACTOR`).
+    /// Load that slows every node keeps them all near the median: no node
+    /// is slow then, and nothing is rebuilt around.
+    fn node_is_slow(&self, node: u32) -> bool {
+        let m = self.node_lat.lock().unwrap();
+        let Some(&mine) = m.get(&node) else { return false };
+        let mut others: Vec<u64> = m.iter().filter(|(&n, _)| n != node).map(|(_, &v)| v).collect();
+        if others.len() < 2 {
+            return false;
+        }
+        others.sort_unstable();
+        let median = others[others.len() / 2];
+        mine > median.saturating_mul(SLOW_NODE_FACTOR) && mine >= SLOW_NODE_MIN.as_nanos() as u64
+    }
+
+    /// Read around `node` up front (it's slow), except every
+    /// `SLOW_PROBE_EVERY`th time.
+    fn avoid_slow(&self, node: u32) -> bool {
+        self.node_is_slow(node) && self.slow_probe.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SLOW_PROBE_EVERY != 0
+    }
+
+    /// Take one hedge from the budget, if there is one.
+    fn take_hedge(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut m = self.hedge_milli.load(Relaxed);
+        while m >= 1000 {
+            match self.hedge_milli.compare_exchange_weak(m, m - 1000, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => m = now,
+            }
+        }
+        false
     }
 
     /// One shard's rows `[row, row + rows)` (range read), recording its
     /// latency.
     async fn shard_rows(&self, node: u32, c: ChunkId, row: usize, rows: usize) -> Option<owfs_wire::RangeData> {
+        let t = Instant::now(); // the test delay counts: it stands for a slow node
         let slow = self.slow_node_for_test.load(std::sync::atomic::Ordering::Relaxed);
         if slow != 0 && (slow >> 32) as u32 == node.wrapping_add(1) {
             tokio::time::sleep(Duration::from_millis(slow & 0xffff_ffff)).await;
         }
-        let t = Instant::now();
         let d = self.data.get_shard_range(node, &c, row as u32, rows as u32).await?;
-        self.note_read_latency(t.elapsed());
+        self.note_read_latency(node, t.elapsed());
         (d.len() == rows * BLOCK).then_some(d)
     }
 
@@ -3359,6 +3440,14 @@ impl Shared {
             let (k, s0, n) = (self.k, slot as usize, len as usize);
             if (n == 1 || k == 1) && nodes.len() == k + self.m {
                 let i = s0 % k;
+                let avoid = [i];
+                if self.avoid_slow(nodes[i]) {
+                    // A slow node: rebuild from the others without waiting.
+                    let mut out = vec![0u8; n * BLOCK];
+                    self.read_degraded(epoch, seg, s0, n, nodes, &avoid, &mut out).await?;
+                    return Ok(Some(out));
+                }
+                let started = Instant::now();
                 let primary = self.shard_rows(nodes[i], seg_chunk(self.ino, epoch, seg, i), s0 / k, n);
                 tokio::pin!(primary);
                 let first = match self.hedge_after() {
@@ -3368,10 +3457,14 @@ impl Shared {
                 let failed = match first {
                     Some(Some(d)) => return Ok(Some(d.into_vec())),
                     Some(None) => true,
-                    None => false, // still running: slow
+                    // Slow, but the hedge budget is spent: wait for it.
+                    None if !self.take_hedge() => match primary.as_mut().await {
+                        Some(d) => return Ok(Some(d.into_vec())),
+                        None => true,
+                    },
+                    None => false, // still running: slow; hedge
                 };
                 let mut out = vec![0u8; n * BLOCK];
-                let avoid = [i];
                 match failed {
                     // Failed: reconstruct without that shard.
                     true => self.read_degraded(epoch, seg, s0, n, nodes, &avoid, &mut out).await?,
@@ -3385,6 +3478,11 @@ impl Shared {
                                 None => hedge.await?,
                             },
                             r = &mut hedge => {
+                                if r.is_ok() {
+                                    // The primary is dropped: its age so far is
+                                    // what this node's latency is at least.
+                                    self.note_node_latency(nodes[i], started.elapsed());
+                                }
                                 if r.is_err() {
                                     // The failed hedge is never polled again (an
                                     // unpolled future does nothing).
@@ -3644,6 +3742,15 @@ impl Shared {
         // (s0+j) / k, one per k slots. Entry j (shards in slot order from
         // s0's) handles slots s0+j, s0+j+k, ...
         let shards = n.min(k);
+        if hedge {
+            // Slow nodes (compared with their peers) are read around up
+            // front, as long as the others can rebuild their rows.
+            let slow: Vec<usize> = (0..shards).map(|j| (s0 + j) % k).filter(|&i| self.avoid_slow(nodes[i])).collect();
+            if !slow.is_empty() && slow.len() <= self.m {
+                return self.read_degraded(epoch, seg, s0, n, nodes, &slow, out).await;
+            }
+        }
+        let started = Instant::now();
         let mut pending: FuturesUnordered<_> = (0..shards)
             .map(|j| {
                 let i = (s0 + j) % k;
@@ -3653,12 +3760,18 @@ impl Shared {
             .collect();
         let mut got: Vec<Option<owfs_wire::RangeData>> = (0..shards).map(|_| None).collect();
         let mut failed = false;
-        let deadline = self.hedge_after().filter(|_| hedge).map(|d| tokio::time::Instant::now() + d);
+        let mut deadline = self.hedge_after().filter(|_| hedge).map(|d| tokio::time::Instant::now() + d);
         loop {
             let next = match deadline {
                 Some(d) => match tokio::time::timeout_at(d, pending.next()).await {
                     Ok(x) => x,
-                    Err(_) => break, // slow shard(s): hedge below
+                    // Slow shard(s): hedge below, if the budget allows;
+                    // else keep waiting for them.
+                    Err(_) if self.take_hedge() => break,
+                    Err(_) => {
+                        deadline = None;
+                        continue;
+                    }
                 },
                 None => pending.next().await,
             };
@@ -3717,7 +3830,14 @@ impl Shared {
                     place(j, d.as_deref().unwrap(), out);
                 }
             }
-            None => out.copy_from_slice(&rebuilt),
+            None => {
+                // The slow shards' reads were dropped: their age so far is
+                // what those nodes' latency is at least.
+                for &i in &missing {
+                    self.note_node_latency(nodes[i], started.elapsed());
+                }
+                out.copy_from_slice(&rebuilt)
+            }
         }
         Ok(())
     }
