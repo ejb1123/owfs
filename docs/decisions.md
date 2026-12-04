@@ -454,3 +454,18 @@ SQPOLL's kernel threads compete with the workers on a 32-CPU box (−30%).
 On an IOPOLL ring a flush runs synchronously (fdatasync on the driver
 thread): such rings reject non-polled ops, and a second ring only for
 flushes would add a wait path for one op per group commit.
+
+### 2026-12-04 — Segment writes return at quorum plus a grace period (reduce)
+failbench showed a 4k FUA write on a segment volume waiting 10.1 s when one
+chunk server went silent: `put_segment` joined all `k + m` shard puts, so
+with the write quorum (`k + 1`) already durable it still sat out the
+straggler's put timeout. Now, once the quorum is in, the rest get
+`max(2 × time to quorum, 5 ms)`. A shard still outstanding counts as failed
+(the node is avoided and the epoch closed, exactly as for a failed put), but
+its put is not cancelled: if it lands, the segment is whole and the node
+leaves the avoid list. The durability promise doesn't change; a segment was
+already acknowledged at `k + 1` when the other puts failed. Floor 5 ms, not
+1 ms: under volbench write load a busy node's put finishes more than 1 ms
+after the quorum often enough to close epochs for nothing; with 5 ms, four
+volbench write runs saw one burst of 7 (one stall across the segments in
+flight) and three with none. Result: longest request 10.1 s → 0.06 s.

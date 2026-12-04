@@ -92,6 +92,17 @@ const READ_PARALLELISM: usize = 32;
 /// Neighbouring compressed units of one segment are fetched with one ranged
 /// read of the slots they span, up to this many slots (1 MiB).
 const MAX_GROUP_SLOTS: usize = 256;
+/// Least time a segment write waits for its remaining shards once the write
+/// quorum is durable (see `straggler_grace`).
+const GRACE_FLOOR: Duration = Duration::from_millis(5);
+
+/// How long a segment write waits for the rest of its shards after the
+/// quorum landed `to_quorum` after the start: twice that, at least
+/// `GRACE_FLOOR`. A healthy but busy node finishes within it; a silent one
+/// no longer holds the write for the whole put timeout.
+fn straggler_grace(to_quorum: Duration) -> Duration {
+    (to_quorum * 2).max(GRACE_FLOOR)
+}
 
 pub(crate) fn seg_chunk(ino: u64, epoch: u64, seg: u64, shard: usize) -> ChunkId {
     ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: seg, index: shard as u8 }
@@ -2900,7 +2911,7 @@ impl Shared {
     /// without a node are skipped). Returns (shards acked, nodes failed).
     #[allow(clippy::too_many_arguments)]
     async fn put_segment(
-        &self,
+        self: &Arc<Self>,
         nodes: &[u32],
         epoch: u64,
         seg: u64,
@@ -2948,14 +2959,64 @@ impl Shared {
         let Ok(shards) = encode_segment_parts(self.k, self.m, &parts) else {
             return (0, nodes.iter().copied().filter(|&n| n != NO_NODE).collect());
         };
-        let puts = futures::future::join_all(shards.into_iter().enumerate().filter(|(i, _)| nodes[*i] != NO_NODE).map(|(i, sh)| {
-            let c = seg_chunk(self.ino, epoch, seg, i);
-            let node = nodes[i];
-            async move { (node, self.data.put_shard(node, &c, sh).await) }
-        }))
-        .await;
-        let failed: Vec<u32> = puts.iter().filter(|(_, ok)| !ok).map(|(n, _)| *n).collect();
-        (puts.len() - failed.len(), failed)
+        use futures::StreamExt;
+        let start = Instant::now();
+        let mut puts: futures::stream::FuturesUnordered<_> = shards
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| nodes[*i] != NO_NODE)
+            .map(|(i, sh)| {
+                let c = seg_chunk(self.ino, epoch, seg, i);
+                let (node, data) = (nodes[i], self.data.clone());
+                async move { (node, data.put_shard(node, &c, sh).await) }
+            })
+            .collect();
+        let mut waiting: Vec<u32> = nodes.iter().copied().filter(|&n| n != NO_NODE).collect();
+        let (mut acked, mut failed) = (0, Vec::new());
+        // Once the quorum is in, the rest get a grace period (see
+        // `straggler_grace`), not the full put timeout.
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let next = match deadline {
+                None => puts.next().await,
+                Some(d) => match tokio::time::timeout_at(d, puts.next()).await {
+                    Ok(n) => n,
+                    Err(_) => break,
+                },
+            };
+            let Some((node, ok)) = next else { break };
+            if let Some(i) = waiting.iter().position(|&n| n == node) {
+                waiting.swap_remove(i);
+            }
+            if ok {
+                acked += 1;
+                if acked == self.write_quorum() {
+                    deadline = Some(tokio::time::Instant::now() + straggler_grace(start.elapsed()));
+                }
+            } else {
+                failed.push(node);
+            }
+        }
+        if !puts.is_empty() {
+            // Stragglers count as failed (the caller avoids them and closes
+            // the epoch, as for any failed shard) but keep running: one that
+            // lands leaves the segment whole and its node usable again.
+            tracing::warn!(ino = self.ino, epoch, seg, stragglers = ?waiting, acked, "segment at quorum; not waiting for the stragglers");
+            failed.extend(waiting);
+            let pending = std::mem::take(&mut puts);
+            let sh = self.clone();
+            tokio::spawn(async move {
+                let mut pending = pending;
+                while let Some((node, ok)) = pending.next().await {
+                    if ok {
+                        sh.st.lock().unwrap().avoid.remove(&node);
+                    } else {
+                        tracing::warn!(ino = sh.ino, epoch, seg, node, "straggling shard put failed; repair fills it in");
+                    }
+                }
+            });
+        }
+        (acked, failed)
     }
 
     fn avoid_nodes(&self, failed: &[u32]) {
@@ -2970,7 +3031,7 @@ impl Shared {
     /// idle). Succeeds once `write_quorum` shards are durable; a shard
     /// failure also closes the epoch so the next segment goes to healthy
     /// nodes. Below the quorum it retries in a new epoch, with a backoff.
-    async fn write_segment(&self, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> Result<(u64, u64), ClientError> {
+    async fn write_segment(self: &Arc<Self>, kind: u8, entries: &[Entry], payload: &[u8], map_bytes: u64) -> Result<(u64, u64), ClientError> {
         let deadline = Instant::now() + self.patience();
         let mut attempt = 0;
         loop {
@@ -3518,6 +3579,12 @@ mod tests {
         let n = bad.len();
         bad[n - 10] ^= 1;
         assert_eq!(ExtentMap::decode(&bad), None);
+    }
+
+    #[test]
+    fn straggler_grace_is_twice_the_time_to_quorum_with_a_floor() {
+        assert_eq!(straggler_grace(Duration::from_micros(300)), GRACE_FLOOR);
+        assert_eq!(straggler_grace(Duration::from_millis(20)), Duration::from_millis(40));
     }
 
     #[test]

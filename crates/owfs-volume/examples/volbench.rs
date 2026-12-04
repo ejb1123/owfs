@@ -355,6 +355,11 @@ async fn bench(cfg: &Cfg, meta: &str, layout: VolumeLayout) {
 }
 
 fn main() {
+    // Logs only when asked (RUST_LOG=warn shows degraded segment writes).
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "off".into()))
+        .init();
     let cfg = Cfg {
         nodes: env("NODES", 5),
         k: env("K", 3),
