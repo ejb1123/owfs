@@ -66,7 +66,7 @@ impl Meta {
         let svc = MetaService::start(io, layout, raft(self.id, peers), format).await.unwrap();
         let l = match listener {
             Some(l) => l,
-            None => tokio::net::TcpListener::bind(&self.addr).await.unwrap(),
+            None => rebind(&self.addr).await,
         };
         let router = owfs_meta::router(svc.clone());
         self.task = Some(tokio::spawn(async move { axum::serve(l, router).await.unwrap() }));
@@ -83,8 +83,30 @@ impl Meta {
     }
 }
 
+/// Bind a restarted server's old address. The killed listener may take a
+/// moment to go away; this can't be :0 (peers and the metadata know the
+/// address), and keeping the old socket open while "dead" would turn a
+/// refused connection into a hang.
+async fn rebind(addr: &str) -> tokio::net::TcpListener {
+    let mut tries = 0;
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => return l,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 50 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("bind {addr}: {e}"),
+        }
+    }
+}
+
 impl Chunk {
-    async fn start(&mut self, format: bool) {
+    /// First start: `listener` is the one bound at :0 (handing it over
+    /// leaves no window for another process to take the port). A restart
+    /// passes `None` and binds the same address again: its URL is in the
+    /// metadata.
+    async fn start(&mut self, format: bool, listener: Option<tokio::net::TcpListener>) {
         let store = if format {
             ChunkStore::create_image(&self.img, 512 << 20, CS).await.unwrap()
         } else {
@@ -92,17 +114,9 @@ impl Chunk {
                 .unwrap();
             ChunkStore::open(io).await.unwrap()
         };
-        // The old listener may take a moment to go away after a kill.
-        let mut tries = 0;
-        let l = loop {
-            match tokio::net::TcpListener::bind(&self.addr).await {
-                Ok(l) => break l,
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && tries < 50 => {
-                    tries += 1;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(e) => panic!("bind {}: {e}", self.addr),
-            }
+        let l = match listener {
+            Some(l) => l,
+            None => rebind(&self.addr).await,
         };
         self.task = Some(tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() }));
     }
@@ -145,9 +159,8 @@ impl Topo {
             for j in 0..per {
                 let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = l.local_addr().unwrap().to_string();
-                drop(l);
                 let mut c = Chunk { addr, img: topo._dir.path().join(format!("s{s}-cs{j}.img")), task: None };
-                c.start(true).await;
+                c.start(true, Some(l)).await;
                 let n = meta.add_node(&format!("http://{}", c.addr)).await.unwrap();
                 meta.set_node_domain(n.id, &format!("server-{s}")).await.unwrap_or(());
                 chunks.push(c);
@@ -206,7 +219,7 @@ impl Topo {
             self.metas[i].boot(layout, &peers, None, false).await;
         }
         for c in &mut self.servers[s].chunks {
-            c.start(false).await;
+            c.start(false, None).await;
         }
     }
 
