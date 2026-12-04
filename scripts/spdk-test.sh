@@ -18,7 +18,9 @@ export OWFS_TEST_SPDK_KILL="PORT=4521 $PWD/$T stop"
 echo "== owfs-spdk"
 cargo test -q -p owfs-spdk --features spdk
 echo "== chunk store suite on SPDK"
-cargo test -q -p owfs-chunkserver --features spdk store::
+# replay_scales is an in-memory timing test (no device I/O) whose 5 s debug
+# bound trips under load: it says nothing about SPDK, the default run has it.
+cargo test -q -p owfs-chunkserver --features spdk store:: -- --skip replay_scales
 
 echo "== chunk server on --device spdk:"
 cargo build -q -p owfs-chunkserver --features spdk --bin owfs-chunkserver
