@@ -38,8 +38,100 @@
   shutdowns); its 2386 error-log entries are admin-queue invalid-opcode
   noise (nvme1, healthy, has 77 of the same). So SMART alone doesn't flag
   it: only its latency against its peers does (docs/design-drive-health.md).
+- **owfs's own reader agrees** (`owfs-chunkserver --drive-info`, read-only,
+  all 8 drives, 2026-12-04): every slot, PCI address and locate LED above
+  resolves; SMART clean everywhere; error-log classification gives 0 drive
+  errors on every drive (nvme0's 2386 entries included). Two things the
+  policy has to live with: (1) nvme0 reports model **KCD61LUL7T68**, its
+  five peers **KCD6XLUL7T68**, so "same-model peers" alone would leave it
+  unjudged; the manager falls back to all loaded drives when a model has
+  fewer than 2 peers. (2) `/dev/nvmeN` names move between boots (the boot
+  Microns were nvme4/nvme7, now nvme4/nvme5): identity is serial + slot.
+  The Microns' error log holds 63 entries (`seen` 63 of 64 counted).
 - Deployed (2026-12-03): `owfs-setup-single-node`, 5 drives, 3+2, address
   172.16.1.12. Select drives by model (`/dev/disk/by-id`), never by index.
+
+## Clients off the storage server
+
+Production clients run on other hosts; storage CPUs should only do storage.
+Until a second machine exists, `scripts/offbox-vm.sh` makes one inside
+dev-server, and the benchmark scripts treat it like any other host.
+
+### Stand-ins on dev-server until a second machine exists
+
+**Both card-1 ports are off limits for passthrough.** Each carries a default
+route via 172.16.1.190 (`ens3f0np0` is also the cluster's data port), and the
+server's internet access, and with it ZeroTier (the only SSH path), depends
+on them. Neither PF may be unbound from mlx5 or reconfigured. Card 2 has no
+link.
+
+- **Offbox VM (`scripts/offbox-vm.sh`), needs SR-IOV.** KVM, Ubuntu 26.04
+  cloud image, 16 vCPUs pinned 1:1 to physical cores 8–15 and their SMT
+  siblings (24–31), 16 GiB RAM, under `/var/lib/offbox`; plain QEMU (no
+  libvirt, so the Proxmox lab VMs are untouched); an SR-IOV VF of
+  `ens3f1np1` passed through (VFIO), RDMA inside the guest. The script
+  refuses any device with a host address, route or link, and any PF unless
+  told otherwise. **SR-IOV is off in card 1's firmware** (fw 16.26.4012: no
+  SR-IOV capability in `lspci`, no `sriov_numvfs`). Turning it on is
+  `mstconfig -d 41:00.0 set SRIOV_EN=1 NUM_OF_VFS=2` (mstflint) plus a
+  firmware reset or reboot, which drops both ports and so the routes, the
+  cluster and remote access for a minute. That needs a maintenance window
+  and console access. After that, `echo 2 > sriov_numvfs` on the PF creates
+  VFs without resetting its link.
+- **Namespace clients (`scripts/offbox-netns.sh`), no NIC changes.** A
+  network namespace with a macvlan on `ens3f1np1`, clients pinned to cores
+  8–15/24–31. In the namespace the cluster's address isn't local, so TCP and
+  RoCE go port 2 → switch → port 1: the real wire, not NIC loopback, but the
+  same kernel. Two pinned entries make the path symmetric: a permanent
+  neighbour for the cluster address (port 1's MAC) in the namespace, because
+  with `arp_ignore=0` port 2 answers ARP for it too; and a /32 host route to
+  the namespace's address via port 1, because the host otherwise answers via
+  port 2, and a macvlan never receives its parent's own frames.
+- **Pinned CPUs only** (`CLIENT_CPUS`, `STORAGE_CPUS`): clients and the
+  cluster's services on disjoint cores, RDMA still via NIC loopback.
+- While any of these runs, the cluster's services are confined to the other
+  cores (0–7, 16–23) with `systemctl set-property --runtime ... AllowedCPUs=`,
+  undone on exit. This CPU has one NUMA node, so there is no memory domain
+  to split. Memory bandwidth, L3 and card 1's PCIe link (Gen3 x16, ~126 Gb/s
+  each direction) stay shared.
+
+```sh
+sudo scripts/offbox-vm.sh image        # once (download + provision)
+scripts/remote.sh bench 'sudo CLIENT_CPUS=8-15,24-31 STORAGE_CPUS=0-7,16-23 scripts/bench-cpu.sh 8'
+scripts/remote.sh bench 'sudo scripts/offbox-netns.sh up && sudo CLIENT_NETNS=offbox CLIENT_CPUS=8-15,24-31 STORAGE_CPUS=0-7,16-23 scripts/bench-cpu.sh 8; sudo scripts/offbox-netns.sh down'
+```
+
+### What a real second (client) host needs
+
+| | Need | Why |
+|---|---|---|
+| NIC | ConnectX-5 (or newer) 100G, RoCE v2; a ConnectX-4 Lx 25G works at its rate | RDMA data path; without RDMA clients fall back to TCP (~5–7 GiB/s per port, 2–3× the CPU) |
+| PCIe | Gen3 x16 or Gen4 x8+ per card, slot on the CPU, not the chipset | one 100G port needs ~13 GB/s of PCIe |
+| Cabling | QSFP28 100G DAC (≤ 3 m) or AOC/optics to the switch; or straight to a free port on the storage server (point-to-point /30, no switch) | card 2 on dev-server (ens2f0/ens2f1) is free once its cables are seated |
+| Switch | 100G ports on the same L2 as the storage address (172.16.1.0/24 today). For RoCE under load: PFC on one priority (lossless) or ECN/DCQCN; jumbo frames (MTU 9000 → RoCE MTU 4096) set on switch, storage port and client together | today MTU is 1500 (RoCE MTU 1024) and the fabric is lossy: fine for one client, drops hurt with many |
+| OS | Linux 6.x+ with `ublk_drv` (Ubuntu 26.04 like the server keeps the same glibc for copied binaries), `rdma-core`, `linux-modules-extra` (mlx5_ib) | ublk block devices, verbs |
+| owfs | the `owfs` package (or `owfs-ublk` + `owfsctl` binaries of the cluster's version), `/etc/owfs/owfs.env` (`OWFS_META=` metadata URLs) and `/etc/owfs/token` copied from the cluster (mode 600) | clients find metadata and authenticate |
+| Bench tools | `fio`, `sysstat` (pidstat), passwordless `sudo`, ssh from the storage server's root (key) | the benchmark scripts drive it from the storage server |
+
+Check it before benchmarking:
+
+```sh
+rdma link                                      # port ACTIVE, LINK_UP
+ib_write_bw -R -d <dev> -s 1048576 -q 4 172.16.1.12   # (server side: ib_write_bw -R -d rocep65s0f0) ~90+ Gb/s
+sudo owfsctl health                            # reaches metadata with the token
+sudo owfs-ublk map <test volume>               # then unmap
+```
+
+Run the benchmarks from the storage server, clients over ssh:
+
+```sh
+scripts/remote.sh bench 'sudo CLIENT_HOST=me@client CLIENT_SSH_OPTS="-i /root/.ssh/client" scripts/bench-cpu.sh 8'
+scripts/remote.sh bench 'sudo CLIENT_HOST=me@client scripts/bench-aggregate.sh 8'
+```
+
+With several client hosts, the cluster's node labels don't change (clients
+aren't nodes); what changes is load: run one `bench-*` per client host at
+once and add the throughputs.
 
 ## Target storage server (first deployment)
 

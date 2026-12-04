@@ -55,7 +55,7 @@ limited by serialization. That puts one port (~11 GiB/s) within reach of
 |---|---|---|---|
 | 1 | CPU per byte in client, segment writer, chunk server: fewer copies and allocations, SIMD EC, hardware CRC, batching (group append, pipelined segments) | `perf` agent | the biggest step; most of the 3–5× |
 | 2 | RDMA transport: no kernel TCP copies/syscalls on the data path | `rdma` agent | lower CPU on both sides; required for line rate off-box |
-| 3 | Clients off the storage server (as in production) | needs a second machine | storage CPU only does storage |
+| 3 | Clients off the storage server (as in production) | `offbox` agent; a real second machine still needed | measured on split CPUs: storage side 2.1 / 1.9 / 2.8 CPU-s/GiB (seq write / seq read / 4k write), unchanged from shared CPUs; clients are the other half (two thirds for 4k). Throughput +1–8% (benchmarks.md) |
 | 4 | Dedicated polling cores (io_uring SQPOLL / spin) and core pinning | later | lower latency, steadier throughput |
 | 5 | Registered/zero-copy buffers end to end (ublk → segment → RDMA) | later | removes the remaining copies |
 | 6 | SPDK userspace NVMe | later | the last stretch on the drive side |
