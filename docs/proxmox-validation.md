@@ -55,10 +55,16 @@ Notes from building it:
 
 ## Results
 
-**Latest (round 4, 2026-12-03 19:01, phase2 `3ea2680`): all 52 checks green:
-50 PASS + 2 refusals by design** (online resize in NBD mode; linked clones on
-the segments layout). Both storages, VMs and containers, no leaked devices or
-volumes. The run held the deploy lock: no redeploy under it.
+**Latest (round 6, 2026-12-04 08:36, phase2 `1c3163b`, pvelab `e55165e`):
+all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
+mode). Linked clones on the segments layout now pass too (cluster level 4,
+phase2 `5ef899e`). Both storages, VMs and containers, no leaked devices or
+volumes. First run with ublk since the ban that followed the wedged-ublk
+reboot; it ran against the shared cluster right after its redeploy to phase2
+`ebc931a`. The run held the deploy lock: no redeploy under it.
+
+Round 4 (phase2 `3ea2680`) was the previous full run: 50 PASS + 2 refusals
+(at the time, linked clones on segments were refused). Its table is below.
 
 ### What real Proxmox found (fixed on phase2)
 
@@ -228,3 +234,19 @@ resize refused as designed, no leaks**. A first attempt at 20:44 died
 mid-run because the server's root filesystem filled up (libvirt paused pve1:
 `vda: no space`); `validate.sh` now refuses to start with less than 10 GiB
 free.
+
+### Round 6: 2026-12-04 08:36, phase2 `1c3163b` (pvelab `e55165e`), full matrix
+
+Same PVE (pve-manager 9.3.1). **51 PASS + online resize on `owfs` refused as
+designed.** Changes from round 4: `owfs-seg-clone-linked` (linked clone of
+template 9203 -> 9202, boot, guest write/fsync/read) now PASSes;
+`owfs-seg-resize-online` PASSes as before. No ublk/nbd devices, VMs or CTs
+left on either node. Raw logs: `/var/lib/pvelab/results/20261204-083602/`.
+
+Found while checking the nodes: Debian trixie has an unrelated 1-Wire package
+also named `owfs` (3.2p4+dfsg1-6), which outranks our 0.1.0, so a plain
+`apt upgrade` on a Proxmox host would replace the storage package.
+`install-owfs.sh` now pins it away (`/etc/apt/preferences.d/owfs-local`,
+`o=Debian`, priority -1). For real users the package name or version needs a
+fix (reported to the main session).
+
