@@ -56,6 +56,19 @@ struct Args {
     /// route (the host's uplink). Never set this in scripts.
     #[arg(long)]
     xdp_force: bool,
+    /// owx on a DPDK port instead of AF_XDP: the ethdev by name (a VF's PCI
+    /// address, or a vdev such as net_af_packet0). Needs the `dpdk` build
+    /// feature. Only on a dedicated port or VF, never the host's routed ports.
+    #[arg(long, requires = "dpdk_ip", conflicts_with = "xdp_listen")]
+    dpdk_device: Option<String>,
+    /// The DPDK port's own IPv4 address [:PORT] (default port: the TCP port
+    /// + 2000). The kernel must not use this address; the port answers ARP.
+    #[arg(long, requires = "dpdk_device")]
+    dpdk_ip: Option<String>,
+    /// DPDK EAL arguments, space-separated (e.g. "-a 0000:41:00.2", or
+    /// "--no-pci --no-huge -m 512 --vdev=net_af_packet0,iface=veth1").
+    #[arg(long, default_value = "", requires = "dpdk_device")]
+    dpdk_eal: String,
     /// Print the device's on-disk format and usage as JSON, then exit
     /// (the chunk server for that device must be stopped).
     #[arg(long, conflicts_with = "format")]
@@ -137,6 +150,26 @@ fn xdp_listener(spec: &str, force: bool, tcp: std::net::SocketAddr) -> Result<ow
     let ip = if_ipv4(ifname).map_err(|e| format!("--xdp-listen {ifname}: no IPv4 address: {e}"))?;
     let token = owfs_auth::token();
     owfs_chunkserver::XdpServer::bind(EndpointConfig::new(ifname, ip, port), token.as_deref()).map_err(|e| format!("owx listener on {ifname} {ip}:{port}: {e}"))
+}
+
+#[cfg(all(target_os = "linux", feature = "dpdk"))]
+fn dpdk_listener(device: &str, ip: &str, eal: &str, tcp: std::net::SocketAddr) -> Result<owfs_chunkserver::XdpServer, String> {
+    use owfs_wire::xdp::dpdk::DpdkConfig;
+    use owfs_wire::xdp::endpoint::EndpointConfig;
+    let (ip, port) = match ip.rsplit_once(':') {
+        Some((i, p)) => (i, p.parse::<u16>().map_err(|e| format!("--dpdk-ip {ip:?}: {e}"))?),
+        None => (ip, tcp.port().checked_add(2000).ok_or("--dpdk-ip: TCP port + 2000 overflows; give IP:PORT")?),
+    };
+    let ip: std::net::Ipv4Addr = ip.parse().map_err(|e| format!("--dpdk-ip {ip:?}: {e}"))?;
+    let eal: Vec<String> = eal.split_whitespace().map(String::from).collect();
+    let token = owfs_auth::token();
+    owfs_chunkserver::XdpServer::bind_dpdk(EndpointConfig::new(device, ip, port), &DpdkConfig::new(eal, device), token.as_deref())
+        .map_err(|e| format!("owx on DPDK {device} {ip}:{port}: {e}"))
+}
+
+#[cfg(not(all(target_os = "linux", feature = "dpdk")))]
+fn dpdk_listener(_: &str, _: &str, _: &str, _: std::net::SocketAddr) -> Result<owfs_chunkserver::XdpServer, String> {
+    Err("--dpdk-device: this build has no DPDK support (Linux, cargo feature `dpdk`)".into())
 }
 
 #[cfg(not(all(target_os = "linux", feature = "xdp")))]
@@ -227,13 +260,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("RDMA disabled: data-path TLS is on and RDMA isn't encrypted (OWFS_TLS_RDMA=allow to use it on a trusted fabric)");
         rdma = None;
     }
-    let xdp = match &args.xdp_listen {
-        None => None,
-        Some(_) if !owfs_auth::tls::global().rdma_ok() => {
+    let xdp = match (&args.xdp_listen, &args.dpdk_device) {
+        (None, None) => None,
+        _ if !owfs_auth::tls::global().rdma_ok() => {
             tracing::warn!("owx disabled: data-path TLS is on and owx isn't encrypted (OWFS_TLS_RDMA=allow to use it on a trusted fabric)");
             None
         }
-        Some(spec) => Some(xdp_listener(spec, args.xdp_force, listener.local_addr()?)?),
+        (Some(spec), _) => Some(xdp_listener(spec, args.xdp_force, listener.local_addr()?)?),
+        (None, Some(dev)) => Some(dpdk_listener(dev, args.dpdk_ip.as_deref().unwrap_or_default(), &args.dpdk_eal, listener.local_addr()?)?),
     };
     #[cfg(all(target_os = "linux", feature = "xdp"))]
     let xdp_at = xdp.as_ref().map_or("off".to_string(), |x| x.endpoint.local.to_string());

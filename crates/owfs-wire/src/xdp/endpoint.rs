@@ -1,6 +1,6 @@
-//! An owx endpoint: one AF_XDP socket (plus the XDP program steering its
-//! UDP port to it) driven by one I/O thread that owns every owx connection
-//! on it. Tokio code talks to the thread through channels: `Sender` queues
+//! An owx endpoint: its ports (an AF_XDP socket per receive queue plus the
+//! XDP program steering its UDP port to them, or a DPDK port) driven by one
+//! I/O thread that owns every owx connection on them. Tokio code talks to the thread through channels: `Sender` queues
 //! messages (and wakes the thread through an eventfd), `Receiver` yields
 //! whole messages in order, or why the connection ended.
 //!
@@ -31,7 +31,7 @@ use crate::Status;
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -39,6 +39,34 @@ use tokio::sync::{mpsc as tmpsc, oneshot};
 
 /// (peer address, conn id).
 pub type Key = (SocketAddrV4, u32);
+
+/// Frames in and out of one queue: what the I/O thread drives.
+pub trait Port: Send + 'static {
+    /// Hand each received frame to `f`; returns how many.
+    fn recv(&mut self, f: &mut dyn FnMut(&[u8])) -> u32;
+    /// Build one frame in place (`build` returns its length, 0 for none)
+    /// and queue it. False when there's no room right now.
+    fn send_with(&mut self, build: &mut dyn FnMut(&mut [u8]) -> usize) -> bool;
+    /// Hand queued frames to the device.
+    fn flush(&mut self);
+    /// Readable when frames arrive; None: the port is polled.
+    fn wait_fd(&self) -> Option<RawFd>;
+}
+
+impl Port for Xsk {
+    fn recv(&mut self, f: &mut dyn FnMut(&[u8])) -> u32 {
+        Xsk::recv(self, f)
+    }
+    fn send_with(&mut self, build: &mut dyn FnMut(&mut [u8]) -> usize) -> bool {
+        Xsk::send_with(self, build)
+    }
+    fn flush(&mut self) {
+        Xsk::flush(self)
+    }
+    fn wait_fd(&self) -> Option<RawFd> {
+        Some(self.as_raw_fd())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct EndpointConfig {
@@ -59,6 +87,11 @@ pub struct EndpointConfig {
     /// so a jumbo link gets jumbo frames).
     pub conn: Config,
     pub connect_retry: Duration,
+    /// Ports without a wakeup fd (DPDK) are polled: the I/O thread spins for
+    /// `idle_spin` after the last activity, then sleeps `idle_sleep` at a
+    /// time (the first frame after idling waits up to that long).
+    pub idle_spin: Duration,
+    pub idle_sleep: Duration,
     pub keepalive: Duration,
     pub dead_after: Duration,
     pub idle_timeout: Duration,
@@ -75,6 +108,8 @@ impl EndpointConfig {
             xsk: XskConfig::default(),
             conn: Config { mtu_payload: u16::MAX as usize, ..Config::default() },
             connect_retry: Duration::from_millis(50),
+            idle_spin: Duration::from_micros(50),
+            idle_sleep: Duration::from_micros(200),
             keepalive: Duration::from_secs(5),
             dead_after: Duration::from_secs(2),
             idle_timeout: Duration::from_secs(30),
@@ -105,7 +140,8 @@ enum Cmd {
     Send(Key, Vec<u8>),
     /// Finish what's queued, then close.
     Close(Key),
-    Open { key: Key, dst_mac: [u8; 6], req: ConnectReq, timeout: Duration, events: tmpsc::UnboundedSender<Event>, reply: oneshot::Sender<io::Result<u16>> },
+    /// `dst_mac` None: resolve the peer with ARP first (`arp` ports).
+    Open { key: Key, dst_mac: Option<[u8; 6]>, req: ConnectReq, timeout: Duration, events: tmpsc::UnboundedSender<Event>, reply: oneshot::Sender<io::Result<u16>> },
 }
 
 struct EventFd(OwnedFd);
@@ -180,8 +216,8 @@ pub struct Endpoint {
     pub native: bool,
     /// Receive queues served (one AF_XDP socket each).
     pub queues: usize,
-    /// Reserves the UDP port against kernel users while we own it.
-    _port: UdpSocket,
+    /// Reserves the UDP port against kernel users while we own it (XSK).
+    _port: Option<UdpSocket>,
 }
 
 impl Endpoint {
@@ -215,7 +251,25 @@ impl Endpoint {
             xsks.push(x);
         }
         let native = prog.native;
-        let nq = xsks.len();
+        let ports = xsks.into_iter().map(|x| Box::new(x) as Box<dyn Port>).collect();
+        Self::launch(cfg, local, mac, ports, Box::new(prog), native, Some(port_sock), false, server)
+    }
+
+    /// Start the I/O thread on `ports` (`keep` lives as long as it does).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch(
+        cfg: EndpointConfig,
+        local: SocketAddrV4,
+        mac: [u8; 6],
+        ports: Vec<Box<dyn Port>>,
+        keep: Box<dyn Send>,
+        native: bool,
+        port_sock: Option<UdpSocket>,
+        arp: bool,
+        server: Option<(Authorizer, tmpsc::UnboundedSender<Incoming>)>,
+    ) -> io::Result<Endpoint> {
+        let nq = ports.len();
+        let port = local.port();
         let (cmds, cmd_rx) = mpsc::channel();
         let shared = Arc::new(Shared { cmds, wake: EventFd::new()? });
         let stop = Arc::new(AtomicBool::new(false));
@@ -223,8 +277,12 @@ impl Endpoint {
             cfg,
             local,
             mac,
-            xsks,
-            _prog: prog,
+            ports,
+            _keep: keep,
+            idle_since: None,
+            arp,
+            neigh: HashMap::new(),
+            raw_q: Vec::new(),
             shared: shared.clone(),
             cmd_rx,
             stop: stop.clone(),
@@ -243,6 +301,16 @@ impl Endpoint {
     /// Open a connection to `peer` (next hop `dst_mac`) with this CONNECT;
     /// returns the version the server chose.
     pub async fn connect(&self, peer: SocketAddrV4, dst_mac: [u8; 6], req: ConnectReq, timeout: Duration) -> io::Result<(Sender, Receiver, u16)> {
+        self.open(peer, Some(dst_mac), req, timeout).await
+    }
+
+    /// `connect` on an endpoint that resolves its peers itself (DPDK: the
+    /// peer must be on the port's subnet).
+    pub async fn connect_resolving(&self, peer: SocketAddrV4, req: ConnectReq, timeout: Duration) -> io::Result<(Sender, Receiver, u16)> {
+        self.open(peer, None, req, timeout).await
+    }
+
+    async fn open(&self, peer: SocketAddrV4, dst_mac: Option<[u8; 6]>, req: ConnectReq, timeout: Duration) -> io::Result<(Sender, Receiver, u16)> {
         let id = loop {
             let v = rand_u32();
             if v != 0 {
@@ -283,7 +351,7 @@ struct Slot {
 }
 
 struct Opening {
-    dst_mac: [u8; 6],
+    dst_mac: Option<[u8; 6]>,
     q: usize,
     payload: Vec<u8>,
     isn: u32,
@@ -298,8 +366,18 @@ struct Io {
     local: SocketAddrV4,
     mac: [u8; 6],
     /// One per receive queue; a connection sends on one of them (`Slot::q`).
-    xsks: Vec<Xsk>,
-    _prog: Program,
+    ports: Vec<Box<dyn Port>>,
+    /// The XDP program, or the DPDK port: released when the thread ends.
+    _keep: Box<dyn Send>,
+    /// Polled ports: when the thread last had nothing to do.
+    idle_since: Option<u64>,
+    /// The ports own `local`'s address (DPDK): answer ARP for it and
+    /// resolve peers here. False: the kernel does both (AF_XDP).
+    arp: bool,
+    /// IPv4 → MAC, learned from ARP (`arp` only).
+    neigh: HashMap<Ipv4Addr, [u8; 6]>,
+    /// Whole frames to send (ARP): (port, frame).
+    raw_q: Vec<(usize, Vec<u8>)>,
     shared: Arc<Shared>,
     cmd_rx: mpsc::Receiver<Cmd>,
     stop: Arc<AtomicBool>,
@@ -334,10 +412,12 @@ impl Io {
             let now = self.now();
             self.timers(now);
             busy |= self.transmit(now);
-            for x in &mut self.xsks {
+            for x in &mut self.ports {
                 x.flush();
             }
-            if !busy {
+            if busy {
+                self.idle_since = None;
+            } else {
                 self.sleep();
             }
         }
@@ -359,10 +439,18 @@ impl Io {
         if next <= now {
             return;
         }
-        let wait = next - now;
+        let mut wait = next - now;
+        if self.ports.iter().any(|p| p.wait_fd().is_none()) {
+            // Polled: spin a while after the last activity, then nap.
+            let since = *self.idle_since.get_or_insert(now);
+            if now - since < us(self.cfg.idle_spin) {
+                return;
+            }
+            wait = wait.min(us(self.cfg.idle_sleep));
+        }
         let ts = libc::timespec { tv_sec: (wait / 1_000_000) as libc::time_t, tv_nsec: ((wait % 1_000_000) * 1000) as libc::c_long };
         let mut fds: Vec<libc::pollfd> = std::iter::once(self.shared.wake.0.as_raw_fd())
-            .chain(self.xsks.iter().map(|x| x.as_raw_fd()))
+            .chain(self.ports.iter().filter_map(|x| x.wait_fd()))
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
             .collect();
         unsafe { libc::ppoll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, &ts, std::ptr::null()) };
@@ -393,7 +481,7 @@ impl Io {
                     let mut payload = req.encode().to_vec();
                     payload.extend_from_slice(&isn.to_le_bytes());
                     let now = self.now();
-                    let q = key.1 as usize % self.xsks.len();
+                    let q = key.1 as usize % self.ports.len();
                     self.opening.insert(key, Opening { dst_mac, q, payload, isn, next_try: now, deadline: now + us(timeout), events, reply });
                 }
             }
@@ -418,9 +506,15 @@ impl Io {
         let now = self.now();
         let conns = &mut self.conns;
         let mut touched = Vec::new();
+        let mut arps: Vec<(usize, Vec<u8>)> = Vec::new();
+        let want_arp = self.arp;
         let mut n = 0;
-        for (qi, xsk) in self.xsks.iter_mut().enumerate() {
-            n += xsk.recv(|f| {
+        for (qi, port) in self.ports.iter_mut().enumerate() {
+            n += port.recv(&mut |f| {
+                if want_arp && f.len() >= frame::ETH_LEN + ARP_LEN && f[12..14] == [0x08, 0x06] {
+                    arps.push((qi, f[..frame::ETH_LEN + ARP_LEN].to_vec()));
+                    return;
+                }
                 let Some((src_mac, src, dst, payload)) = frame::parse(f) else { return };
                 if dst != local {
                     return;
@@ -441,6 +535,9 @@ impl Io {
         }
         if n == 0 {
             return false;
+        }
+        for (qi, f) in arps {
+            self.on_arp(qi, &f);
         }
         for (qi, path, h, p) in buf.drain(..) {
             let key = (path.dst, h.conn);
@@ -464,7 +561,7 @@ impl Io {
                         let version = u16::from_le_bytes([p[0], p[1]]);
                         let peer_isn = u32::from_le_bytes(p[2..6].try_into().unwrap());
                         let conn = Conn::new(self.cfg.conn.clone(), h.conn, o.isn, peer_isn);
-                        let path = Path { dst_mac: o.dst_mac, ..path };
+                        let path = Path { dst_mac: o.dst_mac.unwrap_or(path.dst_mac), ..path };
                         self.conns.insert(key, Slot { conn, path, q: o.q, events: o.events, last_rx: now, last_ka: now, closing: false, accept: None });
                         let _ = o.reply.send(Ok(version));
                     }
@@ -495,6 +592,28 @@ impl Io {
             }
         }
         true
+    }
+
+    /// An ARP frame on an `arp` port: learn the sender if it's talking to
+    /// us, answer a request for our address.
+    fn on_arp(&mut self, q: usize, f: &[u8]) {
+        let a = &f[frame::ETH_LEN..];
+        if a[0..6] != [0, 1, 8, 0, 6, 4] {
+            return; // not Ethernet/IPv4
+        }
+        let op = u16::from_be_bytes([a[6], a[7]]);
+        let sha: [u8; 6] = a[8..14].try_into().unwrap();
+        let spa = Ipv4Addr::new(a[14], a[15], a[16], a[17]);
+        let tpa = Ipv4Addr::new(a[24], a[25], a[26], a[27]);
+        let me = *self.local.ip();
+        if tpa != me || spa.is_unspecified() {
+            return;
+        }
+        self.neigh.insert(spa, sha);
+        if op == 1 {
+            let frame = arp_frame(2, self.mac, me, sha, spa);
+            self.raw_q.push((q, frame));
+        }
     }
 
     fn on_connect(&mut self, q: usize, key: Key, path: Path, p: &[u8], now: u64) {
@@ -566,13 +685,24 @@ impl Io {
         }
         let mut retry = Vec::new();
         let mut expired = Vec::new();
+        let mut who_has = Vec::new();
         for (key, o) in self.opening.iter_mut() {
             if now >= o.deadline {
                 expired.push(*key);
             } else if now >= o.next_try {
                 o.next_try = now + us(self.cfg.connect_retry);
-                retry.push((o.q, Path { src_mac: self.mac, dst_mac: o.dst_mac, src: self.local, dst: key.0 }, key.1, o.payload.clone()));
+                if o.dst_mac.is_none() {
+                    o.dst_mac = self.neigh.get(key.0.ip()).copied();
+                }
+                match o.dst_mac {
+                    Some(dst_mac) => retry.push((o.q, Path { src_mac: self.mac, dst_mac, src: self.local, dst: key.0 }, key.1, o.payload.clone())),
+                    None => who_has.push((o.q, *key.0.ip())),
+                }
             }
+        }
+        for (q, ip) in who_has {
+            let frame = arp_frame(1, self.mac, *self.local.ip(), [0xff; 6], ip);
+            self.raw_q.push((q, frame));
         }
         for key in expired {
             let o = self.opening.remove(&key).unwrap();
@@ -585,12 +715,24 @@ impl Io {
 
     fn transmit(&mut self, now: u64) -> bool {
         let mut sent = false;
-        // Control frames first.
+        // Whole frames (ARP) first, then control frames.
+        while let Some((q, f)) = self.raw_q.first() {
+            let (q, f) = (*q, f.clone());
+            let ok = self.ports[q].send_with(&mut |buf| {
+                buf[..f.len()].copy_from_slice(&f);
+                f.len()
+            });
+            if !ok {
+                return true;
+            }
+            self.raw_q.remove(0);
+            sent = true;
+        }
         while let Some((q, path, kind, conn, payload)) = self.control_q.first().cloned() {
             let h = Header { flags: 0, kind, conn, seq: 0, ack: 0, sack: 0, len: payload.len() as u16, win: 0 };
             self.ip_id = self.ip_id.wrapping_add(1);
             let id = self.ip_id;
-            let ok = self.xsks[q].send_with(|f| {
+            let ok = self.ports[q].send_with(&mut |f| {
                 h.encode(&mut f[HEADERS..]);
                 f[HEADERS + HEADER_LEN..HEADERS + HEADER_LEN + payload.len()].copy_from_slice(&payload);
                 frame::write_headers(f, &path, HEADER_LEN + payload.len(), id)
@@ -604,7 +746,7 @@ impl Io {
         // Then each connection in turn, a burst at a time, while its
         // socket's TX has room.
         const BURST: usize = 32;
-        let mut full = vec![false; self.xsks.len()];
+        let mut full = vec![false; self.ports.len()];
         let mut progress = true;
         while progress {
             progress = false;
@@ -616,7 +758,7 @@ impl Io {
                     let mut wrote = false;
                     let path = s.path;
                     let id = self.ip_id.wrapping_add(1);
-                    let ok = self.xsks[s.q].send_with(|f| match s.conn.poll_transmit(now, &mut f[HEADERS..]) {
+                    let ok = self.ports[s.q].send_with(&mut |f| match s.conn.poll_transmit(now, &mut f[HEADERS..]) {
                         Some(n) => {
                             wrote = true;
                             frame::write_headers(f, &path, n, id)
@@ -650,7 +792,7 @@ impl Io {
         }
         let now = self.now();
         self.transmit(now);
-        for x in &mut self.xsks {
+        for x in &mut self.ports {
             x.flush();
         }
     }
@@ -691,12 +833,32 @@ fn per_queue(x: &XskConfig, queues: usize) -> XskConfig {
     XskConfig { frames, ring: x.ring.min(frames / 2), ..x.clone() }
 }
 
+/// ARP body length (Ethernet/IPv4).
+const ARP_LEN: usize = 28;
+
+/// An ARP request (op 1, `tha` broadcast) or reply (op 2), padded to the
+/// 60-byte Ethernet minimum.
+fn arp_frame(op: u16, sha: [u8; 6], spa: Ipv4Addr, tha: [u8; 6], tpa: Ipv4Addr) -> Vec<u8> {
+    let mut f = vec![0u8; 60];
+    f[0..6].copy_from_slice(&tha);
+    f[6..12].copy_from_slice(&sha);
+    f[12..14].copy_from_slice(&[0x08, 0x06]);
+    let a = &mut f[frame::ETH_LEN..];
+    a[0..6].copy_from_slice(&[0, 1, 8, 0, 6, 4]);
+    a[6..8].copy_from_slice(&op.to_be_bytes());
+    a[8..14].copy_from_slice(&sha);
+    a[14..18].copy_from_slice(&spa.octets());
+    a[18..24].copy_from_slice(if op == 1 { &[0; 6] } else { &tha });
+    a[24..28].copy_from_slice(&tpa.octets());
+    f
+}
+
 fn seed() -> u64 {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
     (t ^ (std::process::id() as u64).rotate_left(32)) | 1
 }
 
-fn rand_u32() -> u32 {
+pub(crate) fn rand_u32() -> u32 {
     let mut b = [0u8; 4];
     if unsafe { libc::getrandom(b.as_mut_ptr() as *mut libc::c_void, 4, 0) } == 4 {
         u32::from_ne_bytes(b)
