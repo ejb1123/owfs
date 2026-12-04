@@ -217,6 +217,44 @@ changes): a namespace snapshot is written to the journal's other region and
 made active atomically; followers too far behind receive the snapshot.
 Not yet: adding/removing metadata servers online.
 
+## Building with Nix
+
+The flake pins the Rust release from `rust-toolchain.toml` (via rust-overlay)
+and the native build tools: cmake and libclang for the RDMA shim
+(rdma-mummy-sys) and libublk, perl with JSON for the Proxmox plugin tests,
+fio, qemu-img, cargo-deny.
+
+```sh
+nix develop            # dev shell (Linux and macOS); then cargo build / cargo test as usual
+nix build .#owfs       # every binary in ./result/bin (x86_64-linux, aarch64-linux)
+nix flake check        # clippy, unit tests, license policy, Proxmox plugin, package build
+```
+
+macOS gets the dev shell only: the FUSE mount and owfs-ublk are Linux-only and
+the servers need Linux I/O. `.deb` packages aren't built with Nix, because binaries
+linked against Nix's glibc don't run on a stock Proxmox host. The release
+workflow builds them on Debian 12 instead (below).
+
+## CI
+
+GitHub Actions (`.github/workflows/`), on every push and pull request:
+
+| job | runs |
+|---|---|
+| clippy | `scripts/ci/clippy.sh`: warnings are errors except the short list in `scripts/ci/clippy-allow.txt` |
+| build + test | `cargo build --bins` and `scripts/ci/test.sh` (the workspace tests) on ubuntu-24.04 |
+| Proxmox plugin | the plugin and `proxmox/t` compile against the stand-in PVE modules; `prove` |
+| cargo-deny | licenses compatible with LGPL-3.0 (`deny.toml`), banned sources, RUSTSEC advisories |
+| nix flake check | the flake's checks, and the dev shell starts |
+| rustfmt | report only for now: the tree predates rustfmt |
+
+A tag `v*` runs `release.yml`: `.deb`s for amd64 and arm64 (built on Debian 12)
+plus the Proxmox plugin package, static musl binaries for x86_64 and aarch64
+(TCP only: a static binary can't load rdma-core), and a GitHub release with
+`SHA256SUMS`. Run the same checks before pushing:
+`scripts/remote.sh run scripts/ci/clippy.sh` and `scripts/remote.sh run scripts/ci/test.sh`.
+[docs/testing.md](docs/testing.md#continuous-integration) has the details.
+
 ## License
 
 owfs is free software: you can redistribute it and/or modify it under the

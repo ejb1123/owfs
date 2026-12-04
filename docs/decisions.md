@@ -373,3 +373,24 @@ the stop from its own process and waits for the server to write back and
 exit; on SIGTERM the server starts a helper process (`owfs-ublk stop-dev N`)
 and keeps serving until its queues abort; nobody SIGKILLs a server; a tag
 never drops a request it holds. Test: `scripts/stress-ublk-unmap.sh`.
+
+### 2026-12-04 — CI: pinned toolchain, curated clippy allows, fmt report-only
+GitHub Actions and `nix flake check` gate on clippy `-D warnings`, which
+is only stable if the compiler is: `rust-toolchain.toml` pins 1.100.1 for
+everyone (rustup, CI, the flake). Lints that are style preferences in this
+code base (type_complexity, manual_is_multiple_of, unnecessary_cast needed
+for macOS's u16 mode_t, ...) are allowed in one file,
+`scripts/ci/clippy-allow.txt`, read by both CI paths. A
+`[workspace.lints]` table would have meant editing all 25 crates' manifests
+while 22 agents work on them. Findings that could hide bugs were fixed
+(never_loop, if_same_then_else, ...). rustfmt is report-only by the user's
+decision: the tree was never formatted (3,314 hunks), and a reformat would
+conflict with every open branch.
+
+### 2026-12-04 — No .deb from Nix; release .debs on Debian 12, static on Alpine
+A Nix-built binary links against /nix/store glibc; patching the interpreter
+still leaves symbol versions newer than Debian 12's glibc 2.36. The release
+workflow builds the `.deb`s in `debian:bookworm` (oldest target: Proxmox
+VE 8) and static binaries natively on Alpine (musl with kernel headers;
+Ubuntu's musl-tools lacks them for the rdma-core shim). Static binaries
+can't dlopen rdma-core, so they're TCP-only. The `.deb`s are the RDMA build.

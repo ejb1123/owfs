@@ -1,5 +1,18 @@
 # Worklog
 
+## 2026-12-04
+
+**CI (ci agent):** GitHub Actions (`ci.yml`: clippy `-D warnings` with a
+curated allow list, build + workspace tests on ubuntu-24.04, Proxmox plugin
+compile + prove, cargo-deny licenses/advisories, `nix flake check`, rustfmt
+report-only; `release.yml`: .debs on Debian 12 for amd64/arm64, static musl
+binaries on Alpine, GitHub release with SHA256SUMS). `flake.nix`: dev shell
+on Linux and macOS, `nix build .#owfs` (crane, rust-overlay from
+rust-toolchain.toml), checks (clippy, unit tests, license policy, plugin,
+package). Toolchain pinned at 1.100.1. phase2 fixes found on the way: a
+stale Cargo.lock (`--locked` refused), clippy's deny-level never_loop in
+raft.rs.
+
 ## 2026-12-03
 
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
