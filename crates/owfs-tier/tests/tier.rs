@@ -496,7 +496,7 @@ async fn encrypted_stripes_tier_as_ciphertext() {
     for (i, d) in plain.iter().enumerate() {
         let v = keyed.new_version_for(ino);
         let nodes = keyed.write_stripe(ino, i as u64, v, d).await.unwrap();
-        writes.push(owfs_meta::fs::StripeWrite { stripe: i as u64, version: v, nodes });
+        writes.push(owfs_meta::fs::StripeWrite { stripe: i as u64, version: v, nodes, crcs: vec![] });
     }
     meta.commit(owfs_meta::CommitReq { ino, stripes: writes, size: Some(4 * sb as u64), wal: None, fence: None }).await.unwrap();
 

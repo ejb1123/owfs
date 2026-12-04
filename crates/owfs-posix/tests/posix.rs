@@ -453,6 +453,22 @@ async fn packed_files_share_segments() {
     }
     b.release(hb).await.unwrap();
 
+    // A big sequential write (past one 8 MiB write-back buffer) into a new
+    // file goes striped before anything is committed packed.
+    let (huge, h) = a.create(&r, ROOT, "huge", 0o644, libc::O_RDWR, true).await.unwrap();
+    let data = pattern(10 << 20, 9);
+    for (i, piece) in data.chunks(128 << 10).enumerate() {
+        a.write(h, (i << 17) as u64, piece).await.unwrap();
+    }
+    assert_eq!(a.is_packed(huge.ino).await, Some(false), "switched to stripes");
+    a.release(h).await.unwrap();
+    assert!(a.meta().file_map(huge.ino).await.unwrap().is_empty(), "no extents in metadata");
+    let hb = b.open(&r, huge.ino, libc::O_RDONLY).await.unwrap();
+    for off in [0usize, (8 << 20) - 3000, (10 << 20) - 50_000] {
+        assert_eq!(b.read(hb, off as u64, 50_000).await.unwrap(), data[off..off + 50_000].to_vec(), "at {off}");
+    }
+    b.release(hb).await.unwrap();
+
     // A client with packing off writes striped files; the packing client
     // keeps them striped.
     let s = PosixFs::connect(&c.url, Options { packed: false, ..Default::default() }).await.unwrap();

@@ -130,7 +130,7 @@ async fn writes_route_around_dead_nodes() {
 }
 
 fn locs(ino: u64, writes: Vec<owfs_meta::fs::StripeWrite>) -> Vec<(u64, StripeLoc)> {
-    writes.into_iter().map(|w| (w.stripe, StripeLoc { ino, version: w.version, nodes: w.nodes, tier: None })).collect()
+    writes.into_iter().map(|w| (w.stripe, StripeLoc { ino, version: w.version, nodes: w.nodes, tier: None, crcs: vec![] })).collect()
 }
 
 #[tokio::test]
@@ -143,7 +143,7 @@ async fn failed_overwrite_leaves_previous_version_intact() {
     let old = sample(sb);
     let v1 = owfs_client::new_version();
     let n1 = client.write_stripe(9, 0, v1, &old).await.unwrap();
-    let loc1 = StripeLoc { ino: 9, version: v1, nodes: n1.clone(), tier: None };
+    let loc1 = StripeLoc { ino: 9, version: v1, nodes: n1.clone(), tier: None, crcs: vec![] };
 
     cluster.kill(4).await; // the overwrite will reach 5 of 6 nodes
     let v2 = owfs_client::new_version();
@@ -153,7 +153,7 @@ async fn failed_overwrite_leaves_previous_version_intact() {
     // Not committed, so readers still use v1, and v1 is untouched.
     assert_eq!(client.read_stripe(9, 0, &loc1, sb).await.unwrap(), old);
     // The partial v2 was cleaned up rather than left half-written.
-    assert!(client.read_stripe(9, 0, &StripeLoc { ino: 9, version: v2, nodes: n1, tier: None }, sb).await.is_err());
+    assert!(client.read_stripe(9, 0, &StripeLoc { ino: 9, version: v2, nodes: n1, tier: None, crcs: vec![] }, sb).await.is_err());
     // Version 0 is a hole.
-    assert_eq!(client.read_stripe(9, 1, &StripeLoc { ino: 9, version: 0, nodes: vec![], tier: None }, sb).await.unwrap(), vec![0; sb]);
+    assert_eq!(client.read_stripe(9, 1, &StripeLoc { ino: 9, version: 0, nodes: vec![], tier: None, crcs: vec![] }, sb).await.unwrap(), vec![0; sb]);
 }

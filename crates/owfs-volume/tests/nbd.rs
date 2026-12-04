@@ -449,3 +449,34 @@ async fn segment_volume_hands_over_the_write_lease() {
     assert_eq!(src.read(0, 70_000).await, want);
     src.disconnect().await;
 }
+
+/// Online expansion: `owfsctl volume resize` while attached, then the
+/// kernel grows the device (NBD_SET_SIZE). The first request past the size
+/// the server knew makes it look again, so it serves the grown range; past
+/// the new end is still EINVAL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grown_volume_is_served_past_its_old_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vols, sock) = cluster(&dir).await;
+    vols.create("grow", 1 << 20).await.unwrap();
+    let mut c = Nbd::connect(&sock, "grow").await.unwrap();
+    c.write(0, &pattern(4096, 7), true).await;
+    assert_eq!(c.cmd(0, 0, 1 << 20, 4096, &[]).await.0, 22, "past the end before the resize");
+
+    vols.resize("grow", 2 << 20).await.unwrap();
+    let data = pattern(70_000, 9);
+    let off = (1 << 20) - 1000; // spans the old end
+    c.write(off, &data, true).await;
+    assert_eq!(c.read(off, data.len() as u32).await, data);
+    assert_eq!(c.read((2 << 20) - 4096, 4096).await, vec![0; 4096], "new range reads as zeros");
+    assert_eq!(c.cmd(0, 0, 2 << 20, 4096, &[]).await.0, 22, "past the new end");
+    assert_eq!(c.cmd(6, 0, (2 << 20) - 8192, 8192, &[]).await.0, 0, "zeroing in the new range");
+    c.flush().await;
+    c.disconnect().await;
+
+    let mut c = Nbd::connect(&sock, "grow").await.unwrap();
+    assert_eq!(c.size, 2 << 20);
+    assert_eq!(c.read(0, 4096).await, pattern(4096, 7));
+    assert_eq!(c.read(off, data.len() as u32).await, data);
+    c.disconnect().await;
+}

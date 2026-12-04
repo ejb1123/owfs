@@ -237,11 +237,14 @@ pub struct Options {
     /// New files go into shared file logs (packed, design §3) when the
     /// cluster supports it; false keeps every file striped.
     pub packed: bool,
+    /// The front end has a kernel writeback cache (FUSE): dirty pages can
+    /// be in the kernel when a revoke comes (see `revoke`).
+    pub writeback: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { kernel_checks: false, max_dirty: 64, packed: true }
+        Self { kernel_checks: false, max_dirty: 64, packed: true, writeback: false }
     }
 }
 
