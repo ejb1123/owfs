@@ -73,6 +73,21 @@ volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
 
+**Proxmox VE lab + plugin validation on real PVE 9 (pvelab):** two nested
+PVE 9.3 nodes on the dev server (`scripts/pvelab/`: unattended install from
+the official ISO, libvirt NAT network, 2-node cluster, owfs packages, two
+storage entries `owfs` stripes/NBD and `owfs-seg` segments/ublk) and a
+52-check matrix (`validate.sh`: create/import, boot + guest fsync I/O,
+snapshots with/without RAM, rollbacks, live migration under fsync load,
+offline migration, resize, move-disk, vzdump/restore, clones, templates,
+containers, storage add/remove, leak checks). Real Proxmox found what the
+stand-in modules couldn't: `PVE::Tools::mkdir_p` doesn't exist, `pct` runs
+under `perl -T`, `qm resize` maps a stopped volume at the old size, NBD
+rollback with the device attached, NBD lease/write-back across chunk-server
+restarts. All fixed on phase2; round 4 (3ea2680) was 52/52 green, stripes/NBD
+again 27/27 on 5ef899e. Lab VMs stop within 60 s at host shutdown
+(`pvelab-stop.service`). Details: docs/proxmox-validation.md.
+
 **SPDK backend (K2, spdk agent, round 1):** new crate `owfs-spdk`: a
 polled user-space NVMe `IoQueue` (one qpair per engine driver thread, DMA
 bounce pool, -ENOMEM backlog, failed-qpair handling) behind feature `spdk`
