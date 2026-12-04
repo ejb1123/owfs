@@ -290,3 +290,21 @@ new default landed as `/etc/owfs/owfs.env.dpkg-dist`, and owfs-nbd restarted
 (12:21). **51 PASS + online resize on `owfs` refused as designed**, no
 leaks. Raw logs: `/var/lib/pvelab/results/20261204-123219/`.
 
+### Round 11: 2026-12-04 13:35, phase2 `f55270a`, full matrix: 2 FAIL (data loss)
+
+**49 PASS, online resize on `owfs` refused as designed, `lxc-owfs-snap` and
+`lxc-owfs-migrate` FAIL.** A container on `owfs` (stripes, NBD) lost writes
+around snapshots: after `pct rollback c1`, data written later (through
+`pct mount` or a container start) was not in the next snapshot c2, and
+rolling back to c2 gave c1's contents. Deterministic (6/6, then 3/3 on
+`9d4cd6b`; `scripts/pvelab/ct-snap-loop.sh`). Narrowed without Proxmox
+(`scripts/pvelab/nbd-rollback-repro.sh live`, owfsctl + nbd-client): a
+snapshot taken while a stripe volume is mapped through owfs-nbd misses
+writes that owfs-nbd had already acknowledged as flushed (they were in the
+write-ahead log, not yet in the stripes); a rollback also left that log for
+the next writer to replay. `owfs-seg` (segments/ublk) and VMs were not
+affected. Fixed on stripes (`1e84b99`: snapshot and rollback run as the
+writer and fold the log into the stripes first). On phase2 `7fa7f2a` +
+stripes `4671095`: `live` repro 3/3, `ct-snap-loop` 5/5 on both storages,
+full matrix **52/52** (`/var/lib/pvelab/results/20261204-155740/`).
+
