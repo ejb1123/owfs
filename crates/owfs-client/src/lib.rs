@@ -670,21 +670,6 @@ impl Client {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quorum_validation() {
-        let l = StripeLayout::new(4, 2, 4096).unwrap();
-        assert_eq!(WriteQuorum::All.required(&l), 6);
-        assert_eq!(WriteQuorum::DataPlus(1).required(&l), 5);
-        assert!(WriteQuorum::DataPlus(0).validate(&l).is_err());
-        assert!(WriteQuorum::DataPlus(3).validate(&l).is_err());
-        assert!(WriteQuorum::DataPlus(2).validate(&l).is_ok());
-    }
-}
-
 /// How long writes ride out unavailable nodes (a chunk server or metadata
 /// server restarting during a rolling upgrade, a brief network blip) before
 /// the error reaches the guest, like a SAN path timeout.
@@ -707,3 +692,18 @@ pub fn set_write_patience(d: Duration) {
 }
 
 static PATIENCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quorum_validation() {
+        let l = StripeLayout::new(4, 2, 4096).unwrap();
+        assert_eq!(WriteQuorum::All.required(&l), 6);
+        assert_eq!(WriteQuorum::DataPlus(1).required(&l), 5);
+        assert!(WriteQuorum::DataPlus(0).validate(&l).is_err());
+        assert!(WriteQuorum::DataPlus(3).validate(&l).is_err());
+        assert!(WriteQuorum::DataPlus(2).validate(&l).is_ok());
+    }
+}

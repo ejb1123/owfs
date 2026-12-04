@@ -204,12 +204,10 @@ async fn no_majority_no_writes() {
     // It must step down (can't reach a majority) and refuse writes promptly
     // rather than acknowledging something that can never commit.
     let t = Instant::now();
-    loop {
-        match c.svc(survivor).create(ROOT, "lost", 0o644).await {
-            Err(MetaError::NotLeader(_)) => break,
-            Ok(_) => panic!("write acknowledged without a majority"),
-            Err(e) => panic!("unexpected {e}"),
-        }
+    match c.svc(survivor).create(ROOT, "lost", 0o644).await {
+        Err(MetaError::NotLeader(_)) => {}
+        Ok(_) => panic!("write acknowledged without a majority"),
+        Err(e) => panic!("unexpected {e}"),
     }
     assert!(t.elapsed() < Duration::from_secs(16));
     assert!(matches!(c.svc(survivor).config().await, Err(MetaError::NotLeader(_))), "no stale reads either");
