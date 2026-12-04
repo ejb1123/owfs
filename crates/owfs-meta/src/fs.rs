@@ -1012,6 +1012,7 @@ impl Op {
             Op::Rename2 { .. } => "rename2",
             Op::Orphan { .. } => "orphan",
             Op::Reap { .. } => "reap",
+            Op::SetRemoteBase { .. } => "set_remote_base",
         }
     }
 }
