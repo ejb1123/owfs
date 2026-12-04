@@ -20,7 +20,7 @@ LIB=$PREFIX/owfs/lib
 JOBS=${JOBS:-16}
 
 need=()
-for p in build-essential python3 bison flex perl pkg-config libgnutls28-dev zlib1g-dev libtirpc-dev libpopt-dev libicu-dev libacl1-dev libattr1-dev; do
+for p in build-essential python3 bison flex perl pkg-config libgnutls28-dev zlib1g-dev libtirpc-dev libpopt-dev libicu-dev libacl1-dev libattr1-dev libparse-yapp-perl; do
   dpkg -s "$p" >/dev/null 2>&1 || need+=("$p")
 done
 if [ ${#need[@]} -gt 0 ]; then
@@ -78,12 +78,12 @@ export LDFLAGS="-L$LIB -Wl,-rpath,$LIB"
 if [ ! -f bin/c4che/default_cache.py ] || [ "${RECONFIGURE:-0}" = 1 ]; then
   ./configure --prefix="$PREFIX" --without-ad-dc --without-ads --without-ldap --without-pam \
     --without-systemd --without-libarchive --disable-cups --disable-iprint --without-quotas \
-    --without-json --disable-python --without-winbind --without-gpgme \
-    --with-shared-modules='!vfs_snapper' -j "$JOBS" >configure.log 2>&1 \
+    --without-json --disable-python --without-winbind --without-gpgme --without-ldb-lmdb \
+    --with-shared-modules='!vfs_snapper,vfs_owfs' -j "$JOBS" >configure.log 2>&1 \
     || { tail -40 configure.log; exit 1; }
 fi
 grep -q "HAVE_LIBOWFS_GW" bin/default/include/config.h || { grep -i owfs configure.log | tail; echo "libowfs_gw not found by configure"; exit 1; }
 make -j "$JOBS" >build.log 2>&1 || { grep -E "error|Error" build.log | head -30; tail -20 build.log; exit 1; }
 make install >install.log 2>&1 || { tail -20 install.log; exit 1; }
-ls -la "$PREFIX/lib/samba/vfs/owfs.so" "$PREFIX/sbin/smbd"
+ls -la "$PREFIX/lib/vfs/owfs.so" "$PREFIX/sbin/smbd"
 echo "samba $VER with vfs_owfs installed in $PREFIX"

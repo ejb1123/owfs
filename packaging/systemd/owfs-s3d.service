@@ -1,0 +1,25 @@
+[Unit]
+Description=owfs S3 gateway (buckets are directories in an owfs filesystem)
+Documentation=file:///usr/share/doc/owfs/README.md
+After=network-online.target owfs-meta.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/owfs/owfs.env
+# Runs as root: it reads the cluster token (/etc/owfs/token, 0600) and the
+# S3 users file (/etc/owfs/s3d-users, 0600), then acts as each user's
+# uid/gid. Listens on 127.0.0.1:9000 unless OWFS_S3D_ARGS sets --listen;
+# put TLS in front (a reverse proxy) before exposing it.
+ExecStart=/usr/bin/owfs-s3d --backend ${OWFS_GW_BACKEND} --credentials /etc/owfs/s3d-users $OWFS_S3D_ARGS
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
