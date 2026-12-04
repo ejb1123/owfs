@@ -395,11 +395,15 @@ fn main() {
     if std::env::var_os("RUST_LOG").is_some() {
         tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
     }
-    let nodes = env("NODES", 9);
+    let nodes: usize = env("NODES", 9);
     let (k, m): (u8, u8) = (env("K", 3), env("M", 2));
     let vol = env::<u64>("VOL_MB", 4096) << 20;
-    // Written data spreads over the nodes; leave room for rewrites.
-    let auto = (vol * (k + m) as u64 / k as u64 / nodes as u64) * 3 + (256 << 20);
+    // Written data spreads over the nodes; leave room for rewrites. The
+    // last phase has 4 nodes dead, and the survivors must hold a shard of
+    // every group (sized for 9 nodes, 3+2 needed 1.5 GiB on 1.4 GiB drives:
+    // the "two" rebuild stuck on full drives).
+    let alive = nodes.saturating_sub(4).max((k + m) as usize) as u64;
+    let auto = (vol * (k + m) as u64 / k as u64 / alive) * 3 + (256 << 20);
     let cfg = Cfg {
         nodes,
         k,
