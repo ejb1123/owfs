@@ -39,6 +39,8 @@ use std::time::{Duration, Instant};
 
 mod drain;
 pub use drain::{DrainReport, DRAIN_HOLDER};
+pub mod eject;
+pub use eject::{EjectConfig, EjectReport};
 
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
@@ -129,6 +131,9 @@ pub struct Manager {
     /// Per-file data clients: every file is repaired and moved with its own
     /// layout (16+2 next to 4+2). Cleared each pass.
     files: tokio::sync::Mutex<FileClients>,
+    /// Drive health history and auto-eject state (eject.rs).
+    eject: eject::EjectState,
+    eject_cfg: eject::EjectConfig,
 }
 
 impl Manager {
@@ -146,6 +151,8 @@ impl Manager {
             orphan_seen: HashMap::new(),
             files: tokio::sync::Mutex::new(FileClients::new(data.clone())),
             data,
+            eject: Default::default(),
+            eject_cfg: Default::default(),
         })
     }
 

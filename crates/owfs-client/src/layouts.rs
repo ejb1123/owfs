@@ -154,7 +154,7 @@ mod tests {
         assert_eq!((wide.layout().data_shards(), wide.layout().parity_shards(), wide.layout().chunk_size()), (16, 2, 16384));
         assert_eq!(wide.quorum, WriteQuorum::DataPlus(2));
         // Shared node table: an update through one is seen by the other.
-        base.update_nodes(&[owfs_meta::fs::NodeInfo { id: 7, url: "http://b:2".into(), state: owfs_meta::fs::NodeState::Up, draining: false, domain: String::new() }]);
+        base.update_nodes(&[owfs_meta::fs::NodeInfo { id: 7, url: "http://b:2".into(), state: owfs_meta::fs::NodeState::Up, draining: false, domain: String::new(), drive: None, eject: None, hold: false }]);
         assert!(wide.nodes.read().unwrap().urls.contains_key(&7));
         // Same layout: same client config; unsupported layout: an error.
         assert_eq!(*base.for_layout(&meta_layout(base.layout())).unwrap().layout(), *base.layout());
