@@ -679,6 +679,29 @@ incremental from metadata diffs, restore, verify, prune). Cluster level 12
 ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
 Clients read released data straight from S3 (`owfs_client::tier`, LRU
 cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.
+**Protocol gateways, round 2 (agent gateway):** NFSv3 locking (NLM v4 with
+blocked-lock GRANTED callbacks, FREE_ALL, NSM SM_NOTIFY in and out, grace
+for reclaims with `--state-dir`) and a portmapper/rpcbind responder
+(`--portmap`, `--register`). SMB: Samba 4.23.6 built with `vfs_owfs`
+(`scripts/gateway/build-samba.sh`, under /var/lib/gateway, smbd on
+127.0.0.1); smbclient and the kernel CIFS client pass. `owfs-posixvfs`
+adapts posixfs's `PosixFs` (per-inode I/O handles revalidated against the
+change counter, so S3 sees other gateways' writes at once; protocol opens
+are real opens; lock owners encode (client, owner)). `--backend
+owfs:<meta>[#fs]` in owfs-nfsd, owfs-s3d and libowfs_gw.
+`scripts/gateway/cluster-e2e.sh` runs the NFS (v3, v4.1, v4.2), S3 (boto3)
+and SMB (smbclient, cifs) client suites on a private 4+2 cluster: all pass.
+Workspace: 260 tests green.
+
+**Protocol gateways, round 3 (agent gateway):** packaging. `owfs-nfsd.service`
+and `owfs-s3d.service` (disabled by default; `OWFS_GW_BACKEND`,
+`OWFS_NFSD_ARGS`, `OWFS_S3D_ARGS` in owfs.env; exports in
+/etc/owfs/nfs-exports, S3 users in /etc/owfs/s3d-users), `--exports-file`
+for owfs-nfsd, clean shutdown on SIGTERM (and rpcbind unregistration) for
+both daemons. The owfs deb carries owfs-nfsd, owfs-s3d, libowfs_gw.so and
+owfs_gw.h; vfs_owfs (GPLv3) stays a separate build against the site's
+Samba (`packaging/etc/smb.conf.owfs.example`). `scripts/gateway/packaging-check.sh`.
+
 **Offbox round 1 (clients off the storage server):** the benchmark scripts
 can put clients elsewhere: `scripts/bench-clients.sh` (sourced by
 bench-cpu.sh and bench-aggregate.sh, defaults unchanged) runs ublk + fio on

@@ -7,6 +7,8 @@ pub mod mount;
 pub mod nfs3;
 pub mod nfs4;
 pub mod nfs4attr;
+pub mod nlm;
+pub mod portmap;
 pub mod rpc;
 pub mod xdr;
 
@@ -24,6 +26,9 @@ pub struct NfsServer<V: Vfs> {
     pub(crate) write_verf: [u8; 8],
     pub(crate) v4: nfs4::V4,
     pub(crate) pseudo: nfs4::Pseudo,
+    pub(crate) nlm: nlm::Nlm,
+    /// Where NFS/MOUNT/NLM listen (for portmapper answers).
+    addr: std::sync::Mutex<Option<std::net::SocketAddr>>,
 }
 
 /// Options beyond the exports.
@@ -31,8 +36,12 @@ pub struct NfsServer<V: Vfs> {
 pub struct Options {
     /// Where NFSv4 client records live, so clients can reclaim opens and
     /// locks after a restart (grace period). Without it, a restart loses
-    /// NFSv4 state like a server that forgot its clients.
+    /// NFSv4 state like a server that forgot its clients. Also holds the
+    /// NLM host list and NSM state number (NFSv3 lock recovery).
     pub state_dir: Option<PathBuf>,
+    /// Port of the clients' portmappers for NLM callbacks and SM_NOTIFY
+    /// (0 = 111; tests use another).
+    pub client_portmap_port: u16,
 }
 
 impl<V: Vfs> NfsServer<V> {
@@ -76,7 +85,20 @@ impl<V: Vfs> NfsServer<V> {
         for kids in pseudo.children.values_mut() {
             kids.sort();
         }
-        Ok(NfsServer { vfs, exports, write_verf: rand::random(), v4: nfs4::V4::new(opts.state_dir), pseudo })
+        Ok(NfsServer {
+            vfs,
+            exports,
+            write_verf: rand::random(),
+            v4: nfs4::V4::new(opts.state_dir.clone()),
+            pseudo,
+            nlm: nlm::Nlm::new(opts.state_dir, if opts.client_portmap_port == 0 { 111 } else { opts.client_portmap_port }),
+            addr: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Tell the server where it listens, so its portmapper answers point there.
+    pub fn set_addr(&self, addr: std::net::SocketAddr) {
+        *self.addr.lock().unwrap() = Some(addr);
     }
 
     pub fn exports(&self) -> &[Export] {
@@ -96,6 +118,23 @@ impl<V: Vfs> rpc::Service for NfsServer<V> {
             (nfs3::PROGRAM, _) => Reply::ProgMismatch(3, 4),
             (mount::PROGRAM, 3) => self.mount3(&call).await,
             (mount::PROGRAM, _) => Reply::ProgMismatch(3, 3),
+            (nlm::PROGRAM, 4) => self.nlm4(&call).await,
+            (nlm::PROGRAM, _) => Reply::ProgMismatch(4, 4),
+            (nlm::NSM_PROGRAM, 1) => self.nsm1(&call).await,
+            (nlm::NSM_PROGRAM, _) => Reply::ProgMismatch(1, 1),
+            (portmap::PROGRAM, 2..=4) => {
+                let addr = *self.addr.lock().unwrap();
+                match addr {
+                    Some(a) => {
+                        // Answer with the address the client reached us on
+                        // when we listen on a wildcard.
+                        let ip = if a.ip().is_unspecified() { call.local.map(|l| l.ip()).unwrap_or(a.ip()) } else { a.ip() };
+                        portmap::answer(&call, ip, a.port())
+                    }
+                    None => Reply::ProgUnavail,
+                }
+            }
+            (portmap::PROGRAM, _) => Reply::ProgMismatch(2, 4),
             _ => Reply::ProgUnavail,
         }
     }
