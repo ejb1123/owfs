@@ -653,6 +653,17 @@ that timed out give up instead of dialing in turn. Refused connections
 handshake in time, breaker fails fast/probes/closes, refused connections
 don't trip it.
 
+## 2026-12-04 latency: W4 rerun after the wire circuit breaker
+- failbench: each case in its own process (leftover servers/proxies of a
+  case had healthy nodes marked Down in the next one); the lease ticker
+  starts before the fill; opt-in task dump of a hung request (`taskdump`
+  feature).
+- The indefinite segments FUA-write hang under a blackholed node is gone
+  since perf's 31fbb1c; blackhole costs are now 3 s (reads) and 10.1 s
+  (writes). Where the 10 s go and the proposals (quorum-and-grace segment
+  puts, no write-back under the cache write lock, hedged reads):
+  benchmarks.md "Node failure as seen by a client".
+
 **Drive health gets the store's counters (perf, D1).** The chunk server
 now feeds `DriveState::set_io_source` from `store::IoWindow`: device read
 and write op counts and p50/p99 over the last minute (diffed from the
@@ -663,3 +674,13 @@ the eject policy's store triggers, now have data outside tests. Test:
 `io_window_reports_only_the_last_window`. Also: `v3::replay_scales` checks
 its 5 s bound only in optimized builds (a debug build on the loaded server
 took 7-8 s).
+
+## 2026-12-04 latency: qd-1 breakdown on the live cluster
+- `LAT=1 scripts/bench-latency.sh` against phase2 ebc931a (which carries
+  owfs_core::lat; nothing deployed). Segments 4k read 181 µs: drive 94,
+  software 87 (wire+network 19, server 17, io engine 16, ublk 17, kernel
+  11, session 7). 4k FUA write 178 µs: store put 60 (write then flush),
+  wire 34, waiting for the 5th shard 32, ublk 20, server 16.
+- Instrumentation overhead within noise (+0.7 % on read4k).
+- Seven proposals routed to owners; benchmarks.md "qd-1 latency breakdown",
+  perf-plan row 7.
