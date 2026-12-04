@@ -102,6 +102,23 @@ servers). Fails on any thread left in D state, any server that doesn't exit,
 or any device left behind. Never test teardown by `kill -9` of an owfs-ublk
 server: an orphaned device wedges the kernel until a reboot.
 
+## Latency: benchmarks and per-stage timing
+
+- `scripts/bench-latency.sh`: qd-1 fio through ublk on the shared cluster
+  (segments and stripes, RDMA and TCP, 4k/64k reads and writes, write+fsync,
+  O_DSYNC, reads of never-written blocks). Run with `remote.sh bench`.
+- `examples/latbench.rs` + `scripts/bench-latency-session.sh`: the same
+  requests against a volume `Session` with no block device in front.
+- `examples/failbench.rs`: what a client sees when a chunk server is killed
+  or goes silent (in-process cluster behind fault proxies; W4).
+- `owfs_core::lat`: per-stage histograms, off by default. On with
+  `OWFS_LATENCY=1`, or in running daemons while `/run/owfs/latency/enable`
+  exists (each process then writes `<comm>.<pid>.json` there every second).
+  `scripts/lat-report.py diff BEFORE AFTER [requests]` prints µs per request
+  per stage and process type; `LAT=1` on the bench scripts does it per job.
+  Tests: `owfs-core` lat unit tests, `owfs-volume/tests/latency.rs` (every
+  layer records; stages nest).
+
 ## End-to-end (real processes)
 
 On the dev server: `scripts/remote.sh e2e volumes|heal|ha|fuse` (release
