@@ -83,12 +83,16 @@ where
     let cs = layout.chunk_size();
     let mut shards: Vec<Vec<u8>> = (0..layout.width())
         .map(|i| {
-            let mut s = vec![0u8; cs];
-            if i < layout.data_shards() {
-                let start = (i * cs).min(data.len());
-                let end = ((i + 1) * cs).min(data.len());
-                s[..end - start].copy_from_slice(&data[start..end]);
+            if i >= layout.data_shards() {
+                return vec![0u8; cs]; // parity, filled by the codec
             }
+            // Copy, then zero only the padding: zero-filling the whole shard
+            // first would be a second pass over every byte written.
+            let start = (i * cs).min(data.len());
+            let end = ((i + 1) * cs).min(data.len());
+            let mut s = Vec::with_capacity(cs);
+            s.extend_from_slice(&data[start..end]);
+            s.resize(cs, 0);
             s
         })
         .collect();
@@ -143,6 +147,20 @@ mod tests {
         let shards = encode_stripe(&l, &data).unwrap();
         let back = decode_stripe(&l, shards.into_iter().map(Some).collect(), data.len()).unwrap();
         assert_eq!(back, data);
+    }
+
+    #[test]
+    fn data_shards_are_the_data_zero_padded() {
+        let l = StripeLayout::new(4, 2, 4096).unwrap();
+        let data = sample(10_000); // shards 0-1 full, 2 partial, 3 empty
+        let shards = encode_stripe(&l, &data).unwrap();
+        let mut padded = data.clone();
+        padded.resize(4 * 4096, 0);
+        for (i, s) in shards.iter().take(4).enumerate() {
+            assert_eq!(s.len(), 4096);
+            assert_eq!(&s[..], &padded[i * 4096..(i + 1) * 4096], "data shard {i}");
+        }
+        assert!(shards.iter().all(|s| s.len() == 4096));
     }
 
     #[test]

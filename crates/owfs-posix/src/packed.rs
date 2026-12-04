@@ -222,14 +222,19 @@ pub(crate) struct PackedFile {
     /// Re-fetch the map before every read: other clients may write
     /// meanwhile and nothing (no cache grant) would tell us.
     refetch: bool,
+    /// Empty in metadata and nothing committed by us yet: may still become
+    /// striped (a big sequential write, see `FileData::write`).
+    fresh: bool,
+    /// Dirty stripes for the striped cache, if it switches.
+    stripe_dirty: usize,
 }
 
 impl PackedFile {
-    async fn open(p: Arc<Packer>, ino: u64, size: u64) -> Result<Self> {
+    async fn open(p: Arc<Packer>, ino: u64, size: u64, stripe_dirty: usize) -> Result<Self> {
         // Size 0: no extents (truncate drops them all, every FileWrite sets
         // the size), so no map to fetch: a create costs one round trip less.
         let map = if size == 0 { BTreeMap::new() } else { p.meta.file_map(ino).await?.into_iter().collect() };
-        Ok(Self { p, ino, size, map, dirty: BTreeMap::new(), refetch: false })
+        Ok(Self { p, ino, fresh: size == 0 && map.is_empty(), size, map, dirty: BTreeMap::new(), refetch: false, stripe_dirty })
     }
 
     async fn reload_map(&mut self) -> Result<()> {
@@ -342,6 +347,7 @@ impl PackedFile {
         .await;
         match r {
             Ok(exts) => {
+                self.fresh = false;
                 for (blk, e) in exts {
                     self.unmap(blk, blk + e.len as u64);
                     self.map.insert(blk, e);
@@ -375,6 +381,23 @@ impl PackedFile {
         }
     }
 
+    /// The buffered data, as a striped cache of the (still empty) file.
+    async fn to_stripes(&mut self) -> Result<StripeCache> {
+        let mut sc = StripeCache::open(self.p.meta.clone(), self.p.data.clone(), self.ino, true, self.stripe_dirty).await?;
+        for (b, v) in std::mem::take(&mut self.dirty) {
+            let off = b * B;
+            let n = (self.size.saturating_sub(off)).min(B) as usize;
+            if n > 0 {
+                sc.write(off, &v[..n]).await?;
+            }
+        }
+        if sc.size() < self.size {
+            // A size set by a hole at the end (truncate up, nothing written there).
+            sc.truncate(self.size).await?;
+        }
+        Ok(sc)
+    }
+
     async fn truncate(&mut self, size: u64) -> Result<()> {
         let nb = size.div_ceil(B);
         self.dirty.split_off(&nb);
@@ -393,6 +416,7 @@ impl PackedFile {
         self.flush().await?;
         let req = PosixReq::SetAttrs { ino: self.ino, mode: None, uid: None, gid: None, size: Some(size), atime: None, mtime: None };
         self.p.meta.posix(req).await?;
+        self.fresh = false;
         self.unmap(nb, u64::MAX);
         self.size = size;
         Ok(())
@@ -418,7 +442,7 @@ impl FileData {
                 None => meta.inode(ino).await?,
             };
             if i.seg.is_none() && i.wal.is_none() && i.origin.is_none() && i.crypt.is_none() {
-                let f = PackedFile::open(p.clone(), ino, i.size).await?;
+                let f = PackedFile::open(p.clone(), ino, i.size, max_dirty).await?;
                 // An empty map with a size: a striped file (or a sparse one,
                 // which may as well stay striped).
                 if !f.map.is_empty() || i.size == 0 {
@@ -463,7 +487,18 @@ impl FileData {
         }
     }
 
+    /// A file that was empty and would now write back its first full
+    /// buffer (8 MiB) is a big sequential write: it becomes striped before
+    /// anything of it is committed packed (no conversion needed later; big
+    /// files don't fill metadata with extents). Smaller files, and files
+    /// that grow slowly, stay packed.
     pub(crate) async fn write(&mut self, off: u64, data: &[u8]) -> Result<()> {
+        if let Self::Packed(f) = self {
+            if f.fresh && f.dirty.len() + data.len().div_ceil(BU) >= PACKED_MAX_DIRTY {
+                let sc = f.to_stripes().await?;
+                *self = Self::Stripes(sc);
+            }
+        }
         match self {
             Self::Stripes(c) => Ok(c.write(off, data).await?),
             Self::Packed(f) => f.write(off, data).await,

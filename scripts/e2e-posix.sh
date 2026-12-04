@@ -17,6 +17,9 @@ W=/tmp/owfs-posix-$USER
 MNT=$W/mnt
 BASE=${OWFS_POSIX_PORT:-17460}
 export OWFS_TOKEN=$(head -c 24 /dev/urandom | base64)
+# WRITEBACK=1: mount with the kernel writeback cache.
+FUSE_FLAGS=""
+[ "${WRITEBACK:-0}" = 1 ] && FUSE_FLAGS="--writeback-cache"
 PIDS=()
 
 cleanup() {
@@ -76,7 +79,7 @@ $BIN/owfs-meta --listen 127.0.0.1:$BASE --device $W/meta.img --format "${CS[@]}"
 PIDS+=($!)
 wait_http "http://127.0.0.1:$BASE/config" || { echo "metadata server did not start"; tail $W/meta.log; exit 1; }
 
-sudo env OWFS_TOKEN="$OWFS_TOKEN" $BIN/owfs-fuse --meta http://127.0.0.1:$BASE --allow-other "$MNT" >$W/fuse.log 2>&1 &
+sudo env OWFS_TOKEN="$OWFS_TOKEN" $BIN/owfs-fuse --meta http://127.0.0.1:$BASE --allow-other $FUSE_FLAGS "$MNT" >$W/fuse.log 2>&1 &
 FUSE_PID=$!
 for _ in $(seq 100); do mountpoint -q "$MNT" && break; sleep 0.1; done
 mountpoint -q "$MNT" || { echo "mount did not appear"; tail $W/fuse.log; exit 1; }
@@ -85,12 +88,18 @@ echo "mounted $MNT (fuse pid $FUSE_PID)"
 # Two mounts (W7: reader caching revoked by the first write elsewhere).
 MNT2=$W/mnt2
 mkdir -p "$MNT2"
-sudo env OWFS_TOKEN="$OWFS_TOKEN" $BIN/owfs-fuse --meta http://127.0.0.1:$BASE --allow-other "$MNT2" >$W/fuse2.log 2>&1 &
+sudo env OWFS_TOKEN="$OWFS_TOKEN" $BIN/owfs-fuse --meta http://127.0.0.1:$BASE --allow-other $FUSE_FLAGS "$MNT2" >$W/fuse2.log 2>&1 &
 FUSE2_PID=$!
 for _ in $(seq 100); do mountpoint -q "$MNT2" && break; sleep 0.1; done
 two_ok=1
 w7() { if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1: got [$2], want [$3]"; two_ok=0; fi; }
 echo "== two mounts"
+if [ "${WRITEBACK:-0}" = 1 ]; then
+  # A writeback-cache mount keeps a cached file's size (the kernel ignores
+  # the server's), so cross-mount rewrites aren't coherent: documented,
+  # not checked.
+  echo "  skip (writeback cache: single-client mode)"
+else
 echo v1 | sudo tee "$MNT/shared" >/dev/null
 w7 "second mount reads" "$(sudo cat "$MNT2/shared")" v1
 w7 "cached read" "$(sudo cat "$MNT2/shared")" v1
@@ -100,6 +109,7 @@ sudo bash -c "exec 3<'$MNT2/shared'; read -r a <&3; echo v3-held | tee '$MNT/sha
 w7 "reader holding the file open sees the new data" "$(cat $W/held.txt)" v3-held
 for i in $(seq 20); do echo "round $i" | sudo tee "$MNT/shared" >/dev/null; got=$(sudo cat "$MNT2/shared"); [ "$got" = "round $i" ] || break; done
 w7 "20 alternating write/read rounds" "$got" "round 20"
+fi
 sudo fusermount3 -u "$MNT2" 2>/dev/null; sudo kill $FUSE2_PID 2>/dev/null
 
 TESTS=("$@")
