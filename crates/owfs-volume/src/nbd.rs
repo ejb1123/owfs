@@ -327,6 +327,11 @@ where
         let mut next_renew = tokio::time::Instant::now() + RENEW_EVERY;
         let reply = |res: Result<(), ClientError>, handle: u64| (res.err().map_or(0, |e| errno(&e)), handle, Vec::new());
 
+        // The size as last seen here: volumes only grow, so a request past
+        // it is the only one that needs to look again (the kernel grew the
+        // device after `owfsctl volume resize`, NBD_SET_SIZE). Kept locally
+        // so the command loop never waits on the cache lock for it.
+        let mut known_size = session.size().await;
         let result: io::Result<()> = async {
             loop {
                 while reads.try_join_next().is_some() {}
@@ -358,6 +363,14 @@ where
                     return Err(proto(format!("request of {len} bytes exceeds maximum")));
                 }
                 let fua = flags & CMD_FLAG_FUA != 0;
+                if matches!(typ, CMD_READ | CMD_WRITE | CMD_TRIM | CMD_WRITE_ZEROES)
+                    && off.saturating_add(len as u64) > known_size
+                {
+                    if let Err(e) = session.refresh_size().await {
+                        tracing::warn!(volume = %session.name(), error = %e, "nbd: size refresh failed");
+                    }
+                    known_size = session.size().await;
+                }
 
                 match typ {
                     CMD_READ => {

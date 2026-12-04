@@ -20,6 +20,10 @@
 #   IP       chunk-server address (172.16.1.12: RDMA-capable)
 #   PERF=1   top symbols per job (perf record on this cluster's processes)
 set -euo pipefail
+# The shared RDMA client pool (default since rdma 87e7215) starves one NBD
+# server carrying several volumes (BOARD 2026-12-04): per-connection pools
+# until that's fixed. Override with OWFS_RDMA_SHARED=1.
+export OWFS_RDMA_SHARED=${OWFS_RDMA_SHARED:-0}
 N=${1:-8}
 IP=${IP:-172.16.1.12}
 SIZE=${SIZE:-2G}

@@ -1168,12 +1168,17 @@ impl StripeCache {
                         self.durable = self.durable.max(cut);
                         return Ok(());
                     }
-                    Err(e) => {
-                        for w in written.iter().filter(|w| w.version != 0) {
-                            let _ = self.data.delete_stripe(ino, w.stripe, w.version, &w.nodes).await;
-                        }
-                        e
-                    }
+                    // Never delete the versions here. An error doesn't mean
+                    // the commit wasn't applied: the reply may have been lost
+                    // (leader crash after apply, a partition, the request
+                    // timeout), and the client retries timed-out requests, so
+                    // even a refusal may answer a retry of an applied one. If
+                    // it was applied, the inode points at these versions and
+                    // its log mark has released the log records: deleting
+                    // them would lose acknowledged writes (durability.md 6a).
+                    // Unreferenced, they are orphans the manager collects
+                    // after its grace period; the batch is rewritten below.
+                    Err(e) => e,
                 }
             }
         };

@@ -434,7 +434,10 @@ impl MetaClient {
     /// Commit newly written stripe versions (the commit point of a write).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, ClientError> {
         owfs_fault::point("meta.commit").map_err(fault)?;
-        self.post("/commit", &req).await
+        let m = self.post("/commit", &req).await?;
+        // Applied, but the caller sees an error: a lost reply (tests).
+        owfs_fault::point("meta.commit.reply").map_err(fault)?;
+        Ok(m)
     }
 }
 

@@ -482,3 +482,18 @@ returning other bytes under a valid id (misdirected or lost writes), which
 the store's own block CRCs can't. Cost: one hardware CRC pass over the
 shards on write and over the shards read. Test:
 `writeback::shard_crcs_in_metadata_catch_misdirected_and_lost_writes`.
+
+**Stripes: an applied commit whose reply was lost no longer loses data
+(durability.md 6a, found by chaos).** `commit_oldest` deleted the batch's
+stripe versions on any commit error; if the commit had been applied (the
+reply lost, or a retried request refused after the first one applied), the
+inode pointed at deleted versions and the log mark had released the log
+records. It now never deletes on a commit error: the versions are orphans
+for the manager unless metadata references them, and the batch is rewritten.
+Failpoint `meta.commit.reply` (applied, then an error); test
+`writeback::applied_commit_with_lost_reply_keeps_its_versions`.
+
+**NBD picks up a grown volume.** A request past the size the server knew
+(the kernel grew the device after `owfsctl volume resize`) refreshes the
+size once before it's served (csi online expansion on NBD). Test
+`nbd::grown_volume_is_served_past_its_old_end`.

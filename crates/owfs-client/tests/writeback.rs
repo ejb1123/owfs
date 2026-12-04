@@ -195,3 +195,34 @@ async fn shard_crcs_in_metadata_catch_misdirected_and_lost_writes() {
     assert!(!present[1], "garbled shard flagged: {present:?}");
     assert_eq!(dc.integrity_mismatches() - before, 2);
 }
+
+/// A write-back commit that the metadata service applied but whose reply
+/// the client never saw (durability.md 6a): the client must not delete the
+/// versions it wrote, since the inode now points at them. Before the fix,
+/// a fresh reader found the stripes' shards gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applied_commit_with_lost_reply_keeps_its_versions() {
+    use owfs_fault::{Action, Rule};
+    let _g = owfs_fault::serial();
+    let c = Cluster::start().await;
+    let meta = MetaClient::new(&c.meta_url).unwrap();
+    let ino = meta.create(ROOT, "lost-reply", 0o644).await.unwrap().inode.unwrap().ino;
+    let data: Vec<u8> = (0..2 * STRIPE / CS).flat_map(|i| pattern(CS, 300 + i as u64)).collect();
+
+    let mut w = c.cache(ino, 16).await;
+    w.write(0, &data).await.unwrap();
+    owfs_fault::cfg("meta.commit.reply", Rule::new(Action::Error).times(1));
+    assert!(w.destage().await.is_err(), "the lost reply surfaces as an error");
+    assert_eq!(owfs_fault::fired("meta.commit.reply"), 1);
+    let applied = meta.stripes(ino).await.unwrap();
+    assert_eq!(applied.len(), 2, "the commit was applied: {applied:?}");
+
+    // What metadata points at must still be readable by someone else.
+    let r = c.cache(ino, 16).await;
+    assert!(r.read(0, data.len() as u64).await.unwrap() == data, "applied versions were deleted");
+
+    // The writer still holds the batch and writes it back again.
+    w.destage().await.unwrap();
+    let r = c.cache(ino, 16).await;
+    assert!(r.read(0, data.len() as u64).await.unwrap() == data);
+}
