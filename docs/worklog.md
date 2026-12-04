@@ -50,6 +50,18 @@ the previous writer's epoch. Range and degraded reads, shard rebuild of a
 file-log epoch tested on a 7-node cluster. owfs-posix doesn't write through
 it yet (next).
 
+**SPDK backend (K2, spdk agent, round 1):** new crate `owfs-spdk`: a
+polled user-space NVMe `IoQueue` (one qpair per engine driver thread, DMA
+bounce pool, -ENOMEM backlog, failed-qpair handling) behind feature `spdk`
+on the chunk server (`--device spdk:trtype=PCIe,traddr=…` or NVMe/TCP).
+SPDK v26.09 built on the dev server under /var/lib/spdk; bindings are a C
+shim, linked statically. The whole chunk store suite passes on it against
+an `nvmf_tgt` malloc bdev over NVMe/TCP (`scripts/spdk-test.sh`), as do new
+engine tests incl. target loss. Two bugs found on the way: a DPDK duplicate
+`--no-telemetry` argument kills the process at init, and DPDK's exit
+destructor unmapped memory under a running admin poller (exit barrier
+added). Next: benchmarks vs io_uring, then a drained real drive.
+
 **Latency, round 1 (gap 6):** qd-1 latency benchmark through ublk
 (`scripts/bench-latency.sh`) and without a block device (`latbench`);
 baseline on the shared cluster: segments + RDMA 172 µs per 4k read, 218 µs
@@ -534,6 +546,11 @@ the other 8 give the same storage CPU-s/GiB as shared CPUs (about 2.0 for
 large I/O, 2.8 for 4 KiB writes), and throughput rises 1–8%. The client
 side is half the CPU for large I/O and two thirds for 4 KiB writes
 (docs/benchmarks.md, "Clients on their own CPUs").
+A second pair on 2026-12-04 (phase2 ebc931a, with 4 KiB random reads)
+repeats it for large I/O (+8–9%) and finds the costly path: a 4 KiB random
+read costs about 41 µs of storage CPU (4× a write), and on 8 storage cores
+it loses 21% of its IOPS. The bench scripts now delete leftover volumes of
+their own names first (a run cut off by the reboot left 8 behind).
 
 
 **Wire client timeouts and circuit breaker (perf; W4 / chaos 4a).** A chunk
