@@ -2,6 +2,14 @@
 
 ## 2026-12-04
 
+**CSI: NBD volumes grow live.** With stripes' owfs-nbd change (it picks up
+a grown volume on the first request past its old end), the node plugin now
+connects NBD devices through the ioctl interface (`owfs-csi nbd-connect`,
+a host unit per volume; the kernel refuses NBD_SET_SIZE on netlink
+devices) and grows them in NodeExpand. k3s e2e on NBD: 26/26, including
+online expansion and a plugin restart under mounted volumes; ublk 26/26;
+csi-sanity 76/76 on both.
+
 **Cleaner v2 in steady state (cleaner agent):** before/after with
 `examples/steadybench` (docs/benchmarks.md): the v1 cleaner wedges within
 3–6 s of random overwrites at every fill; v2 sustains 107.5 / 51.1 / 17.8
