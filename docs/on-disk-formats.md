@@ -149,6 +149,7 @@ leader, and reports why.
 | 7 (`LEVEL_TENANCY`) | `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone`/`Link`/`Rename2` across filesystems |
 | 14 (`LEVEL_FS_KEYS`) | `FsSetKeys`; `Filesystem.crypt` = `{fmt: 1, keys: [{gen, provider, kek, wrapped (base64), retired}], encrypt_new}` (per-filesystem keys wrapped by the KMS, W9; omitted when unset) |
 | 12 (`LEVEL_TIERING`) | `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate`, `SetRemoteBase` (`SegLog.remote`: a mounted backup); `Inode.tier`, `SegLog.tiered`, `StripeLoc.tier`, `FsSnapshot.tier_targets` and `.tiered` (all serde-default, absent until used). A unit with a tier ref and an **empty node list** is released: its data is only in the object store |
+| 15 (`LEVEL_DRIVE`) | `SetNodeDrive`, `EjectNode`, `SetNodeHold`, `SetEjectPolicy` (drive health, auto-eject; docs/design-drive-health.md). `NodeInfo.drive` = `{model, serial, wwid, slot}`, `NodeInfo.eject` = `{reason, since}`, `NodeInfo.hold`; `FsSnapshot.eject_policy` = `{faulty, slow}`. All serde-default and omitted when unset/default, so existing snapshots encode as before. `EjectNode` with a reason sets `draining` (same `keep` check as `SetNodeDrain`); without one it clears both |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 

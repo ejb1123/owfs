@@ -1473,11 +1473,17 @@ impl Server {
                         let f: OnRequest = Box::new(move |conn: &Arc<Conn>, msg: Vec<u8>| {
                             let Role::Server { tasks, .. } = &conn.role else { return };
                             let (c, b, limit) = (conn.clone(), backend.clone(), limit.clone());
+                            let t = owfs_core::lat::start();
                             let mut tasks = tasks.lock().unwrap();
                             while tasks.try_join_next().is_some() {} // reap finished ones
                             tasks.spawn_on(
                                 async move {
-                                    if let Err(e) = handle(&c, &b, &msg, version, max_payload, limit.as_deref()).await {
+                                    use owfs_core::lat::{record, Stage};
+                                    record(Stage::SrvRdmaDispatch, t);
+                                    let t = owfs_core::lat::start();
+                                    let r = handle(&c, &b, &msg, version, max_payload, limit.as_deref()).await;
+                                    record(Stage::SrvRdmaTotal, t);
+                                    if let Err(e) = r {
                                         tracing::debug!(error = %e, "RDMA request failed");
                                     }
                                 },
