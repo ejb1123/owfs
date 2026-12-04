@@ -43,6 +43,12 @@ enum Cmd {
         /// Stay in the foreground (logs to stderr).
         #[arg(long)]
         foreground: bool,
+        /// Acknowledge writes only once they are durable in the cluster: the
+        /// device presents no volatile write cache (sysfs `write_cache` reads
+        /// "write through") and every write goes to the volume as FUA. Same
+        /// as the volume's write-through property or `OWFS_WRITE_THROUGH=1`.
+        #[arg(long)]
+        write_through: bool,
     },
     /// Remove a mapped device: `/dev/ublkbN` or `N`. Buffered writes are
     /// written back and the write lease is released before it goes.
@@ -59,8 +65,12 @@ enum Cmd {
 pub fn main() {
     let cli = Cli::parse();
     let code = match cli.cmd {
-        Cmd::Map { export, queues, depth, max_io, max_dirty, foreground } => {
+        Cmd::Map { export, queues, depth, max_io, max_dirty, foreground, write_through } => {
             let queues = queues.unwrap_or_else(default_queues);
+            if write_through {
+                // The session reads it too (the volume property's override).
+                std::env::set_var("OWFS_WRITE_THROUGH", "1");
+            }
             let opts = MapOpts { meta: cli.meta, export, queues, depth, max_io, max_dirty };
             if foreground {
                 init_logging();
@@ -117,7 +127,7 @@ fn background(o: MapOpts) -> i32 {
     cmd.args(["--meta", &o.meta, "map", &o.export, "--foreground"])
         .args(["--queues", &o.queues.to_string(), "--depth", &o.depth.to_string()])
         .args(["--max-io", &o.max_io.to_string(), "--max-dirty", &o.max_dirty.to_string()])
-        .env("OWFS_UBLK_READY_FD", "1")
+        .env("OWFS_UBLK_READY_FD", "1") // OWFS_WRITE_THROUGH is inherited
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(log);
@@ -280,9 +290,13 @@ fn serve(o: MapOpts) -> i32 {
     };
     let size = rt.block_on(session.size());
     let read_only = session.read_only();
+    let write_through = !read_only && write_through_env();
+    if write_through {
+        tracing::info!(export = %o.export, "write-through: no volatile cache, every write is FUA");
+    }
 
     // Queue threads spawn each request straight onto the runtime.
-    let spawner = Spawner { rt: rt.handle().clone(), session: session.clone() };
+    let spawner = Spawner { rt: rt.handle().clone(), session: session.clone(), write_through };
     // Device id, once the device exists (for online resize).
     let dev_id = Arc::new(std::sync::atomic::AtomicI32::new(-1));
     let ticker = {
@@ -372,7 +386,13 @@ fn serve(o: MapOpts) -> i32 {
     let tgt_init = move |dev: &mut UblkDev| {
         dev.set_default_params(size);
         let p = &mut dev.tgt.params;
-        p.basic.attrs |= libublk::sys::UBLK_ATTR_FUA;
+        if write_through {
+            // No volatile cache: the kernel sends neither FLUSH nor FUA, and
+            // every completion means durable (see Spawner::send).
+            p.basic.attrs &= !(libublk::sys::UBLK_ATTR_VOLATILE_CACHE | libublk::sys::UBLK_ATTR_FUA);
+        } else {
+            p.basic.attrs |= libublk::sys::UBLK_ATTR_VOLATILE_CACHE | libublk::sys::UBLK_ATTR_FUA;
+        }
         if read_only {
             p.basic.attrs |= libublk::sys::UBLK_ATTR_READ_ONLY;
         } else {
@@ -479,15 +499,30 @@ async fn handle(s: &Session, op: u32, off: u64, len: u32, fua: bool, data: &[u8]
     }
 }
 
+/// `OWFS_WRITE_THROUGH=1` (set by `map --write-through`, or by hand).
+fn write_through_env() -> bool {
+    std::env::var("OWFS_WRITE_THROUGH").is_ok_and(|v| v == "1" || v == "true")
+}
+
+/// FUA for one request: a write-through device makes every data-changing
+/// request durable before it completes; reads and flushes are unchanged.
+fn effective_fua(op: u32, fua: bool, write_through: bool) -> bool {
+    use libublk::sys::*;
+    fua || (write_through && matches!(op, UBLK_IO_OP_WRITE | UBLK_IO_OP_WRITE_ZEROES | UBLK_IO_OP_DISCARD))
+}
+
 /// Hands requests from queue threads to the tokio runtime.
 #[derive(Clone)]
 struct Spawner {
     rt: tokio::runtime::Handle,
     session: Arc<Session>,
+    /// Every write/zero/discard is FUA (the device has no volatile cache).
+    write_through: bool,
 }
 
 impl Spawner {
-    fn send(&self, req: Req) {
+    fn send(&self, mut req: Req) {
+        req.fua = effective_fua(req.op, req.fua, self.write_through);
         self.rt.spawn(run_req(self.session.clone(), req));
     }
 }
@@ -668,4 +703,22 @@ fn list() -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_fua;
+    use libublk::sys::{UBLK_IO_OP_DISCARD, UBLK_IO_OP_FLUSH, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE, UBLK_IO_OP_WRITE_ZEROES};
+
+    #[test]
+    fn write_through_makes_every_data_change_fua() {
+        for op in [UBLK_IO_OP_WRITE, UBLK_IO_OP_WRITE_ZEROES, UBLK_IO_OP_DISCARD] {
+            assert!(effective_fua(op, false, true), "op {op}");
+            assert!(!effective_fua(op, false, false), "op {op} write-back");
+            assert!(effective_fua(op, true, false), "op {op} kernel FUA kept");
+        }
+        for op in [UBLK_IO_OP_READ, UBLK_IO_OP_FLUSH] {
+            assert!(!effective_fua(op, false, true), "op {op}");
+        }
+    }
 }

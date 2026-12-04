@@ -129,11 +129,17 @@ shows a drive's format.
 sudo modprobe ublk_drv
 sudo owfs-ublk map vm-100-disk-0      # prints /dev/ublkbN; serves in the background
 sudo owfs-ublk map vm-100-disk-0@s1   # read-only snapshot
+sudo owfs-ublk map db-0 --write-through  # every write durable when it completes
 sudo owfs-ublk list
 sudo owfs-ublk unmap /dev/ublkb0      # writes back, releases the lease
 ```
 
-Faster than the kernel NBD client (see docs/benchmarks.md). Building needs
+Faster than the kernel NBD client (see docs/benchmarks.md). By default a
+device has a volatile write cache like a disk: writes are buffered until the
+kernel sends FLUSH/FUA (fsync). `--write-through` (or `OWFS_WRITE_THROUGH=1`,
+or the volume's write-through property) presents no volatile cache
+(`/sys/block/ublkbN/queue/write_cache` reads "write through") and makes every
+write FUA, for applications that don't fsync. Building needs
 libclang (`apt install libclang-dev`).
 
 ## Failure domains
