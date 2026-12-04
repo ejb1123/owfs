@@ -1,0 +1,66 @@
+# cargo-deny policy (https://embarkstudios.github.io/cargo-deny/).
+# owfs is LGPL-3.0-only: dependencies must be compatible with distributing
+# the combined work under it. Permissive licenses, MPL-2.0 (file-level weak
+# copyleft) and LGPL are fine; GPL-only, AGPL, SSPL and proprietary or
+# unlicensed crates are not. Run: cargo deny check
+# CI: the deny job in .github/workflows/ci.yml; `nix flake check` runs the
+# license/bans/sources part offline.
+
+[graph]
+# Every platform we ship or develop on.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "CC0-1.0",
+  "Unlicense",
+  "BSL-1.0",
+  "MPL-2.0",
+  "CDLA-Permissive-2.0",
+  "LGPL-3.0-only",
+]
+# Not allowed (deny is the default for anything not listed above):
+# GPL-2.0-only, GPL-3.0-*, AGPL-*, SSPL-1.0, BUSL-1.1, proprietary.
+
+# The workspace's own crates are LGPL-3.0-only (allowed above).
+
+[bans]
+multiple-versions = "allow" # duplicates are a size question, not a policy one
+# cargo-deny counts our own `path =` dependencies as wildcards because the
+# crates aren't marked publish = false; nothing is published to crates.io.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[advisories]
+# RUSTSEC advisories for crates in Cargo.lock; unmaintained only for direct
+# dependencies (transitive ones are their parents' call).
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+  # fuser: NULL operation list passed to libfuse's fuse_session_new. owfs-fuse
+  # builds fuser with default-features = false (pure-Rust mount, no libfuse
+  # linked), so the affected code isn't compiled. Drop this when owfs-fuse
+  # moves to a fuser release with the fix.
+  { id = "RUSTSEC-2021-0154", reason = "libfuse path not compiled (fuser default-features = false)" },
+]

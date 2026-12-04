@@ -132,7 +132,7 @@ fn owner_of(l: &owfs_posix::Lock) -> LockOwner {
 }
 
 fn range(start: u64, len: u64) -> (u64, u64) {
-    let end = if len == 0 { EOF } else { start.saturating_add(len - 1).min(EOF) };
+    let end = if len == 0 { EOF } else { start.saturating_add(len - 1) };
     (start, end)
 }
 

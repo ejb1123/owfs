@@ -83,6 +83,8 @@ fn errno(e: &ClientError) -> u32 {
     crate::session::errno(e) as u32
 }
 
+// One per connection, never in a hot collection: boxing would buy nothing.
+#[allow(clippy::large_enum_variant)]
 enum Opened {
     Abort,
     Go(Session),

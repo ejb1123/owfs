@@ -21,4 +21,4 @@ for ns in owx-a owx-b; do sudo ip -n $ns link set lo up; done
 sudo ip -n owx-a link set owxa0 up
 sudo ip -n owx-b link set owxb0 up
 sudo ip netns exec owx-a ping -q -c1 -W2 10.234.0.2 >/dev/null  # neighbours resolved
-sudo "$BIN" xdp:: --ignored --test-threads=1 --nocapture "$@"
+sudo "$BIN" xdp:: --include-ignored --test-threads=1 --nocapture "$@"

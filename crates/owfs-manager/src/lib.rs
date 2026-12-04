@@ -89,6 +89,9 @@ pub struct Manager {
     /// Drive health history and auto-eject state (eject.rs).
     eject: eject::EjectState,
     eject_cfg: eject::EjectConfig,
+    /// Nodes that answered NoSpace to a drain copy this pass: no more drain
+    /// targets until the next pass (the cleaner may free space meanwhile).
+    drain_full: std::sync::Mutex<HashSet<u32>>,
 }
 
 impl Manager {
@@ -107,6 +110,7 @@ impl Manager {
             data,
             eject: Default::default(),
             eject_cfg: Default::default(),
+            drain_full: Default::default(),
         })
     }
 

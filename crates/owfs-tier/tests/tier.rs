@@ -573,7 +573,7 @@ async fn mount_pushed_snapshot_in_another_cluster() {
     b.meta().set_remote_base(mino, Some(base.clone())).await.unwrap();
     assert!(b.meta().set_remote_base(mino, Some(base)).await.is_err(), "already mounted");
 
-    let mut v = b.open_seg(mino, true).await;
+    let v = b.open_seg(mino, true).await;
     assert!(v.is_mounted_backup());
     assert_eq!(v.read(0, size).await.unwrap(), image, "reads come from the pushed snapshot");
     // Writes stay local and win over the backup.

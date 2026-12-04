@@ -46,6 +46,16 @@ struct Args {
     /// least OWFS_RDMA_POOL_MB (default 32) MiB per client connection.
     #[arg(long, default_value = "auto")]
     rdma_listen: String,
+    /// owx (AF_XDP over UDP) listener for the data protocol: `IFACE` or
+    /// `IFACE:PORT` (default port: the TCP port + 2000), on the interface's
+    /// IPv4 address. Needs the `xdp` build feature and root. Clients built
+    /// with `xdp` use it when they can, TCP otherwise. Off by default.
+    #[arg(long)]
+    xdp_listen: Option<String>,
+    /// Allow --xdp-listen on loopback or an interface carrying the default
+    /// route (the host's uplink). Never set this in scripts.
+    #[arg(long)]
+    xdp_force: bool,
     /// Print the device's on-disk format and usage as JSON, then exit
     /// (the chunk server for that device must be stopped).
     #[arg(long, conflicts_with = "format")]
@@ -114,6 +124,24 @@ fn rdma_listener(spec: &str, tcp: std::net::SocketAddr) -> Result<Option<owfs_wi
             Server::bind(a, cfg).map(Some).map_err(|e| format!("RDMA listener on {a}: {e}"))
         }
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+fn xdp_listener(spec: &str, force: bool, tcp: std::net::SocketAddr) -> Result<owfs_chunkserver::XdpServer, String> {
+    use owfs_wire::xdp::endpoint::{check_interface, if_ipv4, EndpointConfig};
+    let (ifname, port) = match spec.rsplit_once(':') {
+        Some((i, p)) => (i, p.parse::<u16>().map_err(|e| format!("--xdp-listen {spec:?}: {e}"))?),
+        None => (spec, tcp.port().checked_add(2000).ok_or("--xdp-listen: TCP port + 2000 overflows; give IFACE:PORT")?),
+    };
+    check_interface(ifname, force).map_err(|e| format!("--xdp-listen: {e}"))?;
+    let ip = if_ipv4(ifname).map_err(|e| format!("--xdp-listen {ifname}: no IPv4 address: {e}"))?;
+    let token = owfs_auth::token();
+    owfs_chunkserver::XdpServer::bind(EndpointConfig::new(ifname, ip, port), token.as_deref()).map_err(|e| format!("owx listener on {ifname} {ip}:{port}: {e}"))
+}
+
+#[cfg(not(all(target_os = "linux", feature = "xdp")))]
+fn xdp_listener(_: &str, _: bool, _: std::net::SocketAddr) -> Result<owfs_chunkserver::XdpServer, String> {
+    Err("--xdp-listen: this build has no AF_XDP support (Linux, cargo feature `xdp`)".into())
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -199,8 +227,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("RDMA disabled: data-path TLS is on and RDMA isn't encrypted (OWFS_TLS_RDMA=allow to use it on a trusted fabric)");
         rdma = None;
     }
+    let xdp = match &args.xdp_listen {
+        None => None,
+        Some(_) if !owfs_auth::tls::global().rdma_ok() => {
+            tracing::warn!("owx disabled: data-path TLS is on and owx isn't encrypted (OWFS_TLS_RDMA=allow to use it on a trusted fabric)");
+            None
+        }
+        Some(spec) => Some(xdp_listener(spec, args.xdp_force, listener.local_addr()?)?),
+    };
+    #[cfg(all(target_os = "linux", feature = "xdp"))]
+    let xdp_at = xdp.as_ref().map_or("off".to_string(), |x| x.endpoint.local.to_string());
+    #[cfg(not(all(target_os = "linux", feature = "xdp")))]
+    let xdp_at = "off";
     tracing::info!(
         listen = %args.listen,
+        xdp = %xdp_at,
         rdma = %rdma.as_ref().map_or("off".to_string(), |r| r.local_addr().to_string()),
         device = %args.device.display(),
         "chunk server up"
@@ -219,7 +260,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     drive.set_io_source(move || window.sample(std::time::Instant::now(), s.health()));
     drive.spawn_poller(std::time::Duration::from_secs(args.drive_poll_secs.max(1)));
     tokio::select! {
-        r = owfs_chunkserver::serve_full(listener, store, owfs_auth::token(), rdma, Some(drive)) => r?,
+        r = owfs_chunkserver::serve_all(listener, store, owfs_auth::token(), rdma, xdp, Some(drive)) => r?,
         _ = tokio::signal::ctrl_c() => {}
     }
     Ok(())
