@@ -523,7 +523,7 @@ async fn servers_are_added_and_removed_online() {
     }
     // No acknowledged write was lost.
     let names = c.svc(l2).readdir(ROOT).await.unwrap();
-    assert!(names.len() as u32 >= written + 1);
+    assert!(names.len() as u32 > written);
 
     // Restart every live server: the configuration comes from the journal
     // (bootstrap servers' --peer lists are stale now).
