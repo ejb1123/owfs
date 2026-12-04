@@ -30,6 +30,8 @@ fn kms_dir() -> &'static std::path::Path {
 struct Cluster {
     _dir: tempfile::TempDir,
     meta_url: String,
+    /// Chunk server tasks, by node id (abort one to take its node down).
+    servers: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Cluster {
@@ -37,12 +39,12 @@ impl Cluster {
         kms_dir();
         owfs_client::set_write_patience(std::time::Duration::from_secs(1));
         let dir = tempfile::tempdir().unwrap();
-        let mut urls = Vec::new();
+        let (mut urls, mut servers) = (Vec::new(), Vec::new());
         for i in 0..6 {
             let store = ChunkStore::create_image(dir.path().join(format!("cs{i}.img")), 64 << 20, CS).await.unwrap();
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             urls.push(format!("http://{}", l.local_addr().unwrap()));
-            tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() });
+            servers.push(tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() }));
         }
         let io = IoEngine::start(FileDevice::create_image(dir.path().join("meta.img"), 16 << 20).unwrap(), IoOptions::default())
             .unwrap();
@@ -51,7 +53,7 @@ impl Cluster {
         let meta_url = format!("http://{}", l.local_addr().unwrap());
         let router = owfs_meta::router(Arc::new(svc));
         tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
-        Self { _dir: dir, meta_url }
+        Self { _dir: dir, meta_url, servers }
     }
 
     fn meta(&self) -> MetaClient {
@@ -123,6 +125,76 @@ async fn data_is_ciphertext_on_chunk_servers_and_reads_back() {
     for (off, len) in [(5u64, 100u64), (4090, 20), (CS as u64 * 3 + 7, 9000), (size as u64 - 4096, 4096)] {
         assert_eq!(r.read(off, len).await.unwrap(), &image[off as usize..(off + len) as usize], "piece {off}+{len}");
     }
+}
+
+/// Small reads that hit a lost data shard rebuild just their rows from the
+/// other shards' ciphertext, then decrypt them like stored blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn degraded_small_reads_decrypt_rebuilt_rows() {
+    let mut c = Cluster::start().await;
+    let ino = c.encrypted_file("deg").await;
+    let image = marked(2 * STRIPE, 5);
+    let mut w = c.cache(ino).await;
+    w.write(0, &image).await.unwrap();
+    w.destage().await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+    let (_, loc) = c.meta().stripes(ino).await.unwrap().remove(0);
+    let s = &mut c.servers[loc.nodes[1] as usize]; // data shard 1 of stripe 0
+    s.abort();
+    let _ = s.await;
+
+    let meta = c.meta();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let r = StripeCache::open(meta, dc.clone(), ino, true, 4).await.unwrap();
+    // Inside shard 1, across its start, and across its end into shard 2.
+    for (off, len) in [(CS as u64 + 4096 + 5, 100u64), (CS as u64 - 10, 20), (2 * CS as u64 - 5000, 9000)] {
+        let before = dc.shard_bytes_read();
+        assert_eq!(r.read(off, len).await.unwrap(), &image[off as usize..(off + len) as usize], "piece {off}+{len}");
+        // Rows only (at most 2 blocks from each of 5 shards, plus a
+        // direct block from the neighbour), not the whole stripe (4 × 16 KiB).
+        let moved = dc.shard_bytes_read() - before;
+        assert!(moved <= 5 * 2 * 4096 + 4096, "piece {off}+{len} moved {moved} bytes");
+    }
+}
+
+/// A stripe written while a node was down has no node for that shard
+/// (`NO_NODE`): a small read inside it rebuilds just its rows (plain file).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn degraded_small_reads_of_a_shard_with_no_node() {
+    let mut c = Cluster::start().await;
+    let ino = c.meta().create(ROOT, "nonode", 0o644).await.unwrap().inode.unwrap().ino;
+    // 6 nodes for 4+2: with one down, every stripe leaves one position empty.
+    let s = &mut c.servers[5];
+    s.abort();
+    let _ = s.await;
+    let image = marked(8 * STRIPE, 6);
+    // A writer that commits with one shard pending repair (k + 1 acks).
+    let meta = c.meta();
+    let relaxed = data_client(&meta.config().await.unwrap()).unwrap().with_quorum(owfs_client::WriteQuorum::DataPlus(1)).unwrap();
+    let mut w = StripeCache::open(meta, relaxed, ino, true, 4).await.unwrap();
+    w.write(0, &image).await.unwrap();
+    w.destage().await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+    // A stripe whose empty position is a data shard.
+    let (stripe, i) = c
+        .meta()
+        .stripes(ino)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|(s, l)| l.nodes.iter().position(|&n| n == owfs_meta::fs::NO_NODE).filter(|&i| i < 4).map(|i| (s, i)))
+        .expect("a stripe missing a data shard");
+
+    let meta = c.meta();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let r = StripeCache::open(meta, dc.clone(), ino, true, 4).await.unwrap();
+    let off = stripe as usize * STRIPE + i * CS + 4096;
+    let before = dc.shard_bytes_read();
+    assert_eq!(r.read(off as u64, 4096).await.unwrap(), &image[off..off + 4096]);
+    let moved = dc.shard_bytes_read() - before;
+    assert!(moved <= 5 * 4096, "moved {moved} bytes (one block from each survivor at most)");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
