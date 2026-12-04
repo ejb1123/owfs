@@ -331,6 +331,9 @@ async fn bench_groups() {
     let c = Cluster::start(3).await;
     let m = c.client();
     eventually("a root leader", 10, || async { m.config().await.is_ok() }).await;
+    for i in 0..6 {
+        m.add_node(&format!("http://cs{i}")).await.unwrap(); // files need a placement
+    }
     m.raise_level(None).await.unwrap();
     let dirs: Vec<u64> = futures::future::join_all((0..64).map(|d| {
         let m = m.clone();
