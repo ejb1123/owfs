@@ -145,7 +145,8 @@ impl Store {
     fn manifests(&self) -> String {
         format!("{}backup/v1/manifests/", self.prefix)
     }
-    fn manifest_key(&self, volume: &str, id: &str) -> String {
+    /// Object key of a push's manifest (what `backup mount` records).
+    pub fn manifest_key(&self, volume: &str, id: &str) -> String {
         format!("{}{volume}/{id}.json", self.manifests())
     }
     fn pending_key(&self, id: &str) -> String {
@@ -434,6 +435,35 @@ pub async fn restore<K: Sink>(store: &Store, m: &Manifest, sink: &K) -> Result<R
         }
     }
     Ok(st)
+}
+
+/// Make a mounted backup local: every chunk that holds data is read
+/// through the volume (`src`: the volume's own blocks where written, the
+/// backup elsewhere) and written back (`sink`), so the volume no longer
+/// needs the object store. The caller must hold the volume's write lease
+/// (no concurrent writer), then detach the base (`set_remote_base(None)`).
+pub async fn hydrate<S: Source, K: Sink>(img: &owfs_client::tier::RemoteImage, src: &S, sink: &K) -> Result<u64, TierError> {
+    let cs = img.chunk_size();
+    let size = src.size().min(img.size());
+    let mut done = 0u64;
+    let mut work = img.chunk_indexes().into_iter().filter(|i| i * cs < size);
+    let mut inflight = FuturesUnordered::new();
+    loop {
+        while inflight.len() < PARALLEL {
+            let Some(i) = work.next() else { break };
+            inflight.push(async move {
+                let off = i * cs;
+                let d = src.read(off, cs.min(size - off)).await?;
+                sink.write(off, &d).await?;
+                Ok::<u64, TierError>(d.len() as u64)
+            });
+        }
+        match inflight.next().await {
+            Some(r) => done += r?,
+            None => break,
+        }
+    }
+    Ok(done)
 }
 
 /// Check every chunk of a push exists (HEAD each).

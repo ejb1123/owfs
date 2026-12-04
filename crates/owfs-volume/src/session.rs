@@ -269,13 +269,20 @@ impl Session {
     }
 
     /// Pick up a size change made elsewhere (`owfsctl volume resize` while
-    /// attached). Volumes only grow. Returns the new size if it changed.
+    /// attached), and a changed data-reduction setting (`owfsctl volume
+    /// reduce`). Volumes only grow. Returns the new size if it changed.
     pub async fn refresh_size(&self) -> Result<Option<u64>, ClientError> {
         if self.read_only {
             return Ok(None);
         }
-        let meta_size = self.meta.inode(self.ino).await?.size;
+        let inode = self.meta.inode(self.ino).await?;
+        let meta_size = inode.size;
         let mut c = self.cache.write().await;
+        if let (Data::Segments(v), Some(seg)) = (&*c, &inode.seg) {
+            if v.reduce_setting() != seg.reduce {
+                v.set_reduce(seg.reduce);
+            }
+        }
         let before = c.size();
         c.adopt_size(meta_size);
         Ok((c.size() != before).then(|| c.size()))

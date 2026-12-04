@@ -19,6 +19,11 @@
 //! - `QD_RAND` (128), `QD_SEQ` (32), `BS_SEQ` (524288, ublk's max_io).
 //! - `MAX_DIRTY`: stripe write-back buffer in stripes (64, ublk's default).
 //! - `CLIENT_THREADS`, `SERVER_THREADS`: tokio workers (default: one per core).
+//! - `REDUCE`: data reduction of the segment volume, e.g. `lz4`, `zstd:3`,
+//!   `lz4+zeros+dedup+unit16` (docs/design-reduce.md). Default off.
+//! - `DATA`: a file whose contents (first 512 MiB) are written instead of a
+//!   synthetic pattern: each write copies the file's bytes at that offset
+//!   (wrapping). Use with `REDUCE` for realistic ratios and CPU.
 //!
 //! Numbers are only meaningful as before/after on the same machine.
 //!
@@ -203,7 +208,7 @@ async fn run(s: Arc<Session>, kind: Kind, bs: usize, qd: usize, random: bool, li
         let (s, cursor) = (s.clone(), cursor.clone());
         set.spawn(async move {
             let mut r = rng(w as u64 + 1);
-            let buf: Vec<u8> = (0..bs).map(|i| (i as u64 ^ w as u64) as u8).collect();
+            let mut buf: Vec<u8> = (0..bs).map(|i| (i as u64 ^ w as u64) as u8).collect();
             let mut lat = Vec::new();
             loop {
                 let i = if random {
@@ -224,7 +229,13 @@ async fn run(s: Arc<Session>, kind: Kind, bs: usize, qd: usize, random: bool, li
                     Kind::Read => {
                         s.read(off, bs as u64).await.expect("read");
                     }
-                    Kind::Write { fua } => s.write(off, &buf, fua).await.expect("write"),
+                    Kind::Write { fua } => {
+                        if let Some(d) = data_file() {
+                            let o = (off as usize % (d.len() - bs + 1)) / 4096 * 4096;
+                            buf.copy_from_slice(&d[o..o + bs]);
+                        }
+                        s.write(off, &buf, fua).await.expect("write")
+                    }
                 }
                 lat.push(t.elapsed().as_micros() as u32);
             }
@@ -265,10 +276,47 @@ fn report(layout: &str, name: &str, mut st: Stats) {
     );
 }
 
+/// `DATA`'s contents (loaded once), if set.
+fn data_file() -> Option<&'static [u8]> {
+    static D: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    D.get_or_init(|| {
+        use std::io::Read;
+        let p = std::env::var("DATA").ok()?;
+        let mut v = Vec::new();
+        std::fs::File::open(&p).expect("DATA file").take(512 << 20).read_to_end(&mut v).unwrap();
+        assert!(v.len() >= 1 << 20, "DATA file too small");
+        Some(v)
+    })
+    .as_deref()
+}
+
+/// `REDUCE` as a setting: `lz4`, `zstd[:N]`, `none`, plus `+zeros`, `+dedup`, `+unitN`.
+fn reduce_env() -> Option<owfs_meta::fs::Reduce> {
+    use owfs_meta::fs::{Compress, Reduce};
+    let v = std::env::var("REDUCE").ok()?;
+    let mut r = Reduce::default();
+    for part in v.split('+') {
+        match part {
+            "lz4" => r.compress = Compress::Lz4,
+            "none" | "" => {}
+            "zeros" => r.zeros = true,
+            "dedup" => r.dedup = true,
+            p if p.starts_with("zstd") => r.compress = Compress::Zstd { level: p.strip_prefix("zstd:").map_or(3, |l| l.parse().unwrap()) },
+            p if p.starts_with("unit") => r.unit = p[4..].parse().unwrap(),
+            p => panic!("REDUCE: unknown part {p:?}"),
+        }
+    }
+    Some(r)
+}
+
 async fn bench(cfg: &Cfg, meta: &str, layout: VolumeLayout) {
     let vols = Volumes::connect(meta).await.unwrap();
     let name = format!("bench-{}", if layout == VolumeLayout::Segments { "seg" } else { "stripe" });
     vols.create_with(&name, cfg.vol, layout).await.unwrap();
+    if let (Some(r), VolumeLayout::Segments) = (reduce_env(), layout) {
+        vols.set_reduce(&name, r).await.unwrap();
+        println!("segments  data reduction {r:?}{}", std::env::var("DATA").map(|d| format!(", data from {d}")).unwrap_or_default());
+    }
     let s = Arc::new(Session::open(&vols, &name, env("MAX_DIRTY", 64)).await.unwrap());
     let tick = {
         let s = s.clone();
