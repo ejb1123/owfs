@@ -340,3 +340,47 @@ file	logical_MiB	zero%	dup%(nonzero)	hash_MiB/s
 	zstd3	8	1.6	13.63	13.63	997	3288
 	zstd3	16	1.5	14.67	14.67	1094	3684
 ```
+
+## Data reduction at volume level (reduce branch, 2026-12-04)
+
+`LAYOUT=segments DATA=db.sqlite VOL_MB=4096 DRIVE_MB=12288 SECS=5 volbench`, REDUCE as
+labelled, in-process cluster on the dev server (exclusive). Discussion in
+docs/design-reduce.md, "Measurements".
+
+```text
+=== REDUCE=none
+segments  seq write 512k qd32             1311 MiB/s      2623 IOPS   p50    8179 us  p99   45760 us   cpu   8.78 s/GiB 4289.6 us/IO (client 13.8 server 12.7 io 2.2 other 6.5 s)
+segments  seq read 512k qd32              3565 MiB/s      7130 IOPS   p50    4364 us  p99    7769 us   cpu   4.78 s/GiB 2334.0 us/IO (client 8.4 server 8.2 io 0.9 other 1.6 s)
+segments  rand read 4k qd128               785 MiB/s    201034 IOPS   p50     558 us  p99    1764 us   cpu  23.42 s/GiB   89.3 us/IO (client 39.9 server 37.5 io 7.2 other 5.2 s)
+segments  rand read 64k qd32              2223 MiB/s     35575 IOPS   p50     852 us  p99    1878 us   cpu   7.10 s/GiB  433.4 us/IO (client 31.6 server 33.6 io 6.0 other 5.9 s)
+segments  rand write 4k qd128              709 MiB/s    181460 IOPS   p50      58 us  p99   19191 us   cpu  22.31 s/GiB   85.1 us/IO (client 59.6 server 10.6 io 2.2 other 4.8 s)
+segments  rand write 4k fua qd1             15 MiB/s      3750 IOPS   p50     206 us  p99     316 us   cpu 211.01 s/GiB  804.9 us/IO (client 3.8 server 6.1 io 3.0 other 2.1 s)
+segments  rand write 4k fua qd32            77 MiB/s     19728 IOPS   p50    1329 us  p99    2936 us   cpu 122.35 s/GiB  466.7 us/IO (client 16.7 server 18.2 io 5.9 other 5.2 s)
+=== REDUCE=lz4
+segments  data reduction Reduce { compress: Lz4, unit: 8, zeros: false, dedup: false }, data from /dev/shm/reduce/db.sqlite
+segments  seq write 512k qd32             1726 MiB/s      3452 IOPS   p50    5924 us  p99   36926 us   cpu   6.23 s/GiB 3044.4 us/IO (client 13.1 server 6.5 io 2.0 other 3.3 s)
+segments  seq read 512k qd32              1585 MiB/s      3171 IOPS   p50    7885 us  p99   24674 us   cpu   6.95 s/GiB 3392.3 us/IO (client 13.0 server 11.2 io 2.1 other 1.5 s)
+segments  rand read 4k qd128               348 MiB/s     89158 IOPS   p50    1332 us  p99    3214 us   cpu  49.09 s/GiB  187.3 us/IO (client 38.9 server 33.4 io 6.4 other 4.7 s)
+segments  rand read 64k qd32              2039 MiB/s     32620 IOPS   p50     820 us  p99    2005 us   cpu   6.92 s/GiB  422.5 us/IO (client 31.8 server 27.4 io 5.7 other 3.9 s)
+segments  rand write 4k qd128              683 MiB/s    174755 IOPS   p50      56 us  p99   17451 us   cpu  20.90 s/GiB   79.7 us/IO (client 58.9 server 6.4 io 2.1 other 2.3 s)
+segments  rand write 4k fua qd1             11 MiB/s      2923 IOPS   p50     245 us  p99     375 us   cpu 240.03 s/GiB  915.6 us/IO (client 4.0 server 5.1 io 2.5 other 1.9 s)
+segments  rand write 4k fua qd32            73 MiB/s     18733 IOPS   p50    1400 us  p99    3110 us   cpu 130.16 s/GiB  496.5 us/IO (client 18.1 server 17.6 io 5.7 other 5.1 s)
+=== REDUCE=zstd:1
+segments  data reduction Reduce { compress: Zstd { level: 1 }, unit: 8, zeros: false, dedup: false }, data from /dev/shm/reduce/db.sqlite
+segments  seq write 512k qd32             1605 MiB/s      3210 IOPS   p50    6195 us  p99   42472 us   cpu   6.75 s/GiB 3295.9 us/IO (client 15.7 server 6.2 io 2.0 other 3.1 s)
+segments  seq read 512k qd32              1733 MiB/s      3466 IOPS   p50    6096 us  p99   21951 us   cpu   6.36 s/GiB 3106.7 us/IO (client 12.7 server 9.6 io 1.8 other 1.3 s)
+segments  rand read 4k qd128               386 MiB/s     98837 IOPS   p50    1146 us  p99    3140 us   cpu  44.92 s/GiB  171.4 us/IO (client 42.6 server 31.7 io 6.2 other 4.3 s)
+segments  rand read 64k qd32              2205 MiB/s     35283 IOPS   p50     758 us  p99    1931 us   cpu   6.44 s/GiB  393.3 us/IO (client 34.4 server 25.8 io 5.5 other 3.7 s)
+segments  rand write 4k qd128              645 MiB/s    165212 IOPS   p50      53 us  p99   18460 us   cpu  22.04 s/GiB   84.1 us/IO (client 59.4 server 5.9 io 2.1 other 2.2 s)
+segments  rand write 4k fua qd1             11 MiB/s      2859 IOPS   p50     257 us  p99     415 us   cpu 242.66 s/GiB  925.7 us/IO (client 4.0 server 5.0 io 2.4 other 1.8 s)
+segments  rand write 4k fua qd32            71 MiB/s     18212 IOPS   p50    1466 us  p99    3146 us   cpu 135.42 s/GiB  516.6 us/IO (client 18.5 server 17.7 io 5.8 other 5.1 s)
+=== REDUCE=lz4+zeros+dedup
+segments  data reduction Reduce { compress: Lz4, unit: 8, zeros: true, dedup: true }, data from /dev/shm/reduce/db.sqlite
+segments  seq write 512k qd32             1675 MiB/s      3350 IOPS   p50    6528 us  p99   33728 us   cpu   5.75 s/GiB 2806.4 us/IO (client 11.6 server 6.1 io 2.4 other 2.8 s)
+segments  seq read 512k qd32              1715 MiB/s      3430 IOPS   p50    8191 us  p99   24640 us   cpu   7.08 s/GiB 3454.6 us/IO (client 13.1 server 11.5 io 2.1 other 1.6 s)
+segments  rand read 4k qd128               365 MiB/s     93335 IOPS   p50    1356 us  p99    3084 us   cpu  48.79 s/GiB  186.1 us/IO (client 40.8 server 34.6 io 6.8 other 4.7 s)
+segments  rand read 64k qd32              1713 MiB/s     27405 IOPS   p50    1090 us  p99    2455 us   cpu   9.23 s/GiB  563.5 us/IO (client 32.5 server 31.2 io 6.2 other 7.3 s)
+segments  rand write 4k qd128              643 MiB/s    164611 IOPS   p50      54 us  p99   19654 us   cpu  18.86 s/GiB   71.9 us/IO (client 49.7 server 5.3 io 2.2 other 2.0 s)
+segments  rand write 4k fua qd1             14 MiB/s      3575 IOPS   p50     240 us  p99     380 us   cpu 211.06 s/GiB  805.1 us/IO (client 3.9 server 5.6 io 2.9 other 2.0 s)
+segments  rand write 4k fua qd32            79 MiB/s     20267 IOPS   p50    1374 us  p99    2880 us   cpu 127.81 s/GiB  487.6 us/IO (client 19.4 server 18.7 io 6.1 other 5.2 s)
+```

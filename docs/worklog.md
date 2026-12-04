@@ -7,8 +7,12 @@ of a VM image / a pgbench-shaped SQLite DB / logs. The VM image is 91 %
 zero blocks (zeros alone ~11×, compression of the rest 1.5-1.6×). The DB
 compresses 4.0-4.4× with lz4 and 6.2-6.7× with zstd, logs 8-9× and 12-15×.
 lz4 compresses at 1.1-2 GB/s per core, zstd:1 at 0.7-1.5 GB/s; zstd:3
-gains 0-4 % for 20-35 % more CPU. Numbers in design-reduce.md
-"Measurements" and benchmarks.md; volbench with reduction still to do.
+gains 0-4 % for 20-35 % more CPU. Volume level (volbench,
+DB data): sequential writes +22-32 % with 23-35 % less CPU per GiB; reads of
+compressed data pay: sequential read about half, random 4k reads 89-99k vs
+201k IOPS (each fetches and decompresses its whole 32 KiB unit), FUA qd1
++40 µs. Next: coalesced unit reads, a decompressed-unit cache. Numbers in
+design-reduce.md "Measurements" and benchmarks.md.
 
 ## 2026-12-03
 

@@ -333,10 +333,49 @@ What it says:
   non-zero blocks, none in db/logs). Its value is across clones and VM
   images of the same OS, which this benchmark doesn't measure.
 
-### Volume level (volbench)
+### Volume level (volbench, 2026-12-04)
 
-To do: volbench `LAYOUT=segments DATA=db.sqlite` with REDUCE off, lz4,
-zstd:1, lz4+zeros+dedup (throughput, latency and CPU per GiB).
+`crates/owfs-volume/examples/volbench.rs`, in-process cluster on the dev
+server (5 v3 chunk servers on tmpfs images, 3+2, 64 KiB chunks), 4 GiB
+segment volume, `DRIVE_MB=12288 SECS=5`, the same settings as perf's table
+in benchmarks.md. All writes copy bytes from the SQLite data set
+(`DATA=db.sqlite`), so the data compresses about 4× (lz4) and 6× (zstd:1).
+Exclusive lock, nothing else running. CPU is the whole process per GiB
+moved.
+
+| job | off | lz4 | zstd:1 | lz4+zeros+dedup |
+|---|---|---|---|---|
+| seq write 512k qd32 | 1311 MiB/s, 8.8 s/GiB | **1726 MiB/s, 6.2 s/GiB** | 1605 MiB/s, 6.8 s/GiB | 1675 MiB/s, 5.8 s/GiB |
+| seq read 512k qd32 | **3565 MiB/s**, 4.8 s/GiB | 1585 MiB/s, 7.0 s/GiB | 1733 MiB/s, 6.4 s/GiB | 1715 MiB/s, 7.1 s/GiB |
+| rand read 4k qd128 | **201k IOPS**, 89 µs/IO | 89k IOPS, 187 µs/IO | 99k IOPS, 171 µs/IO | 93k IOPS, 186 µs/IO |
+| rand read 64k qd32 | 35.6k IOPS | 32.6k IOPS | 35.3k IOPS | 27.4k IOPS |
+| rand write 4k qd128 | 181k IOPS, 85 µs/IO | 175k IOPS, 80 µs/IO | 165k IOPS, 84 µs/IO | 165k IOPS, 72 µs/IO |
+| 4k write+FUA qd1 | 3750 IOPS, p50 206 µs | 2923 IOPS, p50 245 µs | 2859 IOPS, p50 257 µs | 3575 IOPS, p50 240 µs |
+| 4k write+FUA qd32 | 19.7k IOPS | 18.7k IOPS | 18.2k IOPS | 20.3k IOPS |
+
+What it says:
+- **Writes get faster and cheaper.** Sequential write is +22-32 % with
+  23-35 % less CPU per GiB: compressing costs less than erasure-coding and
+  sending the bytes it saves. Random 4k writes are within 10 %.
+- **Reads of compressed data are the cost.** Sequential read is about
+  half of unreduced, and random 4k reads drop from 201k to 89-99k IOPS at
+  twice the CPU per I/O. A 4k read of a packed block fetches and
+  decompresses its whole unit (32 KiB at unit 8), and a 512k read fetches
+  each unit separately instead of one contiguous range. 64k random reads,
+  which line up with whole units, lose only 0-8 % (23 % with dedup on:
+  volbench writes the 512 MiB file over and over across the 4 GiB volume,
+  so most blocks dedup into earlier segments and a 64k read scatters).
+- **Sync writes (FUA qd1)** add ~40 µs at p50 (206 → 245 µs), the hop
+  to the blocking pool that builds the segment. At qd32 the hop is hidden.
+
+Next steps, in order:
+1. Coalesce adjacent packed units into one ranged read (sequential and
+   large reads).
+2. A small per-volume cache of decompressed units, so neighbouring 4k
+   reads hit the same unit once.
+3. Smaller units (`--unit 2` or 4) for volumes dominated by random 4k
+   reads: worse ratio (see the codec table), cheaper reads.
+4. Build small segments inline instead of in spawn_blocking (FUA qd1).
 
 ## Plan
 
