@@ -27,6 +27,7 @@
 //! The framing is transport-agnostic: the RDMA transport carries the same
 //! headers with the payload moved by the NIC.
 
+pub mod metrics;
 pub mod limits;
 pub mod rdma;
 

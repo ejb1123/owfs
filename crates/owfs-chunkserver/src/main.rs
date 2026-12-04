@@ -122,6 +122,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    owfs_metrics::process::set_build(env!("CARGO_PKG_VERSION"), owfs_core::format::BUILD);
     owfs_auth::tls::init().await?; // OWFS_TLS: fail now on a bad configuration
 
     if args.inspect && !args.device.exists() {

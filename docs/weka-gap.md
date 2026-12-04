@@ -72,7 +72,7 @@ then a cluster) it's much shorter.
 - **On-disk format versioning and migration.** The main blocker for real data:
   every format change so far meant a reformat. *(Done: see on-disk-formats.md.)*
 - Rolling upgrades, adding and removing drives online. *(Drives: done, `owfsctl node add|drain|remove`; see design-drain-fsck.md.)*
-- Metrics (Prometheus), alerts, an event log, and a web UI.
+- Metrics (Prometheus), alerts, an event log, and a web UI. *(Done: see monitoring.md.)*
 - An offline `fsck` *(done: `owfs-fsck`)*, plus fault-injection and Jepsen-style testing.
 
 ## Recommended order for the first deployment

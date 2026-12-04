@@ -3,7 +3,10 @@
 //!   owfs-manager --meta http://10.0.0.1:7000
 
 use clap::Parser;
+use owfs_manager::observe::{Observer, Pass};
 use owfs_manager::{Manager, ManagerConfig};
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -29,6 +32,12 @@ struct Args {
     /// Run every pass once and exit (cron / testing).
     #[arg(long)]
     once: bool,
+    /// Web UI, JSON API and /metrics: `ip:port`, or `off`.
+    #[arg(long, default_value = "127.0.0.1:7300")]
+    http: String,
+    /// Seconds between cluster status samples (UI, metrics, rebuild events).
+    #[arg(long, default_value_t = 5)]
+    status_secs: u64,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -75,6 +84,29 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let obs = Observer::new(&args.meta)?;
+    owfs_metrics::process::set_build(env!("CARGO_PKG_VERSION"), owfs_core::format::BUILD);
+    if args.http != "off" {
+        let listener = tokio::net::TcpListener::bind(&args.http).await?;
+        tracing::info!(http = %args.http, "web UI and /metrics");
+        let app = owfs_manager::ui::router(obs.clone(), owfs_auth::token());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!(error = %e, "manager HTTP server stopped");
+            }
+        });
+    }
+    {
+        let (obs, every) = (obs.clone(), Duration::from_secs(args.status_secs.max(1)));
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(every);
+            loop {
+                t.tick().await;
+                obs.refresh().await;
+            }
+        });
+    }
+    obs.started().await;
     tracing::info!(meta = %args.meta, "manager running");
     let mut tick = tokio::time::interval(Duration::from_secs(args.interval_secs));
     let mut last_rebalance = tokio::time::Instant::now();
@@ -85,18 +117,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ = tokio::signal::ctrl_c() => return Ok(()),
         }
         let result: Result<(), owfs_client::ClientError> = async {
-            m.health_pass().await?;
+            timed(&obs, Pass::Health, m.health_pass()).await?;
             if last_scrub.elapsed() >= Duration::from_secs(args.scrub_secs) {
-                m.scrub_pass().await?;
+                let r = timed(&obs, Pass::Scrub, m.scrub_pass()).await?;
+                obs.scrub_done(&r).await;
                 last_scrub = tokio::time::Instant::now();
             }
-            let r = m.repair_pass().await?;
+            let r = timed(&obs, Pass::Repair, m.repair_pass()).await?;
+            obs.repair_done(&r).await;
             if r.stripes_repaired > 0 || r.stuck > 0 {
                 tracing::info!(?r, "repair");
             }
             m.drain_pass().await?;
             if last_rebalance.elapsed() >= Duration::from_secs(args.rebalance_secs) {
-                m.rebalance_pass().await?;
+                let moves = timed(&obs, Pass::Rebalance, m.rebalance_pass()).await?;
+                obs.rebalance_done(moves).await;
                 last_rebalance = tokio::time::Instant::now();
             }
             Ok(())
@@ -106,4 +141,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             tracing::warn!(error = %e, "manager pass failed; retrying next tick");
         }
     }
+}
+
+/// Run a pass, recording its duration and outcome.
+async fn timed<T, E>(obs: &Arc<Observer>, p: Pass, f: impl Future<Output = Result<T, E>>) -> Result<T, E> {
+    let t = std::time::Instant::now();
+    let r = f.await;
+    obs.pass_done(p, t.elapsed(), r.is_ok());
+    r
 }
