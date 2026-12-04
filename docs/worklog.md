@@ -1,5 +1,15 @@
 # Worklog
 
+## 2026-12-04
+
+**posixfs P3: owfs-posix writes new files packed:** small files flushed
+together share segments of the client's file log (group commit), partial
+blocks read-modify-written, truncate zeroes the tail, striped and
+encrypted files unchanged. First runs caught two bugs: segments sized at
+256 rows regardless of chunk size (shards bigger than a chunk failed on
+16 KiB-chunk clusters), and a revoked reader kept a stale extent map.
+`LEVEL_FILE_SEGS` = 18. Workspace 409 passed (1 timing flake elsewhere).
+
 ## 2026-12-03
 
 **posixfs P3, first slice (files on segment logs):** level placeholder
