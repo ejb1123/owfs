@@ -38,6 +38,16 @@
   shutdowns); its 2386 error-log entries are admin-queue invalid-opcode
   noise (nvme1, healthy, has 77 of the same). So SMART alone doesn't flag
   it: only its latency against its peers does (docs/design-drive-health.md).
+- **owfs's own reader agrees** (`owfs-chunkserver --drive-info`, read-only,
+  all 8 drives, 2026-12-04): every slot, PCI address and locate LED above
+  resolves; SMART clean everywhere; error-log classification gives 0 drive
+  errors on every drive (nvme0's 2386 entries included). Two things the
+  policy has to live with: (1) nvme0 reports model **KCD61LUL7T68**, its
+  five peers **KCD6XLUL7T68**, so "same-model peers" alone would leave it
+  unjudged; the manager falls back to all loaded drives when a model has
+  fewer than 2 peers. (2) `/dev/nvmeN` names move between boots (the boot
+  Microns were nvme4/nvme7, now nvme4/nvme5): identity is serial + slot.
+  The Microns' error log holds 63 entries (`seen` 63 of 64 counted).
 - Deployed (2026-12-03): `owfs-setup-single-node`, 5 drives, 3+2, address
   172.16.1.12. Select drives by model (`/dev/disk/by-id`), never by index.
 

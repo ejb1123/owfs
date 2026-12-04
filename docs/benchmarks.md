@@ -51,6 +51,40 @@ Reads use ~28 cores (saturated). One 100G port (~11 GiB/s) on ~24 cores
 needs ≤ 2 CPU-s/GiB end to end: 3–5× better. Writes use only ~14 cores, so
 they're also limited by latency/serialization, not just CPU.
 
+## Erasure coding, narrow and wide layouts (2026-12-03)
+
+Per core on the dev server (AMD EPYC 73F3), `reed-solomon-erasure` with
+SIMD, 256 MiB of data per case:
+`cargo test --release -p owfs-ec ec_throughput -- --ignored --nocapture`.
+Encode and decode are MiB/s of user data. Decode loses `m` data shards (the
+worst case). Rebuild is MiB/s of *rebuilt* shard bytes (one lost shard).
+Numbers with glibc's heap trimming disabled (see the note below):
+
+| layout | chunk | encode | decode, m data lost | rebuild 1 shard |
+|---|---|---|---|---|
+| 3+2  | 64 KiB | 10106 | 12544 | 9665 |
+| 4+2  | 64 KiB | 10124 | 12223 | 8565 |
+| 8+2  | 64 KiB | 10789 | 13446 | 4089 |
+| 16+2 | 64 KiB | 10313 | 12220 | 2592 |
+| 16+3 | 64 KiB | 8162 | 9236 | 2137 |
+| 16+4 | 64 KiB | 6771 | 8087 | 2152 |
+| 4+2  | 4 KiB | 12083 | 12630 | 5601 |
+| 16+2 | 4 KiB | 13257 | 14926 | 2110 |
+| 16+4 | 4 KiB | 8367 | 8934 | 2056 |
+
+- Encode and decode cost grows with parity, not width: 16+2 is as cheap per
+  byte as 4+2, and 16+4 costs about 1.5x. No faster codec is needed for wide
+  layouts.
+- Rebuilding one shard reads `k` others: 16+x rebuilds ~2.1-2.6 GiB/s of
+  shard per core (4+2: ~8.5). CPU still outruns a drive; the wide-stripe cost
+  is network and read volume (16 shards read per rebuilt shard, against 4).
+- **glibc allocator note:** with default malloc settings, 64 KiB encode
+  fell to ~3.2 GiB/s for 3+2, 8+2 and 16+2 (4+2 and 16+3 didn't), because
+  freed shard buffers were trimmed back to the kernel and page-faulted in
+  again on the next stripe. `MALLOC_TRIM_THRESHOLD_` / `MALLOC_TOP_PAD_` /
+  `MALLOC_MMAP_THRESHOLD_` set high removed it (the table above). The
+  daemons use glibc malloc too, so the write path likely pays this.
+
 ## RDMA vs TCP (2026-12-03)
 
 Data-path transport (roadmap #5, [design](design-rdma.md)). Same host:
@@ -177,6 +211,30 @@ profiling.
 
 The sixth drive (nvme0n1, model KCD61LUL7T68, fw 8001) does 3.3k IOPS / 13
 MB/s raw with 2383 error-log entries: excluded. See hardware.md.
+
+## Queue-depth-1 latency (latency branch, 2026-12-03)
+
+`scripts/bench-latency.sh` (fio, qd 1, through ublk, one 8 GiB volume per
+layout on the shared cluster, 1 GiB region written first), deployed
+phase2@3ea2680, client = installed `owfs-ublk`. Mean completion latency in
+µs (p99 in brackets):
+
+| Job | segments RDMA | segments TCP | stripes RDMA | stripes TCP |
+|---|---|---|---|---|
+| 4k random read | 172 (228) | 194 (235) | 166 (216) | 192 (218) |
+| 4k random write, no sync | 29 (58) | 30 (57) | 331 (2507) | 530 (3326) |
+| 4k write + fsync, per pair | **218** (4.6k/s) | 305 (3.3k/s) | 538 (1.9k/s) | 836 (1.2k/s) |
+| 4k O_DSYNC write (FUA) | 158 (237) | 259 (313) | 470 (5079) | 773 (9372) |
+| 64k random read | 245 (350) | 387 (457) | 240 (313) | 357 (457) |
+| 64k random write | 60 (123) | 88 (208) | 336 (2507) | 546 (3424) |
+| 4k read of never-written blocks | 27 (34) | 28 (35) | 28 (36) | 26 (33) |
+
+The last row is ublk + session alone (no network, no drive). Synced 4k
+writes on segment volumes went from 494 µs (stripes, before the segment
+log, RDMA and perf work) to 218 µs per write+fsync. Stripe volumes' unsynced
+writes have millisecond tails: write-back of a 64-stripe cache under random
+writes. Per-stage breakdown: `owfs_core::lat` (see testing.md); the live
+breakdown is in LATENCY_REPORT of the latency branch until it lands here.
 
 ## Data path, in-process cluster on the server (perf branch, 2026-12-03)
 
