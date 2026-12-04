@@ -762,6 +762,29 @@ CCDs 5–7: randread qd64 331k → 347k, owfs 56 → 50 µs/IO; randwrite qd16
 581k → 410k (the ublk servers are short of CPU). Per read at qd1 the ublk
 server costs 67 µs of CPU and the chunk servers 35.
 
+## FUSE mount, with and without the kernel writeback cache (posixfs, 2026-12-04)
+
+`scripts/bench-fuse.sh`: private cluster as above (tmpfs chunk stores,
+4+2, 64 KiB chunks), one owfs-fuse mount, fio psync at queue depth 1, one
+job, 20 s each, page cache dropped before reads, `end_fsync`. Exclusive run.
+The files are big, so they're striped (the first 8 MiB buffer switches a
+new file to stripes).
+
+| fio | default | `--writeback-cache` |
+|---|---|---|
+| 1 MiB seq write | 477 MB/s | 610 MB/s |
+| 1 MiB seq read | 507 MB/s | 525 MB/s |
+| 4 KiB rand write | 1574 IOPS (6.1 MB/s) | 8580 IOPS (33.5 MB/s) |
+| 4 KiB rand read | 10482 IOPS | 10281 IOPS |
+
+- Without writeback every write(2) is a FUSE round trip into the daemon
+  (~0.64 ms per 4 KiB write at qd 1; not yet broken down); with it the kernel collects pages and sends big
+  writes: 5.5× on small random writes.
+- Writeback cache is single-client only (design-posixfs.md §5.1: Linux
+  ignores the server's size for cached files), so it stays opt-in.
+- Reads are the same either way: qd-1 4 KiB reads at ~95 µs each are the
+  daemon plus one range read.
+
 ## qd-1 latency breakdown: where the time goes (live cluster, phase2 ebc931a, RDMA, 2026-12-04)
 
 `sudo LAT=1 TRANSPORTS=rdma scripts/bench-latency.sh` (6 s per job, one

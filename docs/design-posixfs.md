@@ -343,6 +343,11 @@ Metadata (`fs/files.rs`, `files_api.rs`), the client file log
   never split. Then one `FileWrite` per file; its `size` only grows the
   file (two writers of disjoint ranges can't cut each other off).
   Truncate zeroes the tail of the new last block first, then `SetAttrs`.
+- Big files, first step: a file that's still empty in metadata and fills
+  its first 8 MiB write-back buffer becomes striped before anything of it
+  is committed packed (`CommitStripes` takes an empty file), so big
+  sequential writes never fill metadata with extents. Files that grow big
+  slowly stay packed; converting them (own log, §3.5) needs a new op.
 - Caching: a packed file keeps its extent map while it holds a cache grant
   (W7). Without one, while grants are in use, it re-reads the map before
   each read (otherwise a revoked reader would keep reading old extents);
@@ -445,6 +450,18 @@ becomes a thin adapter; the gateways implement their protocol-neutral
 Each setting is measured on the server (fio seq/rand, small-file
 create/stat/unlink rates, untar/compile) and the numbers go in
 docs/benchmarks.md.
+
+### 5.1 Kernel writeback cache (opt-in)
+
+`owfs-fuse --writeback-cache` lets the kernel buffer writes in the page
+cache. pjdfstest passes with it (8798/8798). It is not coherent between
+clients: Linux keeps a cached regular file's size while the writeback cache
+is on and ignores the size the server reports (`fuse_change_attributes`),
+so a rewrite by another client is read at the old size, and neither inode
+invalidation nor `NOTIFY_STORE` (grow only) fixes that. So it's for a mount
+that is the only client of the files it uses (scratch, build trees). A
+revoke still makes the kernel write its dirty pages back first
+(invalidate while holding the grant, then flush, then release).
 
 ## 6. Testing
 
