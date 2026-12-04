@@ -27,7 +27,7 @@ IP=${IP:-172.16.1.12}
 SIZE=${SIZE:-2G}
 QDS=${QDS:-1 16 64}
 RUNTIME=${RUNTIME:-8}
-WRUNTIME=${WRUNTIME:-$RUNTIME}  # FRONT=direct write jobs (client-buffered, fill stores fast)
+WRUNTIME=${WRUNTIME:-$RUNTIME}  # write jobs (client-buffered, ~800k IOPS: they fill small stores fast)
 JOBS=${JOBS:-randread randwrite}
 BIN=${BIN:-$PWD/target/release}
 # FRONT=ublk (default) maps every volume with owfs-ublk and drives it with
@@ -149,7 +149,8 @@ for cfg in ${CONFIGS:-base}; do
       $(for d in "${DEVS[@]}"; do echo --name="$(basename "$d")" --filename="$d"; done) --output-format=terse >/dev/null
     for qd in $QDS; do
       for job in $JOBS; do
-        measure "$name $job 4k qd$qd" --rw=$job --bs=4k --iodepth=$qd --size="$SIZE" --time_based --runtime=$RUNTIME
+        rt=$RUNTIME; [[ $job == *write* ]] && rt=$WRUNTIME
+        measure "$name $job 4k qd$qd" --rw=$job --bs=4k --iodepth=$qd --size="$SIZE" --time_based --runtime=$rt
       done
     done
     echo "   (RDMA connections accepted: $(cat $W/cs*.log | grep -c 'RDMA connection accepted'))"
