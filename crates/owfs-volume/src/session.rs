@@ -552,6 +552,9 @@ const SPACE_GATE_ON: f64 = 0.05;
 const SPACE_GATE_OFF: f64 = 0.08;
 /// How often the cleaner's watcher asks the chunk servers about space.
 const SPACE_POLL: Duration = Duration::from_millis(250);
+/// The cleaner never relocates into the last 1% of the cluster: freeing
+/// needs a checkpoint, which needs space too.
+const CLEAN_FLOOR: f64 = 0.01;
 
 /// Freed epochs' chunks are deleted after this grace (readers elsewhere
 /// refresh their map within about a second, and before any read once
@@ -735,7 +738,7 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
             space.total.store(total, Ordering::Relaxed);
         }
         let (used, total) = (space.used.load(Ordering::Relaxed), space.total.load(Ordering::Relaxed));
-        let Some((reclaim, (waiting, waiting_bytes), map_bytes)) = with_vol!(|v| (v.reclaimable_bytes(), v.cleaned_waiting(), v.map_bytes())) else {
+        let Some((reclaim, map_bytes)) = with_vol!(|v| (v.reclaimable_bytes(), v.map_bytes())) else {
             space.reset();
             return;
         };
@@ -744,12 +747,24 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
         let victims = if free < 0.15 { CLEAN_VICTIMS_SHORT } else { CLEAN_VICTIMS };
         tracing::debug!(ino, used, total, reclaim, free, max_live, gate = space.low.load(Ordering::Relaxed), "segment cleaner step");
         let mut idle = false;
+        let mut starved = false;
         match with_vol!(|v| v.clean_plan(max_live, owfs_client::seglog::RELEASED_MAX_LIVE.min(max_live), victims).await) {
             None => return,
             Some(Ok(Some(mut pass))) => {
                 space.nothing_to_free.store(false, Ordering::Release);
                 let mut ok = true;
                 while ok && !pass.done() {
+                    // A pass writes its relocations before anything is
+                    // freed: only go on while they fit above the floor kept
+                    // for checkpoints. Otherwise let pending frees land first.
+                    let (used, total) = (space.used.load(Ordering::Relaxed), space.total.load(Ordering::Relaxed));
+                    let need = pass.remaining() * 4096 * space.raw_per_byte_k.load(Ordering::Relaxed) / 1024;
+                    if total > 0 && need + (CLEAN_FLOOR * total as f64) as u64 > total.saturating_sub(used) {
+                        tracing::debug!(ino, need, free = total.saturating_sub(used), "segment cleaner: no room for this pass yet");
+                        starved = true;
+                        ok = false;
+                        break;
+                    }
                     match with_vol!(|v| v.clean_batch(&mut pass, owfs_client::seglog::CLEAN_BATCH_SEGS).await) {
                         None => return,
                         Some(Err(e)) => {
@@ -765,8 +780,10 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
                         Some(Err(e)) => tracing::warn!(ino, error = %e, "segment cleaner pass failed; will retry"),
                         Some(Ok(_)) => {}
                     }
+                } else if with_vol!(|v| v.clean_abandon(pass)).is_none() {
+                    return;
                 }
-                failing = !ok;
+                failing = !ok && !starved;
             }
             Some(Ok(None)) => {
                 idle = true;
@@ -780,7 +797,13 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
         }
         // Free emptied victims: needs a checkpoint, which costs a map dump,
         // so batch them unless space is short or there's nothing else to do.
-        if waiting > 0 && (free < 0.20 || idle || waiting_bytes >= 2 * map_bytes) {
+        let Some((waiting, waiting_bytes)) = with_vol!(|v| v.cleaned_waiting()) else { return };
+        if starved && waiting == 0 && reclaim == 0 {
+            // No room to relocate and no space coming back: genuinely full.
+            // Don't hold guest writes for nothing (they fail with ENOSPC).
+            space.nothing_to_free.store(true, Ordering::Release);
+        }
+        if waiting > 0 && (free < 0.20 || idle || starved || waiting_bytes >= 2 * map_bytes) {
             let mut c = cache.write().await;
             if let (Data::Segments(v), true) = (&mut *c, holding.load(Ordering::Acquire)) {
                 if let Err(e) = v.free_cleaned().await {
@@ -791,7 +814,13 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
         if with_vol!(|v| v.purge(clean_grace()).await).is_none() {
             return;
         }
-        let wait = if failing || idle { Duration::from_secs(1) } else { pause };
+        let wait = if failing || idle {
+            Duration::from_secs(1)
+        } else if starved {
+            Duration::from_millis(200) // freed chunks come back after the grace
+        } else {
+            pause
+        };
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }

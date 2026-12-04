@@ -2178,6 +2178,14 @@ impl SegVolume {
         Some(out)
     }
 
+    /// Give up a pass part-way (no room, lost the lease, an error): what
+    /// was relocated stays relocated (valid copies); dedup may use the
+    /// victims again.
+    pub fn clean_abandon(&self, pass: CleanPass) {
+        drop(pass);
+        self.st().cleaning.clear();
+    }
+
     /// Cleaner step 3: make the relocated blocks durable; victims now
     /// without live blocks wait for the next checkpoint to be freed
     /// (`free_cleaned`). Returns the blocks moved.
