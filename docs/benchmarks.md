@@ -51,6 +51,39 @@ Reads use ~28 cores (saturated). One 100G port (~11 GiB/s) on ~24 cores
 needs ≤ 2 CPU-s/GiB end to end: 3–5× better. Writes use only ~14 cores, so
 they're also limited by latency/serialization, not just CPU.
 
+## TLS on the data path, and volume encryption (2026-12-04)
+
+Security, roadmap #9 ([design](design-security.md)). `scripts/bench-tls.sh`:
+`wirebench` server (chunk store on tmpfs) and client on the same host over
+127.0.0.1, `OWFS_TLS=off` vs `on` (TLS 1.3, kernel TLS after a rustls
+handshake), 8 s per job, 256 keys. AMD EPYC 73F3 (16 cores, 32 threads,
+AES-NI + VAES), kernel 7.0.0-44. CPU-seconds per GiB from each process's
+utime + stime.
+
+| Job | Plain | kTLS | Change | CPU-s/GiB client (plain → TLS) | CPU-s/GiB server (plain → TLS) |
+|---|---|---|---|---|---|
+| PUT 1 MiB, qd 16 | 2.38 GiB/s | 1.72 GiB/s | −28% | 0.70 → 1.68 | 1.44 → 2.23 |
+| GET 1 MiB, qd 16 | 4.94 GiB/s | 2.27 GiB/s | −54% | 0.45 → 1.02 | 1.36 → 2.39 |
+| GET_RANGE 4 KiB, qd 64 | 156k IOPS | 139k IOPS | −11% | 5.87 → 7.63 | 9.80 → 11.82 |
+
+TLS adds about 0.6–1.0 CPU-s per GiB on each end for large I/O, roughly
+doubling the client's cost per byte. Small I/O pays less in relative terms,
+because per-request overhead already dominates. On loopback both ends share
+one host's CPUs. With client and server on separate machines each side
+pays only its own share, so the throughput loss should be smaller (not yet
+measured: there's no second host).
+
+Volume encryption (`xtsbench`, one core): XTS-AES-256 encrypt 3.44 GiB/s,
+decrypt 3.46 GiB/s (0.29 CPU-s per GiB, client only, no server cost); WAL
+sealing (AES-256-GCM) 6.51 GiB/s.
+
+Conclusion: `OWFS_TLS_DATA` stays `on` by default. Turning TLS on should
+encrypt everything, with no plaintext surprises. On a dedicated storage
+network that's trusted, `OWFS_TLS_DATA=off` gets the throughput back.
+Encrypted volumes keep their contents confidential even then, for about a
+third of TLS's client CPU and nothing on the server. See
+design-security.md for what that combination leaves exposed.
+
 ## RDMA vs TCP (2026-12-03)
 
 Data-path transport (roadmap #5, [design](design-rdma.md)). Same host:
