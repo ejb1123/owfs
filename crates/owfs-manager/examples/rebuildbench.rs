@@ -236,6 +236,7 @@ async fn rebuild(meta_url: &str, dead: &[u32], cs: usize) -> (RepairReport, Opti
         repair_parallel: env("REPAIR_PARALLEL", ManagerConfig::default().repair_parallel),
         segment_window: env("SEGMENT_WINDOW", ManagerConfig::default().segment_window),
         rebuild_rate: env::<u64>("REBUILD_MIB_S", 0) << 20,
+        ..Default::default()
     };
     let mut m = Manager::connect(meta_url, cfg).await.unwrap();
     let (e1, e2) = exposure(&meta, dead).await;

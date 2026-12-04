@@ -610,15 +610,25 @@ async fn repair_fills_holes_left_by_a_brief_outage() {
     w.flush().await.unwrap();
     drop(w);
 
-    let mut m = c.manager().await;
+    // Idle volume: its newest epoch is repaired at once (under the write
+    // lease, once the dropped writer's lease is gone: up to its TTL).
+    let cfg = ManagerConfig { down_out: Duration::ZERO, orphan_grace: Duration::ZERO, newest_idle: Duration::ZERO, ..Default::default() };
+    let mut m = Manager::connect(&c.meta_url, cfg).await.unwrap();
     m.health_pass().await.unwrap();
-    let r = m.repair_pass().await.unwrap();
-    assert!(r.segment_holes > 0 || r.epochs_repaired > 0, "holes found: {r:?}");
-    assert_eq!(r.stuck, 0, "{r:?}");
-    let r = m.repair_pass().await.unwrap();
-    assert_eq!((r.segment_holes, r.epochs_repaired, r.stuck), (0, 0, 0), "nothing left: {r:?}");
-    let seg = meta.inode(ino).await.unwrap().seg.unwrap();
-    assert!(seg.epochs.iter().all(|(_, n)| !n.contains(&NO_NODE)), "no empty positions: {:?}", seg.epochs);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut fixed = 0u64;
+    loop {
+        let r = m.repair_pass().await.unwrap();
+        assert_eq!(r.stuck, 0, "{r:?}");
+        fixed += r.segment_holes + r.epochs_repaired as u64;
+        let seg = meta.inode(ino).await.unwrap().seg.unwrap();
+        if r.segment_holes == 0 && r.epochs_repaired == 0 && seg.epochs.iter().all(|(_, n)| !n.contains(&NO_NODE)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "not repaired: {r:?} {:?}", seg.epochs);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(fixed > 0, "there were holes to fill");
 
     // Two more failures (m = 2): everything still reads.
     c.kill(0).await;

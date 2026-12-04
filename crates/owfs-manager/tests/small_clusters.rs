@@ -231,7 +231,9 @@ impl Topo {
     }
 
     async fn manager(&self) -> Manager {
-        let cfg = ManagerConfig { down_out: Duration::from_secs(3600), orphan_grace: Duration::from_secs(3600), max_moves: 10_000, ..Default::default() };
+        // The load is stopped whenever the test waits for repair: 2 s of no
+        // epoch change is idle enough to repair the newest epoch.
+        let cfg = ManagerConfig { down_out: Duration::from_secs(3600), orphan_grace: Duration::from_secs(3600), max_moves: 10_000, newest_idle: Duration::from_secs(2), ..Default::default() };
         Manager::connect(&self.url(), cfg).await.unwrap()
     }
 }
@@ -345,10 +347,10 @@ impl Load {
     /// Every acknowledged block reads back: its acknowledged generation,
     /// or a newer one whose write returned an error (and so may have
     /// landed). Never an older one, never torn.
-    async fn verify(&self) {
+    async fn verify(&self, when: &str) {
         let acked = self.acked.lock().unwrap().clone();
         let tried = self.tried.lock().unwrap().clone();
-        let all = self.session.read(0, self.blocks * BS as u64).await.expect("read back");
+        let all = self.session.read(0, self.blocks * BS as u64).await.unwrap_or_else(|e| panic!("read back ({when}): {e:?}"));
         for (b, (&g, &t)) in acked.iter().zip(&tried).enumerate() {
             let got = &all[b * BS..(b + 1) * BS];
             if t == 0 {
@@ -396,6 +398,9 @@ async fn lose_a_server(k: u8, m: u8, per: usize) {
 }
 
 async fn lose_a_server_with(k: u8, m: u8, per: usize, layout: VolumeLayout) {
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
+    }
     owfs_client::set_write_patience(Duration::from_secs(30));
     let mut topo = Topo::start(2, per, k, m).await;
     let health = topo.health_loop();
@@ -412,7 +417,7 @@ async fn lose_a_server_with(k: u8, m: u8, per: usize, layout: VolumeLayout) {
     load.stop().await;
     assert_eq!(load.errors.load(Ordering::Relaxed), 0, "writes failed while a server was down");
     assert!(during > 20, "writes kept going with a server down: {during}");
-    load.verify().await;
+    load.verify("server 0 down").await;
     eprintln!("{k}+{m}: {during} synced writes in 4 s with server 0 down, max latency {} ms", load.max_lat.load(Ordering::Relaxed));
 
     // Back: Down -> Up, then the manager spreads what was written on one
@@ -435,15 +440,35 @@ async fn lose_a_server_with(k: u8, m: u8, per: usize, layout: VolumeLayout) {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    // Writers keep avoiding a node for 15 s after it failed (seglog AVOID),
+    // so writes right after the server returns still land on the other
+    // one alone (domain-exposed until the next epoch). Let that pass, write
+    // again (the writer moves to a spread epoch), and only kill the other
+    // server once health says nothing is exposed: that is the guarantee.
+    tokio::time::sleep(Duration::from_secs(16)).await;
     load.start(2);
     tokio::time::sleep(Duration::from_millis(500)).await;
     load.stop().await;
-    dump(&topo).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        mgr.health_pass().await.unwrap();
+        mgr.repair_pass().await.unwrap();
+        mgr.rebalance_pass().await.unwrap();
+        let e = exposure(&topo).await;
+        if e.domain_exposed == 0 && e.degraded == 0 {
+            break;
+        }
+        if Instant::now() > deadline {
+            dump(&topo).await;
+            panic!("last writes not protected against losing server 1: {e:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     eprintln!("after the last writes: {:?}", exposure(&topo).await);
 
     // The other server dies: still everything.
     topo.kill_server(1).await;
-    load.verify().await;
+    load.verify("server 0 back and repaired, server 1 down").await;
     assert_eq!(load.errors.load(Ordering::Relaxed), 0);
     health.abort();
 }
@@ -490,7 +515,7 @@ async fn losing_the_witness_changes_nothing() {
     load.stop().await;
     assert_eq!(load.errors.load(Ordering::Relaxed), 0);
     assert!(during > 20, "{during}");
-    load.verify().await;
+    load.verify("other test").await;
 }
 
 /// Three servers, 4+2 at most 2 shards per server: any one server can go.
@@ -510,7 +535,7 @@ async fn three_servers_4_plus_2() {
     load.stop().await;
     assert_eq!(load.errors.load(Ordering::Relaxed), 0);
     assert!(during > 20, "{during}");
-    load.verify().await;
+    load.verify("other test").await;
 }
 
 /// A layout that can't survive a server (4+2 on 2 servers: 3 shards per
@@ -532,5 +557,5 @@ async fn bad_layout_is_unavailable_not_lost() {
     assert!(!matches!(r, Ok(Ok(_))), "data with 3 of 6 shards gone can't be readable");
     topo.restart_server(0).await;
     topo.wait_leader().await;
-    load.verify().await;
+    load.verify("other test").await;
 }

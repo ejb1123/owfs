@@ -862,6 +862,15 @@ impl Default for RebuildOpts {
 
 /// Read one segment for a rebuild: `k` surviving shards first (data shards
 /// preferred), the remaining survivors only if one of those fails.
+/// Whether segment `seg` of `epoch` decodes from every shard on `nodes`:
+/// after a rebuild of segments 1..=n while nothing appends, segment n + 1
+/// not decoding proves the rebuild reached the end of the epoch.
+pub async fn segment_decodes(data: &Client, ino: u64, epoch: u64, nodes: &[u32], seg: u64) -> bool {
+    let l = *data.layout();
+    let (k, m) = (l.data_shards(), l.parity_shards());
+    nodes.len() == k + m && fetch_for_rebuild(data, ino, k, m, epoch, seg, nodes, &[]).await.is_some()
+}
+
 async fn fetch_for_rebuild(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: &[usize]) -> Option<Decoded> {
     let usable: Vec<usize> = (0..k + m).filter(|i| !skip.contains(i) && nodes[*i] != NO_NODE).collect();
     let get = |i: usize| async move { (i, data.get_raw(nodes[i], &seg_chunk(ino, epoch, seg, i)).await) };
