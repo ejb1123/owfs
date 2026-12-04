@@ -919,6 +919,69 @@ CCDs 5–7: randread qd64 331k → 347k, owfs 56 → 50 µs/IO; randwrite qd16
 581k → 410k (the ublk servers are short of CPU). Per read at qd1 the ublk
 server costs 67 µs of CPU and the chunk servers 35.
 
+**Client (ublk) threads, round 2** (null_blk chunk stores, no CPU sets,
+fresh cluster per config, alternating repeats; `UBLK_THREADS` = tokio
+workers per owfs-ublk process, default 4; `UBLK_ENV=OWFS_RDMA_CONNS=1`
+= one RDMA connection per chunk server instead of 2). Profile at qd1 read:
+63% of owfs-ublk CPU is in the kernel (`schedule` 29%, `io_uring_enter`
+20%, `epoll_wait` 16%, futex 8%, eventfd `write` 7%); each read sleeps and
+wakes about three times in the client.
+
+8 volumes (box saturated), client CPU µs per 4k read (IOPS):
+
+| randread 4k ×8 | 4 workers (default) | 2 workers | 1 worker | 1 worker + 1 conn |
+|---|---|---|---|---|
+| qd1 | 68.7 (78k) | 66.4 (80k) | 52.1 (84k) | 51.9 (84k) |
+| qd16 | 40.0 (293k) | 37.1 (306k) | 34.6 (298k) | 33.5 (310k) |
+| qd64 | 37.3 (325k) | 34.9 (329k) | 30.4 (321k) | 28.7 (335k) |
+
+1 MiB, qd32 ×8: read 5.6 → 6.4–6.6 GiB/s and write 3.1–3.6 → 3.4–3.9
+GiB/s with 1 worker, client CPU per I/O −37–40% (all from the worker
+count; one connection changes nothing at 1 MiB). Client RDMA completion
+spinning (`OWFS_RDMA_SPIN=20`: 86 µs per qd1 read) and a polling thread
+(`OWFS_RDMA_SPIN=1`: 65 µs) are worse than completions on the worker.
+
+1 volume alone, the opposite: 1 worker caps it (1 MiB read 4.6 → 2.0
+GiB/s, 4k randread qd128 133k → 85k IOPS) though each read costs 23 µs of
+client CPU instead of 40. Busy threads are cheap per I/O, idle ones are
+not: the default stays 4 workers; a host that maps many volumes should set
+`OWFS_THREADS=1` (or 2) for owfs-ublk.
+
+**One owfs-ublk process for the host, round 3** (`owfs-ublk host`, opt-in;
+bench-poll `UBLK_HOST=1`; null_blk stores; hedged reads off
+(`OWFS_READ_HEDGE_MS=0`) in every config, see below). A shared multi-thread
+runtime is slower than a process per volume (8 volumes, 4k randread qd16:
+136k with 4 workers, 217k with 8, vs 278k; writes 198k / 296k vs 526k),
+because every volume's tasks now steal from one another. The first profile
+also showed 14% of the daemon's CPU in `memmove`: tokio copying the whole
+request future on every spawn from a queue thread; `run_req` now boxes it
+on the worker (applies to volume processes too). Per-core runtimes
+(`OWFS_UBLK_HOST_CORES=16`, a device's requests stay on its queue's core
+unless that core has 8 more in flight than the next), per-device clients:
+
+| | process per volume | per-core daemon |
+|---|---|---|
+| 8 volumes, 4k randread qd1: IOPS / client µs per I/O | 70k / 69 | 68k / 60 |
+| qd16 | 286k / 42 | 221–265k / 44–46 |
+| qd64 (reads-only run) | 339k / 35 | 335k / 39 |
+| 8 volumes, 4k randwrite qd16 | 521k / 26 | 484k / 27 |
+| 1 volume, 4k randread qd128 | 153k / 36 | 174k / 30 |
+| 1 volume, 1 MiB read qd32 | 4.0 GiB/s / 1017 | 4.5 GiB/s / 720 |
+| 1 volume, 1 MiB write qd32 | 2.2 GiB/s | 1.3 GiB/s |
+
+Sharing the data clients across devices (`OWFS_UBLK_HOST_SHARE=1`) cost
+another 9–10% of 4k read IOPS; more RDMA connections per chunk server
+(8) cost 20%. A lone volume's 1 MiB writes lose because its segment writer
+(`log_writer`) builds segments inline on one core. Default stays a process
+per volume.
+
+**Read IOPS at qd64 right after random writes.** With randwrite jobs just
+before, 4k randread qd64 (process per volume) gave 171–223k at 83–114 µs of
+owfs CPU instead of 339k at 55 µs in a reads-only run. Hedged reads
+(`OWFS_READ_HEDGE_MS`, default on) account for about half of the gap at
+qd64 (177k → 223k when off): queueing pushes most shard reads past the
+hedge threshold, and each hedge adds k shard reads.
+
 ## FUSE mount, with and without the kernel writeback cache (posixfs, 2026-12-04)
 
 `scripts/bench-fuse.sh`: private cluster as above (tmpfs chunk stores,
