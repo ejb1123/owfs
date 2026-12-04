@@ -336,7 +336,7 @@ impl Fs {
                     if a.ino == b.ino {
                         return Ok(());
                     }
-                    if (a.kind == Kind::Dir && self.is_within(*new_parent, a.ino)) || (b.kind == Kind::Dir && self.is_within(*parent, b.ino)) {
+                    if (a.kind == Kind::Dir && self.is_within(*new_parent, a.ino)?) || (b.kind == Kind::Dir && self.is_within(*parent, b.ino)?) {
                         return Err(FsError::Invalid);
                     }
                     return Ok(());

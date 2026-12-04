@@ -28,6 +28,13 @@ struct Cluster {
 
 impl Cluster {
     async fn start(n: usize) -> Self {
+        Self::start_at(n, None).await
+    }
+
+    /// A cluster whose metadata servers only support up to `max_level`
+    /// (`None`: this build's MAX_LEVEL), like one not yet raised to
+    /// LEVEL_DRIVE.
+    async fn start_at(n: usize, max_level: Option<u32>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut servers = Vec::new();
         for i in 0..n {
@@ -53,11 +60,24 @@ impl Cluster {
         }
         let urls: Vec<String> = servers.iter().map(|s| s.0.clone()).collect();
         let io = IoEngine::start(FileDevice::create_image(dir.path().join("meta.img"), 8 << 20).unwrap(), IoOptions::default()).unwrap();
-        let svc = MetaService::format(io, Layout { data: 4, parity: 2, chunk_size: 16384 }, &urls).await.unwrap();
+        let layout = Layout { data: 4, parity: 2, chunk_size: 16384 };
+        let svc = match max_level {
+            None => Arc::new(MetaService::format(io, layout, &urls).await.unwrap()),
+            Some(max_level) => {
+                let raft = owfs_meta::raft::RaftConfig { max_level, ..owfs_meta::raft::RaftConfig::standalone() };
+                MetaService::start(io, layout, raft, true).await.unwrap()
+            }
+        };
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let meta_url = format!("http://{}", l.local_addr().unwrap());
-        let router = owfs_meta::router(Arc::new(svc));
+        let router = owfs_meta::router(svc);
         tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        if max_level.is_some() {
+            let meta = MetaClient::new(&meta_url).unwrap();
+            for u in &urls {
+                meta.add_node(u).await.unwrap();
+            }
+        }
         Self { _dir: dir, meta_url, servers }
     }
 
@@ -196,4 +216,24 @@ async fn safety_rules_defer_or_prevent_ejects() {
     meta.eject_node(2, None).await.unwrap();
     let n2 = meta.config().await.unwrap().nodes.into_iter().find(|n| n.id == 2).unwrap();
     assert!(!n2.draining && n2.eject.is_none());
+}
+
+/// The shared cluster's situation: metadata below LEVEL_DRIVE. The manager
+/// still judges (a failing drive is reported faulty) but records nothing
+/// and ejects nothing, and the pass itself succeeds, so the manager's other
+/// passes keep running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn below_level_drive_the_manager_only_judges() {
+    let c = Cluster::start_at(6, Some(owfs_meta::fs::LEVEL_DRIVE - 1)).await;
+    let meta = c.meta();
+    assert!(meta.level().await.unwrap().level < owfs_meta::fs::LEVEL_DRIVE);
+    let mut m = c.manager(true).await;
+    m.eject_pass_at(0).await.unwrap();
+    c.servers[1].3.store(100, Ordering::SeqCst);
+    m.eject_pass_at(10).await.unwrap();
+    let r = m.eject_pass_at(20).await.unwrap();
+    assert!(r.faulty.iter().any(|(id, _)| *id == 1) && r.ejected.is_none(), "{r:?}");
+    assert!(r.deferred.as_deref().is_some_and(|d| d.contains("below LEVEL_DRIVE")), "{r:?}");
+    let nodes = meta.config().await.unwrap().nodes;
+    assert!(nodes.iter().all(|n| n.drive.is_none() && !n.draining && n.eject.is_none()), "{nodes:?}");
 }

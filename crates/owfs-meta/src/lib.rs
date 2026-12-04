@@ -25,6 +25,9 @@ pub mod tenancy;
 pub mod access;
 
 pub use access::Caller;
+pub mod node;
+pub mod shard;
+pub mod shardsvc;
 
 use axum::{
     extract::{Path, Query, State},
@@ -70,6 +73,13 @@ pub enum MetaError {
     /// can't place), with a message for the operator. HTTP 422 `EINVAL: ...`.
     #[error("{0}")]
     Invalid(String),
+    /// A membership change was refused (message for the operator).
+    #[error("{0}")]
+    Membership(String),
+    /// The directory entry points at an inode in another metadata group:
+    /// ask that group for inode `0`.
+    #[error("inode {0} lives in another metadata group")]
+    Remote(u64),
 }
 
 pub struct MetaService {
@@ -100,6 +110,16 @@ pub struct MetaService {
     pub(crate) obs: Arc<metrics::MetaMetrics>,
     /// Lease takeovers to record as events: (ino, old holder, new holder).
     pending_takeovers: std::sync::Mutex<Vec<(u64, String, String)>>,
+    /// Non-root groups: events waiting to be forwarded to the root's log.
+    forward_events: std::sync::Mutex<Vec<NewEvent>>,
+    /// Members that have a replicator task running.
+    replicators: std::sync::Mutex<std::collections::HashSet<u32>>,
+    /// One membership change at a time.
+    conf_lock: tokio::sync::Mutex<()>,
+    /// Buckets that started being served here recently (fs, buckets,
+    /// when): leases held elsewhere may still be live, so only renewals
+    /// are granted for one TTL (like after a leader change).
+    moved_in: std::sync::Mutex<Vec<(u32, shard::Buckets, Instant)>>,
 }
 
 /// What replaying a journal yields: the snapshot (if any) and the entries after it.
@@ -140,7 +160,7 @@ pub struct LeaseResp {
     pub gen: Option<u64>,
 }
 
-fn now_ns() -> i64 {
+pub(crate) fn now_ns() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64
 }
 
@@ -206,6 +226,7 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::Noop
         | Op::SetLevel { .. }
         | Op::Event { .. }
+        | Op::ConfChange { .. }
         | Op::TenantCreate { .. }
         | Op::TenantUpdate { .. }
         | Op::TenantDelete { .. }
@@ -219,6 +240,24 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::TierRelease { .. }
         | Op::TierRehydrate { .. } => None,
         Op::FsCreate { id, .. } => Some(tenancy::fs_root(*id)),
+        Op::GlobalSync { .. }
+        | Op::GroupCreate { .. }
+        | Op::GroupMembers { .. }
+        | Op::MoveBegin { .. }
+        | Op::MoveCommit { .. }
+        | Op::MoveAbort { .. }
+        | Op::MoveEnd { .. }
+        | Op::BucketFreeze { .. }
+        | Op::BucketUnfreeze { .. }
+        | Op::BucketDrop { .. }
+        | Op::BucketImport { .. }
+        | Op::BucketActivate { .. }
+        | Op::TxnPrepare { .. }
+        | Op::TxnCommit { .. }
+        | Op::TxnAbort { .. }
+        | Op::TxnBegin { .. }
+        | Op::TxnDecide { .. }
+        | Op::TxnEnd { .. } => None,
     };
     Ok(Mutated { inode: target.and_then(|i| fs.get(i).ok().cloned()), freed })
 }
@@ -259,14 +298,9 @@ impl MetaService {
         };
         let svc = Arc::new(Self::load(journal, layout, raft, replayed).await);
         svc.check_level().await?;
-        if svc.raft.size() > 1 {
-            tokio::spawn(raft::ticker(Arc::downgrade(&svc)));
-            for peer in 0..svc.raft.size() {
-                if peer as u32 != svc.raft.id {
-                    tokio::spawn(raft::replicator(Arc::downgrade(&svc), peer));
-                }
-            }
-        }
+        // Elections, heartbeats, and a replicator per other member (also for
+        // a standalone server, which may get members added later).
+        tokio::spawn(raft::ticker(Arc::downgrade(&svc)));
         Ok(svc)
     }
 
@@ -289,11 +323,13 @@ impl MetaService {
 
     async fn load(journal: Journal, layout: Layout, raft: RaftConfig, replayed: Replayed) -> Self {
         let hs = journal.hard_state().await;
-        let (mut fs, snap_index, snap_term, blob) = match replayed.snapshot {
-            Some((index, blob, text)) => (Fs::restore(blob.fs), index, blob.term, Some((index, blob.term, Arc::new(text)))),
-            None => (Fs::new(), 0, 0, None),
+        let (mut fs, snap_index, snap_term, snap_members, blob) = match replayed.snapshot {
+            Some((index, blob, text)) => {
+                (Fs::restore(blob.fs), index, blob.term, blob.members, Some((index, blob.term, Arc::new(text))))
+            }
+            None => (Fs::new_group(raft.group), 0, 0, None, None),
         };
-        let mut core = Core::new(&raft, snap_index, snap_term, replayed.entries, hs);
+        let mut core = Core::new(&raft, snap_index, snap_term, snap_members, replayed.entries, hs);
         // Rebuild the namespace from entries known to be committed; the rest
         // are applied once the leader confirms them.
         for i in snap_index + 1..=core.commit {
@@ -319,6 +355,10 @@ impl MetaService {
             halted: Default::default(),
             obs: Default::default(),
             pending_takeovers: Default::default(),
+            forward_events: Default::default(),
+            replicators: Default::default(),
+            conf_lock: Default::default(),
+            moved_in: Default::default(),
         }
     }
 
@@ -351,33 +391,29 @@ impl MetaService {
         self.check_read()?;
         let level = self.fs.lock().await.level();
         let mut servers = Vec::new();
-        if self.raft.peers.is_empty() {
-            servers.push(ServerLevel { id: 0, url: None, max_level: Some(self.raft.max_level), build: Some(owfs_core::format::BUILD.into()) });
-        }
+        let (members, me) = {
+            let c = self.core.lock().unwrap();
+            (c.config.clone(), c.me())
+        };
         let mut asks = tokio::task::JoinSet::new();
-        for (i, url) in self.raft.peers.iter().enumerate() {
-            if i as u32 == self.raft.id {
+        for m in members {
+            if Some(m.id) == me {
                 servers.push(ServerLevel {
-                    id: i as u32,
-                    url: Some(url.clone()),
+                    id: m.id,
+                    url: Some(m.url).filter(|u| !u.is_empty()),
                     max_level: Some(self.raft.max_level),
                     build: Some(owfs_core::format::BUILD.into()),
                 });
                 continue;
             }
-            let (http, url) = (self.http.clone(), url.clone());
+            let (http, url, id) = (self.http.clone(), m.url, m.id);
             asks.spawn(async move {
                 let st = async {
                     let r = http.get(format!("{url}/raft/status")).timeout(Duration::from_secs(2)).send().await.ok()?;
                     r.json::<raft::RaftStatus>().await.ok()
                 }
                 .await;
-                ServerLevel {
-                    id: i as u32,
-                    url: Some(url),
-                    max_level: st.as_ref().map(|s| s.max_level),
-                    build: st.and_then(|s| s.build),
-                }
+                ServerLevel { id, url: Some(url), max_level: st.as_ref().map(|s| s.max_level), build: st.and_then(|s| s.build) }
             });
         }
         while let Some(r) = asks.join_next().await {
@@ -475,10 +511,24 @@ impl MetaService {
         if self.fs.lock().await.level() < events::LEVEL_EVENTS {
             return;
         }
+        // The event log lives in the root group: other groups hand their
+        // events to the node, which forwards them (see `node`).
+        if self.raft.group != shard::ROOT_GROUP {
+            let mut q = self.forward_events.lock().unwrap();
+            if q.len() < 1000 {
+                q.push(ev);
+            }
+            return;
+        }
         if let Err(e) = self.post_event(ev.clone()).await {
             self.obs.events_failed.inc();
             tracing::debug!(error = %e, kind = %ev.kind, "event not recorded");
         }
+    }
+
+    /// Events a non-root group recorded, for the node to forward.
+    pub fn take_forward_events(&self) -> Vec<NewEvent> {
+        std::mem::take(&mut *self.forward_events.lock().unwrap())
     }
 
     /// Up to `limit` events after `since` (oldest first).
@@ -499,15 +549,25 @@ impl MetaService {
 
     pub async fn get(&self, ino: u64) -> Result<Inode, MetaError> {
         self.check_read()?;
-        Ok(self.fs.lock().await.get(ino)?.clone())
+        let fs = self.fs.lock().await;
+        fs.check_read(ino)?;
+        Ok(fs.get(ino)?.clone())
     }
+    /// `MetaError::Remote(ino)` if the entry's inode lives in another group.
     pub async fn lookup(&self, parent: u64, name: &str) -> Result<Inode, MetaError> {
         self.check_read()?;
-        Ok(self.fs.lock().await.lookup(parent, name)?.clone())
+        let fs = self.fs.lock().await;
+        fs.check_read(parent)?;
+        if let Some(ino) = fs.remote_child(parent, name) {
+            return Err(MetaError::Remote(ino));
+        }
+        Ok(fs.lookup(parent, name)?.clone())
     }
     pub async fn readdir(&self, ino: u64) -> Result<Vec<DirEntry>, MetaError> {
         self.check_read()?;
-        Ok(self.fs.lock().await.readdir(ino)?)
+        let fs = self.fs.lock().await;
+        fs.check_read(ino)?;
+        Ok(fs.readdir(ino)?)
     }
 
     pub async fn mkdir(&self, parent: u64, name: &str, mode: u32) -> Result<Mutated, MetaError> {
@@ -581,7 +641,9 @@ impl MetaService {
 
     pub async fn stripes(&self, ino: u64) -> Result<Vec<(u64, StripeLoc)>, MetaError> {
         self.check_read()?;
-        Ok(self.fs.lock().await.stripe_map(ino)?)
+        let fs = self.fs.lock().await;
+        fs.check_read(ino)?;
+        Ok(fs.stripe_map(ino)?)
     }
 
     pub async fn all_stripes(&self) -> Result<Vec<(u64, u64, StripeLoc)>, MetaError> {
@@ -831,8 +893,17 @@ impl MetaService {
     /// The in-memory grant (soft state on the leader).
     fn lease_grant(&self, req: &LeaseReq) -> Result<LeaseResp, MetaError> {
         self.check_read()?;
+        if let Ok(fs) = self.fs.try_lock() {
+            fs.check_read(req.ino)?;
+        }
         let now = Instant::now();
-        let started = *self.started.lock().unwrap();
+        let mut started = *self.started.lock().unwrap();
+        // Buckets moved in recently: their leases lived in another group.
+        for (fsid, b, at) in self.moved_in.lock().unwrap().iter() {
+            if shard::fs_of(req.ino) == *fsid && b.contains(shard::bucket_of(req.ino)) {
+                started = started.max(*at);
+            }
+        }
         let mut leases = self.leases.lock().unwrap();
         if let Some(l) = leases.get_mut(&req.ino) {
             if l.holder != req.holder && l.expires > now {
@@ -885,11 +956,15 @@ impl MetaService {
     }
     pub async fn snapshots(&self, ino: u64) -> Result<Vec<SnapshotInfo>, MetaError> {
         self.check_read()?;
-        Ok(self.fs.lock().await.snapshots(ino)?)
+        let fs = self.fs.lock().await;
+        fs.check_read(ino)?;
+        Ok(fs.snapshots(ino)?)
     }
     pub async fn snapshot_map(&self, ino: u64, name: &str) -> Result<SnapshotMap, MetaError> {
         self.check_read()?;
-        let (size, stripes) = self.fs.lock().await.snapshot_map(ino, name)?;
+        let fs = self.fs.lock().await;
+        fs.check_read(ino)?;
+        let (size, stripes) = fs.snapshot_map(ino, name)?;
         Ok(SnapshotMap { size, stripes })
     }
     pub async fn clone_file(&self, req: CloneReq) -> Result<Mutated, MetaError> {
@@ -1204,6 +1279,9 @@ pub struct ErrorBody {
     pub error: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader: Option<String>,
+    /// EREMOTE: the inode to ask its own group for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
 }
 
 impl IntoResponse for MetaError {
@@ -1211,6 +1289,8 @@ impl IntoResponse for MetaError {
         let status = match &self {
             MetaError::Fs(FsError::NotFound) => StatusCode::NOT_FOUND,
             MetaError::Fs(FsError::Access) => StatusCode::FORBIDDEN,
+            MetaError::Fs(FsError::WrongGroup) => StatusCode::MISDIRECTED_REQUEST,
+            MetaError::Remote(_) => StatusCode::CONFLICT,
             MetaError::Fs(FsError::Exists) | MetaError::Fs(FsError::Stale) | MetaError::Fs(FsError::Busy) => {
                 StatusCode::CONFLICT
             }
@@ -1219,10 +1299,15 @@ impl IntoResponse for MetaError {
             MetaError::NotLeader(_) => StatusCode::MISDIRECTED_REQUEST,
             MetaError::Upgrade(_) => StatusCode::PRECONDITION_FAILED,
             MetaError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            MetaError::Membership(_) => StatusCode::CONFLICT,
             MetaError::Journal(e) => {
                 tracing::error!(%e, "journal error");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
+        };
+        let ino = match &self {
+            MetaError::Remote(i) => Some(*i),
+            _ => None,
         };
         let (error, leader) = match self {
             MetaError::Fs(e) => (e.errno_name(), None),
@@ -1231,8 +1316,10 @@ impl IntoResponse for MetaError {
             MetaError::NotLeader(l) => ("ENOTLEADER".into(), l),
             MetaError::Upgrade(m) => (format!("EUPGRADE: {m}"), None),
             MetaError::Invalid(m) => (format!("EINVAL: {m}"), None),
+            MetaError::Membership(m) => (format!("EMEMBERSHIP: {m}"), None),
+            MetaError::Remote(_) => ("EREMOTE".into(), None),
         };
-        (status, Json(ErrorBody { error, leader })).into_response()
+        (status, Json(ErrorBody { error, leader, ino })).into_response()
     }
 }
 
@@ -1270,6 +1357,42 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             get(|State(s): Svc, c: Caller| async move {
                 s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.status()))
+            }),
+        )
+        .route(
+            "/raft/members",
+            get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.members()))
+            }),
+        )
+        .route(
+            "/raft/members/add",
+            post(|State(s): Svc, c: Caller, Json(r): Json<raft::AddMemberReq>| async move {
+                s.allow(&c, Cluster).await?;
+                s.add_member(&r.url, r.learner).await.map(Json)
+            }),
+        )
+        .route(
+            "/raft/members/remove",
+            post(|State(s): Svc, c: Caller, Json(r): Json<raft::MemberReq>| async move {
+                s.allow(&c, Cluster).await?;
+                s.remove_member(r.id).await.map(Json)
+            }),
+        )
+        .route(
+            "/raft/transfer",
+            post(|State(s): Svc, c: Caller, Json(r): Json<raft::TransferReq>| async move {
+                s.allow(&c, Cluster).await?;
+                s.transfer_leadership(r.id).await.map(Json)
+            }),
+        )
+        .route(
+            "/raft/timeout_now",
+            post(|State(s): Svc, c: Caller, Json(r): Json<raft::TimeoutNowReq>| async move {
+                s.allow(&c, Cluster).await?;
+                s.handle_timeout_now(r).await;
+                R::Ok(Json(()))
             }),
         )
         .route(
@@ -1662,6 +1785,7 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         .merge(lock_api::routes())
         .merge(files_api::routes())
         .merge(access::routes())
+        .merge(shardsvc::routes())
         // Last, so it covers every route above (docs/design-security.md).
         .layer(axum::middleware::from_fn_with_state(svc.clone(), require_features))
         .with_state(svc)
@@ -1671,11 +1795,18 @@ pub fn router(svc: Arc<MetaService>) -> Router {
 /// cluster token, plus `GET /metrics` (open with `OWFS_METRICS_OPEN=1`) and
 /// per-route request metrics.
 pub fn app(svc: Arc<MetaService>, token: Option<String>) -> Router {
+    let api = router(svc.clone());
+    app_with(svc, api, token)
+}
+
+/// `app` around any router serving `svc` (owfs-meta's main passes the
+/// node router, which also serves the other groups this server hosts).
+pub fn app_with(svc: Arc<MetaService>, api: Router, token: Option<String>) -> Router {
     metrics::MetaMetrics::register(&svc);
     let obs = svc.obs.clone();
     let reg = obs.registry().clone();
     let verifier = access::verifier(svc.clone());
-    let api = router(svc.clone()).route_layer(axum::middleware::from_fn_with_state(obs, metrics::track));
+    let api = api.route_layer(axum::middleware::from_fn_with_state(obs, metrics::track));
     let render = move || ([(axum::http::header::CONTENT_TYPE, owfs_metrics::CONTENT_TYPE)], owfs_metrics::render_with_global(&reg));
     if owfs_metrics::open_metrics() {
         let open = Router::new().route("/metrics", get(move || std::future::ready(render())));
