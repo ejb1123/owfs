@@ -124,6 +124,11 @@ pub struct RepairReport {
     /// while they were written, or a degraded epoch's empty position):
     /// found this pass, and queued for rebuild.
     pub segment_holes: u64,
+    /// Segment epochs passed over because they changed under the pass:
+    /// moved or freed meanwhile (the cleaner relocating their live data, a
+    /// rebalance), or a newest epoch whose writer holds the lease. Not a
+    /// failure: what's still degraded comes back next pass.
+    pub epochs_stale: usize,
     /// Degraded stripes that couldn't be repaired this pass (no spare healthy
     /// node, or too few survivors to reconstruct).
     pub stuck: usize,
@@ -294,7 +299,7 @@ impl Manager {
                         report.epochs_repaired += 1;
                         report.segments_rebuilt += n;
                     }
-                    EpochOutcome::Stale => {}
+                    EpochOutcome::Stale => report.epochs_stale += 1,
                     EpochOutcome::Failed => report.stuck += 1,
                 },
             }
