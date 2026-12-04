@@ -178,6 +178,32 @@ async fn degraded_range_reads_fetch_only_their_rows() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn degraded_small_reads_through_the_cache_fetch_only_their_rows() {
+    let mut c = Cluster::start(18).await;
+    let layout = Layout { data: 16, parity: 2, chunk_size: 65536 };
+    let ino = c.create("f", layout).await;
+    let data = sample(2 * 16 * 65536, 4); // two full stripes
+    c.write_file(ino, 0, &data).await;
+    let (_, loc) = c.meta().stripes(ino).await.unwrap().remove(0);
+    c.kill(loc.nodes[3]).await; // data shard 3 of stripe 0
+
+    let dc = c.dc().await;
+    let cache = StripeCache::open(c.meta(), dc.clone(), ino, true, 1).await.unwrap();
+    // 4 KiB inside the lost shard: rows 5 of the 16 others, not the stripe.
+    let off = 3 * 65536 + 5 * 4096;
+    let before = dc.shard_bytes_read();
+    assert_eq!(cache.read(off as u64, 4096).await.unwrap(), &data[off..off + 4096]);
+    let moved = dc.shard_bytes_read() - before;
+    assert!(moved <= 17 * 4096, "degraded 4 KiB read moved {moved} bytes");
+    // Across the lost shard's end into a live one: rebuilt + direct rows.
+    let off = 4 * 65536 - 6000;
+    let before = dc.shard_bytes_read();
+    assert_eq!(cache.read(off as u64, 12000).await.unwrap(), &data[off..off + 12000]);
+    let moved = dc.shard_bytes_read() - before;
+    assert!(moved <= 17 * 2 * 4096 + 3 * 4096, "moved {moved} bytes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn wide_segment_volume_survives_parity_losses() {
     let mut c = Cluster::start(20).await;
     let layout = Layout { data: 16, parity: 4, chunk_size: 65536 };
