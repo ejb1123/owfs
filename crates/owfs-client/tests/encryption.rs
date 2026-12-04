@@ -221,3 +221,107 @@ async fn plaintext_files_cant_be_switched_to_encrypted() {
     let crypt = owfs_client::crypt::new_crypt_with(owfs_client::crypt::kms().unwrap(), ino).await.unwrap();
     assert!(matches!(meta.set_volume_keys(ino, vec![], crypt).await, Err(owfs_client::ClientError::Fs(FsError::Invalid))));
 }
+
+/// Every shard of every segment of `ino`'s live epochs, raw from the chunk
+/// servers (segments numbered from 1 until shard 0 is missing).
+async fn raw_segment_shards(c: &Cluster, ino: u64) -> Vec<Vec<u8>> {
+    let meta = c.meta();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let mut out = Vec::new();
+    for (epoch, nodes) in meta.inode(ino).await.unwrap().seg.unwrap().epochs {
+        for seg in 1.. {
+            let id = |i: usize| owfs_core::ChunkId {
+                stripe: owfs_core::StripeId { inode: ino, stripe: owfs_meta::fs::SEG_STRIPE | epoch },
+                version: seg,
+                index: i as u8,
+            };
+            let Some(first) = dc.get_raw(nodes[0], &id(0)).await else { break };
+            out.push(first);
+            for (i, &n) in nodes.iter().enumerate().skip(1) {
+                out.extend(dc.get_raw(n, &id(i)).await);
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segment_volumes_are_ciphertext_replay_and_rekey() {
+    use owfs_client::seglog::SegVolume;
+    use owfs_meta::fs::{Compress, Reduce};
+    let c = Cluster::start().await;
+    let meta = c.meta();
+    let open = |ino: u64, writer: bool| {
+        let meta = c.meta();
+        async move {
+            let dc = data_client(&meta.config().await.unwrap()).unwrap();
+            let mut v = SegVolume::open(meta, dc, ino).await.unwrap();
+            if writer {
+                v.reload(true).await.unwrap();
+            }
+            v
+        }
+    };
+    let compress = Reduce { compress: Compress::Lz4, ..Default::default() };
+    for (name, reduce) in [("seg-plain", Reduce::default()), ("seg-lz4", compress)] {
+        let size = 4u64 << 20;
+        let ino = meta.create(ROOT, name, 0o600).await.unwrap().inode.unwrap().ino;
+        meta.seg_init(ino).await.unwrap();
+        let crypt = owfs_client::crypt::new_crypt_with(owfs_client::crypt::kms().unwrap(), ino).await.unwrap();
+        meta.set_volume_keys(ino, vec![], crypt).await.unwrap();
+        meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(size), ..Default::default() }).await.unwrap();
+        if !reduce.is_off() {
+            meta.seg_set_reduce(ino, reduce).await.unwrap();
+        }
+
+        let mut image = marked(size as usize, 7);
+        let w = open(ino, true).await;
+        w.write(0, &image).await.unwrap();
+        let small = b"SECRET!!-overwrite".to_vec();
+        w.write(123_456, &small).await.unwrap();
+        image[123_456..123_456 + small.len()].copy_from_slice(&small);
+        w.flush().await.unwrap();
+
+        let seg = meta.inode(ino).await.unwrap().seg.unwrap();
+        assert!(!seg.epochs.is_empty() && seg.epochs.iter().all(|(e, _)| seg.key_gen(*e) == Some(1)), "{name}: epochs name gen 1");
+        let shards = raw_segment_shards(&c, ino).await;
+        assert!(!shards.is_empty());
+        assert!(!shards.iter().any(|s| has_marker(s)), "{name}: plaintext reached a chunk server");
+
+        // A fresh reader replays the log and decrypts: whole and pieces.
+        let r = open(ino, false).await;
+        assert_eq!(r.read(0, size).await.unwrap(), image, "{name}: whole volume");
+        for (off, len) in [(5u64, 100u64), (4090, 20), (123_450, 40), (size - 4096, 4096)] {
+            assert_eq!(r.read(off, len).await.unwrap(), &image[off as usize..(off + len) as usize], "{name}: piece {off}+{len}");
+        }
+        drop(r);
+
+        // Rekey: generation 2 for new epochs; gen 1 stays while epochs use it.
+        let cur = meta.inode(ino).await.unwrap().crypt.unwrap();
+        let next = owfs_client::crypt::rotate(&meta, ino, &cur, false).await.unwrap();
+        meta.set_volume_keys(ino, cur.gens(), next.clone()).await.unwrap();
+        let mut only2 = next.clone();
+        only2.keys.retain(|k| k.gen == 2);
+        assert!(matches!(meta.set_volume_keys(ino, next.gens(), only2).await, Err(owfs_client::ClientError::Fs(FsError::Busy))));
+        drop(w);
+        let w = open(ino, true).await; // a new writer session picks up gen 2
+        let more = marked(1 << 20, 9);
+        w.write(2 << 20, &more).await.unwrap();
+        image[2 << 20..(2 << 20) + more.len()].copy_from_slice(&more);
+        w.flush().await.unwrap();
+        let seg = meta.inode(ino).await.unwrap().seg.unwrap();
+        assert!(seg.epochs.iter().any(|(e, _)| seg.key_gen(*e) == Some(2)), "{name}: a new epoch uses gen 2");
+        assert!(!raw_segment_shards(&c, ino).await.iter().any(|s| has_marker(s)));
+        assert_eq!(open(ino, false).await.read(0, size).await.unwrap(), image, "{name}: mixed generations read back");
+    }
+
+    // A plaintext segment volume that holds data can't be switched.
+    let ino = meta.create(ROOT, "seg-clear", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.seg_init(ino).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(1 << 20), ..Default::default() }).await.unwrap();
+    let w = open(ino, true).await;
+    w.write(0, &marked(1 << 20, 1)).await.unwrap();
+    w.flush().await.unwrap();
+    let crypt = owfs_client::crypt::new_crypt_with(owfs_client::crypt::kms().unwrap(), ino).await.unwrap();
+    assert!(matches!(meta.set_volume_keys(ino, vec![], crypt).await, Err(owfs_client::ClientError::Fs(FsError::Invalid))));
+}

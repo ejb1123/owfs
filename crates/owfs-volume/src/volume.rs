@@ -336,7 +336,7 @@ impl Volumes {
                     let _ = self.meta.unlink(dir, name).await;
                     return Err(match e {
                         ClientError::Fs(FsError::NotSupported) if layout == VolumeLayout::Segments => {
-                            VolumeError::Invalid("encrypted segment volumes aren't supported yet: use --layout stripes".into())
+                            VolumeError::Invalid("this metadata server can't encrypt segment volumes: upgrade it, or use --layout stripes".into())
                         }
                         ClientError::Fs(FsError::NotSupported) => VolumeError::Invalid(
                             "encryption needs a newer cluster feature level: upgrade every metadata server, then `owfsctl cluster upgrade`".into(),

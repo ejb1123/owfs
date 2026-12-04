@@ -562,7 +562,7 @@ impl MetaClient {
     }
     /// Open the next segment epoch of a volume; returns the updated inode.
     pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>, seal: Option<(u64, u64)>) -> Result<Mutated, ClientError> {
-        self.epoch_start_fenced(ino, nodes, seal, None).await
+        self.epoch_start_fenced(ino, nodes, seal, None, None).await
     }
     pub async fn epoch_start_fenced(
         &self,
@@ -570,9 +570,10 @@ impl MetaClient {
         nodes: Vec<u32>,
         seal: Option<(u64, u64)>,
         fence: Option<u64>,
+        key_gen: Option<u8>,
     ) -> Result<Mutated, ClientError> {
         owfs_fault::point("meta.epoch_start").map_err(fault)?;
-        self.post_at(Key::Ino(ino), "/seg/epoch", &owfs_meta::EpochStartReq { ino, nodes, seal, fence }).await
+        self.post_at(Key::Ino(ino), "/seg/epoch", &owfs_meta::EpochStartReq { ino, nodes, seal, fence, key_gen }).await
     }
     pub async fn map_checkpoint(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint) -> Result<Mutated, ClientError> {
         self.map_checkpoint_fenced(ino, ckpt, None).await

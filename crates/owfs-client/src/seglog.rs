@@ -1046,6 +1046,8 @@ struct State {
     dedup: DedupIndex,
     /// Epochs the cleaner is emptying: dedup must not reference them.
     cleaning: HashSet<u64>,
+    /// Encrypted volumes: (epoch, key generation), from metadata.
+    epoch_keys: Vec<(u64, u8)>,
 }
 
 struct Shared {
@@ -1081,6 +1083,35 @@ struct Shared {
 impl Shared {
     fn fence(&self) -> Option<u64> {
         self.fence.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+    }
+
+    /// Encrypted volume: its cipher and the key generation `epoch` was
+    /// written with. None for a plaintext volume.
+    fn epoch_cipher(&self, epoch: u64) -> Result<Option<(Arc<owfs_crypt::VolumeCipher>, u8)>, ClientError> {
+        let Some(c) = self.data.cipher(self.ino) else { return Ok(None) };
+        let g = self.st.lock().unwrap().epoch_keys.iter().find(|(e, _)| *e == epoch).map(|&(_, g)| g);
+        let g = g.ok_or_else(|| ClientError::Crypt(format!("volume {}: epoch {epoch} names no key generation", self.ino)))?;
+        Ok(Some((c, g)))
+    }
+
+    /// The tweak family of segment `seg` of `epoch`: the same identity as
+    /// its chunks (`SEG_STRIPE | epoch`, version = segment), so it can't
+    /// collide with a stripe's. Blocks are numbered by slot.
+    fn seg_family(&self, epoch: u64, seg: u64) -> owfs_crypt::Family {
+        owfs_crypt::Family { ino: self.ino, stripe: SEG_STRIPE | epoch, version: seg }
+    }
+
+    /// Encrypt whole slots `first..` of a data segment in place.
+    fn seal_slots(&self, epoch: u64, seg: u64, first: u32, buf: &mut [u8]) -> Result<(), ClientError> {
+        let Some((c, g)) = self.epoch_cipher(epoch)? else { return Ok(()) };
+        c.encrypt_blocks(g, self.seg_family(epoch, seg), first, buf).map_err(|e| ClientError::Crypt(e.to_string()))
+    }
+
+    /// Decrypt whole data slots `first..` of a segment in place (after
+    /// their CRC checks / rebuild, before unpacking). No-op if plaintext.
+    fn open_slots(&self, epoch: u64, seg: u64, first: u32, buf: &mut [u8]) -> Result<(), ClientError> {
+        let Some((c, g)) = self.epoch_cipher(epoch)? else { return Ok(()) };
+        c.decrypt_blocks(g, self.seg_family(epoch, seg), first, buf).map_err(|e| ClientError::Crypt(e.to_string()))
     }
 }
 
@@ -1189,6 +1220,7 @@ impl SegVolume {
             tagged: false,
             dedup: DedupIndex::from_env(),
             cleaning: HashSet::new(),
+            epoch_keys: vec![],
         };
         let sh = Shared {
             patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
@@ -1374,6 +1406,9 @@ impl SegVolume {
 
     async fn seglog(&self) -> Result<(u64, SegLog), ClientError> {
         let i = self.sh.meta.inode(self.sh.ino).await?;
+        // Encrypted volume: (re)load its keys (a no-op while current; picks
+        // up a generation the writer added by rekeying).
+        crate::cache::install_keys(&self.sh.meta, &self.sh.data, &i).await?;
         let seg = i.seg.ok_or_else(|| ClientError::Meta(format!("inode {} is not a segment volume", self.sh.ino)))?;
         Ok((i.size, seg))
     }
@@ -1397,6 +1432,7 @@ impl SegVolume {
             st.size = size;
             st.epochs = seg.epochs;
             st.sealed = seg.sealed;
+            st.epoch_keys = seg.epoch_keys;
             st.checkpoint = seg.checkpoint;
             st.map = map;
             st.cursor = cursor;
@@ -1547,6 +1583,7 @@ impl SegVolume {
                 st.size = size;
                 st.epochs = seg.epochs;
                 st.sealed = seg.sealed;
+                st.epoch_keys = seg.epoch_keys;
             }
             self.replay_forward().await?;
         }
@@ -2243,7 +2280,11 @@ impl Shared {
     async fn read_run(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
         match t {
             Target::Packed { .. } => self.read_packed(t, len, nodes, out).await,
-            _ => self.read_slots(t, len, nodes, out).await,
+            Target::At { epoch, seg, slot } => {
+                self.read_slots(t, len, nodes, out).await?;
+                self.open_slots(epoch, seg, slot, out)
+            }
+            Target::Hole => self.read_slots(t, len, nodes, out).await,
         }
     }
 
@@ -2277,9 +2318,14 @@ impl Shared {
         for skip in shards {
             let Some(d) = fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, Some(skip)).await else { continue };
             let block = match t {
-                Target::At { slot, .. } => d.slot(slot as usize).to_vec(),
+                Target::At { slot, .. } => {
+                    let mut b = d.slot(slot as usize).to_vec();
+                    self.open_slots(epoch, seg, slot, &mut b).ok()?;
+                    b
+                }
                 Target::Packed { pos, clen, alg, ulen, idx, .. } => {
-                    let bytes: Vec<u8> = slots.iter().flat_map(|&s| d.slot(s).to_vec()).collect();
+                    let mut bytes: Vec<u8> = slots.iter().flat_map(|&s| d.slot(s).to_vec()).collect();
+                    self.open_slots(epoch, seg, slots[0] as u32, &mut bytes).ok()?;
                     let off = pos as usize - slots[0] * BLOCK;
                     let mut unit = vec![0u8; ulen as usize * BLOCK];
                     if reduce::decompress(alg, &bytes[off..off + clen as usize], &mut unit).is_err() {
@@ -2400,6 +2446,7 @@ impl Shared {
         let nslots = (pos + clen).div_ceil(BLOCK) - first;
         let mut buf = vec![0u8; nslots * BLOCK];
         self.read_slots(Target::At { epoch, seg, slot: first as u32 }, nslots as u64, nodes.to_vec(), &mut buf).await?;
+        self.open_slots(epoch, seg, first as u32, &mut buf)?;
         let mut unit = vec![0u8; ulen as usize * BLOCK];
         let off = pos - first * BLOCK;
         Ok(reduce::decompress(alg, &buf[off..off + clen], &mut unit).is_ok().then_some(unit))
@@ -2418,7 +2465,8 @@ impl Shared {
             if slots.last().is_some_and(|&l| l >= d.summary.slots as usize) {
                 continue;
             }
-            let bytes: Vec<u8> = slots.iter().flat_map(|&s| d.slot(s).to_vec()).collect();
+            let mut bytes: Vec<u8> = slots.iter().flat_map(|&s| d.slot(s).to_vec()).collect();
+            self.open_slots(epoch, seg, slots[0] as u32, &mut bytes).ok()?;
             let off = pos as usize - slots[0] * BLOCK;
             let mut unit = vec![0u8; ulen as usize * BLOCK];
             if reduce::decompress(alg, &bytes[off..off + clen as usize], &mut unit).is_ok() {
@@ -2500,7 +2548,10 @@ impl Shared {
         // A reduced segment is never bigger than the unreduced one, except
         // for rounding (summary and packed area): one slot of slack.
         let limit = self.max_slots - usize::from(!st.reduce.is_off());
-        let tagged = st.tagged;
+        // Integrity tags are CRCs of plaintext blocks, kept in plaintext
+        // summaries: an encrypted volume writes none until they're masked
+        // (design-security.md, round 2 step 5). Chunk CRCs still apply.
+        let tagged = st.tagged && self.data.cipher(self.ino).is_none();
         let pend_holes: Vec<(u64, u64)> = st.pend_holes.iter().map(|(s, l, _)| (s, l)).collect();
         'holes: for (s, l) in pend_holes {
             // A huge hole is split into runs of u32 blocks.
@@ -2828,7 +2879,8 @@ impl Shared {
             tracing::warn!(ino = self.ino, up = nodes.len(), width, "opening a degraded segment epoch");
             nodes.resize(width, NO_NODE);
         }
-        let inode = self.meta.epoch_start_fenced(self.ino, nodes.clone(), to_seal, self.fence()).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
+        let key_gen = self.data.cipher(self.ino).map(|c| c.current());
+        let inode = self.meta.epoch_start_fenced(self.ino, nodes.clone(), to_seal, self.fence(), key_gen).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
         let seg = inode.seg.ok_or(ClientError::Fs(FsError::Invalid))?;
         let (epoch, recorded) = seg.epochs.last().cloned().ok_or(ClientError::Fs(FsError::Invalid))?;
         if recorded != nodes {
@@ -2839,6 +2891,7 @@ impl Shared {
         st.close_requested = false;
         st.epochs = seg.epochs;
         st.sealed = seg.sealed;
+        st.epoch_keys = seg.epoch_keys;
         st.writer = Some(Writer { epoch, nodes, next_seg: 1 });
         Ok(())
     }
@@ -2872,6 +2925,23 @@ impl Shared {
             tags,
         };
         let sum = encode_summary(self.ino, &summary);
+        // Encrypted volume: data slots (plain and packed) as ciphertext;
+        // summaries and map segments stay plaintext. A copy: the payload
+        // borrows blocks readers may still be serving from memory.
+        let enc: Vec<u8>;
+        let sealed: [&[u8]; 1];
+        let payload = if kind == KIND_DATA && self.data.cipher(self.ino).is_some() {
+            let mut buf: Vec<u8> = payload.concat();
+            if let Err(e) = self.seal_slots(epoch, seg, sum_blocks as u32, &mut buf) {
+                tracing::error!(ino = self.ino, epoch, seg, error = %e, "can't encrypt a segment");
+                return (0, nodes.iter().copied().filter(|&n| n != NO_NODE).collect());
+            }
+            enc = buf;
+            sealed = [enc.as_slice()];
+            &sealed[..]
+        } else {
+            payload
+        };
         let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + payload.len());
         parts.push(&sum);
         parts.extend_from_slice(payload);
