@@ -2,6 +2,24 @@
 
 ## 2026-12-04
 
+**readpath: the unexplained half of the multi-block read gap.** Seq 512k
+and random 64k reads in volbench are bound by the client's 4 workers (base
+keeps them ~94% busy, readpath ~98%), so any client CPU per byte shows up as
+throughput. With verification and the per-node latency tracking both
+switched off (diagnostic build), readpath was still −7% (seq) and −5% (64k)
+behind phase2 f55270a. Stacks sampled with gdb (perf is blocked; the
+diagnostic build allowed ptrace) showed client workers waiting on glibc's
+arena locks freeing `FuturesUnordered` tasks in `read_slots_with`, on the
+per-node latency mutex (`note_node_latency`, plus a Vec allocated and sorted
+by `node_vs_peers` on every shard read), and on tokio's timer lock (the
+hedge deadline was a new `timeout_at` per completed shard). Now: the k shard
+reads of a run are polled from one allocation (`Batch`), one hedge timer per
+read, and the latency map is atomics under a read lock with an allocation-free
+median. Seq 512k +6%, 64k +5%, 4k unchanged (qd1/16/64); what's left of
+the gap to base (−4…−9% seq, −4…−5% 64k) is about the CRC32C of W1.
+Layout ruled out: 3.7 runs and 10.6 shard reads per 512k read, as 46-slot
+segments give.
+
 **`owfs-ublk host` (poll agent, round 3, with rdma's agreement):** one
 process serving every volume on a host (`crates/owfs-volume/src/ublk_host.rs`;
 ublk.rs split into `serve` + `run_device`). `map` hands volumes to it over a
