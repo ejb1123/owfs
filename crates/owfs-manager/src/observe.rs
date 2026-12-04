@@ -492,6 +492,18 @@ impl Observer {
         o.counter("owfs_manager_orphans_deleted_total", "Unreferenced chunks deleted by scrub", &[], t.orphans_deleted.get());
         o.gauge("owfs_manager_repair_stuck", "1 if the last repair pass left stripes it could not repair", &[], *self.stuck.lock().unwrap() as u8 as f64);
 
+        // Latency samples come from node scrapes, not the status snapshot.
+        for n in self.node_latency() {
+            let id = n.node.to_string();
+            let l = [("node", id.as_str())];
+            if let Some(v) = n.p99 {
+                o.gauge("owfs_node_latency_p99_seconds", "Shard op p99 per node over the latency window (bucket bound)", &l, v);
+            }
+            if let Some(v) = n.peer_ratio {
+                o.gauge("owfs_node_latency_peer_ratio", "Node's shard p99 divided by the median p99 of its busy peers", &l, v);
+            }
+            o.gauge("owfs_node_latency_window_ops", "Shard ops counted in the latency window", &l, n.ops as f64);
+        }
         let st = self.status.lock().unwrap();
         if st.time == 0.0 {
             return;
@@ -522,19 +534,6 @@ impl Observer {
         for (state, c) in by {
             o.gauge("owfs_cluster_nodes", "Chunk servers by state", &[("state", state)], c as f64);
         }
-        drop(st);
-        for n in self.node_latency() {
-            let id = n.node.to_string();
-            let l = [("node", id.as_str())];
-            if let Some(v) = n.p99 {
-                o.gauge("owfs_node_latency_p99_seconds", "Shard op p99 per node over the latency window (bucket bound)", &l, v);
-            }
-            if let Some(v) = n.peer_ratio {
-                o.gauge("owfs_node_latency_peer_ratio", "Node's shard p99 divided by the median p99 of its busy peers", &l, v);
-            }
-            o.gauge("owfs_node_latency_window_ops", "Shard ops counted in the latency window", &l, n.ops as f64);
-        }
-        let st = self.status.lock().unwrap();
         let leaders = st.meta.iter().filter(|m| m.role == "leader").count();
         o.gauge("owfs_cluster_meta_leaders", "Metadata servers that report being leader", &[], leaders as f64);
         o.gauge("owfs_cluster_meta_reachable", "Metadata servers reachable", &[], st.meta.iter().filter(|m| m.reachable).count() as f64);
