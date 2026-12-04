@@ -406,3 +406,16 @@ configuration in effect as soon as it's in the log (Raft thesis §4.1, with
 the fix of committing an entry of the leader's term first). Simpler than
 joint consensus and enough for operator-driven changes. Members have stable
 ids; the `--peer` list is only the bootstrap configuration.
+
+### 2026-12-03 — Wire client: circuit breaker trips on timeouts only
+A dead host (no RST) made every request to it wait a full timeout (W4: reads
+20 s each, synced writes up to 80 s). Per-node breaker in `WireClient`: one
+timeout opens it, then requests fail at once for 1 s doubling to 10 s, with
+one probe per back-off. Only timeouts count. A refused or reset connection is
+already fast, and counting it would keep a restarted server out for up to
+10 s after it came back; tests and rolling restarts rely on that not
+happening. The cost: a node that comes back from a blackhole can be skipped
+for up to one back-off (≤ 10 s); its shards are read degraded meanwhile.
+Reads get a shorter timeout (3 s) than writes (10 s), because a reader can
+fall back to other shards. A put may legitimately wait behind a group commit
+on a loaded drive.

@@ -9,6 +9,7 @@
 //!   GET    /health
 //!   GET    /format                            on-disk format of the device, supported versions
 //!   GET    /usage                             {used_bytes, total_bytes}
+//!   GET    /drive/latency                     device latency histograms, I/O errors, checksum mismatches (drive health)
 //!   GET    /rdma                              RDMA endpoint and this process's RDMA counters
 //!   GET    /heat[?drain=1]                    tiering units read recently (see `heat`)
 //!   GET    /metrics                           Prometheus metrics (see `metrics`)
@@ -124,6 +125,13 @@ pub fn router_full(store: ChunkStore, rdma: Option<String>, drive: Option<std::s
                 let (used, total) = store.usage();
                 axum::Json(serde_json::json!({ "used_bytes": used, "total_bytes": total }))
             }),
+        )
+        .route(
+            "/drive/latency",
+            // Drive health as the store sees it (D1): device latency per op
+            // kind (cumulative log2-us histograms + p50/p99), failed I/Os,
+            // checksum mismatches. Diff two snapshots for a window.
+            get(|State(store): State<ChunkStore>| async move { axum::Json(store.health()) }),
         )
         .route(
             "/chunks/{inode}/{stripe}/{version}/{index}",
@@ -312,6 +320,15 @@ impl owfs_wire::Backend for WireBackend {
         lat::record(Stage::StoreGetRange, t);
         op.done(r.as_ref().map_or(0, |d| d.data.len()), !failed(&r));
         r.map(|r| (r.data, r.crcs)).map_err(wire_status)
+    }
+    /// The TCP range path: like `get_range`, the data sent from the store's
+    /// read buffer (no copy).
+    async fn get_range_body(&self, id: ChunkId, first: u32, count: u32) -> Result<(owfs_wire::Body, Vec<u32>), owfs_wire::Status> {
+        heat::touch(&id);
+        let op = self.m.start(self.transport, metrics::Op::GetRange);
+        let r = self.store.get_range_body(&id, first, count).await;
+        op.done(r.as_ref().map_or(0, |d| (*d.0).as_ref().len()), !failed(&r));
+        r.map_err(wire_status)
     }
 }
 
