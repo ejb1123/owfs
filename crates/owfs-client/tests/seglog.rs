@@ -877,7 +877,8 @@ async fn concurrent_cleaner_model(covered: bool) {
     let model = std::sync::Mutex::new(pattern(size as usize, 0));
     {
         let w = c.open(ino, true).await;
-        w.write(0, &model.lock().unwrap()).await.unwrap();
+        let first = model.lock().unwrap().clone();
+        w.write(0, &first).await.unwrap();
         w.flush().await.unwrap();
     }
     let mut x = 0x2545f4914f6cdd1du64 ^ std::env::var("OWFS_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);

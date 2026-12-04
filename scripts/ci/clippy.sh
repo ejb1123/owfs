@@ -10,4 +10,10 @@ while read -r lint _; do
   case "$lint" in ''|'#'*) continue ;; esac
   allow+=(-A "clippy::$lint")
 done < scripts/ci/clippy-allow.txt
-exec cargo clippy --workspace --all-targets --locked "$@" -- -D warnings "${allow[@]}"
+cargo clippy --workspace --all-targets --locked "$@" -- -D warnings "${allow[@]}"
+# Optional features off by default that still need linting: owfs-wire's
+# AF_XDP transport (build.rs compiles its BPF program with clang -target bpf).
+# (owfs-volume's taskdump needs RUSTFLAGS="--cfg tokio_unstable": not here.)
+if [ "$(uname -s)" = Linux ]; then
+  cargo clippy -p owfs-wire --features xdp --all-targets --locked "$@" -- -D warnings "${allow[@]}"
+fi
