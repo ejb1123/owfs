@@ -675,6 +675,7 @@ impl MetaClient {
     /// whole clone families). Returns the move ids; see `routing().moves`.
     pub async fn move_buckets(&self, fs: u32, buckets: owfs_meta::shard::Buckets, to: GroupId) -> Result<Vec<u64>, ClientError> {
         self.post("/shard/move", &owfs_meta::node::MoveBucketsReq { fs, buckets, to }).await
+    }
     /// Append to the cluster event log; returns its sequence number.
     pub async fn post_event(&self, ev: &owfs_meta::events::NewEvent) -> Result<u64, ClientError> {
         Ok(self.post::<_, owfs_meta::EventAppended>("/events", ev).await?.seq)
