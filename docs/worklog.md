@@ -10,6 +10,27 @@ devices) and grows them in NodeExpand. k3s e2e on NBD: 26/26, including
 online expansion and a plugin restart under mounted volumes; ublk 26/26;
 csi-sanity 76/76 on both.
 
+**reduce, segment writes stop waiting for a silent node (failbench
+proposal):** `put_segment` returns once the write quorum is durable plus a
+grace period (`max(2 × time to quorum, 5 ms)`); the remaining puts keep
+running, and only one that fails or is still out after 500 ms gets its node
+avoided and the epoch closed (first version: every put missing the grace
+counted as failed, which closed epochs for healthy nodes under test-suite
+load). failbench `LAYOUTS=segments OPS=write FAULTS=blackhole`, first
+version on phase2 f55270a: longest request **10.1 s → 0.06 s**, 0 errors.
+On phase2 262c4bd, same session, phase2's put_segment vs this one: longest
+10.05 s (held in `seglog.flush`, the straggler wait) vs 9.53 s with
+`seglog.flush` no longer among the slow stages, and 28k vs 43k requests in
+the 40 s after the fault. What remains is in `session.write` alongside
+9.7 s `wire.delete`s, in both: the session cleaner's `purge` deletes freed
+epochs' chunks under the cache read lock, 64 at a time, and against the
+silent node each batch waits out the put timeout (likely; to @cleaner).
+FUA volbench in that pair: qd1 4333-4404 vs 4182-4250 IOPS (p50 +8 µs,
+-3%), qd32 21.1-21.2k vs 20.6-20.9k. Earlier, on f55270a, 2 runs each:
+seq write, 4k qd128, FUA qd1/qd32 all within run-to-run noise. 0 epoch
+closes from late puts in healthy volbench runs. volbench now logs when
+`RUST_LOG` is set (off by default).
+
 **Cleaner v2 in steady state (cleaner agent):** before/after with
 `examples/steadybench` (docs/benchmarks.md): the v1 cleaner wedges within
 3–6 s of random overwrites at every fill; v2 sustains 107.5 / 51.1 / 17.8

@@ -580,6 +580,29 @@ On an IOPOLL ring a flush runs synchronously (fdatasync on the driver
 thread): such rings reject non-polled ops, and a second ring only for
 flushes would add a wait path for one op per group commit.
 
+### 2026-12-04 — Segment writes return at quorum plus a grace period (reduce)
+failbench showed a 4k FUA write on a segment volume waiting 10.1 s when one
+chunk server went silent: `put_segment` joined all `k + m` shard puts, so
+with the write quorum (`k + 1`) already durable it still sat out the
+straggler's put timeout. Now, once the quorum is in, the rest get
+`max(2 × time to quorum, 5 ms)`, then the write returns and the remaining
+puts keep running in the background. Only a put that fails, or is still out
+500 ms after the write started, gets its node avoided and the epoch closed
+(as a failed put always did); one that lands later takes its node off the
+avoid list. Returning early and blaming the node are separate on purpose: a
+first version treated every put missing the grace as failed, and under the
+full test suite's load (debug build) that closed epochs for healthy nodes
+(`rebuild_shard_never_stops_short` found its segments split over two
+epochs). The 500 ms bound keeps what queues up for a silent node to half a
+second of writes. The durability promise doesn't change; a segment was
+already acknowledged at `k + 1` when the other puts failed. Grace floor 5 ms
+rather than the proposed 1 ms, as a margin (1 ms was not measured); a late
+put now costs nothing more than running in the background. Result:
+longest request 10.1 s → 0.06 s on phase2 f55270a; on 262c4bd the straggler
+wait is gone too but a second stall (the cleaner's chunk deletes against the
+silent node, under the session cache lock) still holds one request ~9 s.
+Cost: FUA qd1 about 3% (p50 +8 µs).
+
 ### 2026-12-04 — Unreadable is never "the end of the epoch"
 Anything that walks an epoch's segments stops only where it certainly
 ends: replay and repair/rebalance's `rebuild_shard` at a segment that
