@@ -692,8 +692,7 @@ new file to stripes).
 | 4 KiB rand read | 10482 IOPS | 10281 IOPS |
 
 - Without writeback every write(2) is a FUSE round trip into the daemon
-  (~0.64 ms per 4 KiB write at qd 1, mostly the stripe cache's
-  read-modify-write); with it the kernel collects pages and sends big
+  (~0.64 ms per 4 KiB write at qd 1; not yet broken down); with it the kernel collects pages and sends big
   writes: 5.5× on small random writes.
 - Writeback cache is single-client only (design-posixfs.md §5.1: Linux
   ignores the server's size for cached files), so it stays opt-in.
