@@ -586,7 +586,12 @@ impl DriveState {
     /// model and slot) from the last poll: a scrape never issues an ioctl.
     /// SMART series appear only when SMART was read (no invented zeros).
     pub fn collect(&self, o: &mut owfs_metrics::Out) {
-        let h = self.health.lock().unwrap().clone();
+        // SMART as of the last poll (no ioctl at scrape time); store
+        // counters and LED read fresh, as `health()` does.
+        let mut h = self.health.lock().unwrap().clone();
+        if h.at != 0 {
+            self.refresh(&mut h);
+        }
         let i = &self.info;
         let (serial, model, slot) =
             (i.serial.as_deref().unwrap_or(""), i.model.as_deref().unwrap_or(""), i.slot.as_deref().unwrap_or(""));
@@ -607,6 +612,10 @@ impl DriveState {
         o.gauge("owfs_drive_smart_ok", "1 if the last SMART read succeeded, 0 if it failed", l, if h.smart.is_some() { 1.0 } else { 0.0 });
         if let Some(sm) = &h.smart {
             o.gauge("owfs_drive_critical_warning", "NVMe critical warning bits (0 = none)", l, sm.critical_warning as f64);
+            let failing = sm.critical_warning & owfs_core::drive::CRIT_FAILING != 0;
+            o.gauge("owfs_drive_failing", "1 if a critical-warning bit says the drive is failing (spare, reliability, read-only, backup)", l, failing as u8 as f64);
+            let hot = sm.critical_warning & owfs_core::drive::CRIT_TEMPERATURE != 0;
+            o.gauge("owfs_drive_temperature_warning", "1 if the drive reports a temperature warning", l, hot as u8 as f64);
             o.gauge("owfs_drive_temperature_celsius", "Composite temperature", l, sm.temperature_k as f64 - 273.0);
             o.gauge("owfs_drive_available_spare_ratio", "Available spare capacity (0-1)", l, sm.available_spare as f64 / 100.0);
             o.gauge("owfs_drive_spare_threshold_ratio", "Spare threshold below which the drive reports a failure (0-1)", l, sm.spare_threshold as f64 / 100.0);
@@ -617,6 +626,17 @@ impl DriveState {
             o.counter("owfs_drive_error_log_entries_total", "Error log entries, any kind (mostly harmless; see owfs_drive_errors_total)", l, sm.error_log_entries);
         }
         o.counter("owfs_drive_errors_total", "Error-log entries classified as drive errors since the chunk server started", l, h.drive_errors);
+        if let Some(io) = &h.io {
+            o.counter("owfs_drive_io_errors_total", "I/O errors the device returned to the store since start", l, io.io_errors);
+            o.counter("owfs_drive_checksum_errors_total", "Chunks that failed their checksum on read or scrub since start", l, io.checksum_errors);
+            o.gauge("owfs_drive_window_seconds", "Length of the store's latency window", l, io.window_secs as f64);
+            for (op, ops, p50, p99) in [("read", io.read_ops, io.read_p50_us, io.read_p99_us), ("write", io.write_ops, io.write_p50_us, io.write_p99_us)] {
+                let lo: &[(&str, &str)] = &[("serial", serial), ("model", model), ("slot", slot), ("op", op)];
+                o.gauge("owfs_drive_window_ops", "Device ops in the store's latency window", lo, ops as f64);
+                o.gauge("owfs_drive_window_p50_seconds", "Device latency p50 over the window (4 KiB-normalised)", lo, p50 as f64 / 1e6);
+                o.gauge("owfs_drive_window_p99_seconds", "Device latency p99 over the window (4 KiB-normalised)", lo, p99 as f64 / 1e6);
+            }
+        }
         if let Some(on) = h.locate {
             o.gauge("owfs_drive_locate_led", "Bay locate LED on (1) or off (0)", l, if on { 1.0 } else { 0.0 });
         }
@@ -728,6 +748,24 @@ mod metric_tests {
         assert_eq!(value("owfs_drive_spare_threshold_ratio"), 0.36);
         assert_eq!(value("owfs_drive_error_log_entries_total"), 2386.0);
         assert_eq!(value("owfs_drive_errors_total"), 2.0);
+        assert_eq!(value("owfs_drive_failing"), 0.0);
+        assert!(!text.contains("owfs_drive_io_errors_total"), "no store counters without a source: {text}");
+        // A failing drive, and the store's counters (read fresh at scrape time).
+        d.inject(|h| h.smart = Some(Smart { critical_warning: 0b0000_0100, ..Default::default() }));
+        d.poll();
+        d.set_io_source(|| IoStats { io_errors: 3, checksum_errors: 1, window_secs: 60, read_ops: 10, read_p99_us: 2500, ..Default::default() });
+        let text = owfs_metrics::render(&[&reg]);
+        let ids = r#"serial="31C0A0FYT7C8",model="KCD61LUL7T68",slot="167""#;
+        for want in [
+            format!("owfs_drive_failing{{{ids}}} 1\n"),
+            format!("owfs_drive_temperature_warning{{{ids}}} 0\n"),
+            format!("owfs_drive_io_errors_total{{{ids}}} 3\n"),
+            format!("owfs_drive_checksum_errors_total{{{ids}}} 1\n"),
+            format!("owfs_drive_window_ops{{{ids},op=\"read\"}} 10\n"),
+            format!("owfs_drive_window_p99_seconds{{{ids},op=\"read\"}} 2.5e-3\n"),
+        ] {
+            assert!(text.contains(&want), "missing {want}{text}");
+        }
         // No SMART (image files, no ioctl): the SMART series are absent, not zero.
         d.inject(|h| h.smart = None);
         d.poll();

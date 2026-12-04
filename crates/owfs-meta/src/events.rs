@@ -120,9 +120,23 @@ pub mod kind {
     pub const NODE_DOWN: &str = "node_down";
     pub const NODE_OUT: &str = "node_out";
     pub const NODE_DOMAIN: &str = "node_domain";
-    pub const DRIVE_FAILED: &str = "drive_failed";
-    pub const DRIVE_ADDED: &str = "drive_added";
-    pub const DRIVE_REMOVED: &str = "drive_removed";
+    // Drive health and auto-eject (manager, docs/design-drive-health.md).
+    /// A drive's verdict went back to healthy.
+    pub const DRIVE_HEALTHY: &str = "drive_healthy";
+    /// Worth a look, nothing moves (temperature, unconfirmed trigger, early slow samples).
+    pub const DRIVE_SUSPECT: &str = "drive_suspect";
+    /// Confirmed failing (SMART, media/I/O/checksum errors).
+    pub const DRIVE_FAULTY: &str = "drive_faulty";
+    /// Confirmed persistently slower than its peers.
+    pub const DRIVE_SLOW: &str = "drive_slow";
+    /// Auto-eject started: the node drains.
+    pub const DRIVE_EJECT_START: &str = "drive_eject_start";
+    /// An eject was wanted but a safety rule held it back.
+    pub const DRIVE_EJECT_BLOCKED: &str = "drive_eject_blocked";
+    /// Drained and removed; the message says which drive to replace.
+    pub const DRIVE_EJECTED: &str = "drive_ejected";
+    /// A different drive answers behind a registered node's URL.
+    pub const DRIVE_SWAPPED: &str = "drive_swapped";
     pub const REBUILD_START: &str = "rebuild_start";
     pub const REBUILD_DONE: &str = "rebuild_done";
     pub const REPAIR_STUCK: &str = "repair_stuck";

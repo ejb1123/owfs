@@ -32,6 +32,23 @@ not-found), `owfs_chunk_bytes_total`, `owfs_chunk_op_seconds` (histogram),
 `owfs_blockio_flush_requests_total`, `owfs_blockio_device_flushes_total`
 (their ratio is the group-commit factor).
 
+Drive (chunk server; see [design-drive-health.md](design-drive-health.md)).
+Every series carries `serial`, `model` and `slot` labels; SMART values are
+as of the last poll (`--drive-poll-secs`), store counters and the LED are
+read at scrape time. Nothing before the first poll.
+`owfs_drive_info{serial,model,slot,firmware,kind}`, `owfs_drive_size_bytes`,
+`owfs_drive_health_timestamp_seconds`, `owfs_drive_smart_ok`,
+`owfs_drive_errors_total` (classified NVMe error-log entries since start).
+From SMART, when the drive has it (absent for image files or without the
+ioctl, never invented): `owfs_drive_critical_warning` (raw bits),
+`owfs_drive_failing`, `owfs_drive_temperature_warning`,
+`owfs_drive_temperature_celsius`, `owfs_drive_available_spare_ratio`,
+`owfs_drive_spare_threshold_ratio`, `owfs_drive_used_ratio` (rated
+endurance used), `owfs_drive_{media_errors,error_log_entries,unsafe_shutdowns,power_on_hours}_total`.
+From the store, once it provides counters: `owfs_drive_io_errors_total`,
+`owfs_drive_checksum_errors_total`, `owfs_drive_window_{ops,p50_seconds,p99_seconds}{op=read|write}`,
+`owfs_drive_window_seconds`. `owfs_drive_locate_led` where the bay has one.
+
 RDMA (any process using it): `owfs_rdma_connections`, `_connections_total`,
 `_connect_failures_total`, `_requests_total`, `_read_bytes_total`,
 `_written_bytes_total`, `_pool_bytes`, `_pool_in_use_bytes`, `_tcp_fallbacks_total`.
@@ -48,7 +65,11 @@ Metadata: `owfs_raft_role{role}`, `owfs_raft_is_leader`, `owfs_raft_has_leader`,
 Manager: `owfs_manager_pass_runs_total{pass}`, `_pass_failures_total`,
 `_pass_seconds`, `_pass_last_success_timestamp_seconds`,
 `owfs_manager_{stripes_repaired,shards_rebuilt,epochs_repaired,segments_rebuilt,rebalance_moves,scrub_corrupt,scrub_missing,orphans_deleted}_total`,
-`owfs_manager_repair_stuck`. Cluster status, sampled every `--status-secs`
+`owfs_manager_repair_stuck`; passes are health, repair, rebalance, scrub,
+drain and eject. Drive verdicts (eject pass): `owfs_drive_verdict{node,verdict=healthy|suspect|slow|faulty}`,
+`owfs_node_ejecting{node}`, `owfs_node_eject_hold{node}`,
+`owfs_manager_drive_ejects_total`, `owfs_manager_drives_removed_total`,
+`owfs_manager_drives_swapped_total`, `owfs_manager_eject_blocked`. Cluster status, sampled every `--status-secs`
 (5 s): `owfs_cluster_health{health}`, `owfs_cluster_nodes{state}`,
 `owfs_node_up{node,url}`, `owfs_cluster_{stripes,degraded_stripes,unavailable_stripes,degraded_epochs}`
 (rebuild progress: degraded falls to 0), `owfs_cluster_rebuild_seconds`,
@@ -81,7 +102,10 @@ owfsctl events --post maintenance --message "replacing drive in slot 3" --severi
 Recorded automatically: node added/up/down/out (metadata), leader elected,
 feature level raised, write-lease takeover from an expired holder, rebuild
 start and done, repair stuck, scrub results and corruption, rebalance moves,
-manager start. Other tools post with `POST /events` on the metadata service.
+manager start, and drive health (manager, on changes only):
+`drive_suspect`, `drive_slow`, `drive_faulty`, `drive_healthy`,
+`drive_eject_start`, `drive_eject_blocked`, `drive_ejected` ("replace drive
+in slot 167 (KCD61LUL7T68 31C0A0FYT7C8)"), `drive_swapped`. Other tools post with `POST /events` on the metadata service.
 The log keeps the newest 10 000 events in the replicated metadata (survives
 restarts and failover). It needs cluster feature level `LEVEL_EVENTS`: new
 clusters start there; upgraded ones after `owfsctl cluster upgrade`.
@@ -114,6 +138,16 @@ clusters start there; upgraded ones after `owfsctl cluster upgrade`.
 | OwfsReaderRefreshFailing | a reader keeps failing to refresh its view | warning |
 | OwfsReaderStaleReadsRefused | a reader refused reads (view older than 5 s) | critical |
 | OwfsRdmaFallback | RDMA fell back to TCP | info |
+| OwfsDriveFailing | SMART critical warning: the drive says it's failing | critical |
+| OwfsDriveMediaErrors | new media errors within an hour | warning |
+| OwfsDriveIoErrors | store I/O or checksum errors within 10 min | warning |
+| OwfsDriveSpareLow / WornOut | spare under 2× threshold / ≥ 90 % endurance used | warning |
+| OwfsDriveHot | above warning temperature 10 min | warning |
+| OwfsDriveSuspect | manager verdict suspect or slow 15 min | warning |
+| OwfsDriveFaultyNotEjected | faulty but not draining for 10 min | critical |
+| OwfsDriveEjectBlocked | a wanted eject held back 30 min | warning |
+| OwfsDriveReplace | an ejected drive was removed: replace it | warning |
+| OwfsDriveSwapped | a different drive behind a registered node | critical |
 
 Check the file with `promtool check rules packaging/prometheus/owfs-alerts.yml`.
 
@@ -122,7 +156,8 @@ Check the file with `promtool check rules packaging/prometheus/owfs-alerts.yml`.
 `owfs-manager` serves it on `--http` (default `127.0.0.1:7300`; `off` to
 disable): cluster health and its reasons, capacity, throughput (chart of the
 last 10 minutes), chunk servers (state, domain, capacity, rates, errors,
-transport), metadata servers, volumes and recent events. Read-only. Bind it
+transport, drive model/serial/slot, drive verdict with its reason, ejecting
+and hold), metadata servers, volumes and recent events. Read-only. Bind it
 to a management address (`--http 10.0.0.1:7300`) to reach it from a browser;
 with a cluster token configured the page asks for the token once (kept for
 the browser tab only).

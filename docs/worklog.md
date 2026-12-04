@@ -14,6 +14,43 @@ compressed data pay: sequential read about half, random 4k reads 89-99k vs
 +40 µs. Next: coalesced unit reads, a decompressed-unit cache. Numbers in
 design-reduce.md "Measurements" and benchmarks.md.
 
+**Small-I/O placement and polling modes measured (poll).** A ublk-free
+client (`crates/owfs-volume/examples/polldrive.rs`, `FRONT=direct` in
+`scripts/bench-poll.sh`) and polled null_blk RAM devices as chunk stores
+(`CS_DEV=nullb`) isolate owfs's own CPU per 4 KiB I/O. Findings
+(benchmarks.md "Small I/O: placement and polling"):
+- per-CCD CPU sets for chunk servers: −15% / −32% owfs CPU per read and
+  +21% / +51% IOPS at qd16 / qd64, −10–17% CPU per write (two alternating
+  runs agree). New `OWFS_CPUS=l3:<n>` / `l3:<a>-<b>` picks L3 domains from
+  sysfs, so a unit needs no hand-written cpulist.
+- spin budget (`--spin-us`): −4 µs at qd1, +12% IOPS at qd16, +10–20% CPU per
+  I/O. Only for a dedicated core. SQPOLL: slower everywhere (−30% qd64 read).
+  IOPOLL: neutral on null_blk; real NVMe is K1 (perf).
+- on ublk the client side costs 2× the chunk side per read (67 vs 35 µs at
+  qd1); placing 8 ublk servers on 3 CCDs costs write throughput.
+Fixed on the way: chunk store v3 `--format` replayed the old index
+(old chunks back, no free space) and IOPOLL rings failed flushes (EINVAL).
+
+**observe, D1 part (drive health visible):** fsck's `owfs_drive_*`
+collector gains failing/temperature-warning flags, store I/O/checksum
+counters and the latency window (store counters read at scrape time);
+the manager turns each eject pass into events on changes only
+(suspect/slow/faulty/healthy, eject start/blocked, "replace drive in slot
+… (model serial)" on removal, swapped drive), verdict/ejecting/hold
+gauges, Drain and Eject pass timings, health reasons and two UI columns.
+11 alert rules (group owfs-drives). Tested end to end with fsck's
+injected-fault drive: suspect → faulty → eject → drained → removed.
+Also fixed: the manager's node-latency gauges were hidden until the first
+cluster status sample.
+
+**posixfs P3: owfs-posix writes new files packed:** small files flushed
+together share segments of the client's file log (group commit), partial
+blocks read-modify-written, truncate zeroes the tail, striped and
+encrypted files unchanged. First runs caught two bugs: segments sized at
+256 rows regardless of chunk size (shards bigger than a chunk failed on
+16 KiB-chunk clusters), and a revoked reader kept a stale extent map.
+`LEVEL_FILE_SEGS` = 18. Workspace 409 passed (1 timing flake elsewhere).
+
 **Kubernetes CSI driver done (csi, design-csi.md).** `owfs-csi` passes
 csi-sanity v5.3.1: 76 of 76 run specs. The 16 not run are optional
 features: group snapshots, ModifyVolume, the attach-limit test, and one
@@ -43,6 +80,31 @@ NBD device (`nbd-client -L`, then `NBD_SET_SIZE`), but owfs-nbd keeps the
 volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
+
+**Proxmox VE lab + plugin validation on real PVE 9 (pvelab):** two nested
+PVE 9.3 nodes on the dev server (`scripts/pvelab/`: unattended install from
+the official ISO, libvirt NAT network, 2-node cluster, owfs packages, two
+storage entries `owfs` stripes/NBD and `owfs-seg` segments/ublk) and a
+52-check matrix (`validate.sh`: create/import, boot + guest fsync I/O,
+snapshots with/without RAM, rollbacks, live migration under fsync load,
+offline migration, resize, move-disk, vzdump/restore, clones, templates,
+containers, storage add/remove, leak checks). Real Proxmox found what the
+stand-in modules couldn't: `PVE::Tools::mkdir_p` doesn't exist, `pct` runs
+under `perl -T`, `qm resize` maps a stopped volume at the old size, NBD
+rollback with the device attached, NBD lease/write-back across chunk-server
+restarts. All fixed on phase2; round 4 (3ea2680) was 52/52 green, stripes/NBD
+again 27/27 on 5ef899e. Lab VMs stop within 60 s at host shutdown
+(`pvelab-stop.service`). Details: docs/proxmox-validation.md.
+
+**posixfs P3, first slice (files on segment logs):** level placeholder
+`LEVEL_FILE_SEGS` (level 18). Metadata keeps packed files' extents (`FlogCreate`,
+`FileWrite`, `FilePunch`, `FileRelocate`, live counts per file-log epoch, a
+reverse index for the cleaner, EpochFree refused while live). Client
+`FileLog`: one segment holds blocks of many files, summary v2 with
+`FEAT_FILE_ENTRIES`, lease-fenced appends, adoption of an idle log seals
+the previous writer's epoch. Range and degraded reads, shard rebuild of a
+file-log epoch tested on a 7-node cluster. owfs-posix doesn't write through
+it yet (next).
 
 **SPDK backend (K2, spdk agent, round 1):** new crate `owfs-spdk`: a
 polled user-space NVMe `IoQueue` (one qpair per engine driver thread, DMA
