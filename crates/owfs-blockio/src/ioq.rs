@@ -188,6 +188,10 @@ mod uring {
         /// IORING_SETUP_IOPOLL: completions are only found by entering the
         /// kernel, and the doorbell can't live on this ring.
         iopoll: bool,
+        /// Ops completed outside the ring, returned by the next poll(): on an
+        /// IOPOLL ring only polled reads/writes are allowed (fsync gets
+        /// EINVAL), so a flush runs synchronously at submit time instead.
+        ready: Vec<Completion>,
     }
 
     /// `OWFS_IO_SQPOLL=<idle ms>`: use SQPOLL rings (off by default).
@@ -246,6 +250,7 @@ mod uring {
                 bell_armed: false,
                 bell_buf: Box::new([0; 8]),
                 iopoll,
+                ready: Vec::new(),
             })
         }
     }
@@ -262,6 +267,14 @@ mod uring {
         }
 
         fn submit(&mut self, tag: u64, op: Op) -> io::Result<()> {
+            if self.iopoll && matches!(op, Op::Flush) {
+                // Writes that completed before this flush are on the device,
+                // so a synchronous fdatasync now meets the flush contract.
+                // It blocks only the driver thread, once per group commit.
+                self.ready.push(Completion { tag, buf: None, result: self._dev.flush() });
+                self.inflight += 1;
+                return Ok(());
+            }
             let idx = self.free.pop().ok_or_else(|| io::Error::other("io_uring queue full"))?;
             let fd = types::Fd(self.fd);
             // The AlignedBuf's heap allocation doesn't move when the struct
@@ -294,7 +307,9 @@ mod uring {
         }
 
         fn poll(&mut self, out: &mut Vec<Completion>, min: usize) -> io::Result<()> {
-            let mut got = 0;
+            let mut got = self.ready.len();
+            self.inflight -= got;
+            out.append(&mut self.ready);
             loop {
                 let want = min.saturating_sub(got);
                 // Nothing to submit and no need to wait: just read the CQ
@@ -784,6 +799,39 @@ mod tests {
 
                 assert!(io.read(100, 4096).await.is_err(), "unaligned must fail");
                 assert!(io.write(1 << 20, AlignedBuf::zeroed(4096)).await.is_err(), "past end must fail");
+            }
+        }
+    }
+
+    /// IOPOLL rings: only polled reads/writes are allowed on them, so flush
+    /// takes the synchronous path. Needs a block device with polled queues,
+    /// e.g. null_blk loaded with poll_queues=2:
+    /// `OWFS_TEST_IOPOLL_DEV=/dev/nullb0`. Skipped (passes) without it.
+    /// The device's first 1 MiB is overwritten.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn iopoll_ring_reads_writes_and_flushes() {
+        let Ok(path) = std::env::var("OWFS_TEST_IOPOLL_DEV") else {
+            eprintln!("OWFS_TEST_IOPOLL_DEV unset: skipped");
+            return;
+        };
+        // Only block devices take the IOPOLL path; file-backed tests in
+        // parallel are unaffected by the variable.
+        std::env::set_var("OWFS_IO_IOPOLL", "1");
+        for poll in [PollMode::Adaptive, PollMode::Spin, PollMode::Budget(Duration::from_micros(20))] {
+            let io = IoEngine::start(FileDevice::open(&path).unwrap(), IoOptions { backend: Backend::IoUring, poll }).unwrap();
+            for round in 0..64u64 {
+                let mut w = AlignedBuf::zeroed(4096);
+                w[..8].copy_from_slice(&round.to_le_bytes());
+                io.write(round * 4096, w).await.unwrap();
+                io.flush().await.unwrap();
+            }
+            let (a, b) = tokio::join!(io.flush(), io.read(0, 64 * 4096));
+            a.unwrap();
+            let r = b.unwrap();
+            for round in 0..64u64 {
+                let at = (round * 4096) as usize;
+                assert_eq!(&r[at..at + 8], &round.to_le_bytes(), "{poll:?} block {round}");
             }
         }
     }
