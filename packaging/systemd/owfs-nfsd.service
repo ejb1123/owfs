@@ -1,0 +1,26 @@
+[Unit]
+Description=owfs NFS gateway (NFSv3 + MOUNT + NLM, NFSv4.1/4.2)
+Documentation=file:///usr/share/doc/owfs/README.md
+After=network-online.target owfs-meta.service rpcbind.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/owfs/owfs.env
+# Runs as root: it reads the cluster token (/etc/owfs/token, 0600) and
+# applies each NFS caller's uid/gid itself (exports decide squashing).
+# Listens on 127.0.0.1 unless OWFS_NFSD_ARGS sets --listen.
+ExecStart=/usr/bin/owfs-nfsd --backend ${OWFS_GW_BACKEND} --exports-file /etc/owfs/nfs-exports --state-dir /var/lib/owfs-nfsd $OWFS_NFSD_ARGS
+StateDirectory=owfs-nfsd
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+# owfs-s3d users: copy to /etc/owfs/s3d-users and chmod 600. One per line:
+#   <access key> <secret key> <uid> <gid> [<gid>,<gid>...]
+# Requests are SigV4-verified, then run with that uid/gid against owfs
+# permissions; buckets are directories under --root (default /s3).
+# Generate a secret with: head -c 30 /dev/urandom | base64
+# AKEXAMPLE0000000001 <secret> 1000 1000 100,1001
