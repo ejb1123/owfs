@@ -81,6 +81,18 @@ volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
 
+**readpath: D1 eject data loss (main's stop-the-line):** ejecting a
+failing drive under load left a sealed epoch's last segment unreadable.
+drain's `drain_epoch_shard` treated the source's first unreadable segment
+(any `get_raw` error) as the epoch's end, and seglog's `rebuild_shard`
+(repair, rebalance) did the same for the first segment that wouldn't
+decode. Both then switched the placement and deleted the source's copies.
+Now one rule applies everywhere, `seglog::rebuild_segment_shard`: an epoch
+ends only at a segment that certainly wasn't written (more than
+k+m−quorum "no such chunk"); otherwise rebuild from the other shards, or
+fail and keep the old placement. Test `rebuild_shard_never_stops_short`;
+chaos `--test eject` 2/2.
+
 **readpath: merging phase2 (encryption, grouped packed reads) and stack size:**
 - Encrypted segment volumes (security dd2379b): readpath's single-shard
   fast path now decrypts (`read_slots_owned` raw, then `open_slots`), the

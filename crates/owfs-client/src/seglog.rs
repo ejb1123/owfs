@@ -867,30 +867,47 @@ pub fn check_segment_slots(data: &Client, ino: u64, epoch: u64, seg: u64, slots:
     decoded_from_slots(ino, l.data_shards(), l.parity_shards(), epoch, seg, slots).is_some_and(|d| d.summary.slots as usize * BLOCK == slots.len())
 }
 
-/// Rebuild shard `shard` of every segment of one epoch onto node `target`
-/// (repair). Walks segments 1, 2, ... while they decode (the same rule
-/// replay uses: nothing after the first undecodable segment was ever
-/// acknowledged), re-encodes each from its slots (byte-identical shards,
-/// trimmed exactly as the writer trimmed them) and stores the lost one.
-/// Returns how many segments were rebuilt. The caller then records the move
-/// with a conditional `UpdateEpochPlacement`.
+/// Rebuild shard `shard` of every segment of `epoch` from the others onto
+/// `target` (repair, rebalance). Returns how many segments it rebuilt: all
+/// of them, or an error. The epoch ends only where a segment certainly
+/// wasn't written (`rebuild_segment_shard`); stopping at a segment that is
+/// merely unreadable would let the caller switch the placement to a shard
+/// missing the tail (and rebalance delete the source's copies of it).
 pub async fn rebuild_shard(data: &Client, ino: u64, epoch: u64, nodes: &[u32], shard: usize, target: u32) -> Result<u64, ClientError> {
+    let mut seg = 1u64;
+    while rebuild_segment_shard(data, ino, epoch, seg, nodes, shard, target).await? {
+        seg += 1;
+    }
+    Ok(seg - 1)
+}
+
+/// Rebuild shard `shard` of segment `seg` of `epoch` from the other shards
+/// and put it on `target`, byte-identical to what the writer stored.
+/// `Ok(false)`: the segment certainly wasn't written (more than
+/// k + m - quorum holders say "no such chunk": the same rule as replay),
+/// i.e. the epoch ends before it. An unreadable segment that may exist is
+/// an error, never "the end".
+#[allow(clippy::too_many_arguments)]
+pub async fn rebuild_segment_shard(data: &Client, ino: u64, epoch: u64, seg: u64, nodes: &[u32], shard: usize, target: u32) -> Result<bool, ClientError> {
     let l = *data.layout();
     let (k, m) = (l.data_shards(), l.parity_shards());
     if nodes.len() != k + m || shard >= nodes.len() {
         return Err(ClientError::Meta(format!("volume {ino} epoch {epoch}: {} nodes for a {k}+{m} layout", nodes.len())));
     }
-    let mut seg = 1u64;
-    loop {
-        let Some(d) = fetch_segment_on(data, ino, k, m, epoch, seg, nodes, Some(shard)).await else { break };
-        let slots: Vec<u8> = (0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
-        let shards = encode_segment(k, m, &slots)?;
-        if !data.put_shard(target, &seg_chunk(ino, epoch, seg, shard), shards[shard].clone()).await {
-            return Err(ClientError::Meta(format!("volume {ino} epoch {epoch} segment {seg}: write to node {target} failed")));
+    let quorum = (k + 1).min(k + m); // Shared::write_quorum
+    let (got, not_written) = fetch_segment_counted(data, ino, k, m, epoch, seg, nodes, Some(shard)).await;
+    let Some(d) = got else {
+        if not_written > k + m - quorum {
+            return Ok(false);
         }
-        seg += 1;
+        return Err(ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: k });
+    };
+    let slots: Vec<u8> = (0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
+    let shards = encode_segment(k, m, &slots)?;
+    if !data.put_shard(target, &seg_chunk(ino, epoch, seg, shard), shards[shard].clone()).await {
+        return Err(ClientError::Meta(format!("volume {ino} epoch {epoch} segment {seg}: write to node {target} failed")));
     }
-    Ok(seg - 1)
+    Ok(true)
 }
 
 // ------------------------------------------------------- offline (fsck)

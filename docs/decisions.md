@@ -495,3 +495,15 @@ SQPOLL's kernel threads compete with the workers on a 32-CPU box (−30%).
 On an IOPOLL ring a flush runs synchronously (fdatasync on the driver
 thread): such rings reject non-polled ops, and a second ring only for
 flushes would add a wait path for one op per group commit.
+
+### 2026-12-04 — Unreadable is never "the end of the epoch"
+Anything that walks an epoch's segments (replay, repair's `rebuild_shard`,
+drain, rebalance) stops only at a segment that certainly wasn't written:
+more than k+m−quorum holders answer "no such chunk". A segment that
+merely can't be read right now (errors, timeouts, a failing drive,
+holders down) is an error: replay blocks; repair and drain keep the old
+placement and report the epoch stuck. Taking the first unreadable
+segment as the end, then switching placements and deleting sources, is
+how the D1 eject under load lost an epoch's last segment. Rejected: an
+explicit per-epoch segment count in metadata (open epochs grow without a
+metadata op per segment, by design).

@@ -813,3 +813,38 @@ async fn integrity_tags_catch_misdirected_writes() {
     let r = c.open(ino, false).await;
     assert!(r.read(0, a.len() as u64).await.is_err(), "beyond m bad shards: fail, don't return them");
 }
+
+/// Repair and rebalance switch an epoch's placement to whatever
+/// `rebuild_shard` rebuilt, and rebalance then deletes the source's copies.
+/// So it must rebuild every segment of the epoch or fail: a segment it
+/// can't read (holders unreachable) is not the end of the epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebuild_shard_never_stops_short() {
+    let mut c = Cluster::start(7).await; // 4+2 on 6 of 7 nodes: one spare
+    let ino = c.volume("rb", 1 << 20).await;
+    let w = c.open(ino, true).await;
+    for i in 0..6u64 {
+        w.write(i * 65536, &pattern(65536, i)).await.unwrap();
+        w.flush().await.unwrap(); // a segment each
+    }
+    drop(w);
+    let meta = c.meta();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let (epoch, nodes) = meta.inode(ino).await.unwrap().seg.unwrap().epochs.last().cloned().unwrap();
+    let spare = (0..7u32).find(|n| !nodes.contains(n)).unwrap();
+    let chunk = |seg: u64| ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: seg, index: 1 };
+
+    // All holders up: every segment rebuilt onto the spare.
+    let n = owfs_client::seglog::rebuild_shard(&dc, ino, epoch, &nodes, 1, spare).await.unwrap();
+    assert!(n >= 6, "rebuilt {n} segments");
+    for seg in 1..=n {
+        assert!(dc.get_raw(spare, &chunk(seg)).await.is_some(), "segment {seg} on the spare");
+    }
+
+    // Two more holders unreachable (3 of 6 left, k = 4): nothing decodes,
+    // but the segments exist. An error, not "0 segments, done".
+    c.kill(nodes[0] as usize).await;
+    c.kill(nodes[2] as usize).await;
+    let r = owfs_client::seglog::rebuild_shard(&dc, ino, epoch, &nodes, 1, spare).await;
+    assert!(r.is_err(), "unreachable holders must fail the rebuild, got {r:?}");
+}

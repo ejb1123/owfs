@@ -211,8 +211,12 @@ impl Manager {
 
     /// Copy shard `i` of a segment epoch to a target, then switch the
     /// placement (conditional) and delete the sources. Copies segments 1..
-    /// until the source has no more (a writer abandons an epoch at its first
-    /// failed shard write, so a source's segments have no gaps but the tail).
+    /// from the source; a segment the source can't supply (read error,
+    /// failing drive, or a shard it never got) is rebuilt from the other
+    /// shards instead. The epoch ends only where a segment certainly wasn't
+    /// written (`seglog::rebuild_segment_shard`): taking the source's first
+    /// missing segment as the end dropped the rest of the epoch's copies of
+    /// this shard (D1 eject under load: "segment 256 unreadable").
     /// Returns whether the shard moved.
     #[allow(clippy::too_many_arguments)]
     async fn drain_epoch_shard(
@@ -232,15 +236,37 @@ impl Manager {
             return Ok(false);
         };
         let chunk = |seg: u64| ChunkId { stripe: sid, version: seg, index: i as u8 };
+        let mut rebuilder: Option<owfs_client::Client> = None;
         let mut copied = 0u64;
         loop {
             if let Some(l) = lease.as_deref_mut() {
                 l.keep().await?;
             }
-            let Some(bytes) = self.data.get_raw(src, &chunk(copied + 1)).await else { break };
-            if !self.data.put_shard(dst, &chunk(copied + 1), bytes).await {
-                for seg in 1..=copied {
-                    self.data.delete_shard(dst, &chunk(seg)).await;
+            let seg = copied + 1;
+            let ok = match self.data.get_raw(src, &chunk(seg)).await {
+                Some(bytes) => self.data.put_shard(dst, &chunk(seg), bytes).await,
+                None => {
+                    // Not from the source: from the other shards, or the end.
+                    if rebuilder.is_none() {
+                        rebuilder = self.file_client(ino, nodes.len()).await.ok();
+                    }
+                    let r = match &rebuilder {
+                        Some(dc) => owfs_client::seglog::rebuild_segment_shard(dc, ino, epoch, seg, nodes, i, dst).await,
+                        None => Err(ClientError::Meta(format!("volume {ino}: no client for its layout"))),
+                    };
+                    match r {
+                        Ok(true) => true,
+                        Ok(false) => break, // certainly never written: the end
+                        Err(e) => {
+                            tracing::warn!(ino, epoch, shard = i, seg, error = %e, "drain: segment neither readable from the source nor rebuildable");
+                            false
+                        }
+                    }
+                }
+            };
+            if !ok {
+                for s in 1..=copied {
+                    self.data.delete_shard(dst, &chunk(s)).await;
                 }
                 report.stuck += 1;
                 return Ok(false);
