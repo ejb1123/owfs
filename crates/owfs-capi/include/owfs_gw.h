@@ -4,7 +4,7 @@
  * owfs_gw_caller. Functions return 0 (or a count) on success and -errno on
  * failure. Thread-safe.
  *
- * Copyright 2026 the owfs authors. Apache-2.0.
+ * Copyright 2026 the owfs authors. SPDX-License-Identifier: LGPL-3.0-only
  */
 #ifndef OWFS_GW_H
 #define OWFS_GW_H
