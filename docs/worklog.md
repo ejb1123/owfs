@@ -2,6 +2,20 @@
 
 ## 2026-12-03
 
+**Latency, round 1 (gap 6):** qd-1 latency benchmark through ublk
+(`scripts/bench-latency.sh`) and without a block device (`latbench`);
+baseline on the shared cluster: segments + RDMA 172 µs per 4k read, 218 µs
+per 4k write+fsync (was 494 µs), ublk + session floor 27 µs. Per-stage
+timing `owfs_core::lat` with hooks from ublk down to the I/O engine's
+device time, switchable on running daemons. `failbench` (W4) shows a
+silent (blackholed) chunk server stalls reads 10–20 s each and stripe
+writes 20 s: the wire client's 10 s timeout, a GET retry after a failed
+GET_RANGE, and clients not using the manager's Down state (same as resil's
+measurement; fixes proposed to perf/readpath/reduce). Two harness bugs on
+the way: the session's lease must be renewed by whoever drives it (the
+front ends' tick), and each synced 4k write is a whole segment, so small
+test drives fill up fast.
+
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
 the leader (read shared, write exclusive), revokes delivered by long poll,
 FUSE keep_cache while granted + inval_inode on revoke, cached after close
@@ -446,3 +460,20 @@ incremental from metadata diffs, restore, verify, prune). Cluster level 12
 ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
 Clients read released data straight from S3 (`owfs_client::tier`, LRU
 cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.
+**Offbox round 1 (clients off the storage server):** the benchmark scripts
+can put clients elsewhere: `scripts/bench-clients.sh` (sourced by
+bench-cpu.sh and bench-aggregate.sh, defaults unchanged) runs ublk + fio on
+another host over ssh (`CLIENT_HOST`), on pinned CPUs (`CLIENT_CPUS`), in a
+network namespace (`CLIENT_NETNS`), and pins the cluster's services for the
+run (`STORAGE_CPUS`, runtime only). `bench_cpu_report.py` splits CPU-s/GiB
+into the storage side and the client side (a VM's whole cost = its qemu
+process). Stand-ins for a second machine: `offbox-vm.sh` (KVM VM, pinned
+cores, an SR-IOV VF), `offbox-netns.sh` (macvlan on port 2, so traffic
+crosses the switch). Learned: card 1 has SR-IOV off in firmware, and both
+card-1 PFs carry the default routes that remote access depends on, so whole
+port passthrough is out (docs/hardware.md).
+First numbers (ublk ban lifted): clients pinned to 8 cores and storage to
+the other 8 give the same storage CPU-s/GiB as shared CPUs (about 2.0 for
+large I/O, 2.8 for 4 KiB writes), and throughput rises 1–8%. The client
+side is half the CPU for large I/O and two thirds for 4 KiB writes
+(docs/benchmarks.md, "Clients on their own CPUs").
