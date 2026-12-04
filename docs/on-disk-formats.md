@@ -148,7 +148,7 @@ leader, and reports why.
 | 10 (`LEVEL_ENCRYPTION`) | `SetVolumeKeys`; `Inode.crypt` (encrypted volumes); `CommitStripes` on an encrypted inode requires each version's low byte to be a live key generation. At this level the metadata service refuses requests without `x-owfs-features: crypt1` (412 `EUPGRADE`), except `/health`, `/config`, `/raft/*`, `/cluster/*` |
 | 7 (`LEVEL_TENANCY`) | `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone`/`Link`/`Rename2` across filesystems |
 | 14* (`LEVEL_FS_KEYS`, placeholder) | `FsSetKeys`; `Filesystem.crypt` = `{fmt: 1, keys: [{gen, provider, kek, wrapped (base64), retired}], encrypt_new}` (per-filesystem keys wrapped by the KMS, W9; omitted when unset) |
-| 12 (`LEVEL_TIERING`) | `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate`; `Inode.tier`, `SegLog.tiered`, `StripeLoc.tier`, `FsSnapshot.tier_targets` and `.tiered` (all serde-default, absent until used). A unit with a tier ref and an **empty node list** is released: its data is only in the object store |
+| 12 (`LEVEL_TIERING`) | `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate`, `SetRemoteBase` (`SegLog.remote`: a mounted backup); `Inode.tier`, `SegLog.tiered`, `StripeLoc.tier`, `FsSnapshot.tier_targets` and `.tiered` (all serde-default, absent until used). A unit with a tier ref and an **empty node list** is released: its data is only in the object store |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -249,8 +249,8 @@ shards or a summary that doesn't check out.
 ## Tier objects (client → S3; docs/design-tiering.md)
 
 One object per sealed epoch (`<prefix>tier/v1/<ino>/e<epoch>-<nonce>`) or
-per stripe group of one owner inode (`.../g<group>-<nonce>`, group =
-stripe / 256):
+per pack of cold ~1 MiB units of one owner inode, up to 64 MiB
+(`.../g<first stripe>-<nonce>`):
 
 ```
 blocks (4 KiB, decoded data only: no parity) | index | index length u64 | "OWTE"
@@ -349,7 +349,7 @@ size needed. The same version range and status codes as TCP apply.
 Tiering routes: `GET/POST /tier/targets`, `POST /tier/policy`,
 `/tier/copied`, `/tier/release`, `/tier/rehydrate`, `GET /tier/view`. Chunk
 servers: `GET /heat[?drain=1]` → `{"overflow": bool, "keys": [[inode,
-unit, unix secs]]}` (unit: `SEG_STRIPE | epoch`, or stripe / 256).
+unit, unix secs]]}` (unit: `SEG_STRIPE | epoch`, or the stripe).
 
 JSON over HTTP. Additive fields use serde defaults (for example
 `RaftStatus.max_level` and `build`), so mixed versions read each other.
