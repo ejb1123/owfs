@@ -678,7 +678,11 @@ impl SpaceGate {
     async fn wait(&self, len: u64) {
         let raw = (len.saturating_mul(self.raw_per_byte_k.load(Ordering::Relaxed)) / 1024).min(i64::MAX as u64) as i64;
         let left = self.budget.fetch_sub(raw, Ordering::AcqRel).saturating_sub(raw);
-        if left < 0 && !self.nothing_to_free.load(Ordering::Acquire) {
+        if left < 0 {
+            // "Nothing to free" was the cleaner's verdict before these
+            // writes: they may have made garbage. Close the gate and let the
+            // cleaner's next step decide again (it reopens via the watcher).
+            self.nothing_to_free.store(false, Ordering::Release);
             self.set(true);
         }
         if !self.low.load(Ordering::Acquire) {
@@ -794,8 +798,12 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
             }
             Some(Ok(None)) => {
                 idle = true;
-                // Nothing to clean and nothing coming: don't hold writes.
-                space.nothing_to_free.store(reclaim == 0, Ordering::Release);
+                // No victim under the current limit isn't the same as
+                // nothing to free: overwrites leave garbage the next, tighter
+                // pass takes. Only with (almost) no garbage at all and nothing
+                // coming back is holding writes pointless.
+                let garbage = with_vol!(|v| v.garbage_blocks() >= v.segment_blocks()).unwrap_or(false);
+                space.nothing_to_free.store(reclaim == 0 && !garbage, Ordering::Release);
             }
             Some(Err(e)) => {
                 tracing::warn!(ino, error = %e, "segment cleaner failed; will retry");
@@ -805,11 +813,6 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
         // Free emptied victims: needs a checkpoint, which costs a map dump,
         // so batch them unless space is short or there's nothing else to do.
         let Some((waiting, waiting_bytes)) = with_vol!(|v| v.cleaned_waiting()) else { return };
-        if starved && waiting == 0 && reclaim == 0 {
-            // No room to relocate and no space coming back: genuinely full.
-            // Don't hold guest writes for nothing (they fail with ENOSPC).
-            space.nothing_to_free.store(true, Ordering::Release);
-        }
         if waiting > 0 && (free < 0.20 || idle || starved || waiting_bytes >= 2 * map_bytes) {
             let mut c = cache.write().await;
             if let (Data::Segments(v), true) = (&mut *c, holding.load(Ordering::Acquire)) {
@@ -1014,10 +1017,12 @@ mod tests {
         g.reset();
         assert!(w.await.unwrap() < Duration::from_millis(150));
         assert_eq!(g.budget.load(Ordering::Relaxed), i64::MAX);
-        // Nothing to free: spending the budget doesn't close the gate.
+        // "Nothing to free" predates the writes that spend the budget: they
+        // close the gate and clear it, for the cleaner to decide again.
         g.budget.store(0, Ordering::Relaxed);
         g.nothing_to_free.store(true, Ordering::Relaxed);
         g.wait(4096).await;
-        assert!(!g.low.load(Ordering::Relaxed));
+        assert!(g.low.load(Ordering::Relaxed));
+        assert!(!g.nothing_to_free.load(Ordering::Relaxed));
     }
 }

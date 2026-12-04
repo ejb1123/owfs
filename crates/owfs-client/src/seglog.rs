@@ -880,14 +880,24 @@ impl CleanPass {
 }
 
 /// (bytes used, bytes total) over the up chunk servers (unreachable ones
-/// left out).
+/// left out), as seen by a stripe: every shard of an epoch needs room on
+/// its node, so the fullest node decides. "Used" is the total minus the
+/// smallest per-node free fraction of it (a plain sum would show free space
+/// while one drive is already refusing shards).
 pub async fn cluster_usage(data: &Client) -> (u64, u64) {
     let nodes = data.up_nodes();
-    futures::future::join_all(nodes.iter().map(|&n| data.node_usage(n)))
-        .await
-        .into_iter()
-        .flatten()
-        .fold((0, 0), |a, u| (a.0 + u.0, a.1 + u.1))
+    let usage: Vec<(u64, u64)> = futures::future::join_all(nodes.iter().map(|&n| data.node_usage(n))).await.into_iter().flatten().collect();
+    stripe_usage(&usage)
+}
+
+/// See `cluster_usage`.
+pub fn stripe_usage(usage: &[(u64, u64)]) -> (u64, u64) {
+    let total: u64 = usage.iter().map(|u| u.1).sum();
+    let min_free = usage.iter().filter(|u| u.1 > 0).map(|u| u.1.saturating_sub(u.0) as f64 / u.1 as f64).fold(f64::INFINITY, f64::min);
+    if total == 0 || !min_free.is_finite() {
+        return (0, total);
+    }
+    (total - (min_free * total as f64) as u64, total)
 }
 
 // ------------------------------------------------------- offline (fsck)
@@ -2439,6 +2449,17 @@ impl SegVolume {
         st.cleaned.iter().map(|c| c.2 * f).sum::<u64>() + st.doomed.iter().map(|d| d.4).sum::<u64>()
     }
 
+    /// Dead blocks (capacity minus live) in sealed epochs: what cleaning
+    /// could still win back, at whatever relocation cost.
+    pub fn garbage_blocks(&self) -> u64 {
+        self.epoch_usage().iter().map(|u| u.2.saturating_sub(u.1)).sum()
+    }
+
+    /// Blocks per full segment.
+    pub fn segment_blocks(&self) -> u64 {
+        self.sh.max_slots as u64
+    }
+
     /// Victims waiting for a checkpoint, and their capacity in bytes.
     pub fn cleaned_waiting(&self) -> (usize, u64) {
         let st = self.st();
@@ -3573,6 +3594,17 @@ mod tests {
 
     fn at(e: u64, s: u64, sl: u32) -> Target {
         Target::At { epoch: e, seg: s, slot: sl }
+    }
+
+    #[test]
+    fn stripe_usage_follows_the_fullest_node() {
+        // Balanced: same as the sum.
+        assert_eq!(stripe_usage(&[(50, 100), (50, 100)]), (100, 200));
+        // One node full: nothing is free for a stripe, whatever the rest has.
+        assert_eq!(stripe_usage(&[(100, 100), (10, 100), (10, 100)]), (300, 300));
+        // Mixed sizes: by fraction (the 10% free node), not by bytes.
+        assert_eq!(stripe_usage(&[(90, 100), (100, 1000)]), (990, 1100));
+        assert_eq!(stripe_usage(&[]), (0, 0));
     }
 
     #[test]
