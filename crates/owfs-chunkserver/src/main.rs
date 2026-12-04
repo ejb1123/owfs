@@ -111,6 +111,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    owfs_metrics::process::set_build(env!("CARGO_PKG_VERSION"), owfs_core::format::BUILD);
     if args.drive_info {
         let d = owfs_chunkserver::drive::DriveState::open(Default::default(), &args.device);
         let h = d.poll();

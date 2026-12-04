@@ -3,7 +3,7 @@ use owfs_blockio::blockdev::FileDevice;
 use owfs_blockio::ioq::{Backend, IoEngine, IoOptions, PollMode};
 use owfs_meta::fs::Layout;
 use owfs_meta::raft::RaftConfig;
-use owfs_meta::{router, MetaService};
+use owfs_meta::MetaService;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -69,6 +69,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
     let args = Args::parse();
+    owfs_metrics::process::set_build(env!("CARGO_PKG_VERSION"), owfs_core::format::BUILD);
     owfs_auth::tls::init().await?; // OWFS_TLS: fail now on a bad configuration
 
     let (d, p) = args.layout.split_once('+').ok_or("layout must look like 4+2")?;
@@ -141,9 +142,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     tracing::info!(listen = %args.listen, replicated, "metadata service up");
     // Cluster token = cluster admin; tenant tokens (owfs1.*) are checked
-    // against the replicated credentials.
-    let app = owfs_auth::protect_with(router(svc.clone()), owfs_auth::token(), owfs_meta::access::verifier(svc));
-    axum::serve(owfs_auth::listener(listener)?, app)
+    // against the replicated credentials (see `owfs_meta::app`).
+    axum::serve(owfs_auth::listener(listener)?, owfs_meta::app(svc, owfs_auth::token()))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
