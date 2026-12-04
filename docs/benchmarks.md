@@ -508,6 +508,22 @@ exclusive lock, baseline (phase2 cce400c) and resil back to back.
   One node down now costs 24% of 4k random reads instead of 88%, and
   sequential reads 47% instead of 79%: a degraded 4k read touches k rows
   instead of a whole segment.
+- **Rebuild vs readers (W3), phase2 aee91b7:** one node rebuilt, then a
+  second under 4k random reads (qd64):
+
+  | | rebuild | readers before | readers during |
+  |---|---|---|---|
+  | unthrottled | 31 epochs in 7.4 s, 64 MiB/s | 96.0k IOPS | 96.3k IOPS |
+  | `--rebuild-mib-s 15` | 30 epochs in 31.6 s, 15 MiB/s | 103.9k IOPS | 100.5k IOPS |
+
+  Rebuild costs readers nothing measurable here (RAM drives, rebuild bound
+  by per-epoch round trips, not bandwidth), so an adaptive throttle isn't
+  worth adding yet; the fixed cap holds its rate exactly. Real drives may
+  differ. **Bench caveat:** before WRITE_SPAN_MB (default 64), the degraded
+  phase's random writes covered the whole volume, so every epoch fell under
+  half live and the cleaner relocated and freed the degraded epochs while
+  "rebuild alone" ran (0–13 of 31 epochs repaired, the rest gone, nothing
+  lost). Rebuild times measured that way timed the race, not the rebuild.
 - Two more nodes at once (4 of 9 down at 3+2, 50 groups 2-lost, rerun
   on resil fa6e6bc): 92 epochs (~1.4 GiB) rebuilt in 21.4 s, 65 MiB/s.
   The first try reported 88 groups stuck: the bench's drives were sized
