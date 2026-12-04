@@ -55,13 +55,13 @@ Notes from building it:
 
 ## Results
 
-**Latest (round 6, 2026-12-04 08:36, phase2 `1c3163b`, pvelab `e55165e`):
+**Latest (round 7, 2026-12-04 09:44, phase2 `1c3163b`, pvelab `e55165e`):
 all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
 mode). Linked clones on the segments layout now pass too (cluster level 4,
 phase2 `5ef899e`). Both storages, VMs and containers, no leaked devices or
-volumes. First run with ublk since the ban that followed the wedged-ublk
-reboot; it ran against the shared cluster right after its redeploy to phase2
-`ebc931a`. The run held the deploy lock: no redeploy under it.
+volumes. Round 6 (08:36, same build) was also 52/52, but its NBD half ran
+the previous owfs-nbd process (see round 6 below); round 7 is the first run
+with both NBD and ublk on the new build. The run held the deploy lock: no redeploy under it.
 
 Round 4 (phase2 `3ea2680`) was the previous full run: 50 PASS + 2 refusals
 (at the time, linked clones on segments were refused). Its table is below.
@@ -249,4 +249,21 @@ also named `owfs` (3.2p4+dfsg1-6), which outranks our 0.1.0, so a plain
 `install-owfs.sh` now pins it away (`/etc/apt/preferences.d/owfs-local`,
 `o=Debian`, priority -1). For real users the package name or version needs a
 fix (reported to the main session).
+
+**Correction (2026-12-04 09:05):** round 6's NBD checks did not test
+1c3163b's owfs-nbd. The package's default owfs.env had changed, and dpkg's
+conffile prompt read the rest of `install-owfs.sh`'s node script (fed over
+ssh stdin) as answers: the default owfs.env (`OWFS_META=127.0.0.1:7000`)
+was installed and the owfs-nbd restart never ran, so the old process
+(5ef899e) kept serving until the server's kernel reboot, when owfs-nbd came
+up pointing at localhost. ublk checks were valid (a fresh owfs-ublk is
+started per map). Fixed in pvelab `d2724be`: apt gets `</dev/null` and
+`--force-confold`, and the node script must end with a correct OWFS_META and
+print `INSTALL_OK`.
+
+### Round 7: 2026-12-04 09:44, phase2 `1c3163b` (pvelab `e55165e`), full matrix
+
+Packages reinstalled with the fixed script at 09:36 (owfs-nbd restarted,
+OWFS_META verified). **51 PASS + online resize on `owfs` refused as
+designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261204-094436/`.
 
