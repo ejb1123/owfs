@@ -1079,6 +1079,11 @@ impl Op {
             Op::Rename2 { .. } => "rename2",
             Op::Orphan { .. } => "orphan",
             Op::Reap { .. } => "reap",
+            Op::SetRemoteBase { .. } => "set_remote_base",
+            Op::SetNodeDrive { .. } => "set_node_drive",
+            Op::EjectNode { .. } => "eject_node",
+            Op::SetNodeHold { .. } => "set_node_hold",
+            Op::SetEjectPolicy { .. } => "set_eject_policy",
         }
     }
 }
