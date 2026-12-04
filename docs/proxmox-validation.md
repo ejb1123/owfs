@@ -55,9 +55,10 @@ Notes from building it:
 
 ## Results
 
-**Latest (round 10, 2026-12-04 12:32, phase2 `238cc41`):
+**Latest (round 12, 2026-12-04 17:39, phase2 `d9527ba`):
 all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
-mode). Linked clones on the segments layout now pass too (cluster level 4,
+mode). This build has the fix for round 11's stripe snapshot data loss; the
+container snapshot/rollback reproducers pass on both storages. Linked clones on the segments layout now pass too (cluster level 4,
 phase2 `5ef899e`). Both storages, VMs and containers, no leaked devices or
 volumes. Round 6 (08:36, same build) was also 52/52, but its NBD half ran
 the previous owfs-nbd process (see round 6 below); round 7 is the first run
@@ -307,4 +308,14 @@ affected. Fixed on stripes (`1e84b99`: snapshot and rollback run as the
 writer and fold the log into the stripes first). On phase2 `7fa7f2a` +
 stripes `4671095`: `live` repro 3/3, `ct-snap-loop` 5/5 on both storages,
 full matrix **52/52** (`/var/lib/pvelab/results/20261204-155740/`).
+
+### Round 12: 2026-12-04 17:39, phase2 `d9527ba`, reproducers + full matrix
+
+Packages built from pvelab `6a14997` (= phase2 d9527ba, which carries the
+stripes snapshot/rollback fix `1e84b99`/`f6200dd`/`8914c5a`), installed on
+both nodes. `nbd-rollback-repro.sh live` 3/3 and default 1/1 PASS;
+`ct-snap-loop.sh` 5/5 on `owfs` and 5/5 on `owfs-seg`. Full matrix
+**51 PASS + online resize on `owfs` refused as designed**, no leaks; the
+round 11 failures (`lxc-owfs-snap`, `lxc-owfs-migrate`) pass. Raw logs:
+`/var/lib/pvelab/results/20261204-175353/`.
 
