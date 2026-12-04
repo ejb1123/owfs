@@ -709,10 +709,12 @@ Reading:
 
 The pipeline depth isn't the limit: none of them moves the first write, and
 rewrite gains at most ~10%. The 3× gap between the first write and a
-rewrite of the same data (both write new stripe versions) points at the
-chunk servers' sparse 24 GiB images on tmpfs: first touches allocate and
-zero pages (`kernel_init_pages` in the profile). On drives the first write
-doesn't pay that. So **rewrite is this setup's steady-state write number**
+rewrite of the same data (both write new stripe versions) isn't CPU: the
+two profiles are nearly identical (`kernel_init_pages` 1.3%, so not tmpfs
+page zeroing), and per-write latency is 3× higher. Rewrite frees the old
+versions, so the store reuses space; the first write allocates fresh space.
+Looks like waiting on the chunk store side (reported to perf). **Rewrite is
+this setup's steady-state write number**
 (2.1–2.3 GiB/s on ublk at ~9 CPU-s/GiB), and that is where the remaining
 CPU work is.
 
