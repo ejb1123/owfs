@@ -2,6 +2,16 @@
 
 ## 2026-12-04
 
+**Client-side small I/O (poll agent, round 2):** profiled owfs-ublk at
+qd1 (63% kernel: sleeps and wakeups, three per read) and measured the
+client's thread counts, RDMA completion modes and connections
+(benchmarks.md "Small I/O", decisions.md). One tokio worker per owfs-ublk
+cuts client CPU per I/O 18–40% with 8 volumes but caps a lone volume, so it
+is a per-host setting (`OWFS_THREADS`), not a new default; client RDMA
+spinning is worse; one RDMA connection per chunk server helps 4k reads a
+little (+4% IOPS). bench-poll.sh gained `UBLK_THREADS`, `UBLK_ENV`, `BS`,
+`PERF_QD`/`PERF_TARGET=ublk` and keeps perf.data.
+
 **Cleaner v2 in steady state (cleaner agent):** before/after with
 `examples/steadybench` (docs/benchmarks.md): the v1 cleaner wedges within
 3–6 s of random overwrites at every fill; v2 sustains 107.5 / 51.1 / 17.8

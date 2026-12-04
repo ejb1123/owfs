@@ -762,6 +762,34 @@ CCDs 5–7: randread qd64 331k → 347k, owfs 56 → 50 µs/IO; randwrite qd16
 581k → 410k (the ublk servers are short of CPU). Per read at qd1 the ublk
 server costs 67 µs of CPU and the chunk servers 35.
 
+**Client (ublk) threads, round 2** (null_blk chunk stores, no CPU sets,
+fresh cluster per config, alternating repeats; `UBLK_THREADS` = tokio
+workers per owfs-ublk process, default 4; `UBLK_ENV=OWFS_RDMA_CONNS=1`
+= one RDMA connection per chunk server instead of 2). Profile at qd1 read:
+63% of owfs-ublk CPU is in the kernel (`schedule` 29%, `io_uring_enter`
+20%, `epoll_wait` 16%, futex 8%, eventfd `write` 7%); each read sleeps and
+wakes about three times in the client.
+
+8 volumes (box saturated), client CPU µs per 4k read (IOPS):
+
+| randread 4k ×8 | 4 workers (default) | 2 workers | 1 worker | 1 worker + 1 conn |
+|---|---|---|---|---|
+| qd1 | 68.7 (78k) | 66.4 (80k) | 52.1 (84k) | 51.9 (84k) |
+| qd16 | 40.0 (293k) | 37.1 (306k) | 34.6 (298k) | 33.5 (310k) |
+| qd64 | 37.3 (325k) | 34.9 (329k) | 30.4 (321k) | 28.7 (335k) |
+
+1 MiB, qd32 ×8: read 5.6 → 6.4–6.6 GiB/s and write 3.1–3.6 → 3.4–3.9
+GiB/s with 1 worker, client CPU per I/O −37–40% (all from the worker
+count; one connection changes nothing at 1 MiB). Client RDMA completion
+spinning (`OWFS_RDMA_SPIN=20`: 86 µs per qd1 read) and a polling thread
+(`OWFS_RDMA_SPIN=1`: 65 µs) are worse than completions on the worker.
+
+1 volume alone, the opposite: 1 worker caps it (1 MiB read 4.6 → 2.0
+GiB/s, 4k randread qd128 133k → 85k IOPS) though each read costs 23 µs of
+client CPU instead of 40. Busy threads are cheap per I/O, idle ones are
+not: the default stays 4 workers; a host that maps many volumes should set
+`OWFS_THREADS=1` (or 2) for owfs-ublk.
+
 ## qd-1 latency breakdown: where the time goes (live cluster, phase2 ebc931a, RDMA, 2026-12-04)
 
 `sudo LAT=1 TRANSPORTS=rdma scripts/bench-latency.sh` (6 s per job, one

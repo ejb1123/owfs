@@ -510,3 +510,15 @@ SQPOLL's kernel threads compete with the workers on a 32-CPU box (−30%).
 On an IOPOLL ring a flush runs synchronously (fdatasync on the driver
 thread): such rings reject non-polled ops, and a second ring only for
 flushes would add a wait path for one op per group commit.
+
+### 2026-12-04 — owfs-ublk keeps 4 workers; many-volume hosts set OWFS_THREADS
+Each owfs-ublk process (one per volume) runs its own tokio runtime. With 8
+volumes on 32 CPUs, 1 worker per process instead of 4 cut client CPU per I/O
+by 18–40% (4k to 1 MiB) and raised 1 MiB read throughput 15%, because a busy
+worker batches what idle workers pay for in sleeps and wakeups. A lone volume
+needs the 4 (1 worker: 85k instead of 133k 4k reads, 2.0 instead of 4.6 GiB/s),
+so the default stays and the count is a per-host setting (`OWFS_THREADS`)
+until one client runtime serves every volume on a host (fewer, busier threads
+without the single-volume cap). Client RDMA completion spinning and a
+dedicated completion thread were both worse than handling completions on the
+worker, so `OWFS_RDMA_SPIN` stays off for clients.

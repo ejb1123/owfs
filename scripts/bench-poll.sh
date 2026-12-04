@@ -17,7 +17,8 @@
 # l3:<n> or l3:<a>-<b> (L3 domains, see owfs_core::cpus): CS_CPUS=l3:0/l3:1/l3:2/l3:3/l3:4.
 #   scripts/remote.sh bench 'cargo build --release -q && sudo CONFIGS="base pin=OWFS_PIN=1" scripts/bench-poll.sh 8'
 # Env: QDS (default "1 16 64"), RUNTIME (s per job, default 8), SIZE (per
-# volume, prefilled, default 2G), JOBS (default "randread randwrite"),
+# volume, prefilled, default 2G), JOBS (default "randread randwrite"), BS
+# (default 4k; e.g. BS=1M JOBS="read write" for large-I/O checks),
 # PERF=1 (top symbols by thread name at qd PERF_QD, default 64; PERF_TARGET=ublk
 # records only owfs-ublk; perf.data kept in /tmp/owfs-bench-poll-logs), THREADS=1 (per-thread
 # breakdown, not only per process type), BIN, IP; per config also CS_ARGS
@@ -156,7 +157,7 @@ for cfg in ${CONFIGS:-base}; do
     for qd in $QDS; do
       for job in $JOBS; do
         rt=$RUNTIME; [[ $job == *write* ]] && rt=$WRUNTIME
-        measure "$name $job 4k qd$qd" --rw=$job --bs=4k --iodepth=$qd --size="$SIZE" --time_based --runtime=$rt
+        measure "$name $job ${BS:-4k} qd$qd" --rw=$job --bs=${BS:-4k} --iodepth=$qd --size="$SIZE" --time_based --runtime=$rt
       done
     done
     echo "   (RDMA connections accepted: $(cat $W/cs*.log | grep -c 'RDMA connection accepted'))"
