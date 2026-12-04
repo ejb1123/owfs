@@ -2,7 +2,8 @@
 # The clippy gate CI runs: warnings are errors, except the lints listed in
 # scripts/ci/clippy-allow.txt (flake.nix's clippy check reads the same list).
 # Run it the same way CI does: scripts/remote.sh run scripts/ci/clippy.sh
-# Extra arguments go to cargo (e.g. --message-format=short).
+# Extra arguments go to cargo (e.g. --message-format=short; not --keep-going,
+# which is already on and cargo rejects twice).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 allow=()
