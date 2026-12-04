@@ -299,7 +299,15 @@ impl Volumes {
     pub async fn create_opts(&self, full: &str, size: u64, opts: VolumeOptions) -> Result<VolumeInfo, VolumeError> {
         let layout = opts.layout;
         let (dir, name) = self.place(full).await?;
-        if opts.encrypt {
+        // A filesystem with keys (W9) wraps its volumes' keys; with
+        // `encrypt_new` every new volume in it is encrypted.
+        let fs_id = owfs_meta::tenancy::fs_of(dir);
+        let fs_crypt = match self.meta.filesystem(fs_id).await {
+            Ok(f) => f.fs.crypt,
+            Err(_) => None, // a server from before filesystem keys
+        };
+        let encrypt = opts.encrypt || fs_crypt.as_ref().is_some_and(|c| c.encrypt_new);
+        if encrypt {
             owfs_client::crypt::kms()?; // fail before creating anything
         }
         if size == 0 {
@@ -323,11 +331,15 @@ impl Volumes {
             }
         }
         let mut key_gens = Vec::new();
-        if opts.encrypt {
+        if encrypt {
             // Before the size is set or anything written: an encrypted volume
             // never holds plaintext. On failure nothing is left behind.
             let keys = async {
-                let crypt = owfs_client::crypt::new_crypt_with(owfs_client::crypt::kms()?, ino).await?;
+                let kms = owfs_client::crypt::kms()?;
+                let crypt = match &fs_crypt {
+                    Some(fc) => owfs_client::crypt::new_crypt_in_fs(kms, &self.meta, fs_id, fc, ino).await?,
+                    None => owfs_client::crypt::new_crypt_with(kms, ino).await?,
+                };
                 self.meta.set_volume_keys(ino, vec![], crypt).await
             };
             match keys.await {
@@ -363,12 +375,7 @@ impl Volumes {
     pub async fn rekey(&self, full: &str, kek_only: bool) -> Result<VolumeInfo, VolumeError> {
         let i = self.get(full).await?;
         let Some(c) = &i.crypt else { return Err(VolumeError::Invalid(format!("volume {full:?} is not encrypted"))) };
-        let kms = owfs_client::crypt::kms()?;
-        let new = if kek_only {
-            owfs_client::crypt::rewrap_with(kms, i.ino, c).await?
-        } else {
-            owfs_client::crypt::add_generation_with(kms, i.ino, c).await?
-        };
+        let new = owfs_client::crypt::rotate(&self.meta, i.ino, c, kek_only).await?;
         // Conditional on the generations we read: a concurrent rekey makes
         // this fail with ESTALE instead of being overwritten.
         let m = self.meta.set_volume_keys(i.ino, c.gens(), new).await?;

@@ -6,6 +6,7 @@ use libublk::io::{UblkDev, UblkQueue};
 use libublk::{BufDesc, UblkError, UblkFlags};
 use crate::session::{errno, Session, RENEW_EVERY};
 use crate::volume::Volumes;
+use owfs_core::lat::{self, Stage};
 use std::io::{BufRead, Write};
 use std::os::fd::RawFd;
 use std::rc::Rc;
@@ -162,6 +163,8 @@ struct Req {
     reply: oneshot::Sender<(i32, Vec<u8>)>,
     /// Written once `reply` is filled: wakes the tag's task.
     efd: RawFd,
+    /// When the queue thread handed it over (latency stages).
+    t: lat::Stamp,
 }
 
 /// Where a request's data lives.
@@ -219,6 +222,8 @@ impl Drop for Wake {
 /// Run one request on the tokio side and wake the tag's task.
 async fn run_req(session: Arc<Session>, req: Req) {
     let _wake = Wake(req.efd); // dropped last: after `reply` is sent
+    lat::record(Stage::UblkToTokio, req.t);
+    let t = lat::start();
     let out = match req.data {
         Data::Buf(p) => {
             let data = if req.op == libublk::sys::UBLK_IO_OP_WRITE {
@@ -233,7 +238,10 @@ async fn run_req(session: Arc<Session>, req: Req) {
         Data::User { cdev, pos } => {
             if req.op == libublk::sys::UBLK_IO_OP_WRITE {
                 let mut v: Vec<u8> = Vec::with_capacity(req.len as usize);
-                match rw_all(cdev, v.as_mut_ptr(), req.len as usize, pos, false) {
+                let tc = lat::start();
+                let copied = rw_all(cdev, v.as_mut_ptr(), req.len as usize, pos, false);
+                lat::record(Stage::UblkUserCopy, tc);
+                match copied {
                     Ok(()) => {
                         unsafe { v.set_len(req.len as usize) }; // fully read above
                         handle(&session, req.op, req.off, req.len, req.fua, &v).await
@@ -243,7 +251,10 @@ async fn run_req(session: Arc<Session>, req: Req) {
             } else {
                 let (res, mut out) = handle(&session, req.op, req.off, req.len, req.fua, &[]).await;
                 if res > 0 && !out.is_empty() {
-                    if let Err(e) = rw_all(cdev, out.as_mut_ptr(), out.len(), pos, true) {
+                    let tc = lat::start();
+                    let copied = rw_all(cdev, out.as_mut_ptr(), out.len(), pos, true);
+                    lat::record(Stage::UblkUserCopy, tc);
+                    if let Err(e) = copied {
                         tracing::warn!("ublk user copy: {e}");
                         (-libc::EIO, Vec::new())
                     } else {
@@ -256,6 +267,7 @@ async fn run_req(session: Arc<Session>, req: Req) {
         }
     };
     let _ = req.reply.send(out);
+    lat::record(Stage::UblkTask, t);
 }
 
 fn serve(o: MapOpts) -> i32 {
@@ -546,6 +558,7 @@ async fn tag_task(q: &UblkQueue<'_>, qid: u16, tag: u16, tx: Spawner, user_copy:
     };
     loop {
         let iod = q.get_iod(tag);
+        let t = lat::start();
         let op = iod.op_flags & 0xff;
         let fua = iod.op_flags & libublk::sys::UBLK_IO_F_FUA != 0;
         let off = iod.start_sector << 9;
@@ -556,7 +569,7 @@ async fn tag_task(q: &UblkQueue<'_>, qid: u16, tag: u16, tx: Spawner, user_copy:
         };
 
         let (reply, mut rx) = oneshot::channel();
-        tx.send(Req { op, off, len, fua, data, reply, efd });
+        tx.send(Req { op, off, len, fua, data, reply, efd, t });
         // Wait, through this queue's io_uring, for the eventfd.
         let mut val = [0u8; 8];
         let sqe = opcode::Read::new(types::Fd(efd), val.as_mut_ptr(), 8).build();
@@ -578,6 +591,7 @@ async fn tag_task(q: &UblkQueue<'_>, qid: u16, tag: u16, tx: Spawner, user_copy:
             }
             Err(_) => -libc::EIO, // tokio side gone (shutting down)
         };
+        lat::record(Stage::UblkTotal, t);
         match &buf {
             Some(b) => q.submit_io_commit_cmd(tag, BufDesc::Slice(b.as_slice()), res).await?,
             None => q.submit_io_commit_cmd(tag, BufDesc::Slice(&[]), res).await?,

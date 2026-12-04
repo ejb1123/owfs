@@ -211,7 +211,7 @@ cmd_sanity() {
 cmd_e2e() {
   say "Kubernetes end-to-end"
   vscp k1 '/tmp/' $ROOT/scripts/csi-e2e.sh
-  vssh k1 'bash /tmp/csi-e2e.sh'
+  vssh k1 "ATTACH=$ATTACH bash /tmp/csi-e2e.sh"
   local left; left=$(vssh k2 'ls /dev/ublkb* /sys/block/nbd*/pid 2>/dev/null | wc -l')
   [ "$left" = 0 ] && echo "  ok  no ublk/nbd devices left on csi-k2" || { echo "  FAIL $left ublk/nbd devices left on csi-k2"; exit 1; }
 }

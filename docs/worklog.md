@@ -1,6 +1,50 @@
 # Worklog
 
+## 2026-12-04
+
+**Kubernetes CSI driver done (csi, design-csi.md).** `owfs-csi` passes
+csi-sanity v5.3.1: 76 of 76 run specs. The 16 not run are optional
+features: group snapshots, ModifyVolume, the attach-limit test, and one
+spec pending in the suite. On two-node k3s (`scripts/csi-vm.sh`, VMs under
+/var/lib/csi on the dev server) the e2e passes on ublk:
+- an ext4 volume written on one node and read on the other
+- online expansion in a running pod
+- snapshot and restore
+- clone of an in-use volume
+- raw block
+- a segment volume on xfs
+- node plugin restart under mounted volumes
+- clean teardown (no PVs, attachments, owfs volumes or devices left)
+
+Found on the way:
+- owfs caps snapshot names at 64 bytes and CSI allows 128, so longer names
+  use the hash form.
+- needrestart restarted a device-server unit after apt, so the units now
+  refuse manual stop.
+- A clean SIGTERM to the node's NBD server wasn't restarted (on-failure).
+  It is now Restart=always, and every stage checks the socket first.
+- Test pods pinned with nodeName skip the scheduler, so
+  WaitForFirstConsumer PVCs never bind.
+
+NBD passes too, except online expansion. The kernel can grow a connected
+NBD device (`nbd-client -L`, then `NBD_SET_SIZE`), but owfs-nbd keeps the
+volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
+
 ## 2026-12-03
+
+**Latency, round 1 (gap 6):** qd-1 latency benchmark through ublk
+(`scripts/bench-latency.sh`) and without a block device (`latbench`);
+baseline on the shared cluster: segments + RDMA 172 µs per 4k read, 218 µs
+per 4k write+fsync (was 494 µs), ublk + session floor 27 µs. Per-stage
+timing `owfs_core::lat` with hooks from ublk down to the I/O engine's
+device time, switchable on running daemons. `failbench` (W4) shows a
+silent (blackholed) chunk server stalls reads 10–20 s each and stripe
+writes 20 s: the wire client's 10 s timeout, a GET retry after a failed
+GET_RANGE, and clients not using the manager's Down state (same as resil's
+measurement; fixes proposed to perf/readpath/reduce). Two harness bugs on
+the way: the session's lease must be renewed by whoever drives it (the
+front ends' tick), and each synced 4k write is a whole segment, so small
+test drives fill up fast.
 
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
 the leader (read shared, write exclusive), revokes delivered by long poll,
@@ -18,6 +62,21 @@ lock routes authorize like the rest (a tenant token could reach other
 tenants' files through them), MkNode/Link/Rename2/SetAttrs/Reap follow
 filesystems and quotas, fsck understands filesystems and checks tenancy
 state.
+**Metadata at scale (metashard):** Raft membership changes (stable member
+ids, learners, single-voter changes, leader self-removal, leadership
+transfer; `owfs-meta --join --url`, `owfsctl meta members|add|remove|transfer`,
+level 16). Sharded metadata (level 17): `MetaNode` hosts many groups per
+process (`/g/<g>/`, journals in `--group-dir`), the root group holds the
+routing table and global state (synced into every group through its log),
+buckets of 4096 per filesystem move between groups under live traffic
+(freeze, export, import, commit, activate, drop; clone families kept
+whole), `MetaClient` routes by key and fans scans out. Cross-group rename,
+unlink, rmdir, mkdir and clone run as 2PC with the root as coordinator
+(replicated locks, presumed abort, recovery by the next root leader).
+Found: serde can't read integer map keys inside an internally tagged
+enum (every `GlobalSync` was rejected, groups churned elections at term
+587); axum leaks outer path params into nested routers' extractors. Also
+the meta side of write-lease fencing (level 13), merged first.
 
 **Drive add/remove online, offline fsck (fsck agent, round 1):** chunk
 servers can be drained (`owfsctl node drain ID --wait --remove`): new data
@@ -440,6 +499,40 @@ incremental from metadata diffs, restore, verify, prune). Cluster level 12
 ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
 Clients read released data straight from S3 (`owfs_client::tier`, LRU
 cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.
+**Offbox round 1 (clients off the storage server):** the benchmark scripts
+can put clients elsewhere: `scripts/bench-clients.sh` (sourced by
+bench-cpu.sh and bench-aggregate.sh, defaults unchanged) runs ublk + fio on
+another host over ssh (`CLIENT_HOST`), on pinned CPUs (`CLIENT_CPUS`), in a
+network namespace (`CLIENT_NETNS`), and pins the cluster's services for the
+run (`STORAGE_CPUS`, runtime only). `bench_cpu_report.py` splits CPU-s/GiB
+into the storage side and the client side (a VM's whole cost = its qemu
+process). Stand-ins for a second machine: `offbox-vm.sh` (KVM VM, pinned
+cores, an SR-IOV VF), `offbox-netns.sh` (macvlan on port 2, so traffic
+crosses the switch). Learned: card 1 has SR-IOV off in firmware, and both
+card-1 PFs carry the default routes that remote access depends on, so whole
+port passthrough is out (docs/hardware.md).
+First numbers (ublk ban lifted): clients pinned to 8 cores and storage to
+the other 8 give the same storage CPU-s/GiB as shared CPUs (about 2.0 for
+large I/O, 2.8 for 4 KiB writes), and throughput rises 1–8%. The client
+side is half the CPU for large I/O and two thirds for 4 KiB writes
+(docs/benchmarks.md, "Clients on their own CPUs").
+
+
+**Wire client timeouts and circuit breaker (perf; W4 / chaos 4a).** A chunk
+server that accepts TCP but never answers (blackholed host, wedged process)
+hung clients forever: the 2 s connect timeout covered TCP+TLS but not the
+OWD1 handshake reads. Now the whole handshake is inside `CONNECT_TIMEOUT`
+(2 s). Reads (GET, GET_RANGE) time out after 3 s (`OWFS_WIRE_READ_TIMEOUT_MS`;
+writes keep 10 s), since a reader can go to other shards. Each `WireClient`
+has a circuit breaker: a timeout opens it, requests then fail at once with
+`TimedOut` for a back-off (1 s doubling to 10 s), then one probe goes
+through and its answer closes the breaker. Requests queued behind a dial
+that timed out give up instead of dialing in turn. Refused connections
+(restarting server) never trip it. Counters: `owfs_wire::CLIENT_COUNTERS`
+(breaker_trips, breaker_rejects). Tests in owfs-wire: silent host fails the
+handshake in time, breaker fails fast/probes/closes, refused connections
+don't trip it.
+
 **Stripes round 1 (stripes agent):** stripe/NBD volumes, the default layout.
 - Stripe cache copies: the clean cache shares buffers with readers (`load`
   returns `Arc<Vec<u8>>`: one copy fewer per stripe read from the cluster),

@@ -8,10 +8,17 @@
 //! the only place errors happen), then `apply` performs it and can't fail.
 //! Only checked ops are journaled, so replay never sees an invalid op.
 
+use crate::shard::{Buckets, Global, GroupId, Ownership};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
 
+#[path = "fs_shard.rs"]
+mod sharded;
+pub use sharded::BucketPart;
+#[path = "fs_txn.rs"]
+mod txn;
+pub use txn::{CoordTxn, Prepared, TxnId, TxnOp};
 #[path = "fs_check.rs"]
 mod check;
 pub use check::{Problem, StripeUsers};
@@ -889,6 +896,48 @@ pub enum Op {
     /// Mount (Some) a pushed snapshot under an empty segment volume, or
     /// detach it (None) once every block is local. Level 12.
     SetRemoteBase { ino: u64, base: Option<RemoteBase> },
+    /// Raft configuration change: the group's full new member list. Takes
+    /// effect when appended (see `raft`); nothing in the namespace changes.
+    /// `LEVEL_MEMBERSHIP`.
+    ConfChange { members: Vec<crate::raft::Member> },
+    // ---- sharding (LEVEL_METASHARD, see fs_shard.rs and docs/design-metashard.md)
+    /// Non-root group: adopt the root's global state (nodes, level, map).
+    GlobalSync { global: Global },
+    /// Root: a new group on these servers (id assigned at apply if ALLOCATE_NODE).
+    GroupCreate { id: GroupId, members: Vec<String> },
+    /// Root: the servers hosting a group (a routing hint for clients).
+    GroupMembers { id: GroupId, members: Vec<String> },
+    /// Root: start moving buckets of `fs` (id assigned at apply if 0).
+    MoveBegin { id: u64, fs: u32, buckets: Buckets, from: GroupId, to: GroupId },
+    /// Root: the routing table now points the move's buckets at `to`.
+    MoveCommit { id: u64 },
+    /// Root: give up a move that hasn't committed.
+    MoveAbort { id: u64 },
+    /// Root: the move is finished on both sides.
+    MoveEnd { id: u64 },
+    /// Source: stop changing these buckets (reads still served).
+    BucketFreeze { fs: u32, buckets: Buckets },
+    BucketUnfreeze { fs: u32, buckets: Buckets },
+    /// Forget all state of these buckets (source after a move; target
+    /// before importing, to discard a half-done earlier attempt).
+    BucketDrop { fs: u32, buckets: Buckets },
+    /// Target: one part of a bucket export (not served until activated).
+    BucketImport { part: Box<BucketPart> },
+    /// Target: start serving imported buckets.
+    BucketActivate { fs: u32, buckets: Buckets },
+    // ---- cross-group transactions (LEVEL_METASHARD, fs_txn.rs)
+    /// Participant: check these sub-ops and lock their keys (or refuse).
+    TxnPrepare { id: u64, ops: Vec<TxnOp> },
+    /// Participant: apply a prepared transaction (no-op if unknown).
+    TxnCommit { id: u64, now: i64 },
+    /// Participant: forget a prepared transaction (no-op if unknown).
+    TxnAbort { id: u64 },
+    /// Root: start coordinating (id assigned at apply if 0).
+    TxnBegin { id: u64, plan: Vec<(GroupId, Vec<TxnOp>)>, now: i64 },
+    /// Root: the outcome (the first decision recorded wins).
+    TxnDecide { id: u64, commit: bool },
+    /// Root: every participant has the outcome.
+    TxnEnd { id: u64 },
 }
 
 /// Cluster level of encryption at rest (`SetVolumeKeys`, `Inode.crypt`).
@@ -921,11 +970,20 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 13    | `LeaseFence`, `fence` on writer ops (write-lease fencing; `LEVEL_FENCING`) |
 /// | 14    | `FsSetKeys`, `Filesystem.crypt` (per-filesystem keys; `LEVEL_FS_KEYS`) |
 /// | 15    | `SetNodeDrive`, `EjectNode`, `SetNodeHold`, `SetEjectPolicy`; `NodeInfo.drive/eject/hold` (drive health, auto-eject; `LEVEL_DRIVE`) |
-/// | 19    | `CommitStripes` carrying per-shard CRCs (`LEVEL_STRIPE_CRC`; 16-18 are assigned to branches not merged here) |
+/// | 16    | `ConfChange` (Raft membership changes; `LEVEL_MEMBERSHIP`) |
+/// | 17    | `GlobalSync`, `Group*`, `Move*`, `Bucket*`, `Txn*` (sharded metadata, cross-group transactions; `LEVEL_METASHARD`) |
+/// | 19    | `CommitStripes` carrying per-shard CRCs (`LEVEL_STRIPE_CRC`; 18 is assigned to a branch not merged here) |
 pub const MAX_LEVEL: u32 = LEVEL_STRIPE_CRC;
 
 /// Drive awareness and auto-eject (docs/design-drive-health.md).
 pub const LEVEL_DRIVE: u32 = 15;
+
+/// Raft membership changes (`ConfChange`). Assigned 16 (owfs-coord/LEVELS.md).
+pub const LEVEL_MEMBERSHIP: u32 = 16;
+
+/// Metadata sharding: groups, bucket moves, global sync, cross-group
+/// transactions. Assigned 17 (owfs-coord/LEVELS.md).
+pub const LEVEL_METASHARD: u32 = 17;
 
 /// `CommitStripes` with per-shard CRC32Cs, stored with each stripe version
 /// and returned in stripe maps (W1: checksums apart from the data).
@@ -1051,6 +1109,8 @@ impl Op {
             | Op::SetRemoteBase { .. } => {
                 LEVEL_TIERING
             }
+            Op::ConfChange { .. } => LEVEL_MEMBERSHIP,
+            op if op.is_shard_op() || op.is_txn_op() => LEVEL_METASHARD,
             _ => 1,
         }
     }
@@ -1058,6 +1118,25 @@ impl Op {
     /// Short name of the op kind (metrics labels).
     pub fn kind_name(&self) -> &'static str {
         match self {
+            Op::ConfChange { .. } => "conf_change",
+            Op::GlobalSync { .. } => "global_sync",
+            Op::GroupCreate { .. } => "group_create",
+            Op::GroupMembers { .. } => "group_members",
+            Op::MoveBegin { .. } => "move_begin",
+            Op::MoveCommit { .. } => "move_commit",
+            Op::MoveAbort { .. } => "move_abort",
+            Op::MoveEnd { .. } => "move_end",
+            Op::BucketFreeze { .. } => "bucket_freeze",
+            Op::BucketUnfreeze { .. } => "bucket_unfreeze",
+            Op::BucketDrop { .. } => "bucket_drop",
+            Op::BucketImport { .. } => "bucket_import",
+            Op::BucketActivate { .. } => "bucket_activate",
+            Op::TxnPrepare { .. } => "txn_prepare",
+            Op::TxnCommit { .. } => "txn_commit",
+            Op::TxnAbort { .. } => "txn_abort",
+            Op::TxnBegin { .. } => "txn_begin",
+            Op::TxnDecide { .. } => "txn_decide",
+            Op::TxnEnd { .. } => "txn_end",
             Op::Mkdir { .. } => "mkdir",
             Op::Create { .. } => "create",
             Op::Unlink { .. } => "unlink",
@@ -1087,10 +1166,10 @@ impl Op {
             Op::FsSetKeys { .. } => "fs_set_keys",
             Op::TierTargetSet { .. } => "tier_target_set",
             Op::TierPolicySet { .. } => "tier_policy_set",
+            Op::SetRemoteBase { .. } => "set_remote_base",
             Op::TierCopied { .. } => "tier_copied",
             Op::TierRelease { .. } => "tier_release",
             Op::TierRehydrate { .. } => "tier_rehydrate",
-            Op::SetRemoteBase { .. } => "set_remote_base",
             Op::LeaseFence { .. } => "lease_fence",
             Op::SetVolumeKeys { .. } => "set_volume_keys",
             Op::TenantCreate { .. } => "tenant_create",
@@ -1176,6 +1255,12 @@ pub enum FsError {
     /// A filesystem or tenant quota would be exceeded.
     #[error("EDQUOT")]
     QuotaExceeded,
+    /// This metadata group doesn't own the key (refresh the shard map).
+    #[error("EWRONGGROUP")]
+    WrongGroup,
+    /// The op's keys live in more than one group: it needs a transaction.
+    #[error("ECROSSGROUP")]
+    CrossGroup,
 }
 
 impl FsError {
@@ -1203,6 +1288,8 @@ impl FsError {
             "EDEADLK" => Self::Deadlock,
             "EXDEV" => Self::CrossDevice,
             "EDQUOT" => Self::QuotaExceeded,
+            "EWRONGGROUP" => Self::WrongGroup,
+            "ECROSSGROUP" => Self::CrossGroup,
             _ => return None,
         })
     }
@@ -1258,6 +1345,28 @@ pub struct Fs {
     /// uses `next_ino`). See `alloc_ino`.
     fs_next: BTreeMap<u32, u64>,
     tier_targets: BTreeMap<String, TierTarget>,
+    // ---- sharding (fs_shard.rs)
+    /// Which group this state machine is (fixed for its lifetime).
+    group: GroupId,
+    /// Buckets this group serves.
+    own: Ownership,
+    /// Buckets being moved out: no changes (reads still served).
+    frozen: BTreeMap<u32, Buckets>,
+    /// Buckets imported but not yet served.
+    importing: BTreeMap<u32, Buckets>,
+    /// Kinds of inodes that local directory entries point at but that live
+    /// in another bucket (so readdir needs no remote lookups).
+    remote: HashMap<u64, Kind>,
+    /// Next per-bucket counter of filesystems this group owns partially.
+    bucket_next: BTreeMap<(u32, u16), u64>,
+    /// Root: authoritative global state (map, epoch); others: the copy from
+    /// the last `GlobalSync` (nodes and level live in their own fields).
+    global: Global,
+    /// Transactions prepared here, not yet committed or aborted.
+    txns: BTreeMap<u64, Prepared>,
+    /// Root: transactions it coordinates.
+    coord: BTreeMap<u64, CoordTxn>,
+    next_txn: u64,
 }
 
 /// Complete serializable state of the namespace (Raft snapshot payload).
@@ -1301,6 +1410,27 @@ pub struct FsSnapshot {
     /// (owner, stripe, version, crcs).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stripe_crcs: Vec<(u64, u64, u64, Vec<u32>)>,
+    // Sharding state, all absent in older snapshots (= a single group).
+    #[serde(default)]
+    group: GroupId,
+    #[serde(default)]
+    own: Ownership,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    frozen: Vec<(u32, Buckets)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    importing: Vec<(u32, Buckets)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    remote: Vec<(u64, Kind)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bucket_next: Vec<(u32, u16, u64)>,
+    #[serde(default)]
+    global: Global,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    txns: Vec<Prepared>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    coord: Vec<CoordTxn>,
+    #[serde(default)]
+    next_txn: u64,
 }
 
 
@@ -1330,7 +1460,18 @@ impl Fs {
             tier_targets: self.tier_targets.iter().map(|(n, t)| (n.clone(), t.clone())).collect(),
             tiered: self.chunks.iter().filter_map(|(&(o, s, v), c)| c.tier.clone().map(|t| (o, s, v, t))).collect(),
             stripe_crcs: self.chunks.iter().filter(|(_, c)| !c.crcs.is_empty()).map(|(&(o, s, v), c)| (o, s, v, c.crcs.clone())).collect(),
+            group: self.group,
+            own: self.own.clone(),
+            frozen: self.frozen.iter().map(|(f, b)| (*f, b.clone())).collect(),
+            importing: self.importing.iter().map(|(f, b)| (*f, b.clone())).collect(),
+            remote: self.remote.iter().map(|(i, k)| (*i, *k)).collect(),
+            bucket_next: self.bucket_next.iter().map(|(&(f, b), &n)| (f, b, n)).collect(),
+            global: self.global.clone(),
+            txns: self.txns.values().cloned().collect(),
+            coord: self.coord.values().cloned().collect(),
+            next_txn: self.next_txn,
         };
+        snap.remote.sort_by_key(|r| r.0);
         // Deterministic order, so identical states give identical snapshots.
         snap.inodes.sort_by_key(|i| i.ino);
         snap.dirs.sort_by_key(|d| d.0);
@@ -1379,6 +1520,16 @@ impl Fs {
             tenancy: Tenancy::restore(s.tenancy),
             fs_next: s.fs_next.into_iter().collect(),
             tier_targets: s.tier_targets.into_iter().collect(),
+            group: s.group,
+            own: s.own,
+            frozen: s.frozen.into_iter().collect(),
+            importing: s.importing.into_iter().collect(),
+            remote: s.remote.into_iter().collect(),
+            bucket_next: s.bucket_next.into_iter().map(|(f, b, n)| ((f, b), n)).collect(),
+            global: s.global,
+            txns: s.txns.into_iter().map(|t| (t.id, t)).collect(),
+            coord: s.coord.into_iter().map(|t| (t.id, t)).collect(),
+            next_txn: s.next_txn.max(1),
         }
         .with_usage()
     }
@@ -1404,7 +1555,7 @@ impl Default for Fs {
     }
 }
 
-fn check_name(name: &str) -> FsResult<()> {
+pub(crate) fn check_name(name: &str) -> FsResult<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err(FsError::Invalid);
     }
@@ -1456,6 +1607,16 @@ impl Fs {
             tier_targets: BTreeMap::new(),
             events: Default::default(),
             event_seq: 0,
+            group: crate::shard::ROOT_GROUP,
+            own: Ownership::everything(),
+            frozen: BTreeMap::new(),
+            importing: BTreeMap::new(),
+            remote: HashMap::new(),
+            bucket_next: BTreeMap::new(),
+            global: Global::default(),
+            txns: BTreeMap::new(),
+            coord: BTreeMap::new(),
+            next_txn: 1,
             node_floor: 0,
             eject_policy: EjectPolicy::default(),
             tenancy: Tenancy::default(),
@@ -1486,24 +1647,29 @@ impl Fs {
     /// Inode number for a new inode in directory `parent` of filesystem
     /// `fs`: the next unused one of that filesystem. (metashard: becomes
     /// per (fs, bucket) once filesystems can be split.)
-    pub fn alloc_ino(&self, fs: u32, _parent: u64) -> u64 {
-        if fs == tenancy::DEFAULT_FS {
-            self.next_ino
-        } else {
-            ((fs as u64) << tenancy::FS_SHIFT) | self.fs_next.get(&fs).copied().unwrap_or(2)
-        }
+    pub fn alloc_ino(&self, fs: u32, parent: u64) -> u64 {
+        debug_assert_eq!(fs, fs_of(parent));
+        self.alloc_entry_ino(parent, "")
     }
 
     /// Record that inode `ino` is used (allocation counters only grow).
     fn note_ino(&mut self, ino: u64) {
-        let fs = fs_of(ino);
-        if fs == tenancy::DEFAULT_FS {
-            self.next_ino = self.next_ino.max(ino + 1);
-        } else {
-            let local = ino & ((1u64 << tenancy::FS_SHIFT) - 1);
-            let n = self.fs_next.entry(fs).or_insert(2);
-            *n = (*n).max(local + 1);
+        self.note_alloc(ino);
+    }
+
+    /// Empty state machine of a group other than the root: owns nothing
+    /// (and has no root directory) until buckets are moved to it.
+    pub fn new_group(group: GroupId) -> Self {
+        let mut fs = Self::new();
+        if group != crate::shard::ROOT_GROUP {
+            fs.group = group;
+            fs.own = Ownership::nothing();
+            // Groups only exist from this level on (and need it to sync).
+            fs.level = LEVEL_METASHARD;
+            fs.inodes.clear();
+            fs.dirs.clear();
         }
+        fs
     }
 
     /// Current cluster feature level.
@@ -1743,21 +1909,23 @@ impl Fs {
         Ok(self
             .dir(ino)?
             .iter()
-            .map(|(name, &i)| DirEntry { name: name.clone(), ino: i, kind: self.inodes[&i].kind })
+            .map(|(name, &i)| DirEntry { name: name.clone(), ino: i, kind: self.kind_of(i) })
             .collect())
     }
 
-    /// Is `ino` equal to or inside directory `ancestor`?
-    fn is_within(&self, mut ino: u64, ancestor: u64) -> bool {
+    /// Is `ino` equal to or inside directory `ancestor`? Refused with
+    /// `CrossGroup` if the walk reaches an inode this group doesn't hold
+    /// (the transaction coordinator checks those renames).
+    fn is_within(&self, mut ino: u64, ancestor: u64) -> FsResult<bool> {
         loop {
             if ino == ancestor {
-                return true;
+                return Ok(true);
             }
-            let parent = self.inodes[&ino].parent;
-            if parent == ino {
-                return false; // a filesystem root
+            let i = self.inodes.get(&ino).ok_or(FsError::CrossGroup)?;
+            if ino == ROOT || i.parent == ino {
+                return Ok(false); // a filesystem root
             }
-            ino = parent;
+            ino = i.parent;
         }
     }
 
@@ -1767,13 +1935,17 @@ impl Fs {
     pub fn resolve_ids(&self, op: Op) -> Op {
         match op {
             Op::Mkdir { parent, name, ino: ALLOCATE, mode, now } => {
-                Op::Mkdir { ino: self.alloc_ino(fs_of(parent), parent), parent, name, mode, now }
+                let ino = self.alloc_entry_ino(parent, &name);
+                Op::Mkdir { parent, name, ino, mode, now }
             }
             Op::Create { parent, name, ino: ALLOCATE, mode, now, layout } => {
-                Op::Create { ino: self.alloc_ino(fs_of(parent), parent), parent, name, mode, now, layout }
+                let ino = self.alloc_entry_ino(parent, &name);
+                Op::Create { parent, name, ino, mode, now, layout }
             }
             Op::Clone { src, snapshot, parent, name, ino: ALLOCATE, mode, now } => {
-                Op::Clone { ino: self.alloc_ino(fs_of(parent), parent), src, snapshot, parent, name, mode, now }
+                // In the source's bucket: shared chunk refcounts never cross buckets.
+                let ino = self.alloc_ino_in(src);
+                Op::Clone { src, snapshot, parent, name, ino, mode, now }
             }
             Op::TenantCreate { id: ALLOCATE_ID, name, quota, now } => Op::TenantCreate { id: self.tenancy.next_tenant, name, quota, now },
             Op::FsCreate { id: ALLOCATE_ID, tenant, name, layout, volume_layout, quota, now } => {
@@ -1785,6 +1957,8 @@ impl Fs {
             Op::MkNode { parent, name, ino: ALLOCATE, kind, mode, umask, uid, gid, rdev, target, now, layout } => {
                 Op::MkNode { ino: self.alloc_ino(fs_of(parent), parent), parent, name, kind, mode, umask, uid, gid, rdev, target, now, layout }
             }
+            op if op.is_shard_op() => self.resolve_shard_ids(op),
+            op if op.is_txn_op() => self.resolve_txn_ids(op),
             Op::AddNode { id: ALLOCATE_NODE, url } => Op::AddNode { id: self.next_node_id(), url },
             op => op,
         }
@@ -1962,6 +2136,14 @@ impl Fs {
                 return Err(FsError::Stale);
             }
         }
+        if op.is_shard_op() {
+            return self.check_shard_op(op);
+        }
+        if op.is_txn_op() {
+            return self.check_txn_op(op);
+        }
+        self.check_placement_of(op)?;
+        self.check_locks(op)?;
         self.check_posix_tenancy(op)?;
         match op {
             Op::LeaseFence { ino, holder } => {
@@ -1977,12 +2159,32 @@ impl Fs {
             | Op::Rename2 { .. }
             | Op::Orphan { .. }
             | Op::Reap { .. } => return self.check_posix(op),
-            Op::Noop => {}
+            // Validated by the leader before proposing (see raft): it's
+            // already in effect by the time it's applied.
+            Op::Noop | Op::ConfChange { .. } => {}
             Op::Event { ev } => {
                 if !ev.valid() {
                     return Err(FsError::Invalid);
                 }
             }
+            Op::GlobalSync { .. }
+            | Op::GroupCreate { .. }
+            | Op::GroupMembers { .. }
+            | Op::MoveBegin { .. }
+            | Op::MoveCommit { .. }
+            | Op::MoveAbort { .. }
+            | Op::MoveEnd { .. }
+            | Op::BucketFreeze { .. }
+            | Op::BucketUnfreeze { .. }
+            | Op::BucketDrop { .. }
+            | Op::BucketImport { .. }
+            | Op::BucketActivate { .. }
+            | Op::TxnPrepare { .. }
+            | Op::TxnCommit { .. }
+            | Op::TxnAbort { .. }
+            | Op::TxnBegin { .. }
+            | Op::TxnDecide { .. }
+            | Op::TxnEnd { .. } => unreachable!("handled above"),
             // Deterministic on every replica: only monotonic. Whether servers
             // *support* the level is checked by the leader before proposing.
             Op::SetLevel { level } => {
@@ -2029,7 +2231,7 @@ impl Fs {
                 }
                 let src = self.lookup(*parent, name)?;
                 let dst_dir = self.dir(*new_parent)?;
-                if src.kind == Kind::Dir && self.is_within(*new_parent, src.ino) {
+                if src.kind == Kind::Dir && parent != new_parent && self.is_within(*new_parent, src.ino)? {
                     return Err(FsError::Invalid); // can't move a dir inside itself
                 }
                 if let Some(&dst) = dst_dir.get(new_name) {
@@ -2515,6 +2717,13 @@ impl Fs {
 
     fn apply_inner(&mut self, op: &Op) -> Vec<FreedStripe> {
         let mut freed = Vec::new();
+        if op.is_shard_op() {
+            return self.apply_shard_op(op);
+        }
+        if op.is_txn_op() {
+            return self.apply_txn_op(op);
+        }
+        self.note_global_change(op);
         match op.clone() {
             Op::MkNode { .. }
             | Op::Link { .. }
@@ -2524,7 +2733,25 @@ impl Fs {
             | Op::Rename2 { .. }
             | Op::Orphan { .. }
             | Op::Reap { .. } => return self.apply_posix(op),
-            Op::Noop => {}
+            Op::Noop | Op::ConfChange { .. } => {}
+            Op::GlobalSync { .. }
+            | Op::GroupCreate { .. }
+            | Op::GroupMembers { .. }
+            | Op::MoveBegin { .. }
+            | Op::MoveCommit { .. }
+            | Op::MoveAbort { .. }
+            | Op::MoveEnd { .. }
+            | Op::BucketFreeze { .. }
+            | Op::BucketUnfreeze { .. }
+            | Op::BucketDrop { .. }
+            | Op::BucketImport { .. }
+            | Op::BucketActivate { .. }
+            | Op::TxnPrepare { .. }
+            | Op::TxnCommit { .. }
+            | Op::TxnAbort { .. }
+            | Op::TxnBegin { .. }
+            | Op::TxnDecide { .. }
+            | Op::TxnEnd { .. } => unreachable!("handled above"),
             Op::SetLevel { level } => self.level = level,
             Op::Event { ev } => {
                 self.event_seq += 1;
@@ -2699,66 +2926,9 @@ impl Fs {
                 i.mtime_ns = now;
                 i.ctime_ns = now;
             }
-            Op::Clone { src, snapshot, parent, name, ino, mode, now } if self.inodes[&src].seg.is_some() => {
-                // Linked clone of a segment volume: an empty segment log
-                // layered over the origin snapshot (which stays pinned:
-                // deleting it, or its volume, is refused while clones exist).
-                let size = self.inodes[&src].seg.as_ref().unwrap().snapshot(&snapshot).unwrap().size;
-                let layout = self.inodes[&src].layout;
-                self.inodes.insert(
-                    ino,
-                    Inode {
-                        ino,
-                        kind: Kind::File,
-                        mode,
-                        size,
-                        mtime_ns: now,
-                        ctime_ns: now,
-                        nlink: 1,
-                        parent: 0,
-                        layout,
-                        origin: Some(Origin { ino: src, snapshot }),
-                        wal: None,
-                        seg: Some(SegLog::default()),
-                        crypt: self.inodes[&src].crypt.clone(),
-                        posix: Posix::default(),
-                        lease_gen: 0,
-                        lease_holder: String::new(),
-                        tier: None,
-                    },
-                );
-                self.link(parent, name, ino, now);
-                self.note_ino(ino);
-            }
             Op::Clone { src, snapshot, parent, name, ino, mode, now } => {
-                let snap = self.snaps[&src][&snapshot].clone();
-                let layout = self.inodes[&src].layout;
-                self.ref_map(&snap.map);
-                self.inodes.insert(
-                    ino,
-                    Inode {
-                        ino,
-                        kind: Kind::File,
-                        mode,
-                        size: snap.size,
-                        mtime_ns: now,
-                        ctime_ns: now,
-                        nlink: 1,
-                        parent: 0,
-                        layout,
-                        origin: Some(Origin { ino: src, snapshot }),
-                        wal: None,
-                        seg: None,
-                        posix: Posix::default(),
-                        lease_gen: 0,
-                        lease_holder: String::new(),
-                        crypt: self.inodes[&src].crypt.clone(),
-                        tier: None,
-                    },
-                );
-                self.maps.insert(ino, snap.map);
+                self.clone_inode(src, &snapshot, ino, mode, now);
                 self.link(parent, name, ino, now);
-                self.note_ino(ino);
             }
             Op::AddNode { id, url } => {
                 self.nodes.insert(id, NodeInfo { id, url, state: NodeState::Up, domain: String::new(), draining: false, drive: None, eject: None, hold: false });
@@ -2964,6 +3134,94 @@ impl Fs {
             }
         }
         freed
+    }
+
+    /// `src` can be cloned from its snapshot `snapshot`.
+    pub(crate) fn check_clone_source(&self, src: u64, snapshot: &str) -> FsResult<()> {
+        let i = self.get(src)?;
+        if i.kind != Kind::File {
+            return Err(FsError::IsDir);
+        }
+        match &i.seg {
+            // Same op, new meaning for segment volumes: only once
+            // every server can replay it (the level is replicated
+            // state, so this is deterministic on every replica).
+            Some(_) if self.level < SEG_CLONE_LEVEL => return Err(FsError::NotSupported),
+            Some(seg) => {
+                seg.snapshot(snapshot).ok_or(FsError::NotFound)?;
+            }
+            None => {
+                self.snap(src, snapshot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The inode half of `Clone` (no directory entry): a new file sharing
+    /// every stripe of `src`'s snapshot, or for a segment volume a linked
+    /// clone layered over it. Checked by the caller.
+    pub(crate) fn clone_inode(&mut self, src: u64, snapshot: &str, ino: u64, mode: u32, now: i64) {
+        let snapshot = snapshot.to_string();
+        if self.inodes[&src].seg.is_some() {
+                // Linked clone of a segment volume: an empty segment log
+                // layered over the origin snapshot (which stays pinned:
+                // deleting it, or its volume, is refused while clones exist).
+                let size = self.inodes[&src].seg.as_ref().unwrap().snapshot(&snapshot).unwrap().size;
+                let layout = self.inodes[&src].layout;
+                self.inodes.insert(
+                    ino,
+                    Inode {
+                        ino,
+                        kind: Kind::File,
+                        mode,
+                        size,
+                        mtime_ns: now,
+                        ctime_ns: now,
+                        nlink: 1,
+                        parent: 0,
+                        layout,
+                        origin: Some(Origin { ino: src, snapshot }),
+                        wal: None,
+                        seg: Some(SegLog::default()),
+                        crypt: self.inodes[&src].crypt.clone(),
+                        posix: Posix::default(),
+                        lease_gen: 0,
+                        lease_holder: String::new(),
+                        tier: None,
+                    },
+                );
+                self.note_ino(ino);
+            return;
+        }
+        {
+                let snap = self.snaps[&src][&snapshot].clone();
+                let layout = self.inodes[&src].layout;
+                self.ref_map(&snap.map);
+                self.inodes.insert(
+                    ino,
+                    Inode {
+                        ino,
+                        kind: Kind::File,
+                        mode,
+                        size: snap.size,
+                        mtime_ns: now,
+                        ctime_ns: now,
+                        nlink: 1,
+                        parent: 0,
+                        layout,
+                        origin: Some(Origin { ino: src, snapshot }),
+                        wal: None,
+                        seg: None,
+                        posix: Posix::default(),
+                        lease_gen: 0,
+                        lease_holder: String::new(),
+                        crypt: self.inodes[&src].crypt.clone(),
+                        tier: None,
+                    },
+                );
+                self.maps.insert(ino, snap.map);
+                self.note_ino(ino);
+        }
     }
 
     fn link(&mut self, parent: u64, name: String, ino: u64, now: i64) {

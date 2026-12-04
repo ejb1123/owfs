@@ -28,6 +28,7 @@ use owfs_client::cache::{FlushStep, StripeCache};
 use owfs_client::seglog::SegVolume;
 use owfs_client::meta::MetaClient;
 use owfs_client::ClientError;
+use owfs_core::lat::{self, Stage};
 use owfs_meta::fs::FsError;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -150,14 +151,14 @@ impl Data {
     }
     async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
         match self {
-            Data::Stripes(c) => c.read(off, len).await,
-            Data::Segments(v) => v.read(off, len).await,
+            Data::Stripes(c) => lat::timed(Stage::StripeRead, c.read(off, len)).await,
+            Data::Segments(v) => lat::timed(Stage::SegRead, v.read(off, len)).await,
         }
     }
     async fn write(&mut self, off: u64, data: &[u8]) -> Result<(), ClientError> {
         match self {
-            Data::Stripes(c) => c.write(off, data).await,
-            Data::Segments(v) => v.write(off, data).await,
+            Data::Stripes(c) => lat::timed(Stage::StripeWrite, c.write(off, data)).await,
+            Data::Segments(v) => lat::timed(Stage::SegWrite, v.write(off, data)).await,
         }
     }
     async fn zero(&mut self, off: u64, len: u64) -> Result<(), ClientError> {
@@ -168,8 +169,8 @@ impl Data {
     }
     async fn flush(&mut self) -> Result<(), ClientError> {
         match self {
-            Data::Stripes(c) => c.flush().await,
-            Data::Segments(v) => v.flush().await,
+            Data::Stripes(c) => lat::timed(Stage::StripeFlush, c.flush()).await,
+            Data::Segments(v) => lat::timed(Stage::SegFlush, v.flush()).await,
         }
     }
     async fn reload(&mut self, as_writer: bool) -> Result<(), ClientError> {
@@ -341,7 +342,7 @@ impl Session {
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
         use crate::metrics::Op;
         let op = self.stats.start(Op::Read);
-        let r = self.cache.read().await.read(off, len).await;
+        let r = lat::timed(Stage::SessRead, async { self.cache.read().await.read(off, len).await }).await;
         op.done(len, r.is_ok());
         r
     }
@@ -349,7 +350,7 @@ impl Session {
     /// Write; with `fua`, durable before returning.
     pub async fn write(&self, off: u64, data: &[u8], fua: bool) -> Result<(), ClientError> {
         let op = self.stats.start(crate::metrics::Op::Write);
-        let r = self.write_inner(off, data, fua || self.write_through).await;
+        let r = lat::timed(Stage::SessWrite, self.write_inner(off, data, fua || self.write_through)).await;
         let r = self.fenced_off(r);
         op.done(data.len() as u64, r.is_ok());
         r
@@ -367,7 +368,7 @@ impl Session {
     /// Make every completed write durable.
     pub async fn flush(&self) -> Result<(), ClientError> {
         let op = self.stats.start(crate::metrics::Op::Flush);
-        let r = self.flush_inner().await;
+        let r = lat::timed(Stage::SessFlush, self.flush_inner()).await;
         let r = self.fenced_off(r);
         op.done(0, r.is_ok());
         r
@@ -378,9 +379,9 @@ impl Session {
             let c = self.cache.read().await;
             match c.shared().filter(|_| self.holding.load(Ordering::Acquire)) {
                 Some(v) => {
-                    v.write(off, data).await?;
+                    lat::timed(Stage::SegWrite, v.write(off, data)).await?;
                     if fua {
-                        v.flush().await?;
+                        lat::timed(Stage::SegFlush, v.flush()).await?;
                     }
                     true
                 }
@@ -496,7 +497,7 @@ impl Session {
                 if !self.holding.load(Ordering::Acquire) {
                     return if v.dirty() { Err(lease_lost()) } else { Ok(()) };
                 }
-                v.flush().await?;
+                lat::timed(Stage::SegFlush, v.flush()).await?;
             } else {
                 drop(c);
                 self.stripes_flush(None).await?;
@@ -565,7 +566,10 @@ impl Session {
         let renewal = l.renew().await;
         self.stats.lease_held.set(self.holding.load(Ordering::Acquire) as i64);
         let Some(renewal) = renewal else { return };
-        l.after_renewal(renewal, &mut *self.cache.write().await).await;
+        let mut cache = self.cache.write().await;
+        let t = lat::start();
+        l.after_renewal(renewal, &mut cache).await;
+        lat::record(Stage::SessTickLocked, t);
     }
 
     /// Write everything back and give up the lease. Buffered writes are only
@@ -706,7 +710,7 @@ impl WriteLease {
             Ok(_) => {
                 // Idle-ish: fold logged writes into stripes so logs stay short.
                 if cache.dirty() {
-                    match cache.idle_writeback().await {
+                    match lat::timed(Stage::SessIdleWriteback, cache.idle_writeback()).await {
                         Ok(()) => {}
                         Err(e @ ClientError::Fs(FsError::Stale)) => {
                             tracing::error!(holder = %self.holder, error = %e, "write-back fenced off: lease lost");
@@ -715,7 +719,7 @@ impl WriteLease {
                         Err(e) => tracing::warn!(error = %e, "background write-back failed; will retry"),
                     }
                 }
-                if let Err(e) = cache.maintain().await {
+                if let Err(e) = lat::timed(Stage::SessMaintain, cache.maintain()).await {
                     tracing::warn!(error = %e, "segment cleaner failed; will retry");
                 }
             }
