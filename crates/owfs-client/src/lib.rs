@@ -368,9 +368,15 @@ impl Client {
     }
 
     pub async fn put_shard(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> bool {
-        let Some(w) = self.wire(node) else { return false };
+        matches!(self.put_shard_status(node, c, data).await, Ok(owfs_wire::Status::Ok))
+    }
+
+    /// `put_shard` with the reason when it fails (an unknown node is an
+    /// `io::ErrorKind::NotFound` error).
+    pub async fn put_shard_status(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> std::io::Result<owfs_wire::Status> {
+        let w = self.wire(node).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("node {node} unknown")))?;
         let _busy = self.load.start_write(node);
-        matches!(w.put(c, data).await, Ok(owfs_wire::Status::Ok))
+        w.put(c, data).await
     }
 
     /// A shard's bytes, or None if the node is down, lacks it, or it's corrupt.
@@ -399,10 +405,15 @@ impl Client {
 
     /// A chunk's bytes regardless of size (write-ahead-log records).
     pub async fn get_raw(&self, node: u32, c: &ChunkId) -> Option<Vec<u8>> {
-        match self.wire(node)?.get(c).await {
-            Ok(Ok(body)) => Some(body),
-            _ => None,
-        }
+        self.get_raw_status(node, c).await.ok()?.ok()
+    }
+
+    /// `get_raw` telling "the node answered: not there / corrupt / I/O
+    /// error" (inner `Err(status)`) apart from "couldn't ask" (outer `Err`:
+    /// unknown node, timeout, connection refused, circuit breaker open).
+    pub async fn get_raw_status(&self, node: u32, c: &ChunkId) -> std::io::Result<Result<Vec<u8>, owfs_wire::Status>> {
+        let w = self.wire(node).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("node {node} unknown")))?;
+        w.get(c).await
     }
 
     /// Up nodes in rendezvous order for a key (first is preferred).
