@@ -43,10 +43,9 @@ async fn read_fresh(vols: &Volumes, b: u64) -> Option<Seen> {
 /// m more nodes lost (the silent one included): fewer than k shards are
 /// left. Unavailable is fine; wrong data or zeros are not. When the nodes
 /// come back, the data reads back.
-// VIOLATED (durability.md 1a): replay treats an unreachable segment of an
-// unsealed epoch as the end of the log. Enabled once readpath's fix lands.
+// Was VIOLATED (durability.md 1a/1c); fixed by readpath f193d9e. Replay used to
+// treat an unreachable segment of an unsealed epoch as the end of the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "known bug: replay truncates at unavailable segments (durability.md 1a)"]
 async fn segments_ack_at_k_plus_1_then_lose_m() {
     let (cluster, vols) = setup(VolumeLayout::Segments).await;
     let s = Session::open(&vols, "v", 16).await.unwrap();
@@ -159,10 +158,8 @@ async fn stripes_wal_ack_at_2_of_3_then_lose_one() {
 /// unreadable segment as the end of the log: if it does, it seals the old
 /// epoch before the acknowledged segment, and the write is lost for good
 /// even after the nodes come back.
-// VIOLATED (durability.md 1c): replay treats an unreachable segment of an
-// unsealed epoch as the end of the log. Enabled once readpath's fix lands.
+// Was VIOLATED (durability.md 1c); fixed by readpath f193d9e.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "known bug: replay truncates at unavailable segments (durability.md 1c)"]
 async fn segments_takeover_with_unreadable_acked_segment() {
     owfs_client::set_write_patience(Duration::from_secs(3));
     let cluster = ChaosCluster::start(Config { chunkservers: 7, ..Config::default() }).await;

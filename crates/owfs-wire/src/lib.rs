@@ -1009,19 +1009,32 @@ struct BreakerState {
     last_fail: Option<std::time::Instant>,
 }
 
-/// Admitted to a node: whether this request is the half-open probe.
-struct Admit {
+/// Admitted to a node: whether this request is the half-open probe. A
+/// guard: if the request is dropped before `done` (a caller's timeout, a
+/// hedged read cancelling the slower one, a `select!`), the probe slot is
+/// given back, so the next request after the back-off probes again instead
+/// of the breaker staying open for good (durability.md 4b).
+struct Admit<'a> {
+    breaker: &'a Breaker,
     probe: bool,
 }
 
+impl Drop for Admit<'_> {
+    fn drop(&mut self) {
+        if self.probe {
+            self.breaker.0.lock().unwrap().probing = false;
+        }
+    }
+}
+
 impl Breaker {
-    fn admit(&self) -> io::Result<Admit> {
+    fn admit(&self) -> io::Result<Admit<'_>> {
         let mut st = self.0.lock().unwrap();
         match st.open_until {
-            None => Ok(Admit { probe: false }),
+            None => Ok(Admit { breaker: self, probe: false }),
             Some(t) if std::time::Instant::now() >= t && !st.probing => {
                 st.probing = true;
-                Ok(Admit { probe: true })
+                Ok(Admit { breaker: self, probe: true })
             }
             Some(_) => {
                 CLIENT_COUNTERS.breaker_rejects.fetch_add(1, Ordering::Relaxed);
@@ -1036,9 +1049,12 @@ impl Breaker {
         self.0.lock().unwrap().last_fail.is_some_and(|f| f >= t)
     }
 
-    fn done(&self, a: Admit, outcome: Outcome) {
+    fn done(&self, mut a: Admit<'_>, outcome: Outcome) {
         let mut st = self.0.lock().unwrap();
-        if a.probe {
+        // Released here, under the same lock as the outcome; the guard's
+        // Drop then has nothing to do.
+        let probe = std::mem::take(&mut a.probe);
+        if probe {
             st.probing = false;
         }
         match outcome {
@@ -1053,7 +1069,7 @@ impl Breaker {
                 st.last_fail = Some(now);
                 // Only one doubling per open period (many requests time out
                 // together when a node goes dark).
-                if st.open_until.is_none() || a.probe {
+                if st.open_until.is_none() || probe {
                     st.backoff = (st.backoff * 2).clamp(BREAKER_MIN, BREAKER_MAX);
                     st.open_until = Some(now + st.backoff);
                     CLIENT_COUNTERS.breaker_trips.fetch_add(1, Ordering::Relaxed);
@@ -2061,6 +2077,41 @@ mod tests {
         tokio::time::sleep(BREAKER_MIN + Duration::from_millis(50)).await;
         assert_eq!(c.get(&id).await.unwrap().unwrap(), b"x");
         for _ in 0..10 {
+            assert_eq!(c.get(&id).await.unwrap().unwrap(), b"x");
+        }
+    }
+
+    /// A half-open probe that is cancelled (its future dropped) gives the
+    /// probe slot back: once the node answers, requests go through again
+    /// (durability.md 4b: the breaker used to stay open for good).
+    #[tokio::test]
+    async fn breaker_recovers_after_a_dropped_probe() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let b = Dark::default();
+        let dark = b.1.clone();
+        let bb = b.clone();
+        let _srv = tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(serve_tls(s, bb.clone(), None, 1 << 20));
+            }
+        });
+        let c = WireClient::new(addr, None)
+            .with_rdma(RdmaPolicy::Off, None)
+            .with_timeouts(Duration::from_secs(10), Duration::from_millis(300));
+        let id = cid(1);
+        assert_eq!(c.put(&id, b"x".to_vec()).await.unwrap(), Status::Ok);
+        dark.store(true, Ordering::Relaxed);
+        assert_eq!(c.get(&id).await.unwrap_err().kind(), io::ErrorKind::TimedOut); // trips
+        tokio::time::sleep(BREAKER_MIN + Duration::from_millis(50)).await;
+        // The probe: cancelled by the caller before the read timeout.
+        assert!(tokio::time::timeout(Duration::from_millis(50), c.get(&id)).await.is_err());
+        dark.store(false, Ordering::Relaxed);
+        // The breaker is still open (no outcome), but the probe slot is free:
+        // the next request is the probe, the node answers, it closes.
+        assert_eq!(c.get(&id).await.unwrap().unwrap(), b"x");
+        for _ in 0..5 {
             assert_eq!(c.get(&id).await.unwrap().unwrap(), b"x");
         }
     }
