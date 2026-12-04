@@ -240,6 +240,11 @@ pub struct SegLog {
     /// snapshot pushed to an object store (`owfsctl backup mount`). Level 12.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteBase>,
+    /// Encrypted volumes: (epoch, key generation) of every live epoch,
+    /// recorded by `EpochStart.key_gen` (`LEVEL_ENCRYPTION`). Freed epochs
+    /// drop out, so a generation no epoch names can be removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epoch_keys: Vec<(u64, u8)>,
 }
 
 /// Compression algorithm of a segment volume.
@@ -318,6 +323,11 @@ impl SegLog {
 
     pub fn nodes(&self, epoch: u64) -> Option<&[u32]> {
         self.epochs.iter().find(|(e, _)| *e == epoch).map(|(_, n)| n.as_slice())
+    }
+
+    /// Key generation an encrypted volume's epoch was written with.
+    pub fn key_gen(&self, epoch: u64) -> Option<u8> {
+        self.epoch_keys.iter().find(|(e, _)| *e == epoch).map(|&(_, g)| g)
     }
 
     /// Where a tiered epoch's object is.
@@ -719,6 +729,10 @@ pub enum Op {
         /// unless it is the inode's current `lease_gen`. None: unfenced.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fence: Option<u64>,
+        /// Key generation the epoch's data is encrypted with: required on
+        /// encrypted volumes, refused on plaintext ones (`LEVEL_ENCRYPTION`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_gen: Option<u8>,
     },
     /// Record a block-map checkpoint written into the log. Level 3.
     MapCheckpoint {
@@ -1049,7 +1063,7 @@ impl Op {
         match self {
             Op::CommitStripes { ino, stripes, size, now, wal, .. } => Op::CommitStripes { ino, stripes, size, now, wal, fence: None },
             Op::WalStart { ino, nodes, .. } => Op::WalStart { ino, nodes, fence: None },
-            Op::EpochStart { ino, nodes, seal, .. } => Op::EpochStart { ino, nodes, seal, fence: None },
+            Op::EpochStart { ino, nodes, seal, key_gen, .. } => Op::EpochStart { ino, nodes, seal, fence: None, key_gen },
             Op::MapCheckpoint { ino, ckpt, .. } => Op::MapCheckpoint { ino, ckpt, fence: None },
             Op::SegSnapshot { ino, name, ckpt, size, now, .. } => Op::SegSnapshot { ino, name, ckpt, size, now, fence: None },
             op => op,
@@ -1059,6 +1073,7 @@ impl Op {
     pub fn min_level(&self) -> u32 {
         match self {
             Op::SetNodeDomain { .. } => 2,
+            Op::EpochStart { key_gen: Some(_), .. } => LEVEL_ENCRYPTION,
             Op::SegInit { .. } | Op::EpochStart { .. } | Op::MapCheckpoint { .. } | Op::UpdateEpochPlacement { .. }
             | Op::EpochFree { .. }
             | Op::SegSnapshot { .. }
@@ -2006,7 +2021,12 @@ impl Fs {
     /// `gen`? Stripe versions of encrypted volumes carry it in the low byte.
     fn gen_in_use(&self, ino: u64, gen: u8) -> bool {
         let uses = |m: &BTreeMap<u64, MapEntry>| m.values().any(|&(_, v)| v != 0 && v as u8 == gen);
-        self.maps.get(&ino).is_some_and(uses) || self.snaps.get(&ino).is_some_and(|ss| ss.values().any(|s| uses(&s.map)))
+        let epochs = |ino: u64| {
+            self.inodes.get(&ino).and_then(|i| i.seg.as_ref()).is_some_and(|l| l.epoch_keys.iter().any(|&(_, g)| g == gen))
+        };
+        // A segment clone reads its origin's epochs with its own copy of the keys.
+        let origin = self.inodes.get(&ino).and_then(|i| i.origin.as_ref()).is_some_and(|o| epochs(o.ino));
+        self.maps.get(&ino).is_some_and(uses) || self.snaps.get(&ino).is_some_and(|ss| ss.values().any(|s| uses(&s.map))) || epochs(ino) || origin
     }
 
     /// A new inode must be numbered in its parent directory's filesystem.
@@ -2472,16 +2492,14 @@ impl Fs {
                 if i.kind != Kind::File || !crypt.valid() {
                     return Err(FsError::Invalid);
                 }
-                // Segment volumes need per-epoch key generations (round 2).
-                if i.seg.is_some() {
-                    return Err(FsError::NotSupported);
-                }
                 match &i.crypt {
                     None => {
                         // Encrypting a volume that already holds plaintext
-                        // would make that data read as garbage.
+                        // would make that data read as garbage. A segment
+                        // volume is empty until its first epoch.
                         let has_data = self.maps.get(ino).is_some_and(|m| !m.is_empty())
-                            || self.snaps.get(ino).is_some_and(|s| !s.is_empty());
+                            || self.snaps.get(ino).is_some_and(|s| !s.is_empty())
+                            || i.seg.as_ref().is_some_and(|l| !l.epochs.is_empty() || !l.snapshots.is_empty() || l.remote.is_some());
                         if !expect.is_empty() || has_data || i.wal.is_some() || i.origin.is_some() {
                             return Err(FsError::Invalid);
                         }
@@ -2515,8 +2533,17 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
             }
-            Op::EpochStart { ino, nodes, seal, .. } => {
-                let log = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+            Op::EpochStart { ino, nodes, seal, key_gen, .. } => {
+                let i = self.get(*ino)?;
+                let log = i.seg.as_ref().ok_or(FsError::Invalid)?;
+                // An encrypted volume's epochs name the key generation they
+                // are written with; a plaintext volume's never do.
+                match (&i.crypt, key_gen) {
+                    (None, None) => {}
+                    (Some(c), Some(g)) if c.has(*g) => {}
+                    (Some(_), Some(_)) => return Err(FsError::Stale), // generation dropped meanwhile
+                    _ => return Err(FsError::Invalid),
+                }
                 // Sealing twice with the same end is harmless (a retried
                 // request); a different end for a sealed epoch is not.
                 if let Some((e, n)) = seal {
@@ -2974,7 +3001,7 @@ impl Fs {
             Op::SegInit { ino } => {
                 self.inodes.get_mut(&ino).unwrap().seg = Some(SegLog::default());
             }
-            Op::EpochStart { ino, nodes, seal, .. } => {
+            Op::EpochStart { ino, nodes, seal, key_gen, .. } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
                 if let Some(s) = seal {
                     if !seg.sealed.contains(&s) {
@@ -2983,6 +3010,9 @@ impl Fs {
                 }
                 let epoch = seg.epochs.last().map_or(1, |(e, _)| e + 1);
                 seg.epochs.push((epoch, nodes));
+                if let Some(g) = key_gen {
+                    seg.epoch_keys.push((epoch, g));
+                }
             }
             Op::MapCheckpoint { ino, ckpt, .. } => {
                 self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().checkpoint = Some(ckpt);
@@ -3002,6 +3032,7 @@ impl Fs {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
                 seg.epochs.retain(|(e, _)| *e != epoch);
                 seg.sealed.retain(|(e, _)| *e != epoch);
+                seg.epoch_keys.retain(|(e, _)| *e != epoch);
                 // Its object (if any) is garbage now; the tier mover collects it.
                 seg.tiered.retain(|(e, _)| *e != epoch);
             }
@@ -3554,7 +3585,7 @@ mod tests {
         run(&mut fs, Op::SetLevel { level: 3 }).unwrap();
         let f = create(&mut fs, ROOT, "base").unwrap();
         run(&mut fs, Op::SegInit { ino: f }).unwrap();
-        run(&mut fs, Op::EpochStart { ino: f, nodes: (0..6).collect(), seal: None, fence: None }).unwrap();
+        run(&mut fs, Op::EpochStart { ino: f, nodes: (0..6).collect(), seal: None, fence: None, key_gen: None }).unwrap();
         let ckpt = MapCheckpoint { epoch: 1, first_seg: 1, nsegs: 1, bytes: 8 };
         run(&mut fs, Op::SegSnapshot { ino: f, name: "s1".into(), ckpt, size: 4096, now: 2, fence: None }).unwrap();
         let c = fs.next_ino();
@@ -3780,11 +3811,11 @@ mod tests {
         let f = create(&mut fs, ROOT, "v").unwrap();
         run(&mut fs, Op::SegInit { ino: f }).unwrap();
         let nodes: Vec<u32> = (0..6).collect();
-        run(&mut fs, Op::EpochStart { ino: f, nodes: nodes.clone(), seal: None, fence: None }).unwrap();
+        run(&mut fs, Op::EpochStart { ino: f, nodes: nodes.clone(), seal: None, fence: None, key_gen: None }).unwrap();
         let e1 = TierUnit::Epoch { ino: f, epoch: 1 };
         let copied = |u: &TierUnit| Op::TierCopied { units: vec![(u.clone(), tref("e1"))], old: None };
         assert_eq!(run(&mut fs, copied(&e1)), Err(FsError::Busy), "unsealed, newest");
-        run(&mut fs, Op::EpochStart { ino: f, nodes: nodes.clone(), seal: Some((1, 9)), fence: None }).unwrap();
+        run(&mut fs, Op::EpochStart { ino: f, nodes: nodes.clone(), seal: Some((1, 9)), fence: None, key_gen: None }).unwrap();
         run(&mut fs, copied(&e1)).unwrap();
         assert_eq!(run(&mut fs, copied(&TierUnit::Epoch { ino: f, epoch: 2 })), Err(FsError::Busy), "newest");
         assert_eq!(run(&mut fs, copied(&TierUnit::Epoch { ino: f, epoch: 7 })), Err(FsError::Stale), "no such epoch");
@@ -3794,7 +3825,7 @@ mod tests {
         assert_eq!(seg.tier(1), Some(&tref("e1")));
         assert_eq!(fs.tier_view().volumes.len(), 1);
         // Freeing the epoch drops its ref.
-        run(&mut fs, Op::EpochStart { ino: f, nodes: nodes.clone(), seal: Some((2, 3)), fence: None }).unwrap();
+        run(&mut fs, Op::EpochStart { ino: f, nodes: nodes.clone(), seal: Some((2, 3)), fence: None, key_gen: None }).unwrap();
         run(&mut fs, Op::EpochFree { ino: f, epoch: 1 }).unwrap();
         assert!(fs.get(f).unwrap().seg.as_ref().unwrap().tiered.is_empty());
     }
@@ -4022,6 +4053,47 @@ mod tests {
         // Survives snapshot/restore (the journal).
         let back = Fs::restore(serde_json::from_str(&serde_json::to_string(&fs.snapshot()).unwrap()).unwrap());
         assert_eq!(back.get(f).unwrap().crypt, fs.get(f).unwrap().crypt);
+    }
+
+    #[test]
+    fn segment_epochs_carry_key_generations() {
+        let mut fs = new_fs();
+        run(&mut fs, Op::SetLevel { level: LEVEL_ENCRYPTION }).unwrap();
+        let nodes: Vec<u32> = (0..6).collect();
+        let start = |fs: &mut Fs, ino: u64, seal: Option<(u64, u64)>, key_gen: Option<u8>| {
+            run(fs, Op::EpochStart { ino, nodes: nodes.clone(), seal, fence: None, key_gen })
+        };
+        let set = |fs: &mut Fs, ino: u64, expect: &[u8], gens: &[u8]| run(fs, Op::SetVolumeKeys { ino, expect: expect.to_vec(), crypt: crypt(gens) });
+        // An empty segment volume can be encrypted.
+        let f = create(&mut fs, ROOT, "seg").unwrap();
+        run(&mut fs, Op::SegInit { ino: f }).unwrap();
+        set(&mut fs, f, &[], &[1]).unwrap();
+        // Its epochs must name a live generation; a plaintext volume's never do.
+        assert_eq!(start(&mut fs, f, None, None), Err(FsError::Invalid));
+        assert_eq!(start(&mut fs, f, None, Some(2)), Err(FsError::Stale));
+        start(&mut fs, f, None, Some(1)).unwrap();
+        let p = create(&mut fs, ROOT, "clear").unwrap();
+        run(&mut fs, Op::SegInit { ino: p }).unwrap();
+        assert_eq!(start(&mut fs, p, None, Some(1)), Err(FsError::Invalid));
+        start(&mut fs, p, None, None).unwrap();
+        // ...and a plaintext volume with an epoch can't become encrypted.
+        assert_eq!(set(&mut fs, p, &[], &[1]), Err(FsError::Invalid));
+        // Rekey: epoch 2 uses gen 2; gen 1 stays while epoch 1 is live.
+        set(&mut fs, f, &[1], &[1, 2]).unwrap();
+        start(&mut fs, f, Some((1, 3)), Some(2)).unwrap();
+        let log = fs.get(f).unwrap().seg.clone().unwrap();
+        assert_eq!((log.key_gen(1), log.key_gen(2)), (Some(1), Some(2)));
+        assert_eq!(set(&mut fs, f, &[1, 2], &[2]), Err(FsError::Busy));
+        // The cleaner frees epoch 1: now gen 1 may go.
+        run(&mut fs, Op::EpochFree { ino: f, epoch: 1 }).unwrap();
+        assert_eq!(fs.get(f).unwrap().seg.as_ref().unwrap().key_gen(1), None);
+        set(&mut fs, f, &[1, 2], &[2]).unwrap();
+        assert_eq!(start(&mut fs, f, Some((2, 1)), Some(1)), Err(FsError::Stale), "dropped generation");
+        // Needs the level (a keyed epoch start is a level-10 op).
+        assert_eq!(Op::EpochStart { ino: f, nodes: nodes.clone(), seal: None, fence: None, key_gen: Some(2) }.min_level(), LEVEL_ENCRYPTION);
+        // Survives snapshot/restore.
+        let back = Fs::restore(serde_json::from_str(&serde_json::to_string(&fs.snapshot()).unwrap()).unwrap());
+        assert_eq!(back.get(f).unwrap().seg.as_ref().unwrap().epoch_keys, vec![(2, 2)]);
     }
 
     #[test]

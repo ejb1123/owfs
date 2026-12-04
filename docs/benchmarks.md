@@ -51,6 +51,39 @@ Reads use ~28 cores (saturated). One 100G port (~11 GiB/s) on ~24 cores
 needs ≤ 2 CPU-s/GiB end to end: 3–5× better. Writes use only ~14 cores, so
 they're also limited by latency/serialization, not just CPU.
 
+## TLS on the data path, and volume encryption (2026-12-04)
+
+Security, roadmap #9 ([design](design-security.md)). `scripts/bench-tls.sh`:
+`wirebench` server (chunk store on tmpfs) and client on the same host over
+127.0.0.1, `OWFS_TLS=off` vs `on` (TLS 1.3, kernel TLS after a rustls
+handshake), 8 s per job, 256 keys. AMD EPYC 73F3 (16 cores, 32 threads,
+AES-NI + VAES), kernel 7.0.0-44. CPU-seconds per GiB from each process's
+utime + stime.
+
+| Job | Plain | kTLS | Change | CPU-s/GiB client (plain → TLS) | CPU-s/GiB server (plain → TLS) |
+|---|---|---|---|---|---|
+| PUT 1 MiB, qd 16 | 2.38 GiB/s | 1.72 GiB/s | −28% | 0.70 → 1.68 | 1.44 → 2.23 |
+| GET 1 MiB, qd 16 | 4.94 GiB/s | 2.27 GiB/s | −54% | 0.45 → 1.02 | 1.36 → 2.39 |
+| GET_RANGE 4 KiB, qd 64 | 156k IOPS | 139k IOPS | −11% | 5.87 → 7.63 | 9.80 → 11.82 |
+
+TLS adds about 0.6–1.0 CPU-s per GiB on each end for large I/O, roughly
+doubling the client's cost per byte. Small I/O pays less in relative terms,
+because per-request overhead already dominates. On loopback both ends share
+one host's CPUs. With client and server on separate machines each side
+pays only its own share, so the throughput loss should be smaller (not yet
+measured: there's no second host).
+
+Volume encryption (`xtsbench`, one core): XTS-AES-256 encrypt 3.44 GiB/s,
+decrypt 3.46 GiB/s (0.29 CPU-s per GiB, client only, no server cost); WAL
+sealing (AES-256-GCM) 6.51 GiB/s.
+
+Conclusion: `OWFS_TLS_DATA` stays `on` by default. Turning TLS on should
+encrypt everything, with no plaintext surprises. On a dedicated storage
+network that's trusted, `OWFS_TLS_DATA=off` gets the throughput back.
+Encrypted volumes keep their contents confidential even then, for about a
+third of TLS's client CPU and nothing on the server. See
+design-security.md for what that combination leaves exposed.
+
 ## Erasure coding, narrow and wide layouts (2026-12-03)
 
 Per core on the dev server (AMD EPYC 73F3), `reed-solomon-erasure` with
@@ -305,6 +338,31 @@ Setup: 6 chunk servers, 4+2, 64 KiB chunks, 1 metadata server, `owfs-nbd`,
 `qemu-img bench` / `qemu-io` against the NBD export.
 Script: `scripts/bench-single-node.sh`.
 
+### In-process, perf round 3 vs phase2 (2026-12-04)
+Server, in-process cluster (`scripts/volbench-ab-server.sh 9ebdf01`,
+CLIENT_THREADS=4 SERVER_THREADS=8, 4 GiB volume, tmpfs drive images, 10 s
+per job, base and head alternating in one exclusive-lock session). Base =
+phase2 9ebdf01; head = the same plus perf round 3 (reads submitted on the
+caller's own io_uring, range bodies from the store buffer). CPU-s/GiB, or
+µs per I/O for 4k:
+
+| Job | segments base | segments head | stripes base | stripes head |
+|---|---|---|---|---|
+| seq read 512k qd32 | 3072 MiB/s, 3.53 | 3084 MiB/s, **3.32** | 2216 MiB/s, 5.24 | 2312 MiB/s, **4.71** |
+| rand read 64k qd32 | 2113 MiB/s, 6.15 | 2042 MiB/s, 5.98 | 943 MiB/s, 12.60 | 1019 MiB/s, **11.47** |
+| rand read 4k qd128 | 127k IOPS, 83.6 µs | 132k IOPS, 84.3 µs | 148k IOPS, 79.7 µs | 141k IOPS, 81.4 µs |
+| seq write 512k qd32 | 1458 MiB/s, 7.10 | 1498 MiB/s, 6.87 | 1435 MiB/s, 7.31 | 1256 MiB/s, 7.23 |
+| rand write 4k qd128 | 179k IOPS, 34.3 µs | 184k IOPS, 33.2 µs | (stripe RMW, ~2.3k IOPS both) | |
+
+The io-thread CPU drops to 0 on every read job (reads no longer pass through
+the driver thread), but most of it reappears in the chunk-server runtime.
+Large reads save 6–10% CPU. 4k random reads are unchanged within noise: the
+per-request cost is in loopback TCP and wakeups, not the drive hand-off.
+Writes are unchanged, as expected; the stripes seq-write dip is one run, and
+CPU per GiB is flat. On tmpfs, io_uring reads complete inline. On NVMe with
+O_DIRECT, each read waits for the device, so the saved driver hop is one
+cross-thread wakeup per read; that needs the live-cluster run to measure.
+
 ## Large I/O
 
 | Test | HTTP data path | Binary protocol + fixes |
@@ -356,6 +414,139 @@ Reading: the transport matters for large I/O. Small random I/O is the same
 on every path, so the limit there is owfs itself: a 4 KiB read fetches whole
 64 KiB chunks, and random 4 KiB writes rewrite whole stripes. Fixes: partial
 chunk reads, then 4 KiB redirect-on-write placement (roadmap #7).
+
+## Data reduction codec (reduce branch, 2026-12-04)
+
+`ALGS=lz4,zstd1,zstd3 UNITS=4,8,16 MAX_MB=1024 reducebench vm.raw db.sqlite logs.txt`
+on the dev server (one core, tmpfs; data sets from `scripts/reduce-datasets.sh`).
+Ratio = non-zero logical / stored; the next column adds zero blocks and in-file dedup;
+throughput in MiB/s of logical data. Discussion in docs/design-reduce.md, "Measurements".
+
+```text
+file	logical_MiB	zero%	dup%(nonzero)	hash_MiB/s
+	alg	unit	stored_MiB	ratio	ratio+zero+dedup	compress_MiB/s	decompress_MiB/s
+/dev/shm/reduce/vm.raw	1024	91.4	5.7	2558
+	lz4	4	59.7	1.48	18.12	1491	1823
+	lz4	8	59.4	1.49	18.19	1544	1833
+	lz4	16	58.7	1.51	18.46	1795	2151
+	zstd1	4	55.5	1.59	19.31	748	1342
+	zstd1	8	55.4	1.60	19.34	899	1530
+	zstd1	16	54.8	1.61	19.54	1047	1800
+	zstd3	4	54.9	1.61	19.42	574	1257
+	zstd3	8	55.2	1.60	19.40	667	1510
+	zstd3	16	54.5	1.62	19.62	772	1803
+/dev/shm/reduce/db.sqlite	661	0.0	0.0	2576
+	lz4	4	164.6	4.02	4.02	1173	6409
+	lz4	8	158.3	4.18	4.18	1170	3811
+	lz4	16	149.4	4.42	4.42	1120	4029
+	zstd1	4	112.9	5.86	5.86	576	4115
+	zstd1	8	107.0	6.18	6.18	688	1927
+	zstd1	16	102.8	6.43	6.43	742	2108
+	zstd3	4	109.2	6.05	6.05	491	3902
+	zstd3	8	103.5	6.39	6.39	549	1978
+	zstd3	16	99.0	6.68	6.68	587	2192
+/dev/shm/reduce/logs.txt	22	0.0	0.0	2656
+	lz4	4	3.0	7.56	7.56	1924	4705
+	lz4	8	2.7	8.40	8.40	2021	4716
+	lz4	16	2.5	8.91	8.91	2089	4938
+	zstd1	4	1.9	11.87	11.87	1049	2762
+	zstd1	8	1.6	13.66	13.66	1338	3405
+	zstd1	16	1.5	14.83	14.83	1480	3800
+	zstd3	4	1.9	11.85	11.85	863	2613
+	zstd3	8	1.6	13.63	13.63	997	3288
+	zstd3	16	1.5	14.67	14.67	1094	3684
+```
+
+## Data reduction at volume level (reduce branch, 2026-12-04)
+
+`LAYOUT=segments DATA=db.sqlite VOL_MB=4096 DRIVE_MB=12288 SECS=5 volbench`, REDUCE as
+labelled, in-process cluster on the dev server (exclusive). Discussion in
+docs/design-reduce.md, "Measurements".
+
+```text
+=== REDUCE=none
+segments  seq write 512k qd32             1311 MiB/s      2623 IOPS   p50    8179 us  p99   45760 us   cpu   8.78 s/GiB 4289.6 us/IO (client 13.8 server 12.7 io 2.2 other 6.5 s)
+segments  seq read 512k qd32              3565 MiB/s      7130 IOPS   p50    4364 us  p99    7769 us   cpu   4.78 s/GiB 2334.0 us/IO (client 8.4 server 8.2 io 0.9 other 1.6 s)
+segments  rand read 4k qd128               785 MiB/s    201034 IOPS   p50     558 us  p99    1764 us   cpu  23.42 s/GiB   89.3 us/IO (client 39.9 server 37.5 io 7.2 other 5.2 s)
+segments  rand read 64k qd32              2223 MiB/s     35575 IOPS   p50     852 us  p99    1878 us   cpu   7.10 s/GiB  433.4 us/IO (client 31.6 server 33.6 io 6.0 other 5.9 s)
+segments  rand write 4k qd128              709 MiB/s    181460 IOPS   p50      58 us  p99   19191 us   cpu  22.31 s/GiB   85.1 us/IO (client 59.6 server 10.6 io 2.2 other 4.8 s)
+segments  rand write 4k fua qd1             15 MiB/s      3750 IOPS   p50     206 us  p99     316 us   cpu 211.01 s/GiB  804.9 us/IO (client 3.8 server 6.1 io 3.0 other 2.1 s)
+segments  rand write 4k fua qd32            77 MiB/s     19728 IOPS   p50    1329 us  p99    2936 us   cpu 122.35 s/GiB  466.7 us/IO (client 16.7 server 18.2 io 5.9 other 5.2 s)
+=== REDUCE=lz4
+segments  data reduction Reduce { compress: Lz4, unit: 8, zeros: false, dedup: false }, data from /dev/shm/reduce/db.sqlite
+segments  seq write 512k qd32             1726 MiB/s      3452 IOPS   p50    5924 us  p99   36926 us   cpu   6.23 s/GiB 3044.4 us/IO (client 13.1 server 6.5 io 2.0 other 3.3 s)
+segments  seq read 512k qd32              1585 MiB/s      3171 IOPS   p50    7885 us  p99   24674 us   cpu   6.95 s/GiB 3392.3 us/IO (client 13.0 server 11.2 io 2.1 other 1.5 s)
+segments  rand read 4k qd128               348 MiB/s     89158 IOPS   p50    1332 us  p99    3214 us   cpu  49.09 s/GiB  187.3 us/IO (client 38.9 server 33.4 io 6.4 other 4.7 s)
+segments  rand read 64k qd32              2039 MiB/s     32620 IOPS   p50     820 us  p99    2005 us   cpu   6.92 s/GiB  422.5 us/IO (client 31.8 server 27.4 io 5.7 other 3.9 s)
+segments  rand write 4k qd128              683 MiB/s    174755 IOPS   p50      56 us  p99   17451 us   cpu  20.90 s/GiB   79.7 us/IO (client 58.9 server 6.4 io 2.1 other 2.3 s)
+segments  rand write 4k fua qd1             11 MiB/s      2923 IOPS   p50     245 us  p99     375 us   cpu 240.03 s/GiB  915.6 us/IO (client 4.0 server 5.1 io 2.5 other 1.9 s)
+segments  rand write 4k fua qd32            73 MiB/s     18733 IOPS   p50    1400 us  p99    3110 us   cpu 130.16 s/GiB  496.5 us/IO (client 18.1 server 17.6 io 5.7 other 5.1 s)
+=== REDUCE=zstd:1
+segments  data reduction Reduce { compress: Zstd { level: 1 }, unit: 8, zeros: false, dedup: false }, data from /dev/shm/reduce/db.sqlite
+segments  seq write 512k qd32             1605 MiB/s      3210 IOPS   p50    6195 us  p99   42472 us   cpu   6.75 s/GiB 3295.9 us/IO (client 15.7 server 6.2 io 2.0 other 3.1 s)
+segments  seq read 512k qd32              1733 MiB/s      3466 IOPS   p50    6096 us  p99   21951 us   cpu   6.36 s/GiB 3106.7 us/IO (client 12.7 server 9.6 io 1.8 other 1.3 s)
+segments  rand read 4k qd128               386 MiB/s     98837 IOPS   p50    1146 us  p99    3140 us   cpu  44.92 s/GiB  171.4 us/IO (client 42.6 server 31.7 io 6.2 other 4.3 s)
+segments  rand read 64k qd32              2205 MiB/s     35283 IOPS   p50     758 us  p99    1931 us   cpu   6.44 s/GiB  393.3 us/IO (client 34.4 server 25.8 io 5.5 other 3.7 s)
+segments  rand write 4k qd128              645 MiB/s    165212 IOPS   p50      53 us  p99   18460 us   cpu  22.04 s/GiB   84.1 us/IO (client 59.4 server 5.9 io 2.1 other 2.2 s)
+segments  rand write 4k fua qd1             11 MiB/s      2859 IOPS   p50     257 us  p99     415 us   cpu 242.66 s/GiB  925.7 us/IO (client 4.0 server 5.0 io 2.4 other 1.8 s)
+segments  rand write 4k fua qd32            71 MiB/s     18212 IOPS   p50    1466 us  p99    3146 us   cpu 135.42 s/GiB  516.6 us/IO (client 18.5 server 17.7 io 5.8 other 5.1 s)
+=== REDUCE=lz4+zeros+dedup
+segments  data reduction Reduce { compress: Lz4, unit: 8, zeros: true, dedup: true }, data from /dev/shm/reduce/db.sqlite
+segments  seq write 512k qd32             1675 MiB/s      3350 IOPS   p50    6528 us  p99   33728 us   cpu   5.75 s/GiB 2806.4 us/IO (client 11.6 server 6.1 io 2.4 other 2.8 s)
+segments  seq read 512k qd32              1715 MiB/s      3430 IOPS   p50    8191 us  p99   24640 us   cpu   7.08 s/GiB 3454.6 us/IO (client 13.1 server 11.5 io 2.1 other 1.6 s)
+segments  rand read 4k qd128               365 MiB/s     93335 IOPS   p50    1356 us  p99    3084 us   cpu  48.79 s/GiB  186.1 us/IO (client 40.8 server 34.6 io 6.8 other 4.7 s)
+segments  rand read 64k qd32              1713 MiB/s     27405 IOPS   p50    1090 us  p99    2455 us   cpu   9.23 s/GiB  563.5 us/IO (client 32.5 server 31.2 io 6.2 other 7.3 s)
+segments  rand write 4k qd128              643 MiB/s    164611 IOPS   p50      54 us  p99   19654 us   cpu  18.86 s/GiB   71.9 us/IO (client 49.7 server 5.3 io 2.2 other 2.0 s)
+segments  rand write 4k fua qd1             14 MiB/s      3575 IOPS   p50     240 us  p99     380 us   cpu 211.06 s/GiB  805.1 us/IO (client 3.9 server 5.6 io 2.9 other 2.0 s)
+segments  rand write 4k fua qd32            79 MiB/s     20267 IOPS   p50    1374 us  p99    2880 us   cpu 127.81 s/GiB  487.6 us/IO (client 19.4 server 18.7 io 6.1 other 5.2 s)
+```
+
+## ublk write-back vs write-through (W11, 2026-12-04)
+
+`owfs-ublk map --write-through` vs the default (volatile write cache, the
+kernel sends FLUSH/FUA). Throwaway cluster on the dev server
+(`scripts/bench-cpu-rdma.sh 4`: 5 chunk servers on tmpfs images, 3+2, 64 KiB
+chunks, RDMA on rocep65s0f0), 4 volumes, fio direct io_uring, SIZE=2G; QD1 rows
+on one volume. CPU-s/GiB covers the ublk servers plus the chunk servers.
+Branch rdma at a090318 (phase2 9ebdf01 + W11). Stripes' Session-side W11 is not
+merged yet, so write-through here is the ublk side: every write goes to the
+session as FUA.
+
+| Segment volumes | write-back | write-through |
+|---|---|---|
+| seq write 1M qd32 | 0.68 GiB/s, 5.6 CPU-s/GiB | 0.66 GiB/s, 5.6 |
+| seq read 1M qd32 | 6.23 GiB/s | 5.71 GiB/s |
+| rand write 4k qd1 | 29.5k IOPS, 30 µs, 13.7 CPU-s/GiB | 5.8k IOPS, 166 µs, 146 |
+| rand write 4k qd64 | 455k IOPS (1.74 GiB/s), 9.1 CPU-s/GiB | 76k IOPS (0.29 GiB/s), 49.6 |
+| rand read 4k qd1 / qd64 | 93 µs / 348k IOPS | 90 µs / 360k IOPS |
+
+| Stripe volumes | write-back | write-through |
+|---|---|---|
+| seq write 1M qd32 | 0.67 GiB/s, 6.3 CPU-s/GiB | 0.42 GiB/s, 10.7 |
+| seq read 1M qd32 | 3.68 GiB/s | 3.44 GiB/s |
+| rand write 4k qd1 | 3.8k IOPS, 259 µs | 2.4k IOPS, 416 µs |
+| rand write 4k qd64 | 9.8k IOPS, 436 CPU-s/GiB | 5.6k IOPS, 558 CPU-s/GiB |
+| rand read 4k qd1 / qd64 | 85 µs / 372k IOPS | 87 µs / 376k IOPS |
+
+Reading:
+- Reads don't change. Large sequential writes cost little on segments
+  (1 MiB writes fill segments anyway) and about 40% on stripes.
+- Small writes pay one durable round trip each: segment write-through at qd1
+  is 166 µs (vs 30 µs buffered), and at qd64 a sixth of write-back's IOPS. The
+  chunk servers' CPU per GiB rises 10× because every 4 KiB FUA write becomes
+  its own small segment write. Group commit of concurrent FUA writes (stripes'
+  WAL group commit, the same idea for the segment log) is where this improves.
+- Stripe random writes are slow in both modes (read-modify-write of whole
+  stripes, about 440 CPU-s/GiB even buffered). That's the stripe layout, not
+  write-through.
+- Sequential writes at 0.68 GiB/s are the tmpfs/64 KiB-chunk throwaway
+  cluster's limit with 4 volumes, the same in both modes; compare with the
+  live cluster's rows above, not with this table.
+- Run with chunk server images ≥ 24G (the script's default). With 12G the
+  write-back qd64 run filled the cluster (26 GiB in 15 s). Segment write-back
+  then retried forever ("only 0 of 4 required shards were written",
+  new epoch, repeat) instead of failing the writes, and its ublk servers
+  couldn't finish their write-back to unmap.
 
 ## Clients on their own CPUs (offbox, 2026-12-03)
 
@@ -445,3 +636,42 @@ per small file): 4 KiB create 3686 striped / 4183 packed files/s, read
 7649 / 8758; 64 KiB create 3963 / 3473, read 7858 / 5284. About +8% on
 creates for both layouts; the rest of the ~4 ms per file is the commit
 (Raft) and the data puts.
+
+## Small I/O: placement and polling (poll, 2026-12-04)
+
+`scripts/bench-poll.sh 8`: 5 chunk servers each on a 16 GiB polled null_blk
+RAM device (`CS_DEV=nullb`; no drive in the way), 1 meta, 3+2, 64K chunks,
+8 segment volumes, RDMA, 4 KiB random I/O at qd per volume. `FRONT=direct`:
+8 polldrive clients (same Session and runtime as owfs-ublk, no ublk).
+CPU = utime+stime of every owfs thread, per I/O ("owfs"), plus the whole box.
+Writes ack from the client buffer (7–9 µs at qd1), so read numbers are the
+cleaner signal; write IOPS vary ±15% run to run.
+
+**Per-CCD chunk servers** (EPYC 73F3, CCD k = CPUs 2k,2k+1,2k+16,2k+17;
+chunk server k on CCD k, clients on CCDs 5–7), two alternating runs, mean:
+
+| randread 4k ×8 | default IOPS / owfs µs/IO | per-CCD | change |
+|---|---|---|---|
+| qd1 | 108k / 74.6 | 110k / 72.2 | −3% CPU |
+| qd16 | 312k / 54.5 | 376k / 46.5 | +21% IOPS, −15% CPU |
+| qd64 | 434k / 47.7 | 655k / 32.3 | +51% IOPS, −32% CPU |
+
+randwrite owfs µs/IO −15% / −17% / −10% (qd1/16/64). Use
+`OWFS_CPUS=l3:<k>` for chunk server k.
+
+**Polling modes** (default placement, one run, Run A):
+
+| randread 4k ×8 | default | spin 50 µs | SQPOLL |
+|---|---|---|---|
+| qd1 IOPS / µs / box CPU-µs/IO | 111.5k / 71 / 112 | 118.8k / 67 / 123 | 97.4k / 82 / 149 |
+| qd16 | 310k / 412 / 63 | 348k / 367 / 70 | 323k / 396 / 75 |
+| qd64 | 496k / 1029 / 47 | 489k / 1047 / 54 | 350k / 1458 / 69 |
+
+IOPOLL (`OWFS_IO_IOPOLL=1`) on null_blk: within noise of default.
+Pinning every thread (`OWFS_PIN=1`, 3 workers) on top of per-CCD: a few µs
+less CPU at low qd, −35% write IOPS at qd64.
+
+**ublk front end** (busy box), per-CCD chunk servers + 8 ublk servers on
+CCDs 5–7: randread qd64 331k → 347k, owfs 56 → 50 µs/IO; randwrite qd16
+581k → 410k (the ublk servers are short of CPU). Per read at qd1 the ublk
+server costs 67 µs of CPU and the chunk servers 35.

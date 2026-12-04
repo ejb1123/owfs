@@ -89,6 +89,9 @@ const RETRY_AFTER: Duration = Duration::from_secs(2);
 const AVOID: Duration = Duration::from_secs(15);
 /// Block runs read concurrently.
 const READ_PARALLELISM: usize = 32;
+/// Neighbouring compressed units of one segment are fetched with one ranged
+/// read of the slots they span, up to this many slots (1 MiB).
+const MAX_GROUP_SLOTS: usize = 256;
 
 pub(crate) fn seg_chunk(ino: u64, epoch: u64, seg: u64, shard: usize) -> ChunkId {
     ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: seg, index: shard as u8 }
@@ -1043,6 +1046,8 @@ struct State {
     dedup: DedupIndex,
     /// Epochs the cleaner is emptying: dedup must not reference them.
     cleaning: HashSet<u64>,
+    /// Encrypted volumes: (epoch, key generation), from metadata.
+    epoch_keys: Vec<(u64, u8)>,
 }
 
 struct Shared {
@@ -1078,6 +1083,35 @@ struct Shared {
 impl Shared {
     fn fence(&self) -> Option<u64> {
         self.fence.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+    }
+
+    /// Encrypted volume: its cipher and the key generation `epoch` was
+    /// written with. None for a plaintext volume.
+    fn epoch_cipher(&self, epoch: u64) -> Result<Option<(Arc<owfs_crypt::VolumeCipher>, u8)>, ClientError> {
+        let Some(c) = self.data.cipher(self.ino) else { return Ok(None) };
+        let g = self.st.lock().unwrap().epoch_keys.iter().find(|(e, _)| *e == epoch).map(|&(_, g)| g);
+        let g = g.ok_or_else(|| ClientError::Crypt(format!("volume {}: epoch {epoch} names no key generation", self.ino)))?;
+        Ok(Some((c, g)))
+    }
+
+    /// The tweak family of segment `seg` of `epoch`: the same identity as
+    /// its chunks (`SEG_STRIPE | epoch`, version = segment), so it can't
+    /// collide with a stripe's. Blocks are numbered by slot.
+    fn seg_family(&self, epoch: u64, seg: u64) -> owfs_crypt::Family {
+        owfs_crypt::Family { ino: self.ino, stripe: SEG_STRIPE | epoch, version: seg }
+    }
+
+    /// Encrypt whole slots `first..` of a data segment in place.
+    fn seal_slots(&self, epoch: u64, seg: u64, first: u32, buf: &mut [u8]) -> Result<(), ClientError> {
+        let Some((c, g)) = self.epoch_cipher(epoch)? else { return Ok(()) };
+        c.encrypt_blocks(g, self.seg_family(epoch, seg), first, buf).map_err(|e| ClientError::Crypt(e.to_string()))
+    }
+
+    /// Decrypt whole data slots `first..` of a segment in place (after
+    /// their CRC checks / rebuild, before unpacking). No-op if plaintext.
+    fn open_slots(&self, epoch: u64, seg: u64, first: u32, buf: &mut [u8]) -> Result<(), ClientError> {
+        let Some((c, g)) = self.epoch_cipher(epoch)? else { return Ok(()) };
+        c.decrypt_blocks(g, self.seg_family(epoch, seg), first, buf).map_err(|e| ClientError::Crypt(e.to_string()))
     }
 }
 
@@ -1186,6 +1220,7 @@ impl SegVolume {
             tagged: false,
             dedup: DedupIndex::from_env(),
             cleaning: HashSet::new(),
+            epoch_keys: vec![],
         };
         let sh = Shared {
             patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
@@ -1371,6 +1406,9 @@ impl SegVolume {
 
     async fn seglog(&self) -> Result<(u64, SegLog), ClientError> {
         let i = self.sh.meta.inode(self.sh.ino).await?;
+        // Encrypted volume: (re)load its keys (a no-op while current; picks
+        // up a generation the writer added by rekeying).
+        crate::cache::install_keys(&self.sh.meta, &self.sh.data, &i).await?;
         let seg = i.seg.ok_or_else(|| ClientError::Meta(format!("inode {} is not a segment volume", self.sh.ino)))?;
         Ok((i.size, seg))
     }
@@ -1394,6 +1432,7 @@ impl SegVolume {
             st.size = size;
             st.epochs = seg.epochs;
             st.sealed = seg.sealed;
+            st.epoch_keys = seg.epoch_keys;
             st.checkpoint = seg.checkpoint;
             st.map = map;
             st.cursor = cursor;
@@ -1544,6 +1583,7 @@ impl SegVolume {
                 st.size = size;
                 st.epochs = seg.epochs;
                 st.sealed = seg.sealed;
+                st.epoch_keys = seg.epoch_keys;
             }
             self.replay_forward().await?;
         }
@@ -1658,11 +1698,11 @@ impl SegVolume {
                 parts.push((dst, t, len, nodes));
             }
             let mut inflight = FuturesUnordered::new();
-            let mut todo = parts.into_iter();
+            let mut todo = group_packed(parts).into_iter();
             loop {
                 while inflight.len() < READ_PARALLELISM {
-                    let Some((dst, t, len, nodes)) = todo.next() else { break };
-                    inflight.push(self.sh.read_run(t, len, nodes, dst));
+                    let Some((items, nodes)) = todo.next() else { break };
+                    inflight.push(self.sh.read_group(items, nodes));
                 }
                 match inflight.next().await {
                     Some(r) => r?,
@@ -2240,7 +2280,11 @@ impl Shared {
     async fn read_run(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
         match t {
             Target::Packed { .. } => self.read_packed(t, len, nodes, out).await,
-            _ => self.read_slots(t, len, nodes, out).await,
+            Target::At { epoch, seg, slot } => {
+                self.read_slots(t, len, nodes, out).await?;
+                self.open_slots(epoch, seg, slot, out)
+            }
+            Target::Hole => self.read_slots(t, len, nodes, out).await,
         }
     }
 
@@ -2274,9 +2318,14 @@ impl Shared {
         for skip in shards {
             let Some(d) = fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, Some(skip)).await else { continue };
             let block = match t {
-                Target::At { slot, .. } => d.slot(slot as usize).to_vec(),
+                Target::At { slot, .. } => {
+                    let mut b = d.slot(slot as usize).to_vec();
+                    self.open_slots(epoch, seg, slot, &mut b).ok()?;
+                    b
+                }
                 Target::Packed { pos, clen, alg, ulen, idx, .. } => {
-                    let bytes: Vec<u8> = slots.iter().flat_map(|&s| d.slot(s).to_vec()).collect();
+                    let mut bytes: Vec<u8> = slots.iter().flat_map(|&s| d.slot(s).to_vec()).collect();
+                    self.open_slots(epoch, seg, slots[0] as u32, &mut bytes).ok()?;
                     let off = pos as usize - slots[0] * BLOCK;
                     let mut unit = vec![0u8; ulen as usize * BLOCK];
                     if reduce::decompress(alg, &bytes[off..off + clen as usize], &mut unit).is_err() {
@@ -2335,6 +2384,44 @@ impl Shared {
         ok
     }
 
+    /// Runs grouped by `group_packed`: a single run reads as usual; a group
+    /// of compressed units of one segment is fetched with one ranged read
+    /// of the slots it spans, then each unit is decompressed from that
+    /// buffer. A unit that doesn't decompress takes the per-unit path,
+    /// which decodes around a damaged shard.
+    async fn read_group(&self, mut items: Vec<(&mut [u8], Target, u64)>, nodes: Vec<u32>) -> Result<(), ClientError> {
+        if items.len() == 1 {
+            let (dst, t, len) = items.pop().unwrap();
+            return self.read_run(t, len, nodes, dst).await;
+        }
+        let (epoch, seg) = items[0].1.segment().expect("grouped runs are packed");
+        let (lo, hi) = items.iter().fold((usize::MAX, 0), |(lo, hi), i| {
+            let (a, b) = packed_bytes(i.1);
+            (lo.min(a), hi.max(b))
+        });
+        let (first, end) = (lo / BLOCK, hi.div_ceil(BLOCK));
+        let mut buf = vec![0u8; (end - first) * BLOCK];
+        self.read_slots(Target::At { epoch, seg, slot: first as u32 }, (end - first) as u64, nodes.clone(), &mut buf).await?;
+        let bad_ref = || ClientError::Meta(format!("volume {}: segment {epoch}/{seg}: bad unit reference", self.ino));
+        // Consecutive runs often share a unit (split at pending blocks).
+        let mut last: Option<(u32, Vec<u8>)> = None;
+        for (dst, t, len) in items {
+            let Target::Packed { pos, clen, alg, ulen, .. } = t else { unreachable!() };
+            if last.as_ref().map(|l| l.0) != Some(pos) {
+                let o = pos as usize - first * BLOCK;
+                let mut unit = vec![0u8; ulen as usize * BLOCK];
+                if reduce::decompress(alg, &buf[o..o + clen as usize], &mut unit).is_err() {
+                    last = None;
+                    self.read_packed(t, len, nodes.clone(), dst).await?;
+                    continue;
+                }
+                last = Some((pos, unit));
+            }
+            copy_unit_blocks(t, len, &last.as_ref().unwrap().1, dst).ok_or_else(bad_ref)?;
+        }
+        Ok(())
+    }
+
     /// `len` blocks of one compressed unit: read the slots holding its
     /// bytes (range reads, degraded like any other slots), decompress,
     /// copy out the blocks wanted. A unit that won't decompress (a shard
@@ -2359,6 +2446,7 @@ impl Shared {
         let nslots = (pos + clen).div_ceil(BLOCK) - first;
         let mut buf = vec![0u8; nslots * BLOCK];
         self.read_slots(Target::At { epoch, seg, slot: first as u32 }, nslots as u64, nodes.to_vec(), &mut buf).await?;
+        self.open_slots(epoch, seg, first as u32, &mut buf)?;
         let mut unit = vec![0u8; ulen as usize * BLOCK];
         let off = pos - first * BLOCK;
         Ok(reduce::decompress(alg, &buf[off..off + clen], &mut unit).is_ok().then_some(unit))
@@ -2377,7 +2465,8 @@ impl Shared {
             if slots.last().is_some_and(|&l| l >= d.summary.slots as usize) {
                 continue;
             }
-            let bytes: Vec<u8> = slots.iter().flat_map(|&s| d.slot(s).to_vec()).collect();
+            let mut bytes: Vec<u8> = slots.iter().flat_map(|&s| d.slot(s).to_vec()).collect();
+            self.open_slots(epoch, seg, slots[0] as u32, &mut bytes).ok()?;
             let off = pos as usize - slots[0] * BLOCK;
             let mut unit = vec![0u8; ulen as usize * BLOCK];
             if reduce::decompress(alg, &bytes[off..off + clen as usize], &mut unit).is_ok() {
@@ -2459,7 +2548,10 @@ impl Shared {
         // A reduced segment is never bigger than the unreduced one, except
         // for rounding (summary and packed area): one slot of slack.
         let limit = self.max_slots - usize::from(!st.reduce.is_off());
-        let tagged = st.tagged;
+        // Integrity tags are CRCs of plaintext blocks, kept in plaintext
+        // summaries: an encrypted volume writes none until they're masked
+        // (design-security.md, round 2 step 5). Chunk CRCs still apply.
+        let tagged = st.tagged && self.data.cipher(self.ino).is_none();
         let pend_holes: Vec<(u64, u64)> = st.pend_holes.iter().map(|(s, l, _)| (s, l)).collect();
         'holes: for (s, l) in pend_holes {
             // A huge hole is split into runs of u32 blocks.
@@ -2787,7 +2879,8 @@ impl Shared {
             tracing::warn!(ino = self.ino, up = nodes.len(), width, "opening a degraded segment epoch");
             nodes.resize(width, NO_NODE);
         }
-        let inode = self.meta.epoch_start_fenced(self.ino, nodes.clone(), to_seal, self.fence()).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
+        let key_gen = self.data.cipher(self.ino).map(|c| c.current());
+        let inode = self.meta.epoch_start_fenced(self.ino, nodes.clone(), to_seal, self.fence(), key_gen).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
         let seg = inode.seg.ok_or(ClientError::Fs(FsError::Invalid))?;
         let (epoch, recorded) = seg.epochs.last().cloned().ok_or(ClientError::Fs(FsError::Invalid))?;
         if recorded != nodes {
@@ -2798,6 +2891,7 @@ impl Shared {
         st.close_requested = false;
         st.epochs = seg.epochs;
         st.sealed = seg.sealed;
+        st.epoch_keys = seg.epoch_keys;
         st.writer = Some(Writer { epoch, nodes, next_seg: 1 });
         Ok(())
     }
@@ -2831,6 +2925,23 @@ impl Shared {
             tags,
         };
         let sum = encode_summary(self.ino, &summary);
+        // Encrypted volume: data slots (plain and packed) as ciphertext;
+        // summaries and map segments stay plaintext. A copy: the payload
+        // borrows blocks readers may still be serving from memory.
+        let enc: Vec<u8>;
+        let sealed: [&[u8]; 1];
+        let payload = if kind == KIND_DATA && self.data.cipher(self.ino).is_some() {
+            let mut buf: Vec<u8> = payload.concat();
+            if let Err(e) = self.seal_slots(epoch, seg, sum_blocks as u32, &mut buf) {
+                tracing::error!(ino = self.ino, epoch, seg, error = %e, "can't encrypt a segment");
+                return (0, nodes.iter().copied().filter(|&n| n != NO_NODE).collect());
+            }
+            enc = buf;
+            sealed = [enc.as_slice()];
+            &sealed[..]
+        } else {
+            payload
+        };
         let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + payload.len());
         parts.push(&sum);
         parts.extend_from_slice(payload);
@@ -3157,6 +3268,44 @@ impl ReduceStats {
 }
 
 /// Copy blocks `idx..idx + len` of a decompressed unit (`t` is Packed).
+/// Byte range `[pos, pos + clen)` of a packed target in its segment.
+fn packed_bytes(t: Target) -> (usize, usize) {
+    match t {
+        Target::Packed { pos, clen, .. } => (pos as usize, pos as usize + clen as usize),
+        _ => unreachable!("not a packed target"),
+    }
+}
+
+/// Group runs (in LBA order) for reading: consecutive compressed units of
+/// the same segment whose bytes are adjacent (or the same unit) go into one
+/// group, up to `MAX_GROUP_SLOTS` slots; everything else is a group of one.
+#[allow(clippy::type_complexity)]
+fn group_packed<B>(parts: Vec<(B, Target, u64, Vec<u32>)>) -> Vec<(Vec<(B, Target, u64)>, Vec<u32>)> {
+    let mut out: Vec<(Vec<(B, Target, u64)>, Vec<u32>)> = Vec::new();
+    // Byte span of the open group (only when it is packed).
+    let mut span: Option<(usize, usize)> = None;
+    for (dst, t, len, nodes) in parts {
+        if let (Some((lo, hi)), Target::Packed { .. }) = (span, t) {
+            let (g, gnodes) = out.last_mut().unwrap();
+            let (a, b) = packed_bytes(t);
+            let (nlo, nhi) = (lo.min(a), hi.max(b));
+            if g[0].1.segment() == t.segment()
+                && *gnodes == nodes
+                && a <= hi + BLOCK
+                && b + BLOCK >= lo
+                && nhi.div_ceil(BLOCK) - nlo / BLOCK <= MAX_GROUP_SLOTS
+            {
+                g.push((dst, t, len));
+                span = Some((nlo, nhi));
+                continue;
+            }
+        }
+        span = matches!(t, Target::Packed { .. }).then(|| packed_bytes(t));
+        out.push((vec![(dst, t, len)], nodes));
+    }
+    out
+}
+
 fn copy_unit_blocks(t: Target, len: u64, unit: &[u8], out: &mut [u8]) -> Option<()> {
     let Target::Packed { idx, .. } = t else { return None };
     let a = idx as usize * BLOCK;
@@ -3369,6 +3518,30 @@ mod tests {
         let n = bad.len();
         bad[n - 10] ^= 1;
         assert_eq!(ExtentMap::decode(&bad), None);
+    }
+
+    #[test]
+    fn group_packed_merges_adjacent_units_of_one_segment() {
+        let pk = |seg: u64, pos: u32, clen: u16, idx: u8| Target::Packed { epoch: 2, seg, pos, clen, alg: 1, ulen: 8, idx };
+        let n = vec![1, 2, 3, 4, 5];
+        let parts = vec![
+            (0, pk(1, 8192, 3000, 0), 8, n.clone()),
+            (1, pk(1, 11192, 2500, 0), 4, n.clone()), // adjacent bytes
+            (2, pk(1, 11192, 2500, 5), 3, n.clone()), // same unit, after a pending block
+            (3, at(2, 1, 40), 4, n.clone()),          // plain slots: alone
+            (4, pk(1, 13692, 1000, 0), 8, n.clone()), // packed again: new group
+            (5, pk(3, 13692 + 1000, 900, 0), 8, n.clone()), // other segment
+            (6, pk(3, 200_000, 900, 0), 8, n.clone()), // same segment, far away
+            (7, pk(3, 200_900, 900, 0), 8, vec![9, 9, 9, 9, 9]), // other nodes
+        ];
+        let g = group_packed(parts);
+        let ids: Vec<Vec<i32>> = g.iter().map(|(items, _)| items.iter().map(|i| i.0).collect()).collect();
+        assert_eq!(ids, vec![vec![0, 1, 2], vec![3], vec![4], vec![5], vec![6], vec![7]]);
+        // The span cap: 300 back-to-back 4 KiB units can't be one read.
+        let parts: Vec<_> = (0..300u32).map(|i| (i, pk(1, i * 4096, 4096, 0), 1, n.clone())).collect();
+        let g = group_packed(parts);
+        assert!(g.len() >= 2 && g.iter().all(|(items, _)| items.len() <= MAX_GROUP_SLOTS));
+        assert_eq!(g.iter().map(|(items, _)| items.len()).sum::<usize>(), 300);
     }
 
     #[test]
