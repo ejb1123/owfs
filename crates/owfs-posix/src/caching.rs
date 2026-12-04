@@ -105,8 +105,11 @@ impl PosixFs {
                 tracing::warn!(ino, error = %e, "flush on revoke failed; keeping the grant until it succeeds");
                 return;
             }
-            match owfs_client::cache::StripeCache::open(self.meta.clone(), self.data.clone(), ino, true, self.opts.max_dirty).await {
-                Ok(fresh) => *c = fresh,
+            match self.open_data(ino).await {
+                Ok(mut fresh) => {
+                    fresh.set_refetch(self.ungranted(false));
+                    *c = fresh;
+                }
                 Err(e) => tracing::debug!(ino, error = %e, "reopen after revoke (file gone?)"),
             }
         }

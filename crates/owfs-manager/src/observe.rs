@@ -3,10 +3,10 @@
 //! (nodes, capacity, throughput, degraded stripes, metadata servers), and
 //! rebuild/scrub events. Lives beside the passes rather than inside them.
 
-use crate::{RepairReport, ScrubReport};
+use crate::{EjectReport, RepairReport, ScrubReport};
 use owfs_client::meta::MetaClient;
 use owfs_meta::events::{kind, NewEvent, Severity};
-use owfs_meta::fs::{NodeState, NO_NODE};
+use owfs_meta::fs::{DriveIdent, NodeState, NO_NODE};
 use owfs_metrics::{Counter, Histogram, Out, Registry};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -20,8 +20,17 @@ pub enum Pass {
     Repair = 1,
     Rebalance = 2,
     Scrub = 3,
+    Drain = 4,
+    Eject = 5,
 }
-const PASSES: [(Pass, &str); 4] = [(Pass::Health, "health"), (Pass::Repair, "repair"), (Pass::Rebalance, "rebalance"), (Pass::Scrub, "scrub")];
+const PASSES: [(Pass, &str); 6] = [
+    (Pass::Health, "health"),
+    (Pass::Repair, "repair"),
+    (Pass::Rebalance, "rebalance"),
+    (Pass::Scrub, "scrub"),
+    (Pass::Drain, "drain"),
+    (Pass::Eject, "eject"),
+];
 
 #[derive(Default)]
 struct PassStats {
@@ -41,6 +50,33 @@ struct Totals {
     scrub_corrupt: Counter,
     scrub_missing: Counter,
     orphans_deleted: Counter,
+    drive_ejects: Counter,
+    drives_removed: Counter,
+    drives_swapped: Counter,
+}
+
+/// Drive verdicts as the last eject pass judged them.
+#[derive(Default)]
+struct DriveView {
+    /// Node → (verdict, why) for nodes that aren't healthy.
+    verdict: HashMap<u32, (&'static str, String)>,
+    /// Why the wanted eject is held back, if it is.
+    blocked: Option<String>,
+    /// Drive identity per node, kept after the node is removed (for the
+    /// "replace drive …" event).
+    idents: HashMap<u32, DriveIdent>,
+}
+
+/// "node 3 (KCD61LUL7T68 31C0A0FYT7C8, slot 167)": what an operator needs.
+fn drive_name(id: u32, d: Option<&DriveIdent>) -> String {
+    let Some(d) = d else { return format!("node {id}") };
+    let what: Vec<&str> = [&d.model, &d.serial].into_iter().filter_map(|v| v.as_deref()).collect();
+    match (what.is_empty(), &d.slot) {
+        (true, None) => format!("node {id}"),
+        (true, Some(slot)) => format!("node {id} (slot {slot})"),
+        (false, None) => format!("node {id} ({})", what.join(" ")),
+        (false, Some(slot)) => format!("node {id} ({}, slot {slot})", what.join(" ")),
+    }
 }
 
 /// One chunk server as the manager last saw it.
@@ -62,6 +98,18 @@ pub struct NodeStatus {
     pub errors_total: u64,
     pub rdma: bool,
     pub build: String,
+    /// The drive as metadata records it (model, serial, slot).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive: Option<DriveIdent>,
+    /// healthy, suspect, faulty or slow (the manager's last drive verdict).
+    pub verdict: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub verdict_reason: String,
+    /// Being ejected (drained) and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eject: Option<String>,
+    /// Never auto-ejected (operator hold).
+    pub hold: bool,
 }
 
 /// One metadata server.
@@ -107,7 +155,7 @@ type Sample = (Instant, f64, f64, f64, f64);
 
 pub struct Observer {
     pub registry: Registry,
-    passes: [PassStats; 4],
+    passes: [PassStats; 6],
     totals: Totals,
     status: Mutex<ClusterStatus>,
     samples: Mutex<HashMap<u32, Sample>>,
@@ -118,6 +166,7 @@ pub struct Observer {
     /// Rebuild in progress since (for rebuild_start/rebuild_done events).
     rebuild_since: Mutex<Option<(Instant, u64)>>,
     stuck: Mutex<bool>,
+    drives: Mutex<DriveView>,
     meta: MetaClient,
     meta_urls: Vec<String>,
     http: reqwest::Client,
@@ -141,6 +190,7 @@ impl Observer {
             latency_window: Mutex::new(Duration::from_secs(300)),
             rebuild_since: Default::default(),
             stuck: Default::default(),
+            drives: Default::default(),
             meta: MetaClient::new(meta_urls)?,
             meta_urls: meta_urls.split(',').map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty()).collect(),
             http: owfs_auth::http_builder().timeout(Duration::from_secs(3)).build()?,
@@ -208,6 +258,81 @@ impl Observer {
         }
         let msg = format!("scrub done: {} corrupt, {} missing, {} orphans deleted", r.corrupt, r.missing, r.orphans_deleted);
         self.event(NewEvent::new(Severity::Info, kind::SCRUB_DONE, &self.source, msg)).await;
+    }
+
+    /// Turn an eject pass's report into events (on changes only) and the
+    /// verdicts shown in metrics and the UI.
+    pub async fn eject_done(&self, r: &EjectReport) {
+        for ev in self.drive_events(r) {
+            self.event(ev).await;
+        }
+    }
+
+    /// The state change behind `eject_done`: the events to record.
+    fn drive_events(&self, r: &EjectReport) -> Vec<NewEvent> {
+        let live: Option<Vec<u32>> = {
+            let st = self.status.lock().unwrap();
+            (st.time > 0.0).then(|| st.nodes.iter().map(|n| n.id).collect())
+        };
+        let mut evs = Vec::new();
+        {
+            let mut d = self.drives.lock().unwrap();
+            let mut now: HashMap<u32, (&'static str, String)> = HashMap::new();
+            for (list, v) in [(&r.suspect, "suspect"), (&r.slow, "slow"), (&r.faulty, "faulty")] {
+                for (id, why) in list {
+                    now.insert(*id, (v, why.clone()));
+                }
+            }
+            for (id, (v, why)) in &now {
+                if d.verdict.get(id).map(|p| p.0) != Some(*v) {
+                    let (sev, k) = match *v {
+                        "faulty" => (Severity::Critical, kind::DRIVE_FAULTY),
+                        "slow" => (Severity::Warning, kind::DRIVE_SLOW),
+                        _ => (Severity::Warning, kind::DRIVE_SUSPECT),
+                    };
+                    let msg = format!("drive {} {v}: {why}", drive_name(*id, d.idents.get(id)));
+                    evs.push(NewEvent::new(sev, k, &self.source, msg).node(*id));
+                }
+            }
+            for (id, (v, _)) in &d.verdict {
+                // Gone from the lists: healthy again, unless the node itself is gone.
+                if !now.contains_key(id) && live.as_ref().map_or(true, |l| l.contains(id)) {
+                    let msg = format!("drive {} healthy again (was {v})", drive_name(*id, d.idents.get(id)));
+                    evs.push(NewEvent::new(Severity::Info, kind::DRIVE_HEALTHY, &self.source, msg).node(*id));
+                }
+            }
+            d.verdict = now;
+            if let Some((id, why)) = &r.ejected {
+                self.totals.drive_ejects.inc();
+                let msg = format!("auto-eject: draining drive {} ({why}); shards move off while it still serves reads", drive_name(*id, d.idents.get(id)));
+                evs.push(NewEvent::new(Severity::Warning, kind::DRIVE_EJECT_START, &self.source, msg).node(*id));
+            }
+            for id in &r.removed {
+                self.totals.drives_removed.inc();
+                let msg = match d.idents.get(id) {
+                    Some(i) => {
+                        let what: Vec<&str> = [&i.model, &i.serial].into_iter().filter_map(|v| v.as_deref()).collect();
+                        let slot = i.slot.as_deref().map_or("unknown slot".to_string(), |s| format!("slot {s}"));
+                        format!("ejected drive drained and node {id} removed: replace drive in {slot} ({})", what.join(" "))
+                    }
+                    None => format!("ejected drive drained and node {id} removed: replace its drive"),
+                };
+                evs.push(NewEvent::new(Severity::Warning, kind::DRIVE_EJECTED, &self.source, msg).node(*id));
+                d.verdict.remove(id);
+            }
+            for id in &r.swapped {
+                self.totals.drives_swapped.inc();
+                let msg = format!("a different drive answers behind node {id}: its old shards are gone, repair rebuilds them");
+                evs.push(NewEvent::new(Severity::Critical, kind::DRIVE_SWAPPED, &self.source, msg).node(*id));
+            }
+            if r.deferred != d.blocked {
+                if let Some(why) = &r.deferred {
+                    evs.push(NewEvent::new(Severity::Warning, kind::DRIVE_EJECT_BLOCKED, &self.source, format!("auto-eject held back: {why}")));
+                }
+                d.blocked = r.deferred.clone();
+            }
+        }
+        evs
     }
 
     /// Best effort: the event log may be disabled (cluster level) or the
@@ -281,8 +406,20 @@ impl Observer {
                 url: n.url.clone(),
                 state: n.state.as_str().into(),
                 domain: n.domain.clone(),
+                drive: n.drive.clone(),
+                eject: n.eject.as_ref().map(|e| e.reason.clone()),
+                hold: n.hold,
                 ..Default::default()
             };
+            {
+                let mut d = self.drives.lock().unwrap();
+                if let Some(i) = &n.drive {
+                    d.idents.insert(n.id, i.clone());
+                }
+                let (v, why) = d.verdict.get(&n.id).cloned().unwrap_or(("healthy", String::new()));
+                ns.verdict = v.into();
+                ns.verdict_reason = why;
+            }
             if let Some(text) = text {
                 let p = parse_prometheus(&text);
                 ns.reachable = true;
@@ -366,6 +503,14 @@ impl Observer {
         }
         if st.degraded_stripes + st.degraded_epochs > 0 {
             reasons.push(format!("{} stripes and {} segment epochs degraded", st.degraded_stripes, st.degraded_epochs));
+        }
+        let faulty: Vec<String> = st.nodes.iter().filter(|n| n.verdict == "faulty" && n.eject.is_none()).map(|n| n.id.to_string()).collect();
+        if !faulty.is_empty() {
+            reasons.push(format!("faulty drive on node {} (not ejected)", faulty.join(", ")));
+        }
+        let ejecting: Vec<String> = st.nodes.iter().filter(|n| n.eject.is_some()).map(|n| n.id.to_string()).collect();
+        if !ejecting.is_empty() {
+            reasons.push(format!("draining ejected node {}", ejecting.join(", ")));
         }
         if st.total_bytes > 0 && st.used_bytes as f64 / st.total_bytes as f64 > 0.85 {
             reasons.push(format!("capacity {:.0}% used", 100.0 * st.used_bytes as f64 / st.total_bytes as f64));
@@ -490,6 +635,10 @@ impl Observer {
         o.counter("owfs_manager_scrub_corrupt_total", "Corrupt shards found by scrub", &[], t.scrub_corrupt.get());
         o.counter("owfs_manager_scrub_missing_total", "Missing shards found by scrub", &[], t.scrub_missing.get());
         o.counter("owfs_manager_orphans_deleted_total", "Unreferenced chunks deleted by scrub", &[], t.orphans_deleted.get());
+        o.counter("owfs_manager_drive_ejects_total", "Auto-ejects started (drive drained)", &[], t.drive_ejects.get());
+        o.counter("owfs_manager_drives_removed_total", "Ejected drives drained and removed (replace them)", &[], t.drives_removed.get());
+        o.counter("owfs_manager_drives_swapped_total", "Drives found swapped behind a registered node", &[], t.drives_swapped.get());
+        o.gauge("owfs_manager_eject_blocked", "1 if a wanted auto-eject is held back by a safety rule", &[], self.drives.lock().unwrap().blocked.is_some() as u8 as f64);
         o.gauge("owfs_manager_repair_stuck", "1 if the last repair pass left stripes it could not repair", &[], *self.stuck.lock().unwrap() as u8 as f64);
 
         // Latency samples come from node scrapes, not the status snapshot.
@@ -530,6 +679,13 @@ impl Observer {
             let id = n.id.to_string();
             let l = [("node", id.as_str()), ("url", n.url.as_str())];
             o.gauge("owfs_node_up", "1 if the node is up and its /metrics answered", &l, (n.state == "up" && n.reachable) as u8 as f64);
+            let nl = [("node", id.as_str())];
+            for v in ["healthy", "suspect", "slow", "faulty"] {
+                let l = [("node", id.as_str()), ("verdict", v)];
+                o.gauge("owfs_drive_verdict", "1 for each node's current drive verdict (manager)", &l, (n.verdict == v) as u8 as f64);
+            }
+            o.gauge("owfs_node_ejecting", "1 if the node is being ejected (drained)", &nl, n.eject.is_some() as u8 as f64);
+            o.gauge("owfs_node_eject_hold", "1 if the node is held from auto-eject", &nl, n.hold as u8 as f64);
         }
         for (state, c) in by {
             o.gauge("owfs_cluster_nodes", "Chunk servers by state", &[("state", state)], c as f64);
@@ -736,6 +892,62 @@ mod tests {
         // Everything past the last finite bound reports that bound.
         let slow = LatHist::from_scrape(&scrape("put", &[("0.001", 0.0), ("+Inf", 5.0)]));
         assert_eq!(quantile(&slow.write, 0.5), Some(0.001));
+    }
+
+    #[test]
+    fn drive_names_carry_what_an_operator_needs() {
+        let d = |model: Option<&str>, serial: Option<&str>, slot: Option<&str>| DriveIdent {
+            model: model.map(Into::into),
+            serial: serial.map(Into::into),
+            slot: slot.map(Into::into),
+            wwid: None,
+        };
+        assert_eq!(drive_name(3, None), "node 3");
+        assert_eq!(drive_name(3, Some(&d(None, None, None))), "node 3");
+        assert_eq!(drive_name(3, Some(&d(None, None, Some("167")))), "node 3 (slot 167)");
+        assert_eq!(drive_name(3, Some(&d(Some("M"), Some("S"), None))), "node 3 (M S)");
+        assert_eq!(drive_name(3, Some(&d(Some("M"), None, Some("167")))), "node 3 (M, slot 167)");
+    }
+
+    #[test]
+    fn drive_verdicts_change_only_on_transitions() {
+        let o = Observer::new("http://127.0.0.1:1").unwrap();
+        let rep = |suspect: Vec<u32>, faulty: Vec<u32>, deferred: Option<&str>, swapped: Vec<u32>| EjectReport {
+            suspect: suspect.into_iter().map(|id| (id, "temperature".to_string())).collect(),
+            faulty: faulty.into_iter().map(|id| (id, "media errors +3".to_string())).collect(),
+            deferred: deferred.map(Into::into),
+            swapped,
+            ..Default::default()
+        };
+        type K = Vec<(String, Option<u32>)>;
+        let kinds = |evs: Vec<NewEvent>| -> K { evs.into_iter().map(|e| (e.kind, e.node)).collect() };
+        let ev = |k: &str, n: Option<u32>| (k.to_string(), n);
+        let none = K::new;
+        let mut k = kinds(o.drive_events(&rep(vec![1], vec![2], Some("node 4 is down"), vec![5])));
+        k.sort();
+        assert_eq!(
+            k,
+            vec![
+                ev(kind::DRIVE_EJECT_BLOCKED, None),
+                ev(kind::DRIVE_FAULTY, Some(2)),
+                ev(kind::DRIVE_SUSPECT, Some(1)),
+                ev(kind::DRIVE_SWAPPED, Some(5)),
+            ]
+        );
+        let text = render_for_test(&o);
+        assert!(text.contains("owfs_manager_eject_blocked 1"), "{text}");
+        assert!(text.contains("owfs_manager_drives_swapped_total 1"), "{text}");
+        // Same verdicts, same block: nothing new.
+        assert_eq!(kinds(o.drive_events(&rep(vec![1], vec![2], Some("node 4 is down"), vec![]))), none());
+        // Node 1 recovers, node 2 stays faulty, the block clears (no event for clearing).
+        assert_eq!(kinds(o.drive_events(&rep(vec![], vec![2], None, vec![]))), vec![ev(kind::DRIVE_HEALTHY, Some(1))]);
+        let text = render_for_test(&o);
+        assert!(text.contains("owfs_manager_eject_blocked 0"), "{text}");
+        assert!(text.contains("owfs_manager_pass_runs_total{pass=\"eject\"} 0"), "{text}");
+        // Removal: one event, and the node is forgotten for good.
+        let r = EjectReport { faulty: vec![(2, "x".into())], removed: vec![2], ..Default::default() };
+        assert_eq!(kinds(o.drive_events(&r)), vec![ev(kind::DRIVE_EJECTED, Some(2))]);
+        assert_eq!(kinds(o.drive_events(&EjectReport::default())), none(), "no healthy-again for a removed node");
     }
 
     #[test]

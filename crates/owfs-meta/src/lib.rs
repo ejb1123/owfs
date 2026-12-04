@@ -12,6 +12,7 @@
 
 pub mod events;
 pub mod acl;
+pub mod files_api;
 pub mod fs;
 pub mod posix_api;
 pub mod journal;
@@ -210,6 +211,7 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::TierPolicySet { ino, .. }
         | Op::SetRemoteBase { ino, .. } => Some(*ino),
         Op::Reap { .. } | Op::Orphan { .. } => None,
+        Op::FlogCreate { ino, .. } | Op::FileWrite { ino, .. } | Op::FilePunch { ino, .. } | Op::FileRelocate { ino, .. } => Some(*ino),
         Op::Rename { new_parent, new_name, .. } | Op::Rename2 { new_parent, new_name, .. } => {
             fs.lookup(*new_parent, new_name).ok().map(|i| i.ino)
         }
@@ -778,7 +780,7 @@ impl MetaService {
 
     /// Open the next segment epoch of a volume on `nodes`.
     pub async fn epoch_start(&self, ino: u64, nodes: Vec<u32>, seal: Option<(u64, u64)>) -> Result<Mutated, MetaError> {
-        self.epoch_start_fenced(ino, nodes, seal, None).await
+        self.epoch_start_fenced(ino, nodes, seal, None, None).await
     }
     pub async fn epoch_start_fenced(
         &self,
@@ -786,8 +788,9 @@ impl MetaService {
         nodes: Vec<u32>,
         seal: Option<(u64, u64)>,
         fence: Option<u64>,
+        key_gen: Option<u8>,
     ) -> Result<Mutated, MetaError> {
-        self.mutate(|_| Op::EpochStart { ino, nodes, seal, fence }).await
+        self.mutate(|_| Op::EpochStart { ino, nodes, seal, fence, key_gen }).await
     }
 
     /// Pin a just-written map checkpoint as a segment-volume snapshot.
@@ -1092,6 +1095,9 @@ pub struct EpochStartReq {
     /// ESTALE if another holder has taken the lease since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<u64>,
+    /// Key generation of an encrypted volume's new epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_gen: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1568,7 +1574,7 @@ pub fn router(svc: Arc<MetaService>) -> Router {
             "/seg/epoch",
             post(|State(s): Svc, c: Caller, Json(r): Json<EpochStartReq>| async move {
                 s.allow(&c, Write(r.ino)).await?;
-                R::Ok(Json(s.epoch_start_fenced(r.ino, r.nodes, r.seal, r.fence).await?))
+                R::Ok(Json(s.epoch_start_fenced(r.ino, r.nodes, r.seal, r.fence, r.key_gen).await?))
             }),
         )
         .route(
@@ -1785,6 +1791,7 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         )
         .merge(posix_api::routes())
         .merge(lock_api::routes())
+        .merge(files_api::routes())
         .merge(access::routes())
         .merge(shardsvc::routes())
         // Last, so it covers every route above (docs/design-security.md).
