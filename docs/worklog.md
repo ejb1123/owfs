@@ -139,6 +139,18 @@ volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
 
+**readpath: W2 hedge budget and slow-node signal; tag cache knob:** poll
+measured qd64 x 8 volumes (512 reads outstanding) fall from 320k to 177k
+IOPS with hedging on. Queueing pushed most shard reads past the hedge
+delay, and each hedge added k shard reads. Now hedges are capped at 5% of
+primary shard reads (token bucket, burst 32). A node counts as slow only
+when its mean shard-read latency is 4x the median of its peers' (and at
+least 1 ms); reads to it are rebuilt up front, and 1 in 16 still probes
+it. Reads abandoned to a hedge count as latency samples. Load that slows
+every node no longer hedges. `OWFS_TAG_CACHE_MB` (default 64) sizes the
+W1 tag cache (main's decision: option (a) now; tags in the block map
+only as a later, level-gated design note).
+
 **readpath: read-path A/B and two W1 performance fixes:** in-process
 volbench, phase2 f55270a vs readpath. Random 4k at qd64 is +8…+12% (p99
 −13…−20%); seq 512k is −10…−12% and 64k −6…−8% (docs/benchmarks.md has the
