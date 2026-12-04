@@ -195,7 +195,6 @@ async fn stripes_eject_failing_drive_under_load() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "known bugs: degraded segments never repaired (durability.md 1d), breaker stuck after a dropped probe can stall the drain (4b)"]
 async fn segments_eject_failing_drive_under_load() {
     eject_under_load("segments", VolumeLayout::Segments).await;
 }

@@ -329,6 +329,7 @@ impl Manager {
     ///   (it was down while they were written, the writer acknowledged at
     ///   k + 1 and moved on), from the chunk servers' inventories: rebuilt
     ///   in place, just those segments.
+    ///
     /// Without the second kind, one brief outage left shards missing for
     /// good, and two later failures lost the volume (chaos, durability 1d).
     ///

@@ -135,6 +135,47 @@ fn straggler_grace(to_quorum: Duration) -> Duration {
     (to_quorum * 2).max(GRACE_FLOOR)
 }
 
+/// Memory for segment summaries (integrity tags) kept for read
+/// verification, per volume. A miss costs one extra summary read (issued
+/// alongside the data read), so this decides how much of a volume is
+/// verified without extra I/O: 64 MiB holds the tags of about 16 GiB of
+/// 4 KiB blocks.
+const TAG_CACHE_BYTES: usize = 64 << 20;
+
+/// Segment summaries (integrity tags; None = untagged segment) by
+/// (epoch, segment), bounded by `TAG_CACHE_BYTES`: the oldest insertions
+/// go first. (Clearing everything when full, as before, made every read of
+/// a volume with more segments than fit pay a summary read.)
+#[derive(Default)]
+struct TagCache {
+    map: HashMap<(u64, u64), (Option<Arc<Summary>>, usize)>,
+    order: VecDeque<(u64, u64)>,
+    bytes: usize,
+}
+
+impl TagCache {
+    fn get(&self, k: &(u64, u64)) -> Option<&Option<Arc<Summary>>> {
+        self.map.get(k).map(|(v, _)| v)
+    }
+
+    fn insert(&mut self, k: (u64, u64), v: Option<Arc<Summary>>) {
+        let size = 64 + v.as_ref().map_or(0, |s| s.tags.as_ref().map_or(0, Vec::len) * 4 + s.entries.len() * std::mem::size_of::<Entry>());
+        if let Some((_, old)) = self.map.insert(k, (v, size)) {
+            self.bytes -= old; // replaced in place: keeps its position
+        } else {
+            self.order.push_back(k);
+        }
+        self.bytes += size;
+        while self.bytes > TAG_CACHE_BYTES {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some((_, n)) = self.map.remove(&old) {
+                self.bytes -= n;
+            }
+        }
+    }
+}
+
+
 pub(crate) fn seg_chunk(ino: u64, epoch: u64, seg: u64, shard: usize) -> ChunkId {
     ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: seg, index: shard as u8 }
 }
@@ -1225,6 +1266,8 @@ struct Landed {
     seg: u64,
     sum_blocks: u32,
     entries: Vec<Entry>,
+    /// Its integrity tags (None: untagged), cached for read verification.
+    tags: Option<Vec<u32>>,
     hashes: Vec<(Hash, u64, Option<(u64, u64)>)>,
 }
 
@@ -1320,6 +1363,9 @@ struct State {
     /// Zeroed but not yet cut (always disjoint from `pend`).
     pend_holes: ExtentMap,
     avoid: HashMap<u32, Instant>,
+    /// When avoided nodes were last probed to end a degraded epoch early
+    /// (`readmit_avoided`).
+    readmit_at: Option<Instant>,
     /// Opened as a read-only view of this snapshot.
     snapshot: Option<String>,
     /// Sealed epochs (epoch, last segment), from metadata.
@@ -1362,7 +1408,6 @@ struct State {
     /// Integrity tags by segment (W1): the summary of every tagged data
     /// segment reads have verified against (`None`: an untagged, v1
     /// segment). Filled by replay, else loaded on a segment's first read.
-    seg_tags: HashMap<(u64, u64), Option<Arc<Summary>>>,
     /// Data reduction for new segments (the volume's setting).
     reduce: Reduce,
     /// Write integrity tags (summary v2) in data segments.
@@ -1408,6 +1453,10 @@ struct Shared {
     /// Blocks whose data didn't match their integrity tag / of those, ones
     /// rebuilt correctly from the other shards (W1).
     bad_blocks: std::sync::atomic::AtomicU64,
+    /// Segment summaries for read verification (W1). Its own lock, held
+    /// only for a lookup or insert: kept out of `st`, which every read and
+    /// the writer contend on. Lock order: `st` before `tags`.
+    tags: Mutex<TagCache>,
     repaired_blocks: std::sync::atomic::AtomicU64,
     counters: SegCounters,
     /// Write-lease generation + 1 (0: none), sent with epoch starts,
@@ -1541,6 +1590,7 @@ impl SegVolume {
             pend: BTreeMap::new(),
             pend_holes: ExtentMap::default(),
             avoid: HashMap::new(),
+            readmit_at: None,
             snapshot: None,
             sealed: vec![],
             to_seal: None,
@@ -1557,7 +1607,6 @@ impl SegVolume {
             durable_tail: None,
             replay_blocked: false,
             replay_retry_at: None,
-            seg_tags: HashMap::new(),
             relaxed_at: None,
             reduce: Reduce::default(),
             tagged: false,
@@ -1570,6 +1619,7 @@ impl SegVolume {
             read_lat_ns: Default::default(),
             slow_node_for_test: Default::default(),
             bad_blocks: Default::default(),
+            tags: Mutex::default(),
             repaired_blocks: Default::default(),
             fence: Default::default(),
             meta,
@@ -1913,7 +1963,12 @@ impl SegVolume {
         }
         st.cursor = cur;
         st.replay_blocked = blocked;
-        st.seg_tags.extend(tagged);
+        {
+            let mut tags = self.sh.tags.lock().unwrap();
+            for (k, v) in tagged {
+                tags.insert(k, v);
+            }
+        }
         st.replay_retry_at = blocked.then(|| Instant::now() + Duration::from_secs(1));
         result.map(|()| suspects)
     }
@@ -2119,7 +2174,9 @@ impl SegVolume {
                 // 4 KiB read; reads of sequentially written data inside one
                 // segment): the range read's buffer is the result.
                 ([(s, len, t, nodes)], [], _) if *s == lba && *len == n => {
-                    let mut d = self.sh.read_run_owned(*t, *len, nodes).await?;
+                    // A cold segment's tags load alongside the data, not after it.
+                    let (d, ()) = tokio::join!(self.sh.read_run_owned(*t, *len, nodes), self.sh.prefetch_tags(*t, nodes));
+                    let mut d = d?;
                     self.sh.verify_run(lba, *t, *len, nodes, &mut d).await?;
                     return Ok(d);
                 }
@@ -3050,7 +3107,7 @@ impl Shared {
     /// The summary (with integrity tags) of segment `(epoch, seg)`: cached,
     /// else read from its first slots. None: untagged (v1) or unreadable.
     async fn seg_summary(&self, epoch: u64, seg: u64, nodes: &[u32]) -> Option<Arc<Summary>> {
-        if let Some(c) = self.st.lock().unwrap().seg_tags.get(&(epoch, seg)) {
+        if let Some(c) = self.tags.lock().unwrap().get(&(epoch, seg)) {
             return c.clone();
         }
         let at = Target::At { epoch, seg, slot: 0 };
@@ -3075,14 +3132,19 @@ impl Shared {
             None => self.fetch_segment_counted(epoch, seg, nodes).await.0?.summary,
         };
         let v = sum.tags.is_some().then(|| Arc::new(sum));
-        let mut st = self.st.lock().unwrap();
-        if st.seg_tags.len() >= 1 << 16 {
-            // Forget segments of epochs the cleaner freed.
-            let live: HashSet<u64> = st.epochs.iter().map(|e| e.0).collect();
-            st.seg_tags.retain(|k, _| live.contains(&k.0));
-        }
-        st.seg_tags.insert((epoch, seg), v.clone());
+        self.tags.lock().unwrap().insert((epoch, seg), v.clone());
         v
+    }
+
+    /// Load the tags of `t`'s segment if they aren't cached, so that
+    /// `verify_run` finds them: run alongside the data read, a cold segment
+    /// costs one extra (parallel) summary read, not a second round trip.
+    async fn prefetch_tags(&self, t: Target, nodes: &[u32]) {
+        let Some((epoch, seg)) = t.segment() else { return };
+        if self.tags.lock().unwrap().get(&(epoch, seg)).is_some() || self.data.cipher(self.ino).is_some() {
+            return;
+        }
+        Box::pin(self.seg_summary(epoch, seg, nodes)).await;
     }
 
     /// W1: check every block of a run read from `t` (LBAs from `lba`)
@@ -3102,7 +3164,7 @@ impl Shared {
         }
         // Cold paths (summary load, rebuild, repair) are boxed so the hot
         // read future stays small.
-        let cached = self.st.lock().unwrap().seg_tags.get(&(epoch, seg)).cloned();
+        let cached = self.tags.lock().unwrap().get(&(epoch, seg)).cloned();
         let sum = match cached {
             Some(c) => c,
             None => Box::pin(self.seg_summary(epoch, seg, nodes)).await,
@@ -3459,7 +3521,8 @@ impl Shared {
     async fn read_group(&self, mut items: Vec<((u64, &mut [u8]), Target, u64)>, nodes: Vec<u32>) -> Result<(), ClientError> {
         if items.len() == 1 {
             let ((lba, dst), t, len) = items.pop().unwrap();
-            self.read_run(t, len, &nodes, dst).await?;
+            let (r, ()) = tokio::join!(self.read_run(t, len, &nodes, dst), self.prefetch_tags(t, &nodes));
+            r?;
             return self.verify_run(lba, t, len, &nodes, dst).await;
         }
         let (epoch, seg) = items[0].1.segment().expect("grouped runs are packed");
@@ -3469,7 +3532,11 @@ impl Shared {
         });
         let (first, end) = (lo / BLOCK, hi.div_ceil(BLOCK));
         let mut buf = vec![0u8; (end - first) * BLOCK];
-        self.read_slots(Target::At { epoch, seg, slot: first as u32 }, (end - first) as u64, &nodes, &mut buf).await?;
+        let (r, ()) = tokio::join!(
+            self.read_slots(Target::At { epoch, seg, slot: first as u32 }, (end - first) as u64, &nodes, &mut buf),
+            self.prefetch_tags(items[0].1, &nodes)
+        );
+        r?;
         // Packed slots are ciphertext on an encrypted volume.
         self.open_slots(epoch, seg, first as u32, &mut buf)?;
         let bad_ref = || ClientError::Meta(format!("volume {}: segment {epoch}/{seg}: bad unit reference", self.ino));
@@ -4340,6 +4407,51 @@ impl Shared {
         (acked, failed)
     }
 
+    /// While the current epoch is degraded (a position without a node),
+    /// probe the nodes avoided after a failed write, at most once per
+    /// `RETRY_AFTER` and only ones avoided at least that long: one that
+    /// takes a write again leaves `avoid` at once instead of after `AVOID`,
+    /// so `needs_epoch` moves the log back to a full node set at the next
+    /// segment. Degraded epochs are what repair must fix later, and what a
+    /// second failure turns into loss (chaos 1d); a restarted node used to
+    /// sit out 15 s more of them. The probe writes and deletes a chunk of
+    /// epoch 0 (epochs start at 1), so a node that still reads but can't
+    /// write (a failing drive) stays out.
+    async fn readmit_avoided(&self) {
+        let probe: Vec<u32> = {
+            let mut st = self.st.lock().unwrap();
+            let degraded = st.writer.as_ref().is_some_and(|w| w.nodes.contains(&NO_NODE));
+            if !degraded || st.avoid.is_empty() || st.readmit_at.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+                return;
+            }
+            st.readmit_at = Some(Instant::now());
+            st.avoid.iter().filter(|(_, t)| t.elapsed() >= RETRY_AFTER && t.elapsed() < AVOID).map(|(&n, _)| n).collect()
+        };
+        if probe.is_empty() {
+            return;
+        }
+        let c = ChunkId { stripe: StripeId { inode: self.ino, stripe: SEG_STRIPE }, version: 0, index: 0 };
+        let back: Vec<u32> = futures::future::join_all(probe.into_iter().map(|n| async move {
+            let ok = self.data.put_shard(n, &c, vec![0u8; BLOCK]).await;
+            if ok {
+                self.data.delete_shard(n, &c).await;
+            }
+            ok.then_some(n)
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+        if back.is_empty() {
+            return;
+        }
+        tracing::info!(ino = self.ino, nodes = ?back, "nodes take writes again: leaving the degraded epoch at the next segment");
+        let mut st = self.st.lock().unwrap();
+        for n in back {
+            st.avoid.remove(&n);
+        }
+    }
+
     /// Leave `epoch` if it's still the one being written (a shard of one of
     /// its segments failed after the segment was acknowledged).
     fn request_close(&self, epoch: u64) {
@@ -4369,6 +4481,7 @@ impl Shared {
                 tokio::time::sleep(backoff(attempt)).await;
             }
             attempt += 1;
+            self.readmit_avoided().await; // the log writer is idle here
             let (epoch, seg, nodes) = match self.next_position().await {
                 Ok(p) => p,
                 Err(e @ ClientError::WriteQuorum { .. }) if Instant::now() < deadline => {
@@ -4411,9 +4524,14 @@ impl Shared {
                 sum_blocks: l.sum_blocks,
                 map_bytes: 0,
                 entries: l.entries,
-                tags: None,
+                tags: l.tags,
             };
             apply_summary(&mut st.map, &summary);
+            // Reads verify against these tags: what the writer just wrote
+            // needs no summary read (sequential reads would pay one per
+            // segment). Untagged segments are cached as such too.
+            let tagged = summary.tags.is_some().then(|| Arc::new(summary));
+            self.tags.lock().unwrap().insert((epoch, seg), tagged);
             for (h, lba, at) in l.hashes {
                 let (e, s) = at.unwrap_or((epoch, seg));
                 st.dedup.insert(h, Seen { lba, epoch: e, seg: s });
@@ -4479,6 +4597,9 @@ async fn log_writer(sh: Arc<Shared>) {
                 st.cuts.get((ni - st.applied) as usize).cloned()
             };
             let Some(cut) = cut else { break };
+            // Before the check below, never between it and next_position:
+            // readmitting a node can make the next segment need an epoch.
+            sh.readmit_avoided().await;
             // An epoch is sealed at its last durable segment: let the ones
             // in flight land before leaving it.
             if !inflight.is_empty() && sh.needs_epoch() {
@@ -4510,7 +4631,7 @@ async fn log_writer(sh: Arc<Shared>) {
                         }
                         let (acked, failed) =
                             sh.put_segment(&nodes, epoch, seg, KIND_DATA, &built.entries, built.tags.clone(), &parts, 0).await;
-                        let landed = Landed { epoch, seg, sum_blocks: built.sum_blocks, entries: built.entries, hashes: built.hashes };
+                        let landed = Landed { epoch, seg, sum_blocks: built.sum_blocks, entries: built.entries, tags: built.tags, hashes: built.hashes };
                         (cut.seq, epoch, seg, acked, failed, landed)
                     });
                 }

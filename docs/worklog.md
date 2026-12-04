@@ -163,6 +163,32 @@ volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
 
+**readpath: read-path A/B and two W1 performance fixes:** in-process
+volbench, phase2 f55270a vs readpath. Random 4k at qd64 is +8…+12% (p99
+−13…−20%); seq 512k is −10…−12% and 64k −6…−8% (docs/benchmarks.md has the
+table and what is and isn't explained). Two W1 costs found and fixed on
+the way. The writer now caches the tags of the segments it writes (seq
+was −32%). The tag cache has a 64 MiB byte budget with eviction, and cold
+tags load alongside the data read (an 8 GiB volume was −46% at qd64: the
+old cache cleared itself at 16384 segments, and every miss was a serial
+summary read). About half of the remaining multi-block gap is the CRC
+check itself. Open question for main: tags in the block map vs a bigger
+cache vs verify only when cached.
+
+**readpath: chaos 1d, writer side (degraded epochs end when the node is back):**
+a node that failed a shard write stayed in the writer's `avoid` set for
+15 s, so the log kept opening degraded epochs (a position without a node)
+long after the node was back. Degraded epochs are what repair must fix
+and what a second failure turns into loss. Now, while the epoch is
+degraded, the writer probes avoided nodes (avoided at least 2 s, at most
+one probe round per 2 s per volume) with a write+delete of an epoch-0
+chunk. A node that takes it leaves `avoid`, and the next segment opens a
+full epoch. A node that still fails writes (a failing drive) stays out.
+The probe runs before the log writer's in-flight check, so an epoch is
+still only left with nothing in flight. Test
+`degraded_epochs_end_soon_after_the_node_returns`: full epoch 2.3 s after
+the restart (was ≥ 15 s).
+
 **resil: repair, small clusters.** Manager repair rewritten: one work list
 of degraded stripes and sealed epochs, most shards lost first, 4 at once,
 an epoch's lost shards rebuilt together from k survivors with 8 segments
@@ -980,3 +1006,28 @@ after it answered again (chaos found it; likely what kept the D1 segment
 eject drain stuck). The admission is now an RAII guard that frees the probe
 slot on drop. Tests: owfs-wire `breaker_recovers_after_a_dropped_probe`, and
 owfs-chaos `wire::breaker_recovers_after_a_dropped_probe` un-ignored.
+
+**Stripes: snapshots and rollbacks see what's only in the write-ahead log
+(pvelab's ct-snap-loop, stop-the-line).** A flush can make writes durable in
+the volume's log without writing them back; a stripe snapshot copied only
+the committed map, so it missed them (pvelab: `pct unmount` returns before
+owfs-nbd's close has written back, then `pct snapshot`). Rollback didn't
+touch the log either, so records from before it could be replayed onto the
+restored contents. Both now run as the writer, like segment volumes: take
+the lease (a running writer hands over, writing back), fold any log left
+behind into stripes (`reload(true)`), then snapshot / roll back. Test
+`snap_rollback::snapshot_after_rollback_attached_small_writes` (fails
+without the fix: the snapshot reads the pre-write contents).
+
+**Stripes: a reader opening during the writer's log commit saw neither copy
+(metashard's snapshot-after-rollback reproducer, "read after reconnect").**
+`StripeCache::open`/`reload` read the stripe map, then the inode again for
+the log state. The previous writer's close could commit in between: old map,
+plus a log whose `applied` mark already covers the records, so nothing was
+replayed and the write was invisible. Usually the reader then failed over to
+a fresh map when the old version's shards were deleted, but after a rollback
+(or with any snapshot) the old versions stay referenced and readable, so the
+stale read stuck. Now `consistent_view` reads the log state on both sides of
+the map and retries until they match. Failpoint `cache.view.after_map`; test
+`writeback::reader_opening_during_a_log_commit_sees_the_write` (fails
+without the check).
