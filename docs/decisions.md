@@ -384,6 +384,16 @@ busy cluster doesn't hedge. Degraded reads use range reads of the needed
 rows only, not whole shards. Next (W2): a hard bound on hedge volume and a
 per-node slow signal.
 
+### 2026-12-03 — W1: verify every read against tags kept apart from the data
+Tags live in the segment summary (reduce's format), so a block and its tag
+sit on different drives. The client checks every block it returns; a
+mismatch is treated as a bad shard: rebuild without it (then with each
+other shard excluded too), and only return data that matches. Repair is a
+rewrite through the normal write path, conditional on nothing newer for
+that block being pending, so the bad copy dies like any overwrite and no
+in-place change is ever needed. Tags load lazily per segment (no checkpoint
+change); old v1 segments without tags are served unverified.
+
 ### 2026-12-03 — Passive readers: at most 5 s past their last successful refresh
 A non-writer session refreshes about once a second; if refreshes fail it
 used to keep serving its old view forever, silently. Now it serves it for

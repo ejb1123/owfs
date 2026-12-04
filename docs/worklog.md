@@ -2,6 +2,23 @@
 
 ## 2026-12-03
 
+**readpath: W1 read-side verification:**
+- **W1 (checksums apart from the data):** every block a segment read
+  returns (decompressed for packed units) is checked against its integrity
+  tag in the segment summary (reduce's v2 tags: CRC32C of the logical
+  4 KiB, erasure-coded across the other shards' drives). Tags come from
+  replay, else from the summary on a segment's first read (cached per
+  segment). A mismatch is rebuilt from the other shards (without the
+  suspect shard, then without it and each other shard: two bad shards are
+  still corrected at m = 2), counted (`integrity_counts`), logged, and
+  rewritten by the writer if nothing newer for that block is pending; if
+  nothing matches, the read fails. Test: shards replaced through normal
+  puts (valid server CRCs): 1 and 2 bad shards read back right, the writer's
+  rewrite leaves nothing to find, 3 bad shards fail. A bad shard that
+  holds the segment summary no longer blocks replay or switches
+  verification off: segment decode retries without up to `present - k`
+  shards until the summary (it has its own CRC) checks out.
+
 **readpath: reader staleness bound:**
 - **Reader staleness bound** (main's decision on chaos's jepsen reader
   violations): a passive reader serves its view at most

@@ -415,7 +415,6 @@ impl Summary {
     }
 
     /// Index into `tags` of the block at `t` (a target in this segment).
-    #[allow(dead_code)] // the read-side verification (readpath) uses it
     fn tag_index(&self, t: Target) -> Option<usize> {
         let plain = self.plain_slots() as usize;
         match t {
@@ -732,22 +731,53 @@ fn decode_fetched(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, fetched: V
             })
         })
         .collect();
-    let data = if padded[..k].iter().all(|s| s.is_some()) {
-        padded.into_iter().take(k).flatten().flatten().collect()
-    } else {
-        let layout = StripeLayout::new(k as u8, m as u8, rows * BLOCK).ok()?;
-        decode_stripe(&layout, padded, k * rows * BLOCK).ok()?
+    let attempt = |without: &[usize]| -> Option<Decoded> {
+        let shards: Vec<Option<Vec<u8>>> =
+            padded.iter().enumerate().map(|(i, s)| if without.contains(&i) { None } else { s.clone() }).collect();
+        let data = if shards[..k].iter().all(|s| s.is_some()) {
+            shards.into_iter().take(k).flatten().flatten().collect()
+        } else {
+            let layout = StripeLayout::new(k as u8, m as u8, rows * BLOCK).ok()?;
+            decode_stripe(&layout, shards, k * rows * BLOCK).ok()?
+        };
+        with_summary(
+            ino,
+            Decoded {
+                summary: Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![], tags: None },
+                present: present - without.len(),
+                k,
+                rows,
+                data,
+            },
+        )
     };
-    with_summary(
-        ino,
-        Decoded {
-            summary: Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![], tags: None },
-            present,
-            k,
-            rows,
-            data,
-        },
-    )
+    if let Some(d) = attempt(&[]) {
+        return Some(d);
+    }
+    // The summary carries its own CRC: if it doesn't decode while more than
+    // k shards answered, some shard holds wrong bytes with valid chunk CRCs
+    // (a lost or misdirected write). Leave out up to `present - k` shards at
+    // a time until it does; the blocks themselves are checked against their
+    // integrity tags when read.
+    let have: Vec<usize> = (0..k + m).filter(|&i| padded[i].is_some()).collect();
+    for drop in 1..=present - k {
+        let mut idx: Vec<usize> = (0..drop).collect();
+        loop {
+            let without: Vec<usize> = idx.iter().map(|&j| have[j]).collect();
+            if let Some(d) = attempt(&without) {
+                tracing::warn!(ino, epoch, seg, ?without, "segment summary decoded only without these shards (wrong data with valid CRCs)");
+                return Some(d);
+            }
+            // next combination of `drop` out of have.len()
+            let n = have.len();
+            let Some(p) = (0..drop).rev().find(|&p| idx[p] < n - drop + p) else { break };
+            idx[p] += 1;
+            for q in p + 1..drop {
+                idx[q] = idx[q - 1] + 1;
+            }
+        }
+    }
+    None
 }
 
 /// A segment from its slots in log order (summary first), as a tiered
@@ -1023,6 +1053,10 @@ struct State {
     replay_blocked: bool,
     /// When a read may next retry a blocked replay.
     replay_retry_at: Option<Instant>,
+    /// Integrity tags by segment (W1): the summary of every tagged data
+    /// segment reads have verified against (`None`: an untagged, v1
+    /// segment). Filled by replay, else loaded on a segment's first read.
+    seg_tags: HashMap<(u64, u64), Option<Arc<Summary>>>,
     /// Data reduction for new segments (the volume's setting).
     reduce: Reduce,
     /// Write integrity tags (summary v2) in data segments.
@@ -1063,6 +1097,10 @@ struct Shared {
     read_lat_ns: std::sync::atomic::AtomicU64,
     /// Test hook: reads from this node (+1; 0 = none) take this long (ms).
     slow_node_for_test: std::sync::atomic::AtomicU64,
+    /// Blocks whose data didn't match their integrity tag / of those, ones
+    /// rebuilt correctly from the other shards (W1).
+    bad_blocks: std::sync::atomic::AtomicU64,
+    repaired_blocks: std::sync::atomic::AtomicU64,
     /// Write-lease generation + 1 (0: none), sent with epoch starts,
     /// checkpoints and snapshots (design-fencing.md).
     fence: std::sync::atomic::AtomicU64,
@@ -1158,6 +1196,7 @@ impl SegVolume {
             durable_tail: None,
             replay_blocked: false,
             replay_retry_at: None,
+            seg_tags: HashMap::new(),
             relaxed_at: None,
             reduce: Reduce::default(),
             tagged: false,
@@ -1168,6 +1207,8 @@ impl SegVolume {
             patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
             read_lat_ns: Default::default(),
             slow_node_for_test: Default::default(),
+            bad_blocks: Default::default(),
+            repaired_blocks: Default::default(),
             fence: Default::default(),
             meta,
             ino,
@@ -1407,6 +1448,7 @@ impl SegVolume {
         let mut suspects = Vec::new();
         let mut result = Ok(());
         let mut blocked = false;
+        let mut tagged: Vec<((u64, u64), Option<Arc<Summary>>)> = Vec::new();
         'epochs: for (e, nodes) in epochs {
             let mut s = if e == cursor.0 { cursor.1 } else { 1 };
             let last = sealed.iter().find(|(x, _)| *x == e).map(|(_, n)| *n);
@@ -1424,6 +1466,7 @@ impl SegVolume {
                     Some(d) => {
                         if d.summary.kind == KIND_DATA {
                             apply_summary(&mut map, &d.summary);
+                            tagged.push(((e, s), d.summary.tags.is_some().then(|| Arc::new(d.summary.clone()))));
                             if d.present < placed {
                                 partial.push(s);
                             }
@@ -1470,6 +1513,7 @@ impl SegVolume {
         st.map = map;
         st.cursor = cur;
         st.replay_blocked = blocked;
+        st.seg_tags.extend(tagged);
         st.replay_retry_at = blocked.then(|| Instant::now() + Duration::from_secs(1));
         result.map(|()| suspects)
     }
@@ -1673,7 +1717,11 @@ impl SegVolume {
                 // One durable run covering the whole range (every random
                 // 4 KiB read; reads of sequentially written data inside one
                 // segment): the range read's buffer is the result.
-                ([(s, len, t, nodes)], [], _) if *s == lba && *len == n => return self.sh.read_run_owned(*t, *len, nodes).await,
+                ([(s, len, t, nodes)], [], _) if *s == lba && *len == n => {
+                    let mut d = self.sh.read_run_owned(*t, *len, nodes).await?;
+                    self.sh.verify_run(lba, *t, *len, nodes, &mut d).await?;
+                    return Ok(d);
+                }
                 _ => {}
             }
         }
@@ -1701,14 +1749,17 @@ impl SegVolume {
                 let (dst, tail) = tail.split_at_mut(len as usize * BLOCK);
                 rest = tail;
                 at = s + len;
-                parts.push((dst, t, len, nodes));
+                parts.push((s, dst, t, len, nodes));
             }
             let mut inflight = FuturesUnordered::new();
             let mut todo = parts.into_iter();
             loop {
                 while inflight.len() < READ_PARALLELISM {
-                    let Some((dst, t, len, nodes)) = todo.next() else { break };
-                    inflight.push(async move { self.sh.read_run(t, len, &nodes, dst).await });
+                    let Some((s, dst, t, len, nodes)) = todo.next() else { break };
+                    inflight.push(async move {
+                        self.sh.read_run(t, len, &nodes, dst).await?;
+                        self.sh.verify_run(s, t, len, &nodes, dst).await
+                    });
                 }
                 match inflight.next().await {
                     Some(r) => r?,
@@ -1886,6 +1937,13 @@ impl SegVolume {
 
     #[doc(hidden)]
     /// Test hook: make the next segment put panic (log-writer failure).
+    /// Blocks read so far whose data didn't match their integrity tag, and
+    /// how many of those were rebuilt correctly from the other shards.
+    pub fn integrity_counts(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.sh.bad_blocks.load(Relaxed), self.sh.repaired_blocks.load(Relaxed))
+    }
+
     /// Test hook: every shard read from `node` first waits `delay`.
     pub fn slow_node_for_test(&self, node: u32, delay: Duration) {
         let v = (node as u64 + 1) << 32 | delay.as_millis().min(u32::MAX as u128) as u64;
@@ -2179,6 +2237,142 @@ impl Shared {
                 tracing::warn!(ino = self.ino, epoch, seg, error = %e, "reading a tiered segment failed");
                 None
             }
+        }
+    }
+
+    /// The summary (with integrity tags) of segment `(epoch, seg)`: cached,
+    /// else read from its first slots. None: untagged (v1) or unreadable.
+    async fn seg_summary(&self, epoch: u64, seg: u64, nodes: &[u32]) -> Option<Arc<Summary>> {
+        if let Some(c) = self.st.lock().unwrap().seg_tags.get(&(epoch, seg)) {
+            return c.clone();
+        }
+        let at = Target::At { epoch, seg, slot: 0 };
+        let quick = async {
+            let first = self.read_run_owned(at, 1, nodes).await.ok()?;
+            let n = summary_len(&first)?;
+            let bytes = if n == 1 { first } else { self.read_run_owned(at, n as u64, nodes).await.ok()? };
+            decode_summary(self.ino, epoch, seg, &bytes)
+        };
+        // A summary shard with wrong bytes must not switch verification off:
+        // fall back to decoding the segment around the bad shards.
+        let sum = match quick.await {
+            Some(s) => s,
+            None => self.fetch_segment_counted(epoch, seg, nodes).await.0?.summary,
+        };
+        let v = sum.tags.is_some().then(|| Arc::new(sum));
+        let mut st = self.st.lock().unwrap();
+        if st.seg_tags.len() >= 1 << 16 {
+            // Forget segments of epochs the cleaner freed.
+            let live: HashSet<u64> = st.epochs.iter().map(|e| e.0).collect();
+            st.seg_tags.retain(|k, _| live.contains(&k.0));
+        }
+        st.seg_tags.insert((epoch, seg), v.clone());
+        v
+    }
+
+    /// W1: check every block of a run read from `t` (LBAs from `lba`)
+    /// against its integrity tag, which lives in the segment summary,
+    /// erasure-coded across the other shards' drives, so it catches lost
+    /// and misdirected writes the chunk server's own CRCs can't. A mismatch
+    /// is rebuilt from the other shards until it matches (counted, logged,
+    /// and rewritten by the writer); if nothing matches, an error: never
+    /// data that fails its tag.
+    async fn verify_run(&self, lba: u64, t: Target, len: u64, nodes: &[u32], data: &mut [u8]) -> Result<(), ClientError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some((epoch, seg)) = t.segment() else { return Ok(()) };
+        let Some(sum) = self.seg_summary(epoch, seg, nodes).await else { return Ok(()) };
+        let tags = sum.tags.as_deref().unwrap_or_default();
+        let tag = |i: u64| sum.tag_index(t.advance(i)).and_then(|x| tags.get(x).copied());
+        let block = |d: &[u8], i: u64| crc32c::crc32c(&d[i as usize * BLOCK..(i as usize + 1) * BLOCK]);
+        let bad: Vec<u64> = (0..len).filter(|&i| tag(i).is_some_and(|g| block(data, i) != g)).collect();
+        if bad.is_empty() {
+            return Ok(());
+        }
+        self.bad_blocks.fetch_add(bad.len() as u64, Relaxed);
+        for i in bad {
+            let (bt, want) = (t.advance(i), tag(i).unwrap());
+            let Some(good) = self.rebuild_block(bt, nodes, want).await else {
+                tracing::error!(ino = self.ino, lba = lba + i, ?bt, "block fails its integrity tag and no k shards rebuild it");
+                return Err(ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k });
+            };
+            tracing::warn!(ino = self.ino, lba = lba + i, ?bt, "block failed its integrity tag (lost or misdirected write); rebuilt from the other shards");
+            self.repaired_blocks.fetch_add(1, Relaxed);
+            data[i as usize * BLOCK..(i as usize + 1) * BLOCK].copy_from_slice(&good);
+            self.repair_block(lba + i, bt, good);
+        }
+        Ok(())
+    }
+
+    /// One block rebuilt from the other shards so that it matches `want`:
+    /// without the shard suspected first, then without it and each other
+    /// shard in turn (a second bad shard; m = 2 can still correct that).
+    /// For a compressed unit the bad shard isn't known: each one holding the
+    /// unit's slots is tried.
+    async fn rebuild_block(&self, t: Target, nodes: &[u32], want: u32) -> Option<Vec<u8>> {
+        let (k, m) = (self.k, self.m);
+        let tries = |suspects: &[usize]| -> Vec<Vec<usize>> {
+            let mut v = Vec::new();
+            for &d in suspects {
+                v.push(vec![d]);
+                if m >= 2 {
+                    v.extend((0..k + m).filter(|&x| x != d).map(|x| vec![d, x]));
+                }
+            }
+            v
+        };
+        match t {
+            Target::At { epoch, seg, slot } => {
+                let s0 = slot as usize;
+                for avoid in tries(&[s0 % k]) {
+                    let mut out = vec![0u8; BLOCK];
+                    if self.read_degraded(epoch, seg, s0, 1, nodes, &avoid, &mut out).await.is_ok() && crc32c::crc32c(&out) == want {
+                        return Some(out);
+                    }
+                }
+                None
+            }
+            Target::Packed { epoch, seg, pos, clen, alg, ulen, idx } => {
+                let (pos, clen) = (pos as usize, clen as usize);
+                let first = pos / BLOCK;
+                let nslots = (pos + clen).div_ceil(BLOCK) - first;
+                let mut suspects: Vec<usize> = (first..first + nslots).map(|s| s % k).collect();
+                suspects.sort_unstable();
+                suspects.dedup();
+                for avoid in tries(&suspects) {
+                    let mut buf = vec![0u8; nslots * BLOCK];
+                    if self.read_degraded(epoch, seg, first, nslots, nodes, &avoid, &mut buf).await.is_err() {
+                        continue;
+                    }
+                    let mut unit = vec![0u8; ulen as usize * BLOCK];
+                    let off = pos - first * BLOCK;
+                    if reduce::decompress(alg, &buf[off..off + clen], &mut unit).is_err() {
+                        continue;
+                    }
+                    let b = unit.get(idx as usize * BLOCK..(idx as usize + 1) * BLOCK)?;
+                    if crc32c::crc32c(b) == want {
+                        return Some(b.to_vec());
+                    }
+                }
+                None
+            }
+            Target::Hole => None,
+        }
+    }
+
+    /// Repair by rewrite (writer only): queue the rebuilt block as a new
+    /// write of `lba` if the map still points it at the bad copy and no
+    /// newer write of it is pending or in flight; the bad copy then simply
+    /// dies like any overwritten block.
+    fn repair_block(&self, lba: u64, t: Target, good: Vec<u8>) {
+        let mut st = self.st.lock().unwrap();
+        if !st.is_writer || st.snapshot.is_some() || st.map.get(lba) != Some(t) {
+            return;
+        }
+        let newer = st.pend.contains_key(&lba)
+            || st.pend_holes.get(lba).is_some()
+            || st.cuts.iter().any(|c| c.lbas.binary_search(&lba).is_ok() || c.holes.iter().any(|&(s, l)| lba >= s && lba < s + l));
+        if !newer {
+            st.pend.insert(lba, BlockRef { slab: good.into(), off: 0 });
         }
     }
 

@@ -8,7 +8,8 @@ use owfs_chunkserver::store::ChunkStore;
 use owfs_client::meta::{data_client, MetaClient};
 use owfs_client::seglog::{SegVolume, BLOCK};
 use owfs_client::ClientError;
-use owfs_meta::fs::{FsError, Layout, ROOT};
+use owfs_core::{ChunkId, StripeId};
+use owfs_meta::fs::{FsError, Layout, ROOT, SEG_STRIPE};
 use owfs_meta::{MetaService, SetAttrReq};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -208,6 +209,9 @@ async fn check_small_reads(v: &SegVolume, image: &[u8]) {
         assert_eq!(v.read(o as u64, BLOCK as u64).await.unwrap(), &image[o..o + BLOCK], "block {b}");
     }
     for (off, len) in [(12_345usize, 100usize), (8192, 3 * BLOCK), (5 * BLOCK + 1, 9 * BLOCK), (BLOCK - 1, 2), (100_000, 70_000)] {
+        if off + len > image.len() {
+            continue;
+        }
         assert_eq!(v.read(off as u64, len as u64).await.unwrap(), &image[off..off + len], "{off}+{len}");
     }
 }
@@ -731,4 +735,72 @@ async fn unreachable_acked_segment_is_not_the_end_of_the_log() {
     let mut want = b.clone();
     want.extend_from_slice(&a);
     assert_eq!(c.open(ino, false).await.read(0, 16384).await.unwrap(), want);
+}
+
+/// W1: a shard holding wrong data with valid chunk-server CRCs (a lost or
+/// misdirected write, stored through a normal put) is caught by the
+/// integrity tags in the segment summary: reads rebuild the blocks from the
+/// other shards and the writer rewrites them. Two bad shards (m = 2) are
+/// still corrected; with three, reads fail rather than return wrong data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn integrity_tags_catch_misdirected_writes() {
+    let c = Cluster::start(6).await; // 4+2 on 6 nodes: shard i on nodes[i]
+    let dc = data_client(&c.meta().config().await.unwrap()).unwrap();
+    let a = pattern(32 * BLOCK, 5);
+    // A volume holding `a` in one segment, with `bad` shards replaced by
+    // another shard's bytes (same length; the server's CRCs are valid).
+    let damaged = |name: &'static str, bad: &'static [usize]| {
+        let (c, dc, a) = (&c, dc.clone(), a.clone());
+        async move {
+            let ino = c.volume(name, 1 << 20).await;
+            let w = c.open(ino, true).await;
+            w.write(0, &a).await.unwrap();
+            w.flush().await.unwrap();
+            let (epoch, nodes) = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().clone();
+            let chunk = |i: usize| ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: 1, index: i as u8 };
+            for &i in bad {
+                let from = (i + 3) % 6;
+                let mut b = dc.get_raw(nodes[from], &chunk(from)).await.unwrap();
+                b.resize(dc.get_raw(nodes[i], &chunk(i)).await.unwrap().len(), 0x5a);
+                assert!(dc.put_shard(nodes[i], &chunk(i), b).await);
+            }
+            (ino, w)
+        }
+    };
+
+    // One bad shard: every block right, the bad ones counted and repaired.
+    let (ino, w) = damaged("one", &[1]).await;
+    let r = c.open(ino, false).await;
+    assert_eq!(r.read(0, a.len() as u64).await.unwrap(), a);
+    check_small_reads(&r, &a).await;
+    let (bad, fixed) = r.integrity_counts();
+    assert!(bad >= 8 && bad == fixed, "bad {bad} fixed {fixed}");
+    // The writer reads them too and rewrites them: nothing left to find.
+    // A read only checks the shard it got its bytes from, and a hedged
+    // rebuild can beat the bad shard, so a pass may miss some: allow a few.
+    let mut left = u64::MAX;
+    for _ in 0..5 {
+        assert_eq!(w.read(0, a.len() as u64).await.unwrap(), a);
+        check_small_reads(&w, &a).await;
+        w.flush().await.unwrap();
+        let r2 = c.open(ino, false).await;
+        assert_eq!(r2.read(0, a.len() as u64).await.unwrap(), a);
+        check_small_reads(&r2, &a).await;
+        left = r2.integrity_counts().0;
+        if left == 0 {
+            break;
+        }
+    }
+    assert_eq!(left, 0, "repaired by rewrite");
+
+    // Two bad shards: m = 2 still corrects them.
+    let (ino, _w) = damaged("two", &[0, 2]).await;
+    let r = c.open(ino, false).await;
+    assert_eq!(r.read(0, a.len() as u64).await.unwrap(), a);
+    check_small_reads(&r, &a).await;
+
+    // Three: an error, never wrong data.
+    let (ino, _w) = damaged("three", &[0, 1, 2]).await;
+    let r = c.open(ino, false).await;
+    assert!(r.read(0, a.len() as u64).await.is_err(), "beyond m bad shards: fail, don't return them");
 }
