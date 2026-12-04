@@ -23,6 +23,12 @@ async fn main() {
     let dir = fs.mkdir(&c, owfs_meta::fs::ROOT, &format!("{}-{files}-{size}-{}", a[5], std::process::id()), 0o755).await.unwrap().ino;
     let data: Arc<Vec<u8>> = Arc::new((0..size).map(|i| (i * 31 + 7) as u8).collect());
 
+    // Warm-up, untimed: a fresh metadata leader grants no leases for its
+    // grace period (10 s), and the first packed write opens the file log.
+    let (_, h) = fs.create(&c, dir, "warmup", 0o644, libc::O_WRONLY, true).await.unwrap();
+    fs.write(h, 0, &data).await.unwrap();
+    fs.release(h).await.unwrap();
+
     let t = Instant::now();
     let mut tasks = Vec::new();
     for th in 0..threads {
