@@ -20,6 +20,24 @@
     dual-port card can't run both ports at 100G at once. ~200G+ of traffic
     needs both cards.
   - Also Broadcom BCM57414 25G and BCM5720 1G ports.
+- **Chassis: Dell PowerEdge R6515** (board 07PXPY), NVMe backplane. Drive
+  bays are PCIe hot-plug slots 160–169 (`/sys/bus/pci/slots/*/address`):
+  166 = 43:00 (nvme1), 167 = 42:00 (nvme0), 168 = 45:00 (nvme3), 169 = 44:00
+  (nvme2), 164 = c8:00 (nvme7), 165 = c7:00 (nvme6), 160 = 81:00 (nvme5),
+  161 = 82:00 (nvme4); 162/163 (c6:00, c5:00) empty. No slot attention
+  indicator.
+- **Locate LEDs**: one per bay through the kernel's PCIe NPEM/_DSM LED
+  driver, `/sys/class/leds/<pci-addr>:enclosure:locate` (brightness 0/1,
+  root). Only "locate" (no fail/ok indications). No ledmon/ledctl,
+  ipmitool, racadm or SES enclosure on the host: the sysfs LED class is the
+  way (`owfsctl drive locate`).
+- **Drive identity and SMART** (read-only survey 2026-12-03): sysfs gives
+  model/serial/firmware/PCI address/wwid without root; `nvme smart-log` /
+  the admin ioctl give health (root). nvme0's SMART is clean (critical
+  warning 0, media errors 0, spare 100 %, 15115 power-on hours, 88 unsafe
+  shutdowns); its 2386 error-log entries are admin-queue invalid-opcode
+  noise (nvme1, healthy, has 77 of the same). So SMART alone doesn't flag
+  it: only its latency against its peers does (docs/design-drive-health.md).
 - Deployed (2026-12-03): `owfs-setup-single-node`, 5 drives, 3+2, address
   172.16.1.12. Select drives by model (`/dev/disk/by-id`), never by index.
 
