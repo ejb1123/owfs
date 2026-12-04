@@ -1034,6 +1034,11 @@ impl Op {
             Op::Rename2 { .. } => "rename2",
             Op::Orphan { .. } => "orphan",
             Op::Reap { .. } => "reap",
+            Op::SetRemoteBase { .. } => "set_remote_base",
+            Op::FlogCreate { .. } => "flog_create",
+            Op::FileWrite { .. } => "file_write",
+            Op::FilePunch { .. } => "file_punch",
+            Op::FileRelocate { .. } => "file_relocate",
         }
     }
 }

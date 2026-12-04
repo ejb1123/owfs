@@ -30,8 +30,11 @@ use tokio::sync::Mutex;
 
 /// Segments per epoch before a new one (and a new node set).
 pub const SEGS_PER_EPOCH: u64 = 256;
-/// Data blocks per segment at most (k × 256 rows of 4 KiB = 4 MiB for 4+2).
-pub const ROWS_PER_SEGMENT: usize = 256;
+/// Rows of a segment: one shard is at most one chunk of the log's layout,
+/// as for segment volumes (1 MiB chunks: 256 rows, 4 MiB of data at 4+2).
+fn rows(l: &owfs_meta::fs::Layout) -> usize {
+    (l.chunk_size as usize / BLOCK).max(2)
+}
 const WRITE_ATTEMPTS: usize = 4;
 /// Nodes that failed a write are skipped for new epochs this long.
 const AVOID: Duration = Duration::from_secs(15);
@@ -63,6 +66,8 @@ pub struct FileLog {
     fence: Option<u64>,
     k: usize,
     m: usize,
+    /// Rows per segment.
+    rows: usize,
     state: Mutex<Option<Epoch>>,
     avoid: StdMutex<HashMap<u32, Instant>>,
     renew: tokio::task::JoinHandle<()>,
@@ -150,6 +155,7 @@ impl FileLog {
             fence,
             k: l.data as usize,
             m: l.parity as usize,
+            rows: rows(&l),
             state: Mutex::new(state),
             avoid: StdMutex::new(HashMap::new()),
             renew,
@@ -162,12 +168,12 @@ impl FileLog {
 
     /// Most data blocks one `append` takes (the rest is the caller's to split).
     pub fn max_blocks(&self) -> usize {
-        self.k * ROWS_PER_SEGMENT - 1 - 4
+        (self.k * self.rows).saturating_sub(5)
     }
 
     /// Data blocks one segment holds alongside the summary of `runs` runs.
     pub fn capacity(&self, runs: usize) -> usize {
-        (self.k * ROWS_PER_SEGMENT).saturating_sub(summary_blocks(runs * 2, 0))
+        (self.k * self.rows).saturating_sub(summary_blocks(runs * 2, 0))
     }
 
     /// Give the log up (it stays for another client to adopt).
@@ -184,7 +190,7 @@ impl FileLog {
             return Err(ClientError::Meta("file log runs must be whole, non-empty 4 KiB blocks".into()));
         }
         let sum_blocks = summary_blocks(runs.len() * 2, 0);
-        if blocks + sum_blocks > self.k * ROWS_PER_SEGMENT {
+        if blocks + sum_blocks > self.k * self.rows {
             return Err(ClientError::Meta(format!("{blocks} blocks don't fit one segment")));
         }
         let mut st = self.state.lock().await;

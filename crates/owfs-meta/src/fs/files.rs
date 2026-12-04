@@ -239,6 +239,12 @@ impl Fs {
                 if i.seg.is_some() || i.wal.is_some() || i.origin.is_some() || self.maps.get(ino).is_some_and(|m| !m.is_empty()) {
                     return Err(FsError::Invalid);
                 }
+                // File logs store plaintext: never an encrypted file, nor
+                // one in a filesystem that encrypts new files.
+                let fs_encrypts = self.tenancy.filesystems.get(&fs_of(*ino)).and_then(|f| f.crypt.as_ref()).is_some_and(|c| c.encrypt_new);
+                if i.crypt.is_some() || fs_encrypts {
+                    return Err(FsError::Invalid);
+                }
                 self.check_runs(Some(*ino), *log, exts.iter().map(|(_, e)| e))?;
                 let mut runs: Vec<(u64, u64)> = exts.iter().map(|(b, e)| (*b, *b + e.len as u64)).collect();
                 runs.sort();
@@ -309,6 +315,7 @@ impl Fs {
                         lease_gen: 0,
                         lease_holder: String::new(),
                         crypt: None,
+                        tier: None,
                     },
                 );
                 self.files.flogs.insert(ino);

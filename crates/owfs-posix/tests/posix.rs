@@ -372,3 +372,102 @@ async fn reader_caches_until_first_write_revokes() {
     assert!(t.elapsed() < std::time::Duration::from_secs(25), "writer waited {:?} for unreachable reader {gone}", t.elapsed());
     a.release(ha).await.unwrap();
 }
+
+fn pattern(n: usize, seed: u8) -> Vec<u8> {
+    (0..n).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)).collect()
+}
+
+/// P3: new files are packed into the client's file log; small files closed
+/// together share segments; partial-block writes, truncate (tail zeroed),
+/// holes, multi-segment files; striped files keep working beside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packed_files_share_segments() {
+    let c = cluster(LEVEL_POSIX).await;
+    let (a, b) = (Arc::new(fs(&c).await), fs(&c).await);
+    let r = root();
+
+    // 16 small files written and closed concurrently.
+    let mut tasks = Vec::new();
+    for n in 0..16u8 {
+        let a = a.clone();
+        tasks.push(tokio::spawn(async move {
+            let (f, h) = a.create(&root(), ROOT, &format!("s{n}"), 0o644, libc::O_RDWR, true).await.unwrap();
+            a.write(h, 0, &pattern(300 + n as usize * 700, n)).await.unwrap();
+            assert_eq!(a.is_packed(f.ino).await, Some(true));
+            a.release(h).await.unwrap();
+            f.ino
+        }));
+    }
+    let mut inos = Vec::new();
+    for t in tasks {
+        inos.push(t.await.unwrap());
+    }
+    let mut segs = std::collections::BTreeSet::new();
+    for (n, &ino) in inos.iter().enumerate() {
+        let map = a.meta().file_map(ino).await.unwrap();
+        assert_eq!(map.len(), 1, "one run per small file");
+        segs.insert((map[0].1.epoch, map[0].1.seg));
+        let h = b.open(&r, ino, libc::O_RDONLY).await.unwrap();
+        assert_eq!(b.read(h, 0, 1 << 20).await.unwrap(), pattern(300 + n * 700, n as u8), "file {n} via the other client");
+        b.release(h).await.unwrap();
+    }
+    assert!(segs.len() < inos.len(), "concurrent flushes share segments ({} segments for {} files)", segs.len(), inos.len());
+    assert_eq!(a.meta().flogs(0).await.unwrap().len(), 1, "one file log for the client");
+
+    // A write straddling a block boundary (read-modify-write of both).
+    let f0 = inos[15];
+    let h = a.open(&r, f0, libc::O_RDWR).await.unwrap();
+    a.write(h, 4090, b"0123456789AB").await.unwrap();
+    a.release(h).await.unwrap();
+    let mut want = pattern(300 + 15 * 700, 15);
+    want[4090..4102].copy_from_slice(b"0123456789AB");
+    let hb = b.open(&r, f0, libc::O_RDONLY).await.unwrap();
+    assert_eq!(b.read(hb, 0, 1 << 20).await.unwrap(), want);
+    b.release(hb).await.unwrap();
+
+    // Truncate into a block, then extend: the old tail reads as zeros.
+    let (t, h) = a.create(&r, ROOT, "t", 0o644, libc::O_RDWR, true).await.unwrap();
+    a.write(h, 0, &[0xaa; 10_000]).await.unwrap();
+    a.commit(h).await.unwrap();
+    a.setattr(&r, t.ino, SetAttr { size: Some(5000), ..Default::default() }, Some(h)).await.unwrap();
+    a.setattr(&r, t.ino, SetAttr { size: Some(9000), ..Default::default() }, Some(h)).await.unwrap();
+    a.release(h).await.unwrap();
+    let hb = b.open(&r, t.ino, libc::O_RDONLY).await.unwrap();
+    let got = b.read(hb, 0, 20_000).await.unwrap();
+    assert_eq!(got.len(), 9000);
+    assert!(got[..5000].iter().all(|&x| x == 0xaa) && got[5000..].iter().all(|&x| x == 0), "tail zeroed by the truncate");
+    b.release(hb).await.unwrap();
+
+    // A hole, then 6 MiB (more than one segment holds at 4+2).
+    let (big, h) = a.create(&r, ROOT, "big", 0o644, libc::O_RDWR, true).await.unwrap();
+    let data = pattern(6 << 20, 7);
+    for (i, piece) in data.chunks(128 << 10).enumerate() {
+        a.write(h, (1 << 20) + (i << 17) as u64, piece).await.unwrap();
+    }
+    a.release(h).await.unwrap();
+    assert!(a.meta().file_map(big.ino).await.unwrap().len() >= 2, "split over segments");
+    let hb = b.open(&r, big.ino, libc::O_RDONLY).await.unwrap();
+    assert_eq!(b.read(hb, 0, 1 << 20).await.unwrap(), vec![0u8; 1 << 20], "the hole");
+    for off in [0usize, 4 << 20, (6 << 20) - 100_000] {
+        assert_eq!(b.read(hb, (1 << 20) + off as u64, 100_000).await.unwrap(), data[off..off + 100_000].to_vec(), "at {off}");
+    }
+    b.release(hb).await.unwrap();
+
+    // A client with packing off writes striped files; the packing client
+    // keeps them striped.
+    let s = PosixFs::connect(&c.url, Options { packed: false, ..Default::default() }).await.unwrap();
+    let (sf, h) = s.create(&r, ROOT, "striped", 0o644, libc::O_RDWR, true).await.unwrap();
+    s.write(h, 0, &pattern(50_000, 3)).await.unwrap();
+    s.release(h).await.unwrap();
+    assert!(a.meta().file_map(sf.ino).await.unwrap().is_empty());
+    let h = a.open(&r, sf.ino, libc::O_RDWR).await.unwrap();
+    assert_eq!(a.is_packed(sf.ino).await, Some(false));
+    a.write(h, 50_000, b"more").await.unwrap();
+    a.release(h).await.unwrap();
+    let h = s.open(&r, sf.ino, libc::O_RDONLY).await.unwrap();
+    let mut want = pattern(50_000, 3);
+    want.extend_from_slice(b"more");
+    assert_eq!(s.read(h, 0, 100_000).await.unwrap(), want);
+    s.release(h).await.unwrap();
+    a.shutdown().await;
+}
