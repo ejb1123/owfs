@@ -1,0 +1,26 @@
+[package]
+name = "owfs-spdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SPDK user-space NVMe backend for owfs's I/O engine (feature `spdk`)"
+# Dependents' build scripts get DEP_SPDK_LIBDIRS (for an rpath).
+links = "spdk"
+build = "build.rs"
+
+[features]
+# Link SPDK (needs an SPDK build: SPDK_DIR, default /var/lib/spdk/src).
+# Without it the crate only parses device specs and reports "unsupported".
+spdk = []
+
+[dependencies]
+owfs-blockio = { path = "../owfs-blockio" }
+libc = "0.2"
+tracing = "0.1"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tempfile = "3"
