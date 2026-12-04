@@ -159,5 +159,29 @@ NIC.
      interface, so a client and a chunk server can't both use owx on the same
      interface (the client falls back to TCP); a response is copied into one
      buffer before it is fragmented.
-4. Benchmarks on veth, then a VF with main's OK.
+4. Benchmarks on veth, then a VF with main's OK. **veth, done**
+   (`scripts/bench-xdp.sh`, wirebench, memory backend, both ends on one
+   host, 5 s runs):
+
+   | MTU  | op            | TCP            | owx            | owx CPU-s/GiB (client / server) | TCP CPU-s/GiB |
+   |------|---------------|----------------|----------------|------|------|
+   | 1500 | PUT 1M qd32   | 0.68 GiB/s     | 0.46 GiB/s     | 2.45 / 1.92 | 0.48 / 2.06 |
+   | 1500 | GET 1M qd32   | 7.96 GiB/s     | 0.46 GiB/s     | 1.96 / 2.40 | 0.32 / 0.72 |
+   | 1500 | RANGE 4K qd64 | 188k IOPS      | 123k IOPS      | 5.24 / 5.63 | 5.88 / 6.69 |
+   | 3498 | PUT 1M qd32   | 1.28 GiB/s     | 0.81 GiB/s     | 1.54 / 1.08 | 0.43 / 1.09 |
+   | 3498 | GET 1M qd32   | 8.10 GiB/s     | 0.83 GiB/s     | 1.04 / 1.44 | 0.45 / 0.65 |
+   | 3498 | RANGE 4K qd64 | 188k IOPS      | 175k IOPS      | 4.55 / 4.79 | 5.86 / 6.63 |
+
+   veth says little about a NIC: it has no zero-copy and no XSK wakeup, so
+   every owx frame goes through the kernel's generic XSK transmit (an skb,
+   `veth_xmit`, the peer's XDP, a copy into its UMEM), about 3 µs of the
+   sender's system time per frame (70–80% sys on the sending side), at most
+   32 frames per `sendto`; TCP moves 64 KiB GSO segments. So bulk owx is
+   capped per frame (doubling the MTU doubles it) and small requests already
+   cost less CPU than TCP. Changes from this step: F-RTO (spurious
+   timeouts: 6 timeouts, 5 spurious, 6 frames resent in a bidirectional
+   run that used to resend whole windows), DATA handled straight from the
+   UMEM frame, and the payload size follows the interface MTU (up to a UMEM
+   frame). Still open: one XSK per queue for multi-queue NICs, and a VF
+   (zero-copy, real wire) for numbers that mean something.
 5. DPDK behind the feature.

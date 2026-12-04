@@ -50,7 +50,9 @@ pub struct EndpointConfig {
     pub mode: Mode,
     pub queue: u32,
     pub xsk: XskConfig,
-    /// owx settings; `mtu_payload` is lowered to fit the interface MTU.
+    /// owx settings. `mtu_payload` is a cap, lowered to what the interface
+    /// MTU and a UMEM frame hold (`new` sets no cap: the interface decides,
+    /// so a jumbo link gets jumbo frames).
     pub conn: Config,
     pub connect_retry: Duration,
     pub keepalive: Duration,
@@ -67,7 +69,7 @@ impl EndpointConfig {
             mode: Mode::Auto,
             queue: 0,
             xsk: XskConfig::default(),
-            conn: Config::default(),
+            conn: Config { mtu_payload: u16::MAX as usize, ..Config::default() },
             connect_retry: Duration::from_millis(50),
             keepalive: Duration::from_secs(5),
             dead_after: Duration::from_secs(2),
