@@ -35,6 +35,14 @@ for n in "${NODES[@]}"; do
   nssh "$n" bash -s <<SH
 set -e
 chmod 600 /etc/owfs/token
+# Debian trixie ships an unrelated 1-Wire "owfs" (3.2p4 > our 0.1.0): without
+# this pin an apt upgrade on the node replaces our storage package with it.
+cat > /etc/apt/preferences.d/owfs-local <<'PIN'
+# owfs here is the owfs storage package (built from source), not Debian's 1-Wire owfs.
+Package: owfs owfs-common owserver owftpd owhttpd owfs-fuse ow-shell libow-3.2-4t64
+Pin: release o=Debian
+Pin-Priority: -1
+PIN
 # reinstall even when the version string is unchanged (dev builds)
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --reinstall /root/owfs-debs/*.deb >/dev/null 2>&1 || \
   DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall /root/owfs-debs/*.deb
