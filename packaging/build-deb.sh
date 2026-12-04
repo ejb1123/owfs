@@ -16,10 +16,15 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 P=$OUT/owfs
 install -d $P/DEBIAN $P/usr/bin $P/lib/systemd/system $P/etc/owfs $P/usr/share/doc/owfs
 install -d -m 0700 $P/etc/owfs/s3   # S3 credentials per tier target (owfsctl tier target add)
-for b in owfs-chunkserver owfs-meta owfs-manager owfs-tier owfs-nbd owfs-ublk owfs-fuse owfsctl; do
+for b in owfs-chunkserver owfs-meta owfs-manager owfs-tier owfs-nbd owfs-ublk owfs-fuse owfsctl owfs-nfsd owfs-s3d; do
   install -m 0755 $BIN/$b $P/usr/bin/
 done
 install -m 0644 packaging/systemd/*.service $P/lib/systemd/system/
+# libowfs_gw: the C API the Samba module (vfs_owfs, GPLv3, built separately
+# against the site's Samba) and other gateways link against.
+install -d $P/usr/lib $P/usr/include
+install -m 0644 $BIN/libowfs_gw.so $P/usr/lib/
+install -m 0644 crates/owfs-capi/include/owfs_gw.h $P/usr/include/
 install -d $P/usr/sbin
 install -m 0755 packaging/owfs-setup-single-node $P/usr/sbin/
 install -m 0644 packaging/etc/owfs.env $P/etc/owfs/
@@ -41,6 +46,8 @@ Description: owfs - distributed erasure-coded storage on raw NVMe
  namespace on a raw device, the manager rebuilds and rebalances, and volumes
  are exported over NBD (QEMU-native) or mounted with FUSE. The data path
  uses RDMA (RoCE/InfiniBand) when rdma-core and a device are present.
+ Files are served over NFS v3/v4 (owfs-nfsd) and S3 (owfs-s3d); SMB goes
+ through Samba with the separately built vfs_owfs module (libowfs_gw).
 CTL
 echo /etc/owfs/owfs.env > $P/DEBIAN/conffiles
 cat > $P/DEBIAN/postinst <<'SH'
@@ -57,7 +64,7 @@ cat > $P/DEBIAN/prerm <<'SH'
 #!/bin/sh
 set -e
 if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
-  systemctl stop owfs-nbd owfs-tier owfs-manager owfs-meta 'owfs-chunkserver@*' 2>/dev/null || true
+  systemctl stop owfs-nfsd owfs-s3d owfs-nbd owfs-tier owfs-manager owfs-meta 'owfs-chunkserver@*' 2>/dev/null || true
 fi
 SH
 chmod 0755 $P/DEBIAN/postinst $P/DEBIAN/prerm
