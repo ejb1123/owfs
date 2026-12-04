@@ -323,3 +323,53 @@ node Down. Proposed fixes (wire circuit breaker, skip the failed shard,
 refresh node states in sessions) are on the coordination board; the
 manager's health probes now run in parallel (a dead 12-drive server took
 24 s to mark Down, now one probe timeout).
+
+## Rebuild, degraded reads, metadata op rate (2026-12-03, branch resil)
+
+In-process cluster on the dev server, drives in /dev/shm, release build,
+exclusive lock, baseline (phase2 cce400c) and resil back to back.
+`examples/rebuildbench.rs`: 9 chunk servers, 3+2 segment volume of 2 GiB,
+64 KiB chunks; nodes killed by aborting their listener (connection refused).
+
+| Phase | phase2 cce400c | resil |
+|---|---|---|
+| healthy seq read 512k qd32 | 3653 MiB/s | 3600 MiB/s |
+| healthy rand read 4k qd64 | 156k IOPS, p99 1.1 ms | 149k IOPS, p99 1.2 ms |
+| 1 node down: seq read 512k qd32 | 757 MiB/s | 696 MiB/s |
+| 1 node down: rand read 4k qd64 | 18.9k IOPS, p99 19 ms | 18.0k IOPS, p99 20 ms |
+| 1 node down: rand write 4k qd64 | 158k IOPS | 165k IOPS |
+| rebuild of 1 node, idle (30 epochs, ~470 MiB) | 9.50 s, 51 MiB/s | 6.77 s, 69 MiB/s |
+| second node rebuilt under rand-read load | **aborts** (`NotFound`: epoch freed by the cleaner mid-pass) | 16.9 s, 58 MiB/s, readers 32.6k IOPS |
+
+- Rebuild is 1.4× faster with the defaults (4 groups, 8 segments in
+  flight, k-survivor reads, load-spread targets). The data here is small
+  (one 2 GiB volume, RAM drives), so per-epoch overhead dominates: the gain
+  on real drives with more data per node should be larger. Not yet
+  measured there.
+- The old repair pass aborted on the first epoch the cleaner had freed;
+  resil treats it like ESTALE (94ffe85).
+- **Degraded reads are the weak spot, not rebuild:** one node down cuts
+  4k random reads 8× (156k → 19k IOPS, p99 1 ms → 20 ms) and sequential
+  reads 5×, on both trees. phase2 cce400c reads a whole segment to recover
+  a missing block; readpath e755ca2 (not yet on phase2) range-reads only
+  the needed rows of k other shards. Rerun against it once merged.
+- The "two" phase (two more nodes at once, 4 of 9 down at 3+2) leaves
+  88 groups stuck: under investigation.
+
+`examples/metabench.rs` (metadata service alone, journals in /dev/shm,
+64 concurrent clients, then 1; ops/s):
+
+| Op | 1 replica qd64 | 3 replicas qd64 | 1 replica qd1 (p50) | 3 replicas qd1 (p50) |
+|---|---|---|---|---|
+| create | 17.7k | 17.5k | 6.6k (140 µs) | 3.2k (301 µs) |
+| lookup | 45.7k | 46.0k | 16.8k (58 µs) | 16.4k (59 µs) |
+| getattr | 48.4k | 48.5k | 16.5k (59 µs) | 16.6k (59 µs) |
+| lease acquire | 52.5k | 54.0k | 13.6k (70 µs) | 13.4k (72 µs) |
+| epoch start | 10.3k | 7.8k | 1.3k (763 µs) | 1.1k (899 µs) |
+| commit (1 stripe) | 17.7k | 18.2k | 7.3k (136 µs) | 3.3k (305 µs) |
+
+The Raft commit (3 replicas, qd1) adds ~160 µs to a create. With 64
+clients, batching hides the replication cost (17.5k vs 17.7k). Epoch start
+is the slowest mutation (~0.8 ms alone, 7.8k/s with 3 replicas); at 256
+segments per epoch that is far above any write rate. Reads (lookup,
+getattr) don't go through the log.

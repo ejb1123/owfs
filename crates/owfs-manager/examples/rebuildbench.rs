@@ -353,8 +353,10 @@ async fn bench(cfg: &Cfg, cluster: &mut Cluster) {
         rebuild(&meta_url, &[a], cfg.cs).await;
     }
 
+    let mut killed = vec![a];
     if has("load") {
         let b = busiest(vec![a]).await;
+        killed.push(b);
         cluster.kill(b as usize).await;
         meta.set_node_state(b, NodeState::Down).await.unwrap();
         println!("load       node {b} killed");
@@ -371,7 +373,8 @@ async fn bench(cfg: &Cfg, cluster: &mut Cluster) {
     }
 
     if has("two") {
-        let dead_before: Vec<u32> = vec![a];
+        // Everyone killed so far stays dead (and is marked Out by rebuild()).
+        let dead_before = killed.clone();
         let c = busiest(dead_before.clone()).await;
         let mut dead2 = dead_before.clone();
         dead2.push(c);
@@ -388,6 +391,10 @@ async fn bench(cfg: &Cfg, cluster: &mut Cluster) {
 }
 
 fn main() {
+    // RUST_LOG=warn shows why a repair failed (off by default: it's a benchmark).
+    if std::env::var_os("RUST_LOG").is_some() {
+        tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_writer(std::io::stderr).init();
+    }
     let nodes = env("NODES", 9);
     let (k, m): (u8, u8) = (env("K", 3), env("M", 2));
     let vol = env::<u64>("VOL_MB", 4096) << 20;
