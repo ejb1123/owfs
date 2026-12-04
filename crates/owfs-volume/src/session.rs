@@ -99,6 +99,7 @@ pub struct Session {
     /// Every write and zeroing is durable before it's acknowledged (W11:
     /// the volume's write-through flag, or `OWFS_WRITE_THROUGH=1`).
     write_through: bool,
+    stats: Arc<crate::metrics::VolumeStats>,
 }
 
 /// `OWFS_WRITE_THROUGH=1`: every volume this process opens is write-through
@@ -256,6 +257,7 @@ impl Session {
                 holding,
                 valid_until,
                 write_through,
+                stats: crate::metrics::volume(export),
             });
         }
         let cache = match snap {
@@ -281,6 +283,7 @@ impl Session {
             holding,
             valid_until,
             write_through,
+            stats: crate::metrics::volume(export),
         })
     }
 
@@ -303,13 +306,20 @@ impl Session {
     }
 
     /// Pick up a size change made elsewhere (`owfsctl volume resize` while
-    /// attached). Volumes only grow. Returns the new size if it changed.
+    /// attached), and a changed data-reduction setting (`owfsctl volume
+    /// reduce`). Volumes only grow. Returns the new size if it changed.
     pub async fn refresh_size(&self) -> Result<Option<u64>, ClientError> {
         if self.read_only {
             return Ok(None);
         }
-        let meta_size = self.meta.inode(self.ino).await?.size;
+        let inode = self.meta.inode(self.ino).await?;
+        let meta_size = inode.size;
         let mut c = self.cache.write().await;
+        if let (Data::Segments(v), Some(seg)) = (&*c, &inode.seg) {
+            if v.reduce_setting() != seg.reduce {
+                v.set_reduce(seg.reduce);
+            }
+        }
         let before = c.size();
         c.adopt_size(meta_size);
         Ok((c.size() != before).then(|| c.size()))
@@ -329,13 +339,38 @@ impl Session {
     }
 
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
-        self.cache.read().await.read(off, len).await
+        use crate::metrics::Op;
+        let op = self.stats.start(Op::Read);
+        let r = self.cache.read().await.read(off, len).await;
+        op.done(len, r.is_ok());
+        r
     }
 
     /// Write; with `fua`, durable before returning.
     pub async fn write(&self, off: u64, data: &[u8], fua: bool) -> Result<(), ClientError> {
+        let op = self.stats.start(crate::metrics::Op::Write);
         let r = self.write_inner(off, data, fua || self.write_through).await;
-        self.fenced_off(r)
+        let r = self.fenced_off(r);
+        op.done(data.len() as u64, r.is_ok());
+        r
+    }
+
+    /// Zero a range (TRIM, WRITE_ZEROES, DISCARD).
+    pub async fn zero(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
+        let op = self.stats.start(crate::metrics::Op::Zero);
+        let r = self.zero_inner(off, len, fua || self.write_through).await;
+        let r = self.fenced_off(r);
+        op.done(len, r.is_ok());
+        r
+    }
+
+    /// Make every completed write durable.
+    pub async fn flush(&self) -> Result<(), ClientError> {
+        let op = self.stats.start(crate::metrics::Op::Flush);
+        let r = self.flush_inner().await;
+        let r = self.fenced_off(r);
+        op.done(0, r.is_ok());
+        r
     }
 
     async fn write_inner(&self, off: u64, data: &[u8], fua: bool) -> Result<(), ClientError> {
@@ -426,12 +461,6 @@ impl Session {
         }
     }
 
-    /// Zero a range (TRIM, WRITE_ZEROES, DISCARD).
-    pub async fn zero(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
-        let r = self.zero_inner(off, len, fua || self.write_through).await;
-        self.fenced_off(r)
-    }
-
     async fn zero_inner(&self, off: u64, len: u64, fua: bool) -> Result<(), ClientError> {
         let shared = {
             let c = self.cache.read().await;
@@ -458,14 +487,8 @@ impl Session {
         Ok(())
     }
 
-    /// Make every completed write durable.
     /// A session that isn't the writer has nothing of its own to flush;
     /// one that lost the lease with writes buffered must not claim them.
-    pub async fn flush(&self) -> Result<(), ClientError> {
-        let r = self.flush_inner().await;
-        self.fenced_off(r)
-    }
-
     async fn flush_inner(&self) -> Result<(), ClientError> {
         {
             let c = self.cache.read().await;
@@ -539,7 +562,9 @@ impl Session {
         let mut l = self.lease.lock().await;
         // Renew without the cache lock: with the metadata service restarting
         // the renewal can take a while, and I/O shouldn't stall behind it.
-        let Some(renewal) = l.renew().await else { return };
+        let renewal = l.renew().await;
+        self.stats.lease_held.set(self.holding.load(Ordering::Acquire) as i64);
+        let Some(renewal) = renewal else { return };
         l.after_renewal(renewal, &mut *self.cache.write().await).await;
     }
 
@@ -569,6 +594,7 @@ impl Session {
         }
         drop(c);
         l.release().await;
+        self.stats.lease_held.set(0);
     }
 }
 
