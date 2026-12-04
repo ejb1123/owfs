@@ -165,6 +165,11 @@ impl FileLog {
         self.k * ROWS_PER_SEGMENT - 1 - 4
     }
 
+    /// Data blocks one segment holds alongside the summary of `runs` runs.
+    pub fn capacity(&self, runs: usize) -> usize {
+        (self.k * ROWS_PER_SEGMENT).saturating_sub(summary_blocks(runs * 2, 0))
+    }
+
     /// Give the log up (it stays for another client to adopt).
     pub async fn close(self) {
         self.renew.abort();

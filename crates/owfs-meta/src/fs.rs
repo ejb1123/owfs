@@ -630,8 +630,8 @@ pub enum Op {
         fs: u32,
     },
     /// Point blocks of a file at runs in a file log (the commit of a
-    /// packed write; the segments are already durable). `size`: the new
-    /// size, if it changed. `LEVEL_FILE_SEGS`.
+    /// packed write; the segments are already durable). `size`: the file
+    /// grows to at least this (never shrinks; truncate does). `LEVEL_FILE_SEGS`.
     FileWrite { ino: u64, log: u64, exts: Vec<(u64, FExt)>, size: Option<u64>, now: i64 },
     /// Unmap blocks (reads as zeros). `LEVEL_FILE_SEGS`.
     FilePunch { ino: u64, start: u64, len: u64, now: i64 },

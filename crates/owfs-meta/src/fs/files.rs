@@ -319,15 +319,15 @@ impl Fs {
                     self.files.unmap(ino, blk, blk + e.len as u64);
                     self.files.add(ino, blk, e);
                 }
+                // `size` only extends: two clients writing disjoint ranges
+                // must not cut each other off. Shrinking is a truncate
+                // (SetAttrs), which also drops the extents beyond.
                 let i = self.inodes.get_mut(&ino).unwrap();
                 if let Some(s) = size {
-                    i.size = s;
+                    i.size = i.size.max(s);
                 }
                 i.mtime_ns = now;
                 i.ctime_ns = now;
-                if let Some(s) = size {
-                    self.truncate_file_data(ino, s);
-                }
             }
             Op::FilePunch { ino, start, len, now } => {
                 self.files.unmap(ino, start, start.saturating_add(len));
@@ -393,7 +393,9 @@ mod tests {
         assert_eq!(fs.get(f).unwrap().size, 40960);
         assert_eq!(fs.flog_usage(log), vec![(1, 10)]);
         // Overwrite blocks 3..5 from a later segment: the old run splits.
-        run(&mut fs, Op::FileWrite { ino: f, log, exts: vec![(3, ext(log, 1, 2, 7, 2))], size: None, now: 6 }).unwrap();
+        // (A smaller size from a writer of a lower range doesn't shrink it.)
+        run(&mut fs, Op::FileWrite { ino: f, log, exts: vec![(3, ext(log, 1, 2, 7, 2))], size: Some(5 * 4096), now: 6 }).unwrap();
+        assert_eq!(fs.get(f).unwrap().size, 40960);
         assert_eq!(
             fs.file_map(f).unwrap(),
             vec![(0, ext(log, 1, 1, 1, 3)), (3, ext(log, 1, 2, 7, 2)), (5, ext(log, 1, 1, 6, 5))]
