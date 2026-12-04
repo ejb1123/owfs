@@ -2,6 +2,20 @@
 
 ## 2026-12-03
 
+**Latency, round 1 (gap 6):** qd-1 latency benchmark through ublk
+(`scripts/bench-latency.sh`) and without a block device (`latbench`);
+baseline on the shared cluster: segments + RDMA 172 µs per 4k read, 218 µs
+per 4k write+fsync (was 494 µs), ublk + session floor 27 µs. Per-stage
+timing `owfs_core::lat` with hooks from ublk down to the I/O engine's
+device time, switchable on running daemons. `failbench` (W4) shows a
+silent (blackholed) chunk server stalls reads 10–20 s each and stripe
+writes 20 s: the wire client's 10 s timeout, a GET retry after a failed
+GET_RANGE, and clients not using the manager's Down state (same as resil's
+measurement; fixes proposed to perf/readpath/reduce). Two harness bugs on
+the way: the session's lease must be renewed by whoever drives it (the
+front ends' tick), and each synced 4k write is a whole segment, so small
+test drives fill up fast.
+
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
 the leader (read shared, write exclusive), revokes delivered by long poll,
 FUSE keep_cache while granted + inval_inode on revoke, cached after close

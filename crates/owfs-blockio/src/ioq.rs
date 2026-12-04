@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use owfs_core::lat::{self, Stage, Stamp};
 use tokio::sync::oneshot;
 
 pub enum Op {
@@ -359,9 +360,9 @@ pub struct IoStats {
 }
 
 enum Req {
-    Read { off: u64, buf: AlignedBuf, tx: oneshot::Sender<(io::Result<()>, AlignedBuf)> },
-    Write { off: u64, buf: AlignedBuf, tx: oneshot::Sender<(io::Result<()>, AlignedBuf)> },
-    Flush { tx: oneshot::Sender<io::Result<()>> },
+    Read { off: u64, buf: AlignedBuf, tx: oneshot::Sender<(io::Result<()>, AlignedBuf)>, t: Stamp },
+    Write { off: u64, buf: AlignedBuf, tx: oneshot::Sender<(io::Result<()>, AlignedBuf)>, t: Stamp },
+    Flush { tx: oneshot::Sender<io::Result<()>>, t: Stamp },
 }
 
 enum Waiter {
@@ -502,8 +503,10 @@ impl IoEngine {
         let buf = AlignedBuf::zeroed(len);
         check_aligned(buf.as_ptr(), buf.len(), off)?;
         let (tx, rx) = oneshot::channel();
-        self.send(Req::Read { off, buf, tx })?;
+        let t = lat::start();
+        self.send(Req::Read { off, buf, tx, t })?;
         let (res, buf) = rx.await.map_err(|_| stopped())?;
+        lat::record(Stage::IoRead, t);
         res.map(|()| buf)
     }
 
@@ -513,16 +516,22 @@ impl IoEngine {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "write past end of device"));
         }
         let (tx, rx) = oneshot::channel();
-        self.send(Req::Write { off, buf, tx })?;
-        rx.await.map_err(|_| stopped())?.0
+        let t = lat::start();
+        self.send(Req::Write { off, buf, tx, t })?;
+        let r = rx.await.map_err(|_| stopped())?.0;
+        lat::record(Stage::IoWrite, t);
+        r
     }
 
     /// Durability barrier for all writes that have completed so far.
     pub async fn flush(&self) -> io::Result<()> {
         self.inner.stats.flush_requests.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.send(Req::Flush { tx })?;
-        rx.await.map_err(|_| stopped())?
+        let t = lat::start();
+        self.send(Req::Flush { tx, t })?;
+        let r = rx.await.map_err(|_| stopped())?;
+        lat::record(Stage::IoFlush, t);
+        r
     }
 }
 
@@ -532,7 +541,9 @@ const SPIN_BUDGET: Duration = Duration::from_micros(50);
 
 fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats: &IoStats, bell: Option<&Bell>) -> io::Result<()> {
     let mut backlog: VecDeque<Req> = VecDeque::new();
-    let mut waiters: HashMap<u64, Waiter> = HashMap::new();
+    // Each in-flight op's waiter, and when it was submitted (latency stages).
+    let mut waiters: HashMap<u64, (Waiter, Stamp, Stage)> = HashMap::new();
+    let mut flush_queued: Stamp = None; // oldest flush request waiting
     let mut next_tag = 0u64;
     let mut flush_inflight = false;
     let mut flush_next: Vec<oneshot::Sender<io::Result<()>>> = Vec::new();
@@ -557,28 +568,34 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
         while q.inflight() < q.capacity() {
             let Some(r) = backlog.pop_front() else { break };
             match r {
-                Req::Read { off, buf, tx } => {
+                Req::Read { off, buf, tx, t } => {
                     next_tag += 1;
+                    lat::record(Stage::IoQueued, t);
                     q.submit(next_tag, Op::Read { off, buf })?;
-                    waiters.insert(next_tag, Waiter::Buf(tx));
+                    waiters.insert(next_tag, (Waiter::Buf(tx), t.map(|_| Instant::now()), Stage::IoDevRead));
                 }
-                Req::Write { off, buf, tx } => {
+                Req::Write { off, buf, tx, t } => {
                     next_tag += 1;
+                    lat::record(Stage::IoQueued, t);
                     q.submit(next_tag, Op::Write { off, buf })?;
-                    waiters.insert(next_tag, Waiter::Buf(tx));
+                    waiters.insert(next_tag, (Waiter::Buf(tx), t.map(|_| Instant::now()), Stage::IoDevWrite));
                 }
                 // Group commit: collect flush requests; one device flush
                 // answers all of them.
-                Req::Flush { tx } => flush_next.push(tx),
+                Req::Flush { tx, t } => {
+                    flush_queued = flush_queued.or(t);
+                    flush_next.push(tx)
+                }
             }
         }
         // Requests that arrive while a flush is in flight may cover writes
         // that finished *after* it was issued, so they wait for the next one.
         if !flush_inflight && !flush_next.is_empty() && q.inflight() < q.capacity() {
             next_tag += 1;
+            lat::record(Stage::IoQueued, flush_queued.take());
             q.submit(next_tag, Op::Flush)?;
             stats.device_flushes.fetch_add(1, Ordering::Relaxed);
-            waiters.insert(next_tag, Waiter::Flush(std::mem::take(&mut flush_next)));
+            waiters.insert(next_tag, (Waiter::Flush(std::mem::take(&mut flush_next)), lat::start(), Stage::IoDevFlush));
             flush_inflight = true;
         }
 
@@ -638,7 +655,11 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
         }
 
         for c in done.drain(..) {
-            match waiters.remove(&c.tag) {
+            let w = waiters.remove(&c.tag).map(|(w, t, stage)| {
+                lat::record(stage, t);
+                w
+            });
+            match w {
                 Some(Waiter::Buf(tx)) => {
                     let _ = tx.send((c.result, c.buf.expect("read/write returns its buffer")));
                 }
