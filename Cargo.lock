@@ -2089,6 +2089,7 @@ dependencies = [
  "owfs-manager",
  "owfs-meta",
  "owfs-volume",
+ "owfs-wire",
  "serde",
  "serde_json",
  "tempfile",
@@ -2162,6 +2163,7 @@ dependencies = [
 name = "owfs-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "thiserror 2.0.21",
 ]
