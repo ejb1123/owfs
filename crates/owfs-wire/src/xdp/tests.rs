@@ -215,3 +215,153 @@ fn owx_messages_both_ways_over_af_xdp() {
     assert!(got_b == to_b, "a→b: {} of 40 messages, or contents differ", got_b.len());
     assert!(got_a == to_a, "b→a: {} of 40 messages, or contents differ", got_a.len());
 }
+
+// ------------------------------------------------ owx requests (step 3)
+
+use super::client::ClientConn;
+use super::endpoint::EndpointConfig;
+use super::server::Server;
+use crate::{Backend, Op, Status, RANGE_BLOCK};
+use owfs_core::{ChunkId, StripeId};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+#[derive(Clone, Default)]
+struct Mem(Arc<Mutex<HashMap<(u64, u64, u64, u8), Vec<u8>>>>);
+
+fn key(c: &ChunkId) -> (u64, u64, u64, u8) {
+    (c.stripe.inode, c.stripe.stripe, c.version, c.index)
+}
+
+impl Backend for Mem {
+    async fn put(&self, id: ChunkId, data: Vec<u8>) -> Status {
+        self.0.lock().unwrap().insert(key(&id), data);
+        Status::Ok
+    }
+    async fn get(&self, id: ChunkId) -> Result<Vec<u8>, Status> {
+        if id.index % 3 == 0 {
+            tokio::time::sleep(Duration::from_millis(3)).await; // out-of-order replies
+        }
+        self.0.lock().unwrap().get(&key(&id)).cloned().ok_or(Status::NotFound)
+    }
+    async fn delete(&self, id: ChunkId) -> Status {
+        match self.0.lock().unwrap().remove(&key(&id)) {
+            Some(_) => Status::Ok,
+            None => Status::NotFound,
+        }
+    }
+}
+
+fn cid(i: u64) -> ChunkId {
+    ChunkId { stripe: StripeId { inode: 9, stripe: i }, version: 1, index: (i % 6) as u8 }
+}
+
+fn chunk_data(i: u64) -> Vec<u8> {
+    let len = 1 + (i as usize * 104_729) % (3 << 19); // up to 1.5 MiB
+    (0..len).map(|j| (j as u64 ^ i.wrapping_mul(0x9e37)) as u8).collect()
+}
+
+const PORT: u16 = 7720;
+
+/// An owx chunk server in owx-b until `stop` fires (then the endpoint
+/// closes: CLOSE to every client).
+fn server_b(token: Option<&'static str>, ready: mpsc::Sender<()>, stop: tokio::sync::oneshot::Receiver<()>) -> std::thread::JoinHandle<()> {
+    in_ns(B.0, move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let s = Server::bind(EndpointConfig::new(B.1, B.2.parse().unwrap(), PORT), token).expect("owx server");
+            eprintln!("server: XDP {} on {}", if s.endpoint.native { "native" } else { "generic" }, s.endpoint.local);
+            ready.send(()).unwrap();
+            let tok = token.map(|t| Arc::new(t.to_string()));
+            tokio::select! {
+                r = s.serve(Mem::default(), tok, 8 << 20) => r.unwrap(),
+                _ = stop => {}
+            }
+        });
+    })
+}
+
+fn client_a<T: Send + 'static>(f: impl std::future::Future<Output = T> + Send + 'static) -> T {
+    in_ns(A.0, move || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(f)).join().unwrap()
+}
+
+fn peer() -> SocketAddrV4 {
+    sa(B.2, PORT)
+}
+
+#[test]
+#[ignore = "needs root and scripts/test-xdp.sh's namespaces"]
+fn owx_put_get_range_delete_against_a_chunk_server() {
+    let (rtx, rrx) = mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let srv = server_b(Some("s3cret"), rtx, stop_rx);
+    rrx.recv().unwrap();
+    client_a(async {
+        let denied = ClientConn::connect(peer(), Some("wrong"), Duration::from_secs(2)).await.err().expect("wrong token rejected");
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied, "{denied}");
+        let c = Arc::new(ClientConn::connect(peer(), Some("s3cret"), Duration::from_secs(2)).await.expect("connect"));
+        assert_eq!(c.version, crate::PROTO_MAX);
+        let n = 48u64;
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..n {
+            let c = c.clone();
+            set.spawn(async move { c.request(Op::Put, &cid(i), &chunk_data(i)).await.unwrap().0 });
+        }
+        while let Some(s) = set.join_next().await {
+            assert_eq!(s.unwrap(), Status::Ok);
+        }
+        for i in 0..n {
+            let c = c.clone();
+            set.spawn(async move {
+                let (s, body) = c.request(Op::Get, &cid(i), &[]).await.unwrap();
+                assert_eq!(s, Status::Ok);
+                assert!(body == chunk_data(i), "chunk {i}: {} bytes back", body.len());
+                Status::Ok
+            });
+        }
+        while set.join_next().await.is_some() {}
+        // GET_RANGE: blocks 1..3 of a chunk with at least 3 blocks.
+        let i = (0..n).find(|&i| chunk_data(i).len() >= 4 * RANGE_BLOCK).unwrap();
+        let mut p = 1u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&2u32.to_le_bytes());
+        let (s, body) = c.request(Op::GetRange, &cid(i), &p).await.unwrap();
+        assert_eq!(s, Status::Ok);
+        let rd = crate::parse_range(body).expect("range reply");
+        assert!(rd.into_vec() == chunk_data(i)[RANGE_BLOCK..3 * RANGE_BLOCK]);
+        assert_eq!(c.request(Op::Delete, &cid(0), &[]).await.unwrap().0, Status::Ok);
+        assert_eq!(c.request(Op::Get, &cid(0), &[]).await.unwrap().0, Status::NotFound);
+    });
+    stop_tx.send(()).unwrap();
+    srv.join().unwrap();
+}
+
+#[test]
+#[ignore = "needs root and scripts/test-xdp.sh's namespaces"]
+fn owx_client_sees_the_server_go_away() {
+    let (rtx, rrx) = mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let srv = server_b(None, rtx, stop_rx);
+    rrx.recv().unwrap();
+    let (conn_tx, conn_rx) = mpsc::channel::<()>();
+    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
+    let client = in_ns(A.0, move || {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            let c = ClientConn::connect(peer(), None, Duration::from_secs(2)).await.expect("connect");
+            assert_eq!(c.request(Op::Put, &cid(1), b"x").await.unwrap().0, Status::Ok);
+            conn_tx.send(()).unwrap();
+            stopped_rx.await.unwrap();
+            let t = Instant::now();
+            let r = c.request(Op::Get, &cid(1), &[]).await;
+            assert!(r.is_err(), "request after the server stopped: {r:?}");
+            assert!(!c.alive());
+            t.elapsed()
+        })
+    });
+    conn_rx.recv().unwrap();
+    stop_tx.send(()).unwrap();
+    srv.join().unwrap();
+    std::thread::sleep(Duration::from_millis(100)); // the CLOSE arrives
+    stopped_tx.send(()).unwrap();
+    let took = client.join().unwrap();
+    assert!(took < Duration::from_secs(3), "failed after {took:?} (CLOSE, or dead_after at worst)");
+}

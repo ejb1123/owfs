@@ -161,6 +161,9 @@ pub struct Manager {
     eject_cfg: eject::EjectConfig,
     /// Per volume: its newest epoch while degraded, and since when.
     newest_seen: std::sync::Mutex<HashMap<u64, (u64, Instant)>>,
+    /// Nodes that answered NoSpace to a drain copy this pass: no more drain
+    /// targets until the next pass (the cleaner may free space meanwhile).
+    drain_full: std::sync::Mutex<HashSet<u32>>,
 }
 
 impl Manager {
@@ -181,6 +184,7 @@ impl Manager {
             eject: Default::default(),
             eject_cfg: Default::default(),
             newest_seen: Default::default(),
+            drain_full: Default::default(),
         })
     }
 

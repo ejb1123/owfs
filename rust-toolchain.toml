@@ -1,0 +1,8 @@
+# The Rust release every build uses: developers (rustup reads this file),
+# GitHub Actions and the Nix flake (rust-overlay reads it too). Pinned so a
+# new stable's lints can't turn CI red by themselves; raise it on purpose,
+# fixing what the new clippy finds in the same commit.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

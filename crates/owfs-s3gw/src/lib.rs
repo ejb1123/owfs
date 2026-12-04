@@ -614,9 +614,8 @@ impl<V: Vfs> S3 for Gateway<V> {
         keys::parse(&i.key).map_err(key_err)?;
         if i.if_match.is_some() || i.if_none_match.is_some() {
             let existing = self.object(&c, b, &i.key).await.ok();
-            match (&i.if_none_match, &existing) {
-                (Some(ETagCondition::Any), Some(_)) => return Err(s3_error!(PreconditionFailed)),
-                _ => {}
+            if let (Some(ETagCondition::Any), Some(_)) = (&i.if_none_match, &existing) {
+                return Err(s3_error!(PreconditionFailed));
             }
             if let Some(cond) = &i.if_match {
                 let Some(a) = &existing else { return Err(s3_error!(NoSuchKey)) };
@@ -1099,7 +1098,7 @@ impl<V: Vfs> S3 for Gateway<V> {
             upload_id: Some(i.upload_id.clone()),
             max_parts: Some(max as i32),
             is_truncated: Some(truncated),
-            part_number_marker: i.part_number_marker.clone(),
+            part_number_marker: i.part_number_marker,
             next_part_number_marker: truncated.then(|| all.last().map(|x| x.0)).flatten(),
             parts: Some(parts),
             ..Default::default()

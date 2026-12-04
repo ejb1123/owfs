@@ -191,7 +191,7 @@ impl Controller for ControllerService {
         }
         let vol = owfs_name(name);
         let _g = self.locks.try_lock(&vol)?;
-        let range = r.capacity_range.clone().unwrap_or_default();
+        let range = r.capacity_range.unwrap_or_default();
 
         // Where the data comes from: (source inode, snapshot name, source size).
         enum Src {

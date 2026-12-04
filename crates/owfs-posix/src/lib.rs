@@ -404,6 +404,12 @@ impl PosixFs {
     }
 
     async fn mknode(&self, c: &Caller, parent: u64, name: &str, kind: Kind, mode: u32, rdev: u64, target: Option<String>) -> Result<Attr> {
+        let i = self.mknode_inode(c, parent, name, kind, mode, rdev, target).await?;
+        Ok(self.attr_of(&i).await)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mknode_inode(&self, c: &Caller, parent: u64, name: &str, kind: Kind, mode: u32, rdev: u64, target: Option<String>) -> Result<Inode> {
         check_len(name)?;
         self.check_create(c, parent).await?;
         let i = if self.posix {
@@ -427,8 +433,7 @@ impl PosixFs {
                 _ => return Err(Errno::EOPNOTSUPP),
             }
         };
-        let i = i.ok_or(Errno::EIO)?;
-        Ok(self.attr_of(&i).await)
+        i.ok_or(Errno::EIO)
     }
 
     pub async fn mkdir(&self, c: &Caller, parent: u64, name: &str, mode: u32) -> Result<Attr> {
@@ -464,10 +469,10 @@ impl PosixFs {
     /// Create and open a regular file. `excl`: fail if it exists (O_EXCL);
     /// otherwise an existing file is opened (with `flags`' O_TRUNC).
     pub async fn create(&self, c: &Caller, parent: u64, name: &str, mode: u32, flags: i32, excl: bool) -> Result<(Attr, Handle)> {
-        match self.mknode(c, parent, name, Kind::File, mode, 0, None).await {
-            Ok(a) => {
-                let h = self.open_inner(a.ino, flags & !libc::O_TRUNC).await?;
-                Ok((a, h))
+        match self.mknode_inode(c, parent, name, Kind::File, mode, 0, None).await {
+            Ok(i) => {
+                let h = self.open_inner(i.ino, flags & !libc::O_TRUNC, Some(&i)).await?;
+                Ok((self.attr_of(&i).await, h))
             }
             Err(Errno::EEXIST) if !excl => {
                 let a = self.lookup(c, parent, name).await?;
@@ -664,7 +669,7 @@ impl PosixFs {
         if temp {
             self.drop_if_unused(ino).await;
         }
-        Ok(r?)
+        r
     }
 
     // ----------------------------------------------------------- xattrs
@@ -716,7 +721,7 @@ impl PosixFs {
     /// this call (drop it with `drop_if_unused`).
     /// Open the data of file `ino` (packed or striped).
     pub(crate) async fn open_data(&self, ino: u64) -> Result<FileData> {
-        FileData::open(&self.meta, &self.data, self.packer.as_ref(), ino, self.opts.max_dirty).await
+        FileData::open(&self.meta, &self.data, self.packer.as_ref(), ino, self.opts.max_dirty, None).await
     }
 
     /// Whether `ino` is open (or cached) packed; None if not open here.
@@ -752,7 +757,10 @@ impl PosixFs {
         }
     }
 
-    async fn open_inner(&self, ino: u64, flags: i32) -> Result<Handle> {
+    /// `known`: the inode as the caller just fetched it. Only used without
+    /// cache grants: with them, what we load must be read after the grant.
+    async fn open_inner(&self, ino: u64, flags: i32, known: Option<&Inode>) -> Result<Handle> {
+        let known = if self.caching.load(Ordering::Relaxed) { None } else { known };
         let mut files = self.files.lock().await;
         match files.get_mut(&ino) {
             Some(f) if f.opens == 0 => {
@@ -778,9 +786,13 @@ impl PosixFs {
                 drop(files);
                 // Grant first, so what we load is covered by it.
                 let grant = self.acquire_read_grant(ino).await;
-                let mut cache = self.open_data(ino).await?;
+                let mut cache = FileData::open(&self.meta, &self.data, self.packer.as_ref(), ino, self.opts.max_dirty, known).await?;
                 cache.set_refetch(self.ungranted(grant.is_some()));
-                let change = Arc::new(AtomicU64::new(self.inode(ino).await?.posix.change));
+                let change = match known {
+                    Some(i) => i.posix.change,
+                    None => self.inode(ino).await?.posix.change,
+                };
+                let change = Arc::new(AtomicU64::new(change));
                 let mut files = self.files.lock().await;
                 match files.get_mut(&ino) {
                     Some(f) => f.opens += 1, // a concurrent open won
@@ -838,7 +850,7 @@ impl PosixFs {
             perm::check(c, &i, want)?;
         }
         match i.kind {
-            Kind::File => self.open_inner(ino, flags).await,
+            Kind::File => self.open_inner(ino, flags, Some(&i)).await,
             Kind::Dir if acc != libc::O_RDONLY => Err(Errno::EISDIR),
             _ => {
                 let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
@@ -893,7 +905,7 @@ impl PosixFs {
         if off >= size {
             return Ok(vec![]);
         }
-        Ok(c.read(off, (len as u64).min(size - off)).await?)
+        c.read(off, (len as u64).min(size - off)).await
     }
 
     /// Write at `off` (with O_APPEND: at the end). Buffered until `commit`,

@@ -1100,13 +1100,13 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 None => vols.default_volume_layout(&name).await?,
             };
             if reduce.given() && layout != owfs_volume::volume::VolumeLayout::Segments {
-                return Err(VolumeError::Invalid("--compress/--unit/--zeros/--dedup need --layout segments".into()).into());
+                return Err(VolumeError::Invalid("--compress/--unit/--zeros/--dedup need --layout segments".into()));
             }
             let mut v = vols.create_opts(&name, size, ec.options(layout, encrypt)).await?;
             if reduce.given() {
                 if let Err(e) = vols.set_reduce(&name, reduce.to_reduce()).await {
                     let _ = vols.delete(&name).await;
-                    return Err(e.into());
+                    return Err(e);
                 }
                 v.reduce = Some(reduce.to_reduce());
             }
@@ -1126,7 +1126,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             let names = match name {
                 Some(n) => vec![n],
                 None if kek => vols.list().await?.into_iter().filter(|v| !v.key_gens.is_empty()).map(|v| v.name).collect(),
-                None => return Err(VolumeError::Invalid("give a volume name (only --kek rekeys every volume)".into()).into()),
+                None => return Err(VolumeError::Invalid("give a volume name (only --kek rekeys every volume)".into())),
             };
             for n in names {
                 let v = vols.rekey(&n, kek).await?;

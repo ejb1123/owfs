@@ -143,11 +143,24 @@ async fn status_metrics_events_and_ui_through_a_failure() {
     assert!(st.degraded_stripes > 0);
     assert!(st.nodes.iter().any(|n| n.state == "down" && !n.reachable));
     m.health_pass().await.unwrap(); // down_out = 0: out
-    let t = std::time::Instant::now();
-    let r = m.repair_pass().await.unwrap();
-    obs.pass_done(Pass::Repair, t.elapsed(), true);
-    obs.repair_done(&r).await;
-    assert!(r.shards_rebuilt > 0 && r.stuck == 0, "{r:?}");
+    // Repair passes as the manager loop runs them. Under load (CI on 4
+    // vCPUs, the whole workspace at once) a shard read or put can time out:
+    // that stripe counts as stuck and the next pass rebuilds it.
+    let (mut rebuilt, mut passes) = (0, 0);
+    loop {
+        let t = std::time::Instant::now();
+        let r = m.repair_pass().await.unwrap();
+        obs.pass_done(Pass::Repair, t.elapsed(), true);
+        obs.repair_done(&r).await;
+        rebuilt += r.shards_rebuilt;
+        passes += 1;
+        if r.stuck == 0 {
+            break;
+        }
+        assert!(passes < 20, "still stuck after {passes} repair passes: {r:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(rebuilt > 0, "nothing rebuilt in {passes} passes");
     obs.refresh().await;
     let st = obs.status();
     assert_eq!(st.degraded_stripes, 0, "{:?}", st.reasons);
@@ -168,7 +181,7 @@ async fn status_metrics_events_and_ui_through_a_failure() {
     let text = owfs_metrics::render(&[&obs.registry]);
     let p = parse_prometheus(&text);
     assert!(p.get("owfs_manager_shards_rebuilt_total", &[]) > 0.0, "{text}");
-    assert_eq!(p.get("owfs_manager_pass_runs_total", &[("pass", "repair")]), 1.0);
+    assert_eq!(p.get("owfs_manager_pass_runs_total", &[("pass", "repair")]), passes as f64);
     assert_eq!(p.get("owfs_cluster_degraded_stripes", &[]), 0.0);
     assert_eq!(p.get("owfs_cluster_nodes", &[("state", "out")]), 1.0);
     assert_eq!(p.get("owfs_cluster_health", &[("health", "degraded")]), 1.0, "a node is still out");

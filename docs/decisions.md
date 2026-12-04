@@ -387,6 +387,25 @@ because the manager never moves a newest epoch and a skewed one stays one
 server failure from unavailable. Availability first: if the cap can't meet
 the write quorum, the old unconstrained choice is used.
 
+### 2026-12-03 — Segment cleaner: concurrent relocation, frees behind checkpoints, space-driven pacing
+The v1 cleaner ran inside the lease tick with the cache locked
+exclusively, one epoch per 3.3 s tick (~15 MiB/s of log at 3+2 / 64 KiB),
+so sustained random writes outran it and guest I/O stalled during every
+pass. It now runs as its own task, holding the cache lock shared and only
+per batch. Relocation is made safe against concurrent writes by a check at
+insertion (map still points at the copy read, nothing newer pending, cut or
+zeroed) instead of by excluding writers; relocated blocks get segments of
+their own, so log order still puts later guest writes after them.
+Rejected: skipping the checkpoint before `EpochFree` (looked safe for data
+blocks since replay ends at the newest copy, but TRIM holes exist only in
+the map: replaying from an older checkpoint past a freed hole segment
+resurrects the data under it). Frees wait for a checkpoint instead, and
+checkpoints are paced by map size, not by segment count. Pacing reads
+cluster free space from the chunk servers, not a per-volume budget: space
+is shared, and the cleaner should cost nothing while there's plenty.
+Victim choice is LFS cost-benefit; age is measured in epochs (a log
+position), not wall time, so it needs no new metadata.
+
 ### 2026-12-03 — SPDK: a C shim, static whole-archive linking, a feature on the chunk server
 The SPDK backend (K2) is crate `owfs-spdk` behind feature `spdk`, plugged
 into the existing `IoEngine` as one more `IoQueue` through a new
@@ -413,6 +432,27 @@ the stop from its own process and waits for the server to write back and
 exit; on SIGTERM the server starts a helper process (`owfs-ublk stop-dev N`)
 and keeps serving until its queues abort; nobody SIGKILLs a server; a tag
 never drops a request it holds. Test: `scripts/stress-ublk-unmap.sh`.
+
+### 2026-12-04 — CI: pinned toolchain, curated clippy allows, fmt report-only
+GitHub Actions and `nix flake check` gate on clippy `-D warnings`, which
+is only stable if the compiler is: `rust-toolchain.toml` pins 1.100.1 for
+everyone (rustup, CI, the flake). Lints that are style preferences in this
+code base (type_complexity, manual_is_multiple_of, unnecessary_cast needed
+for macOS's u16 mode_t, ...) are allowed in one file,
+`scripts/ci/clippy-allow.txt`, read by both CI paths. A
+`[workspace.lints]` table would have meant editing all 25 crates' manifests
+while 22 agents work on them. Findings that could hide bugs were fixed
+(never_loop, if_same_then_else, ...). rustfmt is report-only by the user's
+decision: the tree was never formatted (3,314 hunks), and a reformat would
+conflict with every open branch.
+
+### 2026-12-04 — No .deb from Nix; release .debs on Debian 12, static on Alpine
+A Nix-built binary links against /nix/store glibc; patching the interpreter
+still leaves symbol versions newer than Debian 12's glibc 2.36. The release
+workflow builds the `.deb`s in `debian:bookworm` (oldest target: Proxmox
+VE 8) and static binaries natively on Alpine (musl with kernel headers;
+Ubuntu's musl-tools lacks them for the rdma-core shim). Static binaries
+can't dlopen rdma-core, so they're TCP-only. The `.deb`s are the RDMA build.
 
 ### 2026-12-03 — Latency stages: fixed histograms, not tracing spans
 Per-request timing uses `owfs_core::lat`: a fixed enum of stages, each a
@@ -459,6 +499,22 @@ for up to one back-off (≤ 10 s); its shards are read degraded meanwhile.
 Reads get a shorter timeout (3 s) than writes (10 s), because a reader can
 fall back to other shards. A put may legitimately wait behind a group commit
 on a loaded drive.
+
+### 2026-12-04 — Cleaner frees victims a checkpoint already covers; writes paced by a budget
+At 85% fill, freeing behind a checkpoint per batch cost as much space as
+cleaning won back: a randomly overwritten map is ~40 B per 4k block
+(20–50 MB per dump) and victims are ~87% live. A victim older than the
+latest checkpoint's epoch needs no new one: that map holds its holes,
+replay starts after it, and its live blocks were relocated and checked
+empty. Those are freed every cleaner step; newer victims wait for a
+checkpoint until their net gain covers two dumps. Guest writes near full
+are metered by a per-poll budget (free above 5% + two checkpoints) rather
+than an open/closed gate with hysteresis: the band starved writes for
+seconds, then released them in bursts. Free space is the fullest node's:
+every epoch puts a shard on each of its nodes. Rejected: re-emitting a
+victim's still-valid holes into the log so any victim can be freed without
+a checkpoint (needs summary reads of every victim segment, even empty
+ones; the age-first victim order makes it unnecessary in practice).
 
 ### 2026-12-04 — Placement by L3 domain; polling modes stay opt-in
 Small-I/O CPU is dominated by tokio-worker hops, not the I/O driver (qd1

@@ -228,7 +228,7 @@ async fn data_close_to_open_between_clients() {
     let (a, b) = (fs(&c).await, fs(&c).await);
     let r = root();
     let (f, h) = a.create(&r, ROOT, "f", 0o644, libc::O_RDWR, true).await.unwrap();
-    let data: Vec<u8> = (0..200_000u32).map(|i| (i * 7 >> 3) as u8).collect();
+    let data: Vec<u8> = (0..200_000u32).map(|i| ((i * 7) >> 3) as u8).collect();
     let w = a.write(h, 0, &data).await.unwrap();
     assert_eq!(w.size, data.len() as u64);
     let committed = a.commit(h).await.unwrap();

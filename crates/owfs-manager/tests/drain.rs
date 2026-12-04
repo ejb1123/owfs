@@ -205,3 +205,53 @@ async fn drain_keeps_enough_nodes_for_a_stripe() {
     let check = owfs_volume::nodeadmin::drain_check(&meta, 0).await.unwrap();
     assert!(check.errors.is_empty(), "{check:?}");
 }
+
+/// Regression (chaos eject data loss, 2026-12-04): the epoch-shard copy
+/// used to stop at the first segment the source couldn't return and then
+/// commit the move, so every later segment silently lost that shard. A gap
+/// on the draining node must stay a gap, and everything after it must move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn epoch_drain_copies_past_a_gap() {
+    let c = Cluster::start(8).await;
+    let meta = c.meta();
+    let sv = meta.create(ROOT, "segvol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.seg_init(sv).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino: sv, size: Some(8 << 20), ..Default::default() }).await.unwrap();
+    let a = sample(2 << 20, 7);
+    let mut w = c.segvol(sv, true).await;
+    w.write(0, &a).await.unwrap();
+    w.flush().await.unwrap();
+    w.checkpoint().await.unwrap();
+    drop(w);
+    // A second writer seals the first epoch.
+    let w = c.segvol(sv, true).await;
+    w.write(4 << 20, &sample(100_000, 8)).await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+
+    let seg = meta.inode(sv).await.unwrap().seg.unwrap();
+    let (epoch, nodes) = seg.epochs[0].clone();
+    let last = seg.sealed.iter().find(|(e, _)| *e == epoch).map(|(_, l)| *l).expect("first epoch sealed");
+    assert!(last >= 4, "need a few segments, got {last}");
+    let victim = nodes[0];
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let chunk = |s: u64| owfs_core::ChunkId { stripe: owfs_core::StripeId { inode: sv, stripe: owfs_meta::fs::SEG_STRIPE | epoch }, version: s, index: 0 };
+    // Segment 2 never made it to the victim (a degraded write).
+    dc.delete_shard(victim, &chunk(2)).await;
+    assert!(dc.get_raw(victim, &chunk(2)).await.is_none() && dc.get_raw(victim, &chunk(3)).await.is_some());
+
+    meta.set_node_drain(victim, true).await.unwrap();
+    let mut m = c.manager().await;
+    for _ in 0..10 {
+        if m.drain_pass().await.unwrap().remaining == 0 {
+            break;
+        }
+    }
+    let now = meta.inode(sv).await.unwrap().seg.unwrap().epochs.into_iter().find(|(e, _)| *e == epoch).unwrap().1;
+    let dst = now[0];
+    assert_ne!(dst, victim, "shard 0 of the epoch moved");
+    assert!(dc.get_raw(dst, &chunk(2)).await.is_none(), "the gap stays a gap");
+    for s in (1..=last).filter(|s| *s != 2) {
+        assert!(dc.get_raw(dst, &chunk(s)).await.is_some(), "segment {s} of {last} not copied past the gap");
+    }
+}
