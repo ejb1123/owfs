@@ -298,3 +298,50 @@ Reading: the transport matters for large I/O. Small random I/O is the same
 on every path, so the limit there is owfs itself: a 4 KiB read fetches whole
 64 KiB chunks, and random 4 KiB writes rewrite whole stripes. Fixes: partial
 chunk reads, then 4 KiB redirect-on-write placement (roadmap #7).
+
+## ublk write-back vs write-through (W11, 2026-12-04)
+
+`owfs-ublk map --write-through` vs the default (volatile write cache, the
+kernel sends FLUSH/FUA). Throwaway cluster on the dev server
+(`scripts/bench-cpu-rdma.sh 4`: 5 chunk servers on tmpfs images, 3+2, 64 KiB
+chunks, RDMA on rocep65s0f0), 4 volumes, fio direct io_uring, SIZE=2G; QD1 rows
+on one volume. CPU-s/GiB covers the ublk servers plus the chunk servers.
+Branch rdma at a090318 (phase2 9ebdf01 + W11). Stripes' Session-side W11 is not
+merged yet, so write-through here is the ublk side: every write goes to the
+session as FUA.
+
+| Segment volumes | write-back | write-through |
+|---|---|---|
+| seq write 1M qd32 | 0.68 GiB/s, 5.6 CPU-s/GiB | 0.66 GiB/s, 5.6 |
+| seq read 1M qd32 | 6.23 GiB/s | 5.71 GiB/s |
+| rand write 4k qd1 | 29.5k IOPS, 30 µs, 13.7 CPU-s/GiB | 5.8k IOPS, 166 µs, 146 |
+| rand write 4k qd64 | 455k IOPS (1.74 GiB/s), 9.1 CPU-s/GiB | 76k IOPS (0.29 GiB/s), 49.6 |
+| rand read 4k qd1 / qd64 | 93 µs / 348k IOPS | 90 µs / 360k IOPS |
+
+| Stripe volumes | write-back | write-through |
+|---|---|---|
+| seq write 1M qd32 | 0.67 GiB/s, 6.3 CPU-s/GiB | 0.42 GiB/s, 10.7 |
+| seq read 1M qd32 | 3.68 GiB/s | 3.44 GiB/s |
+| rand write 4k qd1 | 3.8k IOPS, 259 µs | 2.4k IOPS, 416 µs |
+| rand write 4k qd64 | 9.8k IOPS, 436 CPU-s/GiB | 5.6k IOPS, 558 CPU-s/GiB |
+| rand read 4k qd1 / qd64 | 85 µs / 372k IOPS | 87 µs / 376k IOPS |
+
+Reading:
+- Reads don't change. Large sequential writes cost little on segments
+  (1 MiB writes fill segments anyway) and about 40% on stripes.
+- Small writes pay one durable round trip each: segment write-through at qd1
+  is 166 µs (vs 30 µs buffered), and at qd64 a sixth of write-back's IOPS. The
+  chunk servers' CPU per GiB rises 10× because every 4 KiB FUA write becomes
+  its own small segment write. Group commit of concurrent FUA writes (stripes'
+  WAL group commit, the same idea for the segment log) is where this improves.
+- Stripe random writes are slow in both modes (read-modify-write of whole
+  stripes, about 440 CPU-s/GiB even buffered). That's the stripe layout, not
+  write-through.
+- Sequential writes at 0.68 GiB/s are the tmpfs/64 KiB-chunk throwaway
+  cluster's limit with 4 volumes, the same in both modes; compare with the
+  live cluster's rows above, not with this table.
+- Run with chunk server images ≥ 24G (the script's default). With 12G the
+  write-back qd64 run filled the cluster (26 GiB in 15 s). Segment write-back
+  then retried forever ("only 0 of 4 required shards were written",
+  new epoch, repeat) instead of failing the writes, and its ublk servers
+  couldn't finish their write-back to unmap.
