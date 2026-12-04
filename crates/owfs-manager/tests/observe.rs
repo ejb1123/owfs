@@ -126,6 +126,9 @@ async fn status_metrics_events_and_ui_through_a_failure() {
     c.write_file("b", &vec![9u8; 600_000]).await;
     obs.refresh().await;
     assert!(obs.status().write_bps > 0.0);
+    let lat = obs.node_latency();
+    assert_eq!(lat.len(), 7, "{lat:?}");
+    assert!(lat.iter().any(|n| n.ops > 0 && n.write_p99.is_some()), "{lat:?}");
 
     // A node fails: down (event from the metadata service), degraded,
     // rebuild start; then out, repaired, rebuild done.

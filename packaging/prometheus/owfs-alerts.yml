@@ -161,6 +161,20 @@ groups:
         annotations:
           summary: "p99 I/O latency of volume {{ $labels.volume }} is {{ $value | humanizeDuration }}"
 
+      - alert: OwfsReaderRefreshFailing
+        expr: sum by (instance, volume) (increase(owfs_reader_refresh_failures_total[5m])) > 3
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Reader of volume {{ $labels.volume }} on {{ $labels.instance }} can't refresh its view"
+          description: "Past READER_STALE_MAX (5 s) since the last successful refresh its reads fail with EIO. Check the metadata service from that host."
+
+      - alert: OwfsReaderStaleReadsRefused
+        expr: sum by (instance, volume) (increase(owfs_reader_stale_reads_refused_total[5m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Reader of volume {{ $labels.volume }} on {{ $labels.instance }} refused reads: view too old"
+
       - alert: OwfsRdmaFallback
         expr: increase(owfs_rdma_tcp_fallbacks_total[15m]) > 0
         labels: { severity: info }
