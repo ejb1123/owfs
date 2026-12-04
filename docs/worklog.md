@@ -865,7 +865,10 @@ load). Leases, round 3: a leader change during a renewal holds (2d); a
 renewal held up past a takeover was re-granted with a new generation that
 `WriteLease::renew` ignored, so a segment writer acknowledged into an epoch
 the takeover had sealed (2e, fixed in session.rs: a renewal with a new
-generation drops the lease).
+generation drops the lease). Under CPU load (`scripts/chaos/loop-test.sh`)
+2d also showed handover starvation: a busy writer re-took the lease it had just
+handed over before the asker polled again (fixed server-side by metashard's
+handover reservation).
 **Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
 new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
 in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from

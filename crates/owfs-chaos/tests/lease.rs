@@ -215,12 +215,15 @@ async fn leader_change_mid_renewal_keeps_one_writer() {
 
         // A: keeps writing for 20 s across the leader change, then closes.
         let mut a_ops = Vec::new();
+        let mut a_log = Vec::new(); // (invoke ms, complete ms, error)
         let mut v = 1;
         while t0.elapsed() < Duration::from_secs(20) {
             v += 1;
             let inv = Instant::now();
             let r = on(&a, &sa, move |s| async move { s.write(0, &block(1, 0, v, 1), true).await }).await;
-            a_ops.push((inv, Instant::now(), v, 1u32, r.is_ok()));
+            let done = Instant::now();
+            a_log.push((inv.duration_since(t0).as_millis(), done.duration_since(t0).as_millis(), r.as_ref().err().map(|e| e.to_string())));
+            a_ops.push((inv, done, v, 1u32, r.is_ok()));
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         on(&a, &sa, |s| async move { s.close().await }).await;
@@ -236,7 +239,13 @@ async fn leader_change_mid_renewal_keeps_one_writer() {
         let slow = |ops: &Vec<(Instant, Instant, u64, u32, bool)>| ops.iter().filter(|o| o.1 - o.0 > Duration::from_millis(1000)).count();
         let longest = |ops: &Vec<(Instant, Instant, u64, u32, bool)>| ops.iter().map(|o| (o.1 - o.0).as_millis()).max();
         eprintln!("{layout:?}: writes over 1 s: A {} (longest {:?} ms), B {} (longest {:?} ms)", slow(&a_ops), longest(&a_ops), slow(&b_ops), longest(&b_ops));
-        assert!(a_ops.iter().any(|o| o.4 && o.0.duration_since(t0) > Duration::from_secs(5)), "{layout:?}: A lost the lease for good over a leader change while renewing");
+        if !a_ops.iter().any(|o| o.4 && o.0.duration_since(t0) > Duration::from_secs(5)) {
+            for (i, d, e) in &a_log {
+                eprintln!("{layout:?}:   A write {i}..{d} ms: {}", e.as_deref().unwrap_or("ok"));
+            }
+            let b_first = b_ops.iter().find(|o| o.4).map(|o| ms(o.1));
+            panic!("{layout:?}: A acknowledged nothing it started after 5 s (B's first ack at {b_first:?} ms): locked out after a leader change mid-renewal");
+        }
         assert!(b_ops.iter().any(|o| o.4 && o.0 > a_closed), "{layout:?}: B never wrote after A closed");
 
         let c = Session::open(&vols, "v", 16).await.unwrap();
