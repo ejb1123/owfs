@@ -9,6 +9,7 @@
 # lease release) and exits, and the data reads back the same through a
 # process-per-volume map afterwards. A map with no daemon still works.
 #   scripts/remote.sh bench 'cargo build --release -q -p owfs-volume -p owfs-chunkserver -p owfs-meta && sudo scripts/test-ublk-host.sh'
+# Per-core mode: sudo OWFS_UBLK_HOST_CORES=4 scripts/test-ublk-host.sh (the daemon inherits the env).
 set -euo pipefail
 BIN=${BIN:-$PWD/target/release}
 W=/dev/shm/owfs-test-ublk-host

@@ -2,6 +2,20 @@
 
 ## 2026-12-04
 
+**`owfs-ublk host` (poll agent, round 3, with rdma's agreement):** one
+process serving every volume on a host (`crates/owfs-volume/src/ublk_host.rs`;
+ublk.rs split into `serve` + `run_device`). `map` hands volumes to it over a
+root-only socket and falls back to a process of its own without one;
+`unmap` waits for the device's write-back; `list` names hosted exports;
+SIGTERM unmaps all. Per-core runtimes (`OWFS_UBLK_HOST_CORES`), per-device
+clients by default. `run_req` now boxes the session's request future (the
+spawn copied all of it: 14% of the daemon's CPU). Measured against a process
+per volume (benchmarks.md): not better overall, so opt-in. Found on the way:
+hedged reads cost about half of 4k qd64 read IOPS right after random writes
+(posted to readpath). Tests: unit tests for protocol, socket, list/wait,
+placement, future size; `scripts/test-ublk-host.sh` with real ublk devices
+in both runtime modes.
+
 **Client-side small I/O (poll agent, round 2):** profiled owfs-ublk at
 qd1 (63% kernel: sleeps and wakeups, three per read) and measured the
 client's thread counts, RDMA completion modes and connections

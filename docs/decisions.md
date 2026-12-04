@@ -592,6 +592,23 @@ without the single-volume cap). Client RDMA completion spinning and a
 dedicated completion thread were both worse than handling completions on the
 worker, so `OWFS_RDMA_SPIN` stays off for clients.
 
+### 2026-12-04 — `owfs-ublk host` stays opt-in; per-core runtimes, per-device clients
+One process serving every volume on a host was meant to keep round 2's
+single-worker CPU savings without capping a lone volume. A shared
+multi-thread runtime doesn't: work stealing across all volumes made it
+slower than a process per volume. Per-core single-threaded runtimes do
+better (10–15% less client CPU at qd1, 14–29% more for a lone volume's
+reads) but lose 10–20% of 4k read IOPS at qd16 with 8 volumes and 40% of a
+lone volume's large writes (one segment writer per volume runs on one
+core). Requests stay on their queue's core and spill only when it has 8
+more in flight than the next: spilling on any difference (or round robin)
+cost 25% with many volumes; never spilling capped a lone volume to one
+core, since one submitting CPU means one ublk queue. Clients are per
+device by default: sharing them cost 9–10%. So the daemon is opt-in
+(`owfs-ublk host`, `OWFS_UBLK_HOST_CORES`), `map` without it is unchanged,
+and the next steps are segment builds off the async thread (seglog write
+side) and a hedge budget for reads.
+
 ### 2026-12-04 — Segment writes return at quorum plus a grace period (reduce)
 failbench showed a 4k FUA write on a segment volume waiting 10.1 s when one
 chunk server went silent: `put_segment` joined all `k + m` shard puts, so

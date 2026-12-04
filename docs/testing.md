@@ -203,6 +203,9 @@ compares TCP and owx on the same veth pair with `wirebench`.
 
 Never `kill -9` an `owfs-ublk map` server. Stop it with `owfs-ublk unmap
 <dev>`, which escalates and deletes the device if the server is dead or stuck.
+The same holds for an `owfs-ublk host` daemon (it serves several devices):
+unmap its devices one by one, or SIGTERM it to unmap them all.
+`scripts/test-ublk-host.sh` tests it with real devices (exclusive run).
 A ublk device without a server can wedge the kernel (udev, `sync`, shutdown).
 On 2026-12-03 that took a forced reboot of the dev server. Check with
 `owfs-ublk list` and `ls /dev/ublkb*` after tests.

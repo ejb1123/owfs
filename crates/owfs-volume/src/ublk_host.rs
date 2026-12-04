@@ -2,16 +2,21 @@
 //! mapped on this host (WEKA's per-host frontend), instead of a process and
 //! a runtime per volume.
 //!
-//! Why: CPU per I/O falls when the client's threads stay busy. With 8 volumes
-//! on 32 CPUs, 1 worker per volume process instead of 4 cut client CPU per
-//! I/O by 18–40%, but caps a lone volume (85k instead of 133k 4k reads).
-//! A shared runtime sized to the host gets both (docs/benchmarks.md
-//! "Small I/O", decisions.md).
+//! Why: with 8 volumes on 32 CPUs, 1 worker per volume process instead of 4
+//! cut client CPU per I/O by 18–40%, but capped a lone volume (85k instead
+//! of 133k 4k reads). One process for the host was meant to get both. As
+//! measured (docs/benchmarks.md "Small I/O", decisions.md), it doesn't yet:
+//! a shared multi-thread runtime is slower than processes (work stealing
+//! across all volumes); per-core runtimes (`OWFS_UBLK_HOST_CORES`) save
+//! 10–15% client CPU at qd1 and serve a lone volume's reads 14–29% better,
+//! but give up 10–20% of 4k read IOPS at qd16 with 8 volumes and 40% of a
+//! lone volume's 1 MiB writes (its segment writer builds on one core). So
+//! it stays opt-in; a volume process per volume is the default.
 //!
 //! What's shared: the runtime (`OWFS_THREADS` workers, placed by
-//! `OWFS_CPUS`/`OWFS_PIN`), the metadata and data clients per metadata URL
-//! and filesystem (so one wire client per chunk server for all volumes), the
-//! metrics exporter. What stays per device (`ublk::run_device`): the
+//! `OWFS_CPUS`/`OWFS_PIN`; or `OWFS_UBLK_HOST_CORES=N` single-threaded
+//! per-core runtimes) and the metrics exporter; with `OWFS_UBLK_HOST_SHARE=1`
+//! also the metadata and data clients per metadata URL and filesystem. What stays per device (`ublk::run_device`): the
 //! session, its lease ticker and resize watch, write-through, the ublk
 //! queue threads, and a thread that owns the device. A device that fails
 //! (fenced, lease lost, a panic on its thread or in its tasks) takes no
@@ -56,11 +61,12 @@ pub fn sock_path() -> PathBuf {
     std::env::var_os(SOCK_ENV).filter(|p| !p.is_empty()).map_or_else(|| PathBuf::from(DEFAULT_SOCK), PathBuf::from)
 }
 
-/// `OWFS_UBLK_HOST_SHARE=0`: each device connects clients of its own
-/// (metadata, data, wire connections) instead of sharing them per
-/// metadata URL and filesystem.
+/// `OWFS_UBLK_HOST_SHARE=1`: devices share clients (metadata, data, wire
+/// connections) per metadata URL and filesystem. Default: each device
+/// connects its own, as a volume process does; sharing cost 9–10% of 4k
+/// read IOPS with 8 volumes (fewer, busier connections).
 fn share_clients() -> bool {
-    !matches!(std::env::var("OWFS_UBLK_HOST_SHARE").ok().as_deref().map(str::trim), Some("0" | "off" | "false" | "no"))
+    matches!(std::env::var("OWFS_UBLK_HOST_SHARE").ok().as_deref().map(str::trim), Some("1" | "on" | "true" | "yes"))
 }
 
 fn host_disabled() -> bool {
@@ -217,15 +223,43 @@ struct Threads {
 
 struct Host {
     rt: tokio::runtime::Handle,
+    /// `OWFS_UBLK_HOST_CORES=N`: N single-threaded runtimes, one thread
+    /// each (placed like workers). A device gets `queues` of them in a row
+    /// (round robin over devices); its session lives on the first and its
+    /// requests go round robin over all of them: no work stealing between
+    /// threads, and a lone volume still spreads over several cores even when
+    /// one CPU submits everything. Empty: every device on the shared
+    /// multi-thread runtime.
+    cores: Vec<tokio::runtime::Handle>,
+    next_core: std::sync::atomic::AtomicUsize,
     devices: Mutex<HashMap<i32, Dev>>,
-    /// Clients per (metadata URL, filesystem), shared by their devices.
+    /// Clients per (metadata URL, filesystem), shared by their devices
+    /// (`OWFS_UBLK_HOST_SHARE=1`).
     vols: tokio::sync::Mutex<HashMap<(String, Option<String>), Volumes>>,
     threads: Mutex<Threads>,
 }
 
 impl Host {
-    fn new(rt: tokio::runtime::Handle) -> Arc<Self> {
-        Arc::new(Host { rt, devices: Mutex::default(), vols: tokio::sync::Mutex::default(), threads: Mutex::default() })
+    fn new(rt: tokio::runtime::Handle, cores: Vec<tokio::runtime::Handle>) -> Arc<Self> {
+        Arc::new(Host {
+            rt,
+            cores,
+            next_core: Default::default(),
+            devices: Mutex::default(),
+            vols: tokio::sync::Mutex::default(),
+            threads: Mutex::default(),
+        })
+    }
+
+    /// The device's home runtime and its queues' runtimes.
+    fn place(&self, queues: u16) -> (tokio::runtime::Handle, Vec<tokio::runtime::Handle>) {
+        if self.cores.is_empty() {
+            return (self.rt.clone(), Vec::new());
+        }
+        let n = self.cores.len();
+        let first = self.next_core.fetch_add(queues.max(1) as usize, std::sync::atomic::Ordering::Relaxed);
+        let qs = (0..queues.max(1) as usize).map(|q| self.cores[(first + q) % n].clone()).collect();
+        (self.cores[first % n].clone(), qs)
     }
 
     async fn volumes(&self, meta: &str, fs: Option<&str>) -> Result<Volumes, String> {
@@ -292,7 +326,9 @@ impl Host {
         let stopper: Arc<Mutex<Option<std::process::Child>>> = Arc::default();
         let id_slot = Arc::new(std::sync::atomic::AtomicI32::new(-1));
         let export = opts.export.clone();
+        let (home, queue_rts) = self.place(opts.queues);
         let hooks = DeviceHooks {
+            queue_rts,
             ready: Box::new(move |r| {
                 let _ = tx.send(r);
             }),
@@ -325,7 +361,7 @@ impl Host {
         let handle = std::thread::Builder::new()
             .name("ublk-dev".into())
             .spawn(move || {
-                let rt = host.rt.clone();
+                let rt = home;
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     ublk::run_device(&rt, &vols, &opts, write_through, hooks)
                 }));
@@ -403,9 +439,43 @@ async fn serve_conn(host: Arc<Host>, stream: tokio::net::UnixStream) {
 
 /// `owfs-ublk host`: serve every volume mapped on this host until SIGTERM
 /// or Ctrl-C, then unmap them all cleanly.
+/// `OWFS_UBLK_HOST_CORES`: how many single-threaded per-core runtimes
+/// (0 or unset: one multi-thread runtime of `OWFS_THREADS` workers).
+fn host_cores() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::env::var("OWFS_UBLK_HOST_CORES").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(cores)
+}
+
+/// Start `n` threads, each driving a single-threaded runtime until
+/// `stop` drops (pinned like runtime workers under `OWFS_PIN`).
+fn start_cores(n: usize) -> (Vec<tokio::runtime::Handle>, Vec<std::thread::JoinHandle<()>>, tokio::sync::watch::Sender<()>) {
+    let (stop, rx) = tokio::sync::watch::channel(());
+    let (mut handles, mut threads) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let (tx, hrx) = std::sync::mpsc::channel();
+        let mut rx = rx.clone();
+        threads.push(
+            std::thread::Builder::new()
+                .name(format!("owfs-core{i}"))
+                .spawn(move || {
+                    owfs_core::cpus::pin_thread();
+                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+                    let _ = tx.send(rt.handle().clone());
+                    // Runs every task spawned here until the daemon stops.
+                    rt.block_on(async move { while rx.changed().await.is_ok() {} });
+                })
+                .expect("core thread"),
+        );
+        handles.push(hrx.recv().expect("core runtime"));
+    }
+    (handles, threads, stop)
+}
+
 pub(crate) fn run(meta: String) -> i32 {
     owfs_core::cpus::init_process();
-    let workers = owfs_core::worker_threads(4);
+    let ncores = host_cores();
+    // Per-core runtimes carry the devices; the shared one then only answers the socket.
+    let workers = if ncores > 0 { 1 } else { owfs_core::worker_threads(4) };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .on_thread_start(owfs_core::cpus::worker_hook(workers))
@@ -424,13 +494,14 @@ pub(crate) fn run(meta: String) -> i32 {
             return 1;
         }
     };
-    let host = Host::new(rt.handle().clone());
-    // Connect the default filesystem's clients now: a bad metadata URL shows
-    // at start, not at the first map.
+    let (cores, core_threads, stop_cores) = start_cores(ncores);
+    let host = Host::new(rt.handle().clone(), cores);
+    // Check the metadata service now: a bad URL shows at start, not at the
+    // first map (with shared clients, these are the ones devices will use).
     if let Err(e) = rt.block_on(host.volumes(&meta, std::env::var(FS_ENV).ok().filter(|f| !f.is_empty()).as_deref())) {
         tracing::warn!(%meta, "metadata service not reachable yet: {e}");
     }
-    tracing::info!(socket = %path.display(), workers, "ublk host daemon serving");
+    tracing::info!(socket = %path.display(), workers, cores = ncores, "ublk host daemon serving");
     println!("{}", path.display());
     let _ = std::io::stdout().flush();
     rt.block_on(async {
@@ -456,6 +527,10 @@ pub(crate) fn run(meta: String) -> i32 {
     let n = host.devices.lock().unwrap().len();
     tracing::info!(devices = n, "stopping every device");
     host.shutdown();
+    drop(stop_cores);
+    for t in core_threads {
+        let _ = t.join();
+    }
     tracing::info!("all devices unmapped; buffered writes written back, leases released");
     0
 }
@@ -531,7 +606,7 @@ mod tests {
             let _g = rt.enter();
             tokio::net::UnixListener::from_std(l).unwrap()
         };
-        let host = Host::new(rt.handle().clone());
+        let host = Host::new(rt.handle().clone(), Vec::new());
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         host.devices.lock().unwrap().insert(5, Dev { export: "vol5".into(), done: done_rx, stopper: Arc::default() });
         let h2 = host.clone();
@@ -582,6 +657,32 @@ mod tests {
         }));
         assert_eq!(r, Reply::err(CLOSING));
         let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn per_core_runtimes_place_queues_round_robin() {
+        let (cores, threads, stop) = start_cores(3);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let host = Host::new(rt.handle().clone(), cores.clone());
+        // Which thread runs tasks spawned on `h`.
+        let id = |h: &tokio::runtime::Handle| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.spawn(async move { tx.send(std::thread::current().name().unwrap().to_string()).unwrap() });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+        let (home, qs) = host.place(2);
+        assert_eq!(id(&home), "owfs-core0");
+        assert_eq!(qs.iter().map(&id).collect::<Vec<_>>(), ["owfs-core0", "owfs-core1"]);
+        let (home, qs) = host.place(4);
+        assert_eq!(id(&home), "owfs-core2");
+        assert_eq!(qs.iter().map(&id).collect::<Vec<_>>(), ["owfs-core2", "owfs-core0", "owfs-core1", "owfs-core2"]);
+        // Without cores everything goes to the shared runtime.
+        let plain = Host::new(rt.handle().clone(), Vec::new());
+        assert!(plain.place(4).1.is_empty());
+        drop(stop);
+        for t in threads {
+            t.join().unwrap();
+        }
     }
 
     #[test]

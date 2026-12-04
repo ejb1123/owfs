@@ -325,6 +325,7 @@ fn serve(o: MapOpts) -> i32 {
     let stopper: Arc<std::sync::Mutex<Option<std::process::Child>>> = Arc::default();
     let (stopper_slot, handle) = (stopper.clone(), rt.handle().clone());
     let hooks = DeviceHooks {
+        queue_rts: Vec::new(),
         ready: Box::new(|r| match r {
             Ok(path) => {
                 if std::env::var_os("OWFS_UBLK_READY_FD").is_some() {
@@ -385,6 +386,10 @@ pub(crate) fn spawn_stop_helper(id: i32) -> Option<std::process::Child> {
 
 /// What the caller of `run_device` hears about and adds, per device.
 pub(crate) struct DeviceHooks {
+    /// Runtimes for the queue threads' requests, round robin per request
+    /// (a host daemon's per-core runtimes for this device). Empty: the
+    /// device's own runtime, as a volume process does.
+    pub(crate) queue_rts: Vec<tokio::runtime::Handle>,
     /// The block device's path once it serves, or why it couldn't start.
     pub(crate) ready: Box<dyn FnOnce(Result<String, String>) + Send>,
     /// The device id, as soon as the device exists (before it serves).
@@ -401,7 +406,7 @@ pub(crate) struct DeviceHooks {
 /// `write_through`: make the device write-through regardless of the
 /// volume's flag (`map --write-through`, `OWFS_WRITE_THROUGH`).
 pub(crate) fn run_device(rt: &tokio::runtime::Handle, vols: &Volumes, o: &MapOpts, write_through: bool, hooks: DeviceHooks) -> i32 {
-    let DeviceHooks { ready, created, before_delete } = hooks;
+    let DeviceHooks { queue_rts, ready, created, before_delete } = hooks;
     let ready = Arc::new(std::sync::Mutex::new(Some(ready)));
     let tell = {
         let ready = ready.clone();
@@ -427,7 +432,9 @@ pub(crate) fn run_device(rt: &tokio::runtime::Handle, vols: &Volumes, o: &MapOpt
     }
 
     // Queue threads spawn each request straight onto the runtime.
-    let spawner = Spawner { rt: rt.clone(), session: session.clone(), write_through };
+    let queue_rts: Arc<[tokio::runtime::Handle]> = if queue_rts.is_empty() { Arc::new([rt.clone()]) } else { queue_rts.into() };
+    let loads: Arc<[std::sync::atomic::AtomicUsize]> = queue_rts.iter().map(|_| Default::default()).collect();
+    let spawner = Spawner { rts: queue_rts, loads, home: 0, next: Arc::default(), session: session.clone(), write_through };
     // Device id, once the device exists (for online resize).
     let dev_id = Arc::new(std::sync::atomic::AtomicI32::new(-1));
     let ticker = {
@@ -550,7 +557,11 @@ pub(crate) fn run_device(rt: &tokio::runtime::Handle, vols: &Volumes, o: &MapOpt
     };
     let user_copy = ctrl.dev_info().flags & libublk::sys::UBLK_F_USER_COPY as u64 != 0;
     tracing::info!(export = %o.export, queues = o.queues, depth = o.depth, user_copy, "ublk device created");
-    let q_fn = move |qid: u16, dev: &UblkDev| queue(qid, dev, spawner.clone(), user_copy);
+    let q_fn = move |qid: u16, dev: &UblkDev| {
+        // Each queue has its own core.
+        let tx = Spawner { home: qid as usize % spawner.rts.len(), next: Arc::default(), ..spawner.clone() };
+        queue(qid, dev, tx, user_copy)
+    };
 
     let id = ctrl.dev_info().dev_id as i32;
     dev_id.store(id, std::sync::atomic::Ordering::Relaxed);
@@ -616,10 +627,17 @@ fn effective_fua(op: u32, fua: bool, write_through: bool) -> bool {
     fua || (write_through && matches!(op, UBLK_IO_OP_WRITE | UBLK_IO_OP_WRITE_ZEROES | UBLK_IO_OP_DISCARD))
 }
 
-/// Hands requests from queue threads to the tokio runtime.
+/// Hands requests from queue threads to the tokio runtime(s).
 #[derive(Clone)]
 struct Spawner {
-    rt: tokio::runtime::Handle,
+    /// One runtime (a volume process), or a host daemon's per-core runtimes
+    /// for this device with their requests in flight (`loads`, same order).
+    rts: Arc<[tokio::runtime::Handle]>,
+    loads: Arc<[std::sync::atomic::AtomicUsize]>,
+    /// This queue's own core (index into `rts`).
+    home: usize,
+    /// Round-robin position of the alternative core.
+    next: Arc<std::sync::atomic::AtomicUsize>,
     session: Arc<Session>,
     /// Every write/zero/discard is FUA (the device has no volatile cache).
     write_through: bool,
@@ -628,7 +646,51 @@ struct Spawner {
 impl Spawner {
     fn send(&self, mut req: Req) {
         req.fua = effective_fua(req.op, req.fua, self.write_through);
-        self.rt.spawn(run_req(self.session.clone(), req));
+        let n = self.rts.len();
+        if n == 1 {
+            self.rts[0].spawn(run_req(self.session.clone(), req));
+            return;
+        }
+        let i = pick_core(&self.loads, self.home, self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let load = CoreLoad::new(self.loads.clone(), i);
+        let session = self.session.clone();
+        self.rts[i].spawn(async move {
+            let _load = load;
+            run_req(session, req).await
+        });
+    }
+}
+
+/// Two choices: the queue's own core, unless the next core in rotation has
+/// at least `SPILL_MARGIN` fewer requests in flight. Even load (many
+/// volumes) keeps every queue on its own core (locality: spilling on any
+/// difference cost 25% of 4k read IOPS with 8 volumes); one busy queue (a
+/// lone volume with one submitting CPU) spills onto the device's other
+/// cores.
+const SPILL_MARGIN: usize = 8;
+
+fn pick_core(loads: &[std::sync::atomic::AtomicUsize], home: usize, turn: usize) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = loads.len();
+    let alt = (home + 1 + turn % (n - 1).max(1)) % n;
+    if alt != home && loads[alt].load(Relaxed) + SPILL_MARGIN <= loads[home].load(Relaxed) {
+        alt
+    } else {
+        home
+    }
+}
+
+/// A request in flight on core `i` (counted while its future lives).
+struct CoreLoad(Arc<[std::sync::atomic::AtomicUsize]>, usize);
+impl CoreLoad {
+    fn new(loads: Arc<[std::sync::atomic::AtomicUsize]>, i: usize) -> Self {
+        loads[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        CoreLoad(loads, i)
+    }
+}
+impl Drop for CoreLoad {
+    fn drop(&mut self) {
+        self.0[self.1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -829,6 +891,30 @@ mod tests {
 
     /// The future a queue thread spawns per request stays small (see
     /// `run_req`): its size from the function's type, no session needed.
+    #[test]
+    fn requests_stay_home_unless_another_core_has_fewer() {
+        use super::pick_core;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let loads: Vec<AtomicUsize> = (0..4).map(|_| AtomicUsize::new(0)).collect();
+        // Even load: always home.
+        for turn in 0..8 {
+            assert_eq!(pick_core(&loads, 1, turn), 1);
+        }
+        // Home a little busier: stay (locality).
+        loads[1].store(super::SPILL_MARGIN - 1, Relaxed);
+        assert_eq!(pick_core(&loads, 1, 0), 1);
+        // Home busy: the alternative in rotation takes it (never home itself).
+        loads[1].store(super::SPILL_MARGIN, Relaxed);
+        let alts: Vec<usize> = (0..6).map(|t| pick_core(&loads, 1, t)).collect();
+        assert_eq!(alts, [2, 3, 0, 2, 3, 0]);
+        // An alternative busier than home: stay.
+        loads[2].store(9, Relaxed);
+        assert_eq!(pick_core(&loads, 1, 0), 1);
+        // One core: always it.
+        let one = [AtomicUsize::new(3)];
+        assert_eq!(pick_core(&one, 0, 7), 0);
+    }
+
     #[test]
     fn spawned_request_future_is_small() {
         fn ret_size<A, B, F>(_: fn(A, B) -> F) -> usize {
