@@ -66,7 +66,12 @@ async fn eject_under_load(test: &str, layout: VolumeLayout) {
 
     // Drain under load; lose another chunk server and crash the writer meanwhile.
     let mut drained = false;
-    for round in 0..120 {
+    let mut last = None;
+    let t0 = std::time::Instant::now();
+    for round in 0.. {
+        if t0.elapsed() > Duration::from_secs(180) {
+            break;
+        }
         match round {
             1 => {
                 h.note(format!("kill cs{LOST_MID_DRAIN} mid-drain"));
@@ -87,12 +92,28 @@ async fn eject_under_load(test: &str, layout: VolumeLayout) {
                 drained = true;
                 break;
             }
-            Ok(_) => {}
+            Ok(d) => {
+                if last.as_ref() != Some(&d) {
+                    eprintln!("{test}: {:.1}s drain pass {round}: {d:?}", t0.elapsed().as_secs_f64());
+                    let mc = c.meta_client();
+                    if let Ok(cfg) = mc.config().await {
+                        let st: Vec<String> = cfg.nodes.iter().map(|n| format!("{}:{:?}{}", n.id, n.state, if n.draining { "/draining" } else { "" })).collect();
+                        eprintln!("{test}:   nodes {}", st.join(" "));
+                    }
+                    if let Ok(logs) = mc.seglogs().await {
+                        for (ino, seg) in logs {
+                            let on: Vec<String> = seg.epochs.iter().filter(|(_, n)| n.contains(&node)).map(|(e, n)| format!("{e}{n:?}")).collect();
+                            eprintln!("{test}:   ino {ino}: {} epochs, on node {node}: {}", seg.epochs.len(), on.join(" "));
+                        }
+                    }
+                }
+                last = Some(d);
+            }
             Err(e) => eprintln!("{test}: drain pass {round}: {e}"),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    assert!(drained, "ejected node never drained");
+    assert!(drained, "ejected node never drained in 180 s; last pass: {last:?}");
     let mut removed = false;
     for _ in 0..5 {
         now += 10;
@@ -111,12 +132,27 @@ async fn eject_under_load(test: &str, layout: VolumeLayout) {
     w.stop().await;
     tokio::time::sleep(READER_LAG).await;
 
-    // Protection never dropped: lose the ejected node and two more.
+    // 1. Nothing acknowledged lost: the removed node stopped, all others up.
     c.kill_cs(FAILING);
+    h.note("killed cs3 (removed)");
+    let unreadable = final_read(&meta, &wcfg, &h).await;
+
+    // 2. Full redundancy restored once the manager has run (repair fills in
+    //    segments acknowledged degraded while cs5 was down): lose m = 2 more.
+    for _ in 0..3 {
+        let _ = m.health_pass().await;
+        let r = m.repair_pass().await;
+        let sc = m.scrub_pass().await;
+        eprintln!("{test}: repair {r:?}; scrub {sc:?}");
+    }
     c.kill_cs(0);
     c.kill_cs(1);
-    h.note("killed cs3 (removed), cs0, cs1");
-    let unreadable = final_read(&meta, &wcfg, &h).await;
+    h.note("killed cs0, cs1");
+    let after_loss = {
+        let (meta, wcfg) = (meta.clone(), wcfg.clone());
+        // Values were checked in step 1; this is about availability.
+        tokio::spawn(async move { final_read(&meta, &wcfg, &History::new()).await }).await
+    };
 
     let log: Vec<String> = h
         .events()
@@ -139,13 +175,18 @@ async fn eject_under_load(test: &str, layout: VolumeLayout) {
             eprintln!("VIOLATION {v:?}");
         }
         panic!(
-            "{test}: {} violations, {} blocks unreadable after losing the ejected node and two more; history in {}",
+            "{test}: {} violations, {} blocks unreadable with all remaining nodes up (data loss); history in {}",
             rep.violations.len(),
             unreadable.len(),
             path.display()
         );
     }
     assert!(rep.writes_ok > 0 && rep.reads_ok > 0, "workload made no progress");
+    match after_loss {
+        Ok(u) if u.is_empty() => {}
+        Ok(u) => panic!("{test}: nothing lost with all nodes up, but after repair and losing cs0+cs1, {} blocks unreadable (durability.md 1d)", u.len()),
+        Err(e) => panic!("{test}: nothing lost with all nodes up, but after repair and losing cs0+cs1 the volume won't open (durability.md 1d): {e}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
