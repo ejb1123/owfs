@@ -203,7 +203,7 @@ async fn bench(replicas: usize, dir: &std::path::Path, secs: f64, conc: usize, o
             let st = drive(qd, secs, move |w, i| {
                 let (m, ino) = (m.clone(), files[w]);
                 async move {
-                    let w = StripeWrite { stripe: i % 16, version: i + 1, nodes: (0..5).map(|j| ((i as u32) + j) % 6).collect() };
+                    let w = StripeWrite { stripe: i % 16, version: i + 1, nodes: (0..5).map(|j| ((i as u32) + j) % 6).collect(), crcs: Vec::new() };
                     let req = owfs_meta::CommitReq { ino, stripes: vec![w], size: Some(1 << 30), ..Default::default() };
                     m.commit(req).await.is_ok()
                 }

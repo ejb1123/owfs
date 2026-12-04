@@ -610,3 +610,22 @@ writes by the lease holder take the cache lock alone, not the lease mutex.
 Rejected: one append per write in parallel (records must stay contiguous
 for replay; parallel puts of separate records already happen within one
 append), and a background flusher thread (adds a hop to every FUA ack).
+
+### 2026-12-04 — Repair fills holes; a newest epoch only when idle and under the write lease
+Repair used to rebuild only epochs with a shard on an Out node. A shard a
+node missed while briefly down (the writer acknowledges at k + 1) and the
+empty positions of degraded epochs were never rebuilt, so one outage plus
+two later failures lost data (chaos 1d). Now every pass reads the chunk
+servers' inventories and rebuilds, in place, the segments missing from up
+nodes, and fills empty/Out positions of every epoch. A volume's newest
+epoch is special: its writer keeps its own node list, so changing the
+placement under it leaves every later segment short of the new position,
+a hole nothing shows. So the newest epoch is touched only after it stayed
+the newest for `newest_idle` (20 s), under the volume's write lease
+(`owfs-manager-repair`; a writer holding it means later), and a move
+switches only if the next segment doesn't decode even with every original
+shard. Moves never delete past what they rebuilt; an epoch ends only
+where a segment certainly wasn't written (readpath's rule), never at a
+merely unreadable one. Rejected: repairing the newest epoch while a
+writer appends (unsafe), and a new manager-started epoch to fence the
+writer (needs the writer's cooperation: @reduce's call).
