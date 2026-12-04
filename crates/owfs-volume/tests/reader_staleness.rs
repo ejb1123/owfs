@@ -70,3 +70,38 @@ async fn readers_refuse_views_older_than_the_bound() {
         w.close().await;
     }
 }
+
+/// The bound counts from when the last successful refresh *started*: its
+/// view holds what was acknowledged before then, not before it ended. A
+/// refresh that takes seconds (a loaded cluster) must not extend the
+/// window by its own duration (chaos's jepsen under full-suite load: a
+/// reader served a view 6.6 s old).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_refresh_does_not_extend_the_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = cluster(&dir).await;
+    let vols = Volumes::connect(&meta).await.unwrap();
+    for (name, layout) in [("stripes", VolumeLayout::Stripes), ("segments", VolumeLayout::Segments)] {
+        vols.create_with(name, 4 << 20, layout).await.unwrap();
+        let w = Session::open(&vols, name, 16).await.unwrap();
+        w.write(0, &[1u8; 4096], true).await.unwrap();
+        let r = Session::open(&vols, name, 16).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        // One refresh that takes 3 s and succeeds, then none at all.
+        r.slow_refreshes_for_test(Duration::from_secs(3)).await;
+        let refresh_started = Instant::now();
+        assert_eq!(read(&r).await.unwrap(), vec![1u8; 4096], "{name}");
+        r.slow_refreshes_for_test(Duration::ZERO).await;
+        r.fail_refreshes_for_test(true).await;
+
+        // READER_STALE_MAX after the refresh *started* (about 2 s after it
+        // ended): refused.
+        tokio::time::sleep((READER_STALE_MAX + Duration::from_millis(300)).saturating_sub(refresh_started.elapsed())).await;
+        let e = read(&r).await.expect_err("past the bound counted from the refresh's start");
+        assert!(matches!(e, ClientError::Stale { .. }), "{name}: {e}");
+        r.close().await;
+        w.close().await;
+    }
+}
+

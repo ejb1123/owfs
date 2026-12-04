@@ -208,6 +208,8 @@ impl Data {
 impl Session {
     /// Open `volume` (read-write) or `volume@snapshot` (read-only).
     pub async fn open(vols: &Volumes, export: &str, max_dirty: usize) -> Result<Self, OpenError> {
+        // The opened view is current as of when opening started (READER_STALE_MAX).
+        let opened_at = now_ms();
         let (name, snap) = match export.split_once('@') {
             Some((v, s)) => (v, Some(s)),
             None => (export, None),
@@ -228,6 +230,7 @@ impl Session {
                 e => OpenError::Invalid(e.to_string()),
             })?;
             let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
+            lease.fresh_ms.store(opened_at, Ordering::Release);
             let (holding, valid_until, fresh_ms) = (lease.holding.clone(), lease.valid_until.clone(), lease.fresh_ms.clone());
             let read_only = v.read_only();
             return Ok(Self {
@@ -256,6 +259,7 @@ impl Session {
             e => OpenError::Invalid(e.to_string()),
         })?;
         let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
+        lease.fresh_ms.store(opened_at, Ordering::Release);
         let (holding, valid_until, fresh_ms) = (lease.holding.clone(), lease.valid_until.clone(), lease.fresh_ms.clone());
         Ok(Self {
             name: export.to_string(),
@@ -506,6 +510,11 @@ impl Session {
         self.lease.lock().await.fail_refresh_for_test = on;
     }
 
+    /// Test hook: make each refresh take `d` longer (a loaded cluster).
+    pub async fn slow_refreshes_for_test(&self, d: Duration) {
+        self.lease.lock().await.slow_refresh_for_test = d;
+    }
+
     /// Periodic (every `RENEW_EVERY`): renew the lease, hand over if asked,
     /// write back logged data when idle.
     pub async fn tick(&self) {
@@ -583,6 +592,7 @@ struct WriteLease {
     refresh_failures: u64,
     refresh_logged: Option<Instant>,
     fail_refresh_for_test: bool,
+    slow_refresh_for_test: Duration,
     /// The volume's metrics (observe's reader-staleness counters).
     stats: Arc<crate::metrics::VolumeStats>,
 }
@@ -605,6 +615,7 @@ impl WriteLease {
             refresh_failures: 0,
             refresh_logged: None,
             fail_refresh_for_test: false,
+            slow_refresh_for_test: Duration::ZERO,
             stats: crate::metrics::volume(export),
         }
     }
@@ -709,13 +720,21 @@ impl WriteLease {
 
     async fn before_read(&mut self, cache: &mut Data) {
         if !self.holding() && !cache.read_only() && self.last_reload.elapsed() > Duration::from_secs(1) {
+            // The refreshed view is current as of when the refresh started
+            // (it sees everything acknowledged before then), not when it
+            // ends: a refresh that takes seconds under load must not extend
+            // the READER_STALE_MAX window by its own duration.
+            let started = now_ms();
+            if !self.slow_refresh_for_test.is_zero() {
+                tokio::time::sleep(self.slow_refresh_for_test).await;
+            }
             let r = match self.fail_refresh_for_test {
                 true => Err(ClientError::Meta("refresh failure injected (test)".into())),
                 false => cache.reload(false).await,
             };
             match r {
                 Ok(()) => {
-                    self.fresh_ms.store(now_ms(), Ordering::Release);
+                    self.fresh_ms.fetch_max(started, Ordering::AcqRel);
                     self.stats.reader_refresh_ok();
                     if self.refresh_failures > 0 {
                         tracing::info!(ino = self.ino, failed = self.refresh_failures, "reader refresh works again");

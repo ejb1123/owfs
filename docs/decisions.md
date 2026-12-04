@@ -407,7 +407,9 @@ unverified.
 ### 2026-12-03 — Passive readers: at most 5 s past their last successful refresh
 A non-writer session refreshes about once a second; if refreshes fail it
 used to keep serving its old view forever, silently. Now it serves it for
-at most READER_STALE_MAX = 5 s after its last successful refresh, then
+at most READER_STALE_MAX = 5 s after its last successful refresh (counted
+from when that refresh *started*: its view holds what was acknowledged
+before then; a refresh slowed by load must not stretch the window), then
 fails reads (EIO) until a refresh works. Writers are exempt (they are the
 source of truth), as are snapshots (immutable). Rejected: blocking reads
 until a refresh succeeds (hangs VMs on a metadata outage).

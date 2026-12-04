@@ -81,6 +81,19 @@ volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
 
+**readpath: reader staleness bound counts from the refresh's start:**
+Jepsen `segments_under_nemesis` under full-suite load (mine and security's
+runs) showed live readers serving views 6.6 s old right after the writer
+crash. The cause was that the bound was stamped when a refresh *finished*.
+A refresh that started just before an acknowledged write and took
+seconds under load let the reader serve that view for READER_STALE_MAX
+past its end. Now the bound counts from when the last successful refresh
+(or the open) *started*. Test `a_slow_refresh_does_not_extend_the_bound`
+(both layouts). Also hardened segment replay: summaries are applied to
+the map in one go at the end, under the state lock, instead of the map
+being taken out while replay runs, and all replays serialize on one
+mutex (the blocked-replay retry runs on the read path).
+
 **readpath: D1 eject data loss (main's stop-the-line):** ejecting a
 failing drive under load left a sealed epoch's last segment unreadable.
 drain's `drain_epoch_shard` treated the source's first unreadable segment

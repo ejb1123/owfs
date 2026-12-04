@@ -1557,6 +1557,14 @@ impl SegVolume {
     /// Boxed: a cold path with deep futures that would otherwise be
     /// embedded in every read and write future.
     async fn replay_forward(&self) -> Result<Vec<(u64, u64)>, ClientError> {
+        let _g = self.replaying.lock().await;
+        self.replay_forward_locked().await
+    }
+
+    /// `replay_forward` with `replaying` already held: replays never
+    /// overlap (two would start from the same cursor, and one that stops
+    /// early would set it back).
+    async fn replay_forward_locked(&self) -> Result<Vec<(u64, u64)>, ClientError> {
         Box::pin(self.replay_forward_inner()).await
     }
 
@@ -1565,7 +1573,11 @@ impl SegVolume {
             let st = self.st();
             (st.cursor, st.epochs.iter().filter(|e| e.0 >= st.cursor.0).cloned().collect::<Vec<_>>(), st.sealed.clone())
         };
-        let mut map = std::mem::take(&mut self.st().map);
+        // Summaries found, applied to the map in one go under the state lock
+        // at the end: reads run concurrently with a replay (the blocked-replay
+        // retry runs on the read path), and must never see a map that is
+        // empty or only partly replayed.
+        let mut found: Vec<Summary> = Vec::new();
         let mut cur = cursor;
         let mut suspects = Vec::new();
         let mut result = Ok(());
@@ -1587,8 +1599,8 @@ impl SegVolume {
                 match got {
                     Some(d) => {
                         if d.summary.kind == KIND_DATA {
-                            apply_summary(&mut map, &d.summary);
                             tagged.push(((e, s), d.summary.tags.is_some().then(|| Arc::new(d.summary.clone()))));
+                            found.push(d.summary);
                             if d.present < placed {
                                 partial.push(s);
                             }
@@ -1632,7 +1644,9 @@ impl SegVolume {
             cur = (e, s);
         }
         let mut st = self.st();
-        st.map = map;
+        for sum in &found {
+            apply_summary(&mut st.map, sum);
+        }
         st.cursor = cur;
         st.replay_blocked = blocked;
         st.seg_tags.extend(tagged);
@@ -1782,7 +1796,7 @@ impl SegVolume {
             }
         }
         // Map and cursor move together; other reads wait on the flag.
-        self.replay_forward().await.map(|_| ())
+        self.replay_forward_locked().await.map(|_| ())
     }
 
     /// Whole blocks `[lba, lba + n)`.
