@@ -740,7 +740,8 @@ async fn unreachable_acked_segment_is_not_the_end_of_the_log() {
 /// W1: a shard holding wrong data with valid chunk-server CRCs (a lost or
 /// misdirected write, stored through a normal put) is caught by the
 /// integrity tags in the segment summary: reads rebuild the blocks from the
-/// other shards and the writer rewrites them. Two bad shards (m = 2) are
+/// other shards and the writer repairs them (one bad shard: rewritten in
+/// place; otherwise the blocks are rewritten). Two bad shards (m = 2) are
 /// still corrected; with three, reads fail rather than return wrong data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn integrity_tags_catch_misdirected_writes() {
@@ -758,18 +759,21 @@ async fn integrity_tags_catch_misdirected_writes() {
             w.flush().await.unwrap();
             let (epoch, nodes) = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().clone();
             let chunk = |i: usize| ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: 1, index: i as u8 };
+            let mut orig = Vec::new();
             for &i in bad {
                 let from = (i + 3) % 6;
                 let mut b = dc.get_raw(nodes[from], &chunk(from)).await.unwrap();
-                b.resize(dc.get_raw(nodes[i], &chunk(i)).await.unwrap().len(), 0x5a);
+                let o = dc.get_raw(nodes[i], &chunk(i)).await.unwrap();
+                b.resize(o.len(), 0x5a);
                 assert!(dc.put_shard(nodes[i], &chunk(i), b).await);
+                orig.push((nodes[i], chunk(i), o));
             }
-            (ino, w)
+            (ino, w, orig)
         }
     };
 
     // One bad shard: every block right, the bad ones counted and repaired.
-    let (ino, w) = damaged("one", &[1]).await;
+    let (ino, w, orig) = damaged("one", &[1]).await;
     let r = c.open(ino, false).await;
     assert_eq!(r.read(0, a.len() as u64).await.unwrap(), a);
     check_small_reads(&r, &a).await;
@@ -792,15 +796,20 @@ async fn integrity_tags_catch_misdirected_writes() {
         }
     }
     assert_eq!(left, 0, "repaired by rewrite");
+    // One bad shard is rewritten in place (every reference fixed), byte
+    // for byte what the writer stored.
+    for (node, id, o) in &orig {
+        assert_eq!(&dc.get_raw(*node, id).await.unwrap(), o, "shard rewritten in place");
+    }
 
     // Two bad shards: m = 2 still corrects them.
-    let (ino, _w) = damaged("two", &[0, 2]).await;
+    let (ino, _w, _) = damaged("two", &[0, 2]).await;
     let r = c.open(ino, false).await;
     assert_eq!(r.read(0, a.len() as u64).await.unwrap(), a);
     check_small_reads(&r, &a).await;
 
     // Three: an error, never wrong data.
-    let (ino, _w) = damaged("three", &[0, 1, 2]).await;
+    let (ino, _w, _) = damaged("three", &[0, 1, 2]).await;
     let r = c.open(ino, false).await;
     assert!(r.read(0, a.len() as u64).await.is_err(), "beyond m bad shards: fail, don't return them");
 }

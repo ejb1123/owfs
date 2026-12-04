@@ -11,7 +11,9 @@
   segment). A mismatch is rebuilt from the other shards (without the
   suspect shard, then without it and each other shard: two bad shards are
   still corrected at m = 2), counted (`integrity_counts`), logged, and
-  rewritten by the writer if nothing newer for that block is pending; if
+  repaired by the writer (one bad shard: reduce's `repair_shard` rewrites
+  it in place; else the block is rewritten if nothing newer for it is
+  pending); if
   nothing matches, the read fails. Test: shards replaced through normal
   puts (valid server CRCs): 1 and 2 bad shards read back right, the writer's
   rewrite leaves nothing to find, 3 bad shards fail. A bad shard that

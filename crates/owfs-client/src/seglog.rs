@@ -2131,12 +2131,12 @@ impl SegVolume {
                 let mut buf = vec![0u8; take as usize * BLOCK];
                 // As stored: no healing here, or damage would go unseen.
                 let readable = match tb {
-                    Target::Packed { .. } => match self.sh.unit_bytes(tb, &nodes).await? {
+                    Target::Packed { .. } => match self.sh.unit_bytes(tb, &nodes, false).await? {
                         Some(unit) => copy_unit_blocks(tb, take, &unit, &mut buf).is_some(),
                         None => false,
                     },
                     _ => {
-                        self.sh.read_slots(tb, take, &nodes, &mut buf).await?;
+                        self.sh.read_slots_with(tb, take, &nodes, &mut buf, false).await?;
                         true
                     }
                 };
@@ -2434,18 +2434,47 @@ impl Shared {
             return Ok(());
         }
         self.bad_blocks.fetch_add(bad.len() as u64, Relaxed);
+        // Shards of this segment already rewritten in place by this read
+        // (true) or refused (false).
+        let mut shard_fixed: HashMap<usize, bool> = HashMap::new();
         for i in bad {
             let (bt, want) = (t.advance(i), tag(i).unwrap());
-            let Some(good) = self.rebuild_block(bt, nodes, want).await else {
+            let Some((good, without)) = self.rebuild_block(bt, nodes, want).await else {
                 tracing::error!(ino = self.ino, lba = lba + i, ?bt, "block fails its integrity tag and no k shards rebuild it");
                 return Err(ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k });
             };
-            tracing::warn!(ino = self.ino, lba = lba + i, ?bt, "block failed its integrity tag (lost or misdirected write); rebuilt from the other shards");
+            tracing::warn!(ino = self.ino, lba = lba + i, ?bt, ?without, "block failed its integrity tag (lost or misdirected write); rebuilt from the other shards");
             self.repaired_blocks.fetch_add(1, Relaxed);
             data[i as usize * BLOCK..(i as usize + 1) * BLOCK].copy_from_slice(&good);
-            self.repair_block(lba + i, bt, good);
+            // One bad shard: rewrite it in place (fixes every reference to
+            // it: snapshots, clones, dedup). Two, or a refused shard repair:
+            // rewrite this block through the write path instead.
+            let fixed = match without[..] {
+                [shard] if self.may_repair_shard(epoch) => match shard_fixed.get(&shard) {
+                    Some(&ok) => ok,
+                    None => {
+                        let ok = self.repair_shard(epoch, seg, nodes, shard).await;
+                        shard_fixed.insert(shard, ok);
+                        ok
+                    }
+                },
+                _ => false,
+            };
+            if !fixed {
+                self.repair_block(lba + i, bt, good);
+            }
         }
         Ok(())
+    }
+
+    /// Whether the read path may rewrite a shard of `epoch` in place: the
+    /// writer only, and only for an epoch still in the volume and not being
+    /// cleaned (a `put_shard` after `clean()` freed it would leave an
+    /// orphan). Reduce's conditions; `repair_shard` re-verifies every tag
+    /// of the segment and refuses otherwise.
+    fn may_repair_shard(&self, epoch: u64) -> bool {
+        let st = self.st.lock().unwrap();
+        st.is_writer && st.snapshot.is_none() && !st.cleaning.contains(&epoch) && st.epochs.iter().any(|e| e.0 == epoch)
     }
 
     /// One block rebuilt from the other shards so that it matches `want`:
@@ -2453,7 +2482,8 @@ impl Shared {
     /// shard in turn (a second bad shard; m = 2 can still correct that).
     /// For a compressed unit the bad shard isn't known: each one holding the
     /// unit's slots is tried.
-    async fn rebuild_block(&self, t: Target, nodes: &[u32], want: u32) -> Option<Vec<u8>> {
+    /// Returns the block and the shards left out to get it.
+    async fn rebuild_block(&self, t: Target, nodes: &[u32], want: u32) -> Option<(Vec<u8>, Vec<usize>)> {
         let (k, m) = (self.k, self.m);
         let tries = |suspects: &[usize]| -> Vec<Vec<usize>> {
             let mut v = Vec::new();
@@ -2471,7 +2501,7 @@ impl Shared {
                 for avoid in tries(&[s0 % k]) {
                     let mut out = vec![0u8; BLOCK];
                     if self.read_degraded(epoch, seg, s0, 1, nodes, &avoid, &mut out).await.is_ok() && crc32c::crc32c(&out) == want {
-                        return Some(out);
+                        return Some((out, avoid));
                     }
                 }
                 None
@@ -2495,7 +2525,7 @@ impl Shared {
                     }
                     let b = unit.get(idx as usize * BLOCK..(idx as usize + 1) * BLOCK)?;
                     if crc32c::crc32c(b) == want {
-                        return Some(b.to_vec());
+                        return Some((b.to_vec(), avoid));
                     }
                 }
                 None
@@ -2614,12 +2644,12 @@ impl Shared {
     /// doesn't decode.
     async fn read_summary(&self, epoch: u64, seg: u64, nodes: &[u32]) -> Result<Option<Summary>, ClientError> {
         let mut first = vec![0u8; BLOCK];
-        self.read_slots(Target::At { epoch, seg, slot: 0 }, 1, nodes, &mut first).await?;
+        self.read_slots_with(Target::At { epoch, seg, slot: 0 }, 1, nodes, &mut first, false).await?;
         let Some(n) = summary_len(&first) else { return Ok(None) };
         let mut b = vec![0u8; n * BLOCK];
         b[..BLOCK].copy_from_slice(&first);
         if n > 1 {
-            self.read_slots(Target::At { epoch, seg, slot: 1 }, n as u64 - 1, nodes, &mut b[BLOCK..]).await?;
+            self.read_slots_with(Target::At { epoch, seg, slot: 1 }, n as u64 - 1, nodes, &mut b[BLOCK..], false).await?;
         }
         Ok(decode_summary(self.ino, epoch, seg, &b))
     }
@@ -2707,7 +2737,7 @@ impl Shared {
     /// with wrong bytes) is decoded again without each shard it spans.
     async fn read_packed(&self, t: Target, len: u64, nodes: &[u32], out: &mut [u8]) -> Result<(), ClientError> {
         let Target::Packed { epoch, seg, pos, .. } = t else { unreachable!() };
-        let unit = match self.unit_bytes(t, nodes).await? {
+        let unit = match self.unit_bytes(t, nodes, true).await? {
             Some(u) => u,
             None => self.unit_rebuilt(t, nodes).await.ok_or_else(|| {
                 ClientError::Meta(format!("volume {}: segment {epoch}/{seg}: compressed unit at byte {pos} is corrupt", self.ino))
@@ -2718,13 +2748,13 @@ impl Shared {
 
     /// The decompressed unit `t` points into, or None if its bytes don't
     /// decompress.
-    async fn unit_bytes(&self, t: Target, nodes: &[u32]) -> Result<Option<Vec<u8>>, ClientError> {
+    async fn unit_bytes(&self, t: Target, nodes: &[u32], hedge: bool) -> Result<Option<Vec<u8>>, ClientError> {
         let Target::Packed { epoch, seg, pos, clen, alg, ulen, .. } = t else { unreachable!() };
         let (pos, clen) = (pos as usize, clen as usize);
         let first = pos / BLOCK;
         let nslots = (pos + clen).div_ceil(BLOCK) - first;
         let mut buf = vec![0u8; nslots * BLOCK];
-        self.read_slots(Target::At { epoch, seg, slot: first as u32 }, nslots as u64, nodes, &mut buf).await?;
+        self.read_slots_with(Target::At { epoch, seg, slot: first as u32 }, nslots as u64, nodes, &mut buf, hedge).await?;
         let mut unit = vec![0u8; ulen as usize * BLOCK];
         let off = pos - first * BLOCK;
         Ok(reduce::decompress(alg, &buf[off..off + clen], &mut unit).is_ok().then_some(unit))
@@ -2759,6 +2789,14 @@ impl Shared {
     /// that fail, or are still out after the hedge delay, are rebuilt from
     /// the others (the slow ones keep running; first complete answer wins).
     async fn read_slots(&self, t: Target, len: u64, nodes: &[u32], out: &mut [u8]) -> Result<(), ClientError> {
+        self.read_slots_with(t, len, nodes, out, true).await
+    }
+
+    /// `read_slots`; `hedge = false` waits for the shards that hold the
+    /// slots instead of racing a rebuild past slow ones, so a scrub
+    /// (`verify`) sees the bytes as stored, not healed ones. Shards that
+    /// fail are still rebuilt.
+    async fn read_slots_with(&self, t: Target, len: u64, nodes: &[u32], out: &mut [u8], hedge: bool) -> Result<(), ClientError> {
         let Target::At { epoch, seg, slot } = t else {
             out.fill(0);
             return Ok(());
@@ -2783,7 +2821,7 @@ impl Shared {
             .collect();
         let mut got: Vec<Option<owfs_wire::RangeData>> = (0..shards).map(|_| None).collect();
         let mut failed = false;
-        let deadline = self.hedge_after().map(|d| tokio::time::Instant::now() + d);
+        let deadline = self.hedge_after().filter(|_| hedge).map(|d| tokio::time::Instant::now() + d);
         loop {
             let next = match deadline {
                 Some(d) => match tokio::time::timeout_at(d, pending.next()).await {
