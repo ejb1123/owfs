@@ -9,6 +9,6 @@ pub mod net;
 pub mod process;
 pub mod workload;
 
-pub use cluster::{ChaosCluster, Config};
+pub use cluster::{ChaosCluster, Config, Drive};
 pub use net::{FaultProxy, Mode};
 pub use process::Process;

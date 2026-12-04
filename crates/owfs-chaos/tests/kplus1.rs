@@ -52,7 +52,7 @@ async fn segments_ack_at_k_plus_1_then_lose_m() {
     let s = Session::open(&vols, "v", 16).await.unwrap();
     s.write(0, &encode(1, 0, 1, 1), true).await.unwrap();
 
-    cluster.cs_proxy(5).set(Mode::Down); // shard 6 never arrives (Down, not Blackhole: see durability.md 4a)
+    cluster.cs_proxy(5).set(Mode::Blackhole); // shard 6 never arrives
     s.write(0, &encode(1, 0, 2, 1), true).await.expect("acknowledged at k+1");
     // The writer crashes right after its ack, before any repair or rewrite.
     drop(s);
@@ -85,7 +85,7 @@ async fn segments_ack_at_k_plus_1_kill_writer_lose_one() {
         .await
         .unwrap();
     eprintln!("step: first write acked; blackholing cs5");
-    cluster.cs_proxy(5).set(Mode::Down); // not Blackhole until durability.md 4a is fixed
+    cluster.cs_proxy(5).set(Mode::Blackhole); // a silent node (durability.md 4a)
     let s2 = s.clone();
     p.run(move || async move { s2.write(BLOCK as u64, &encode(1, 1, 2, 1), true).await })
         .await
@@ -133,7 +133,7 @@ async fn stripes_wal_ack_at_2_of_3_then_lose_one() {
     // Node ids are registration order = chunk server index.
     let silent = wal_nodes[2] as usize;
     let lost = wal_nodes[0] as usize;
-    cluster.cs_proxy(silent).set(Mode::Down); // not Blackhole until durability.md 4a is fixed
+    cluster.cs_proxy(silent).set(Mode::Blackhole); // a silent node (durability.md 4a)
     let s2 = s.clone();
     p.run(move || async move { s2.write(0, &encode(1, 0, 2, 1), true).await })
         .await

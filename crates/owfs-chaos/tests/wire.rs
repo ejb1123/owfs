@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 // VIOLATED (durability.md 4a): Conn::connect's OWD1 handshake reads have no
 // timeout. Enabled once perf's fix lands.
 #[tokio::test]
-#[ignore = "known bug: wire handshake without timeout (durability.md 4a)"]
 async fn silent_server_fails_requests_in_time() {
     // A proxy in blackhole mode: accepts, never forwards, never answers.
     let p = FaultProxy::start("127.0.0.1:9".parse().unwrap()).await.unwrap();
