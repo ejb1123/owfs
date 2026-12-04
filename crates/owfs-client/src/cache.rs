@@ -49,6 +49,32 @@ fn max_batches() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| env_count("OWFS_WRITEBACK_BATCHES", 2))
 }
+/// An inode and its stripe map as of one moment, as far as the write-ahead
+/// log goes. A writer's commit can land between reading the map and
+/// reading the log's `applied` mark: the old map plus a log that says those
+/// records are already in stripes would hide acknowledged writes from a new
+/// reader (it opens while the last writer's close is still writing back).
+/// So read the log state on both sides of the map and retry if a commit
+/// moved it. A writer committing nonstop: fall back to the log state read
+/// before the map (replaying records the map already has shows those
+/// blocks as of an earlier acknowledged write; readers may lag).
+async fn consistent_view(meta: &MetaClient, ino: u64) -> Result<(owfs_meta::fs::Inode, Vec<(u64, StripeLoc)>), ClientError> {
+    let mut before = meta.inode(ino).await?;
+    for _ in 0..8 {
+        let map = meta.stripes(ino).await?;
+        // Tests: a commit landing right here.
+        let _ = owfs_fault::point_async("cache.view.after_map").await;
+        let after = meta.inode(ino).await?;
+        if after.wal == before.wal {
+            return Ok((after, map));
+        }
+        before = after;
+    }
+    let map = meta.stripes(ino).await?;
+    let after = meta.inode(ino).await?;
+    Ok((owfs_meta::fs::Inode { wal: before.wal, ..after }, map))
+}
+
 fn env_count(var: &str, default: usize) -> usize {
     std::env::var(var).ok().and_then(|v| v.trim().parse().ok()).filter(|&n: &usize| (1..=1024).contains(&n)).unwrap_or(default)
 }
@@ -399,10 +425,11 @@ impl StripeCache {
         max_dirty: usize,
     ) -> Result<Self, ClientError> {
         data.ensure_tier(&meta);
-        let inode = meta.inode(ino).await?;
+        let (inode, map) = consistent_view(&meta, ino).await?;
         let data = data.for_inode(&inode)?; // the file's own layout
         install_keys(&meta, &data, &inode).await?;
-        let map = std::sync::Mutex::new(meta.stripes(ino).await?.into_iter().collect());
+        let wal = inode.wal.clone();
+        let map = std::sync::Mutex::new(map.into_iter().collect());
         let mut cache = Self {
             meta,
             data,
@@ -425,7 +452,7 @@ impl StripeCache {
             append: AppendState { ended: std::sync::Arc::new(tokio::sync::watch::channel(0).0), ..Default::default() },
         };
         // A writer may have crashed with acknowledged writes only in its log.
-        cache.replay_wal(false).await?;
+        cache.replay_wal(false, wal).await?;
         Ok(cache)
     }
 
@@ -478,19 +505,20 @@ impl StripeCache {
         if !self.dirty.is_empty() || !self.batches.is_empty() || self.size_dirty || self.snapshot.is_some() {
             return Ok(());
         }
-        let inode = self.meta.inode(self.ino).await?;
+        let (inode, map) = consistent_view(&self.meta, self.ino).await?;
         install_keys(&self.meta, &self.data, &inode).await?; // picks up a rekey
-        let map = self.meta.stripes(self.ino).await?;
         self.size = inode.size;
         *self.map.lock().unwrap() = map.into_iter().collect();
         self.clean.lock().unwrap().clear();
         self.overlay.clear();
-        self.replay_wal(as_writer).await
+        self.replay_wal(as_writer, inode.wal).await
     }
 
-    /// Replay log records after the last write-back (see `reload`).
-    async fn replay_wal(&mut self, as_writer: bool) -> Result<(), ClientError> {
-        let Some(w) = self.meta.inode(self.ino).await?.wal else { return Ok(()) };
+    /// Replay log records after the last write-back (see `reload`). `wal`
+    /// must be the log state that goes with the map just loaded
+    /// (`consistent_view`).
+    async fn replay_wal(&mut self, as_writer: bool, wal: Option<owfs_meta::fs::Wal>) -> Result<(), ClientError> {
+        let Some(w) = wal else { return Ok(()) };
         let mut records = Vec::new();
         let mut seq = w.applied + 1;
         'records: loop {

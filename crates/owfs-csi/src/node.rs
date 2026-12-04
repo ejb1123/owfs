@@ -329,7 +329,7 @@ impl Node for NodeService {
             Err(_) => return Err(Status::not_found(format!("volume {vol} not found"))),
         };
         let required = r.capacity_range.as_ref().map_or(0, |c| c.required_bytes.max(0) as u64);
-        self.attacher.refresh_size(st.kind, &st.device, want).await.map_err(|e| Status::failed_precondition(e))?;
+        self.attacher.refresh_size(st.kind, &st.device, want).await.map_err(Status::failed_precondition)?;
         let size = self.wait_size(&st.device, want).await;
         if size < want || size < required {
             return Err(Status::failed_precondition(format!(

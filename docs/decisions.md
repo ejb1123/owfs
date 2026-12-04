@@ -634,6 +634,15 @@ Rejected: one append per write in parallel (records must stay contiguous
 for replay; parallel puts of separate records already happen within one
 append), and a background flusher thread (adds a hop to every FUA ack).
 
+### 2026-12-04 — The writer leaves a degraded epoch as soon as the node takes writes
+Avoiding a failed node for 15 s keeps an outage from burning epochs, but
+it also kept the log degraded for 15 s after a quick restart (chaos 1d:
+degraded epochs are one failure from loss until repaired). The writer
+now probes avoided nodes while degraded (write+delete of an epoch-0
+chunk, at most once per 2 s per volume, nodes avoided ≥ 2 s) and
+readmits those that take the write. A read probe was rejected: a failing
+drive can still read, and readmitting it would cost an epoch per probe.
+
 ### 2026-12-04 — Repair fills holes; a newest epoch only when idle and under the write lease
 Repair used to rebuild only epochs with a shard on an Out node. A shard a
 node missed while briefly down (the writer acknowledges at k + 1) and the
@@ -652,3 +661,21 @@ where a segment certainly wasn't written (readpath's rule), never at a
 merely unreadable one. Rejected: repairing the newest epoch while a
 writer appends (unsafe), and a new manager-started epoch to fence the
 writer (needs the writer's cooperation: @reduce's call).
+
+### 2026-12-04 — Hedged reads are budgeted, and only a node slower than its peers is read around
+Hedging a read that is merely queued adds k shard reads to the queue it
+waits in: at 512 reads outstanding, poll saw IOPS fall 45%. So hedges are
+capped at 5% of primary shard reads (token bucket, burst 32), and a node
+is avoided up front only when its own mean latency is 4x its peers'
+median (at least 1 ms), with 1 in 16 reads still probing it. A uniform
+slowdown (load) never qualifies. Rejected: a fixed hedge delay (it either
+fires under load or misses real stragglers) and per-read random hedging.
+
+### 2026-12-04 — W1 tags: per-volume cache (`OWFS_TAG_CACHE_MB`) now; tags in the block map later
+A read needs its segment's tags. Cached tags (64 MiB per volume by
+default, about 16 GiB of 4 KiB blocks) cost nothing. A miss loads the
+summary with one extra read issued alongside the data read. Tags in the
+block map (about 0.1% of data in client RAM, no extra I/O) is the
+WEKA-like end state. Main's decision: a later, level-gated option, design
+note only.
+

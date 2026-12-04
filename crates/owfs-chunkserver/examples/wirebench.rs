@@ -174,7 +174,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tokio::spawn(x.serve(mem.clone(), None, 4 << 20));
                 }
                 #[cfg(not(all(target_os = "linux", feature = "xdp")))]
-                let _ = xdp; // always None without the feature
+                let _ = xdp;
                 loop {
                     let (s, _) = l.accept().await?;
                     tokio::spawn(owfs_wire::serve_conn_with(s, mem.clone(), None, 4 << 20, adverts.clone()));
