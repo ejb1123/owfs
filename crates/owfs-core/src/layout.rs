@@ -30,7 +30,7 @@ impl StripeLayout {
         if !(1..=4).contains(&parity) {
             return Err(LayoutError::ParityShards(parity));
         }
-        if chunk_size == 0 || chunk_size % 4096 != 0 {
+        if chunk_size == 0 || !chunk_size.is_multiple_of(4096) {
             return Err(LayoutError::ChunkSize(chunk_size));
         }
         Ok(Self { data, parity, chunk_size })

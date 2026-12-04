@@ -372,9 +372,19 @@ impl Client {
     }
 
     pub async fn put_shard(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> bool {
+        // Not via put_shard_status: one more async layer here deepens every
+        // write path's future type past the compiler's recursion limit.
         let Some(w) = self.wire(node) else { return false };
         let _busy = self.load.start_write(node);
         matches!(w.put(c, data).await, Ok(owfs_wire::Status::Ok))
+    }
+
+    /// `put_shard` with the reason when it fails (an unknown node is an
+    /// `io::ErrorKind::NotFound` error).
+    pub async fn put_shard_status(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> std::io::Result<owfs_wire::Status> {
+        let w = self.wire(node).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("node {node} unknown")))?;
+        let _busy = self.load.start_write(node);
+        w.put(c, data).await
     }
 
     /// A shard's bytes, or None if the node is down, lacks it, or it's corrupt.
@@ -424,15 +434,12 @@ impl Client {
         }
     }
 
-    /// `get_raw` that tells why it failed: `Err(Some(status))` is the
-    /// server's answer (`NotFound`: it doesn't have the chunk), `Err(None)`
-    /// an unknown/unreachable node or a broken connection.
-    pub async fn get_raw_status(&self, node: u32, c: &ChunkId) -> Result<Vec<u8>, Option<owfs_wire::Status>> {
-        match self.wire(node).ok_or(None)?.get(c).await {
-            Ok(Ok(body)) => Ok(body),
-            Ok(Err(s)) => Err(Some(s)),
-            Err(_) => Err(None),
-        }
+    /// `get_raw` telling "the node answered: not there / corrupt / I/O
+    /// error" (inner `Err(status)`) apart from "couldn't ask" (outer `Err`:
+    /// unknown node, timeout, connection refused, circuit breaker open).
+    pub async fn get_raw_status(&self, node: u32, c: &ChunkId) -> std::io::Result<Result<Vec<u8>, owfs_wire::Status>> {
+        let w = self.wire(node).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("node {node} unknown")))?;
+        w.get(c).await
     }
 
     /// Up nodes in rendezvous order for a key (first is preferred).
@@ -440,6 +447,28 @@ impl Client {
         let ranked = self.candidates(sid); // takes the read lock itself
         let t = self.nodes.read().unwrap();
         ranked.into_iter().filter(|n| t.state.get(n) == Some(&NodeState::Up)).collect()
+    }
+
+    /// Nodes currently up.
+    pub fn up_nodes(&self) -> Vec<u32> {
+        let t = self.nodes.read().unwrap();
+        let mut v: Vec<u32> = t.state.iter().filter(|(_, s)| **s == NodeState::Up).map(|(n, _)| *n).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// A chunk server's (bytes used, bytes total) for chunk data, from its
+    /// `/usage` endpoint (None if unreachable).
+    pub async fn node_usage(&self, node: u32) -> Option<(u64, u64)> {
+        let url = self.nodes.read().unwrap().urls.get(&node)?.clone();
+        let r = self.http.get(format!("{url}/usage")).timeout(Duration::from_secs(2)).send().await.ok()?;
+        #[derive(serde::Deserialize)]
+        struct Usage {
+            used_bytes: u64,
+            total_bytes: u64,
+        }
+        let u: Usage = r.error_for_status().ok()?.json().await.ok()?;
+        Some((u.used_bytes, u.total_bytes))
     }
 
     pub async fn delete_shard(&self, node: u32, c: &ChunkId) {
@@ -701,21 +730,6 @@ impl Client {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quorum_validation() {
-        let l = StripeLayout::new(4, 2, 4096).unwrap();
-        assert_eq!(WriteQuorum::All.required(&l), 6);
-        assert_eq!(WriteQuorum::DataPlus(1).required(&l), 5);
-        assert!(WriteQuorum::DataPlus(0).validate(&l).is_err());
-        assert!(WriteQuorum::DataPlus(3).validate(&l).is_err());
-        assert!(WriteQuorum::DataPlus(2).validate(&l).is_ok());
-    }
-}
-
 /// How long writes ride out unavailable nodes (a chunk server or metadata
 /// server restarting during a rolling upgrade, a brief network blip) before
 /// the error reaches the guest, like a SAN path timeout.
@@ -738,3 +752,18 @@ pub fn set_write_patience(d: Duration) {
 }
 
 static PATIENCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quorum_validation() {
+        let l = StripeLayout::new(4, 2, 4096).unwrap();
+        assert_eq!(WriteQuorum::All.required(&l), 6);
+        assert_eq!(WriteQuorum::DataPlus(1).required(&l), 5);
+        assert!(WriteQuorum::DataPlus(0).validate(&l).is_err());
+        assert!(WriteQuorum::DataPlus(3).validate(&l).is_err());
+        assert!(WriteQuorum::DataPlus(2).validate(&l).is_ok());
+    }
+}

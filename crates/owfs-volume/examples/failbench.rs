@@ -20,12 +20,20 @@
 //! ```text
 //! cargo run --release -p owfs-volume --example failbench
 //! ```
+//! Each case runs in its own process (a fresh cluster, nothing left over).
 //! Env: `LAYOUTS` ("segments stripes"), `OPS` ("read write"; write = 4k
 //! FUA), `FAULTS` ("kill blackhole"), `HEALTHY_SECS` (3), `OBSERVE_SECS`
 //! (75: longest wait after the fault), `QUIET_SECS` (5: stop once this long
 //! passes with no slow request), `DIR` (drive images; default /dev/shm or
 //! a temp dir), `DRIVE_MB` per chunk server (4096; each synced 4k write is
 //! a segment, so small drives fill up), `OWFS_WRITE_PATIENCE` (s, client default 60).
+//!
+//! Where a hung request waits: built with
+//! `RUSTFLAGS="--cfg tokio_unstable"` and `--features taskdump` (Linux), every
+//! request runs as its own task and a request still pending after
+//! `DUMP_AFTER_SECS` (20) prints an async backtrace of every task once.
+
+#![allow(unexpected_cfgs)] // tokio_unstable: see the header
 
 use owfs_blockio::blockdev::FileDevice;
 use owfs_blockio::ioq::{IoEngine, IoOptions};
@@ -181,16 +189,9 @@ async fn case(layout: &str, op: &str, fault: &str) {
     let lay = if layout == "segments" { VolumeLayout::Segments } else { VolumeLayout::Stripes };
     vols.create_with("fail", 1 << 30, lay).await.unwrap();
     let s = Arc::new(Session::open(&vols, "fail", 64).await.unwrap());
-    let region = 64u64 << 20;
-    let fill = vec![0x3cu8; 512 << 10];
-    let mut off = 0;
-    while off < region {
-        s.write(off, &fill, false).await.unwrap();
-        off += fill.len() as u64;
-    }
-    s.flush().await.unwrap();
     // Renew the write lease as the front ends do (ublk/NBD tick every
-    // RENEW_EVERY); without it durable writes stop being acknowledged.
+    // RENEW_EVERY); without it durable writes stop being acknowledged. From
+    // the start: a slow fill would otherwise outlive the lease.
     let ticker = {
         let s = s.clone();
         tokio::spawn(async move {
@@ -201,6 +202,14 @@ async fn case(layout: &str, op: &str, fault: &str) {
             }
         })
     };
+    let region = 64u64 << 20;
+    let fill = vec![0x3cu8; 512 << 10];
+    let mut off = 0;
+    while off < region {
+        s.write(off, &fill, false).await.unwrap();
+        off += fill.len() as u64;
+    }
+    s.flush().await.unwrap();
 
     let (healthy, observe, quiet) = (env("HEALTHY_SECS", 3.0f64), env("OBSERVE_SECS", 75.0f64), env("QUIET_SECS", 5.0f64));
     let t0 = Instant::now();
@@ -212,6 +221,7 @@ async fn case(layout: &str, op: &str, fault: &str) {
     let mut fault_at: Option<f64> = None;
     let mut fault_snap: Vec<StageSnap> = Vec::new();
     let victim = 2;
+    let watchdog = stall_dump::spawn(t0);
     loop {
         let now = t0.elapsed().as_secs_f64();
         if fault_at.is_none() && now >= healthy {
@@ -239,14 +249,16 @@ async fn case(layout: &str, op: &str, fault: &str) {
         let s2 = s.clone();
         let d2 = data.clone();
         let read = op == "read";
-        let r = tokio::time::timeout(Duration::from_secs_f64(observe + 30.0), async move {
+        let req = async move {
             if read {
                 s2.read(o, 4096).await.map(drop)
             } else {
                 s2.write(o, &d2, true).await
             }
-        })
-        .await;
+        };
+        watchdog.begin(t0);
+        let r = tokio::time::timeout(Duration::from_secs_f64(observe + 30.0), stall_dump::run(req)).await;
+        watchdog.end();
         let ok = matches!(r, Ok(Ok(())));
         log.push((now, t.elapsed().as_secs_f64(), ok));
         if !ok {
@@ -312,13 +324,98 @@ fn main() {
     let layouts: String = env("LAYOUTS", "segments stripes".to_string());
     let ops: String = env("OPS", "read write".to_string());
     let faults: String = env("FAULTS", "kill blackhole".to_string());
-    println!("failbench: 6 chunk servers (3+2), manager every 2 s, write patience {:?}", owfs_client::write_patience());
-    for layout in layouts.split_whitespace() {
-        for op in ops.split_whitespace() {
-            for fault in faults.split_whitespace() {
-                rt.block_on(case(layout, op, fault));
+    let mut cases: Vec<(&str, &str, &str)> = Vec::new();
+    for l in layouts.split_whitespace() {
+        for o in ops.split_whitespace() {
+            for f in faults.split_whitespace() {
+                cases.push((l, o, f));
             }
         }
     }
-    rt.shutdown_timeout(Duration::from_secs(1));
+    if std::env::var_os("FAILBENCH_CHILD").is_none() {
+        println!("failbench: 6 chunk servers (3+2), manager every 2 s, write patience {:?}", owfs_client::write_patience());
+    }
+    if cases.len() == 1 {
+        let (l, o, f) = cases[0];
+        rt.block_on(case(l, o, f));
+        rt.shutdown_timeout(Duration::from_secs(1));
+        return;
+    }
+    // One process per case: a case leaves aborted servers, proxies and
+    // half-open connections behind, which skewed the next case's cluster
+    // (healthy nodes marked Down, a fill outliving its lease).
+    drop(rt);
+    let exe = std::env::current_exe().expect("own path");
+    for (l, o, f) in cases {
+        let st = std::process::Command::new(&exe)
+            .env("LAYOUTS", l)
+            .env("OPS", o)
+            .env("FAULTS", f)
+            .env("FAILBENCH_CHILD", "1")
+            .status()
+            .expect("run a case");
+        if !st.success() {
+            println!("{l:<8} {o:<5} {f:<9} FAILED ({st})");
+        }
+    }
+}
+
+/// Async backtraces of every task when one request hangs (see the header).
+mod stall_dump {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// Start of the pending request in ms since t0 + 1 (0: none pending).
+    pub struct Watch(Arc<AtomicU64>);
+
+    impl Watch {
+        pub fn begin(&self, t0: Instant) {
+            self.0.store(t0.elapsed().as_millis() as u64 + 1, Ordering::Release);
+        }
+        pub fn end(&self) {
+            self.0.store(0, Ordering::Release);
+        }
+    }
+
+    #[cfg(all(tokio_unstable, feature = "taskdump"))]
+    pub fn spawn(t0: Instant) -> Watch {
+        let pending = Arc::new(AtomicU64::new(0));
+        let p = pending.clone();
+        let after_ms = super::env("DUMP_AFTER_SECS", 20u64) * 1000;
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let start = p.load(Ordering::Acquire);
+                if start == 0 || (t0.elapsed().as_millis() as u64 + 1) - start < after_ms {
+                    continue;
+                }
+                let dump = tokio::runtime::Handle::current().dump().await;
+                eprintln!("=== stall: a request pending {} s; {} tasks ===", after_ms / 1000, dump.tasks().iter().count());
+                for (i, t) in dump.tasks().iter().enumerate() {
+                    eprintln!("--- task {i} ---\n{}", t.trace());
+                }
+                eprintln!("=== end of stall dump ===");
+                return;
+            }
+        });
+        Watch(pending)
+    }
+
+    #[cfg(not(all(tokio_unstable, feature = "taskdump")))]
+    pub fn spawn(_t0: Instant) -> Watch {
+        Watch(Arc::new(AtomicU64::new(0)))
+    }
+
+    /// As its own task when dumping (the main future isn't in a dump).
+    #[cfg(all(tokio_unstable, feature = "taskdump"))]
+    pub async fn run<T: Send + 'static>(f: impl Future<Output = T> + Send + 'static) -> T {
+        tokio::spawn(f).await.expect("request task")
+    }
+
+    #[cfg(not(all(tokio_unstable, feature = "taskdump")))]
+    pub async fn run<T>(f: impl Future<Output = T>) -> T {
+        f.await
+    }
 }

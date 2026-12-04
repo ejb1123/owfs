@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# failbench stall dumps (async backtraces); also needs RUSTFLAGS="--cfg tokio_unstable", Linux.
+taskdump = ["tokio/taskdump"]
+
 [dependencies]
 owfs-core.workspace = true
 owfs-metrics = { path = "../owfs-metrics" }

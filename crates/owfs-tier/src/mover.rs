@@ -404,7 +404,7 @@ impl Mover {
                 }
             }
         }
-        cands.sort_by(|a, b| b.0.cmp(&a.0)); // coldest first
+        cands.sort_by_key(|c| std::cmp::Reverse(c.0)); // coldest first
         let mut picked: BTreeMap<u64, Vec<(Vec<(u64, StripeLoc)>, u64)>> = BTreeMap::new();
         for (_, c) in cands {
             if need == 0 {

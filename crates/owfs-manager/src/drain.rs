@@ -79,6 +79,7 @@ impl Manager {
         let cfg = self.refresh().await?;
         let draining: Vec<u32> = cfg.nodes.iter().filter(|n| n.draining && n.state == NodeState::Up).map(|n| n.id).collect();
         let mut report = DrainReport { nodes: draining.len(), ..Default::default() };
+        self.drain_full.lock().unwrap().clear();
         if cfg.nodes.iter().all(|n| !n.draining) {
             return Ok(report);
         }
@@ -117,7 +118,8 @@ impl Manager {
                 // Every shard of this epoch on a draining node.
                 let mut i = Some(i);
                 while let Some(pos) = i {
-                    if !self.drain_epoch_shard(ino, *epoch, &mut nodes, pos, &state, None, &mut report).await? {
+                    let last = epoch_last(&seg, *epoch);
+                    if !self.drain_epoch_shard(ino, *epoch, last, &mut nodes, pos, &state, None, &mut report).await? {
                         break;
                     }
                     i = nodes.iter().position(|n| dset.contains(n));
@@ -160,7 +162,7 @@ impl Manager {
         self.data
             .candidates(sid)
             .into_iter()
-            .filter(|n| state.get(n) == Some(&NodeState::Up) && !nodes.contains(n))
+            .filter(|n| state.get(n) == Some(&NodeState::Up) && !nodes.contains(n) && !self.drain_full.lock().unwrap().contains(n))
             .enumerate()
             .min_by_key(|&(pos, n)| (others.get(&self.data.domain_key(n)).copied().unwrap_or(0), pos))
             .map(|(_, n)| n)
@@ -191,7 +193,11 @@ impl Manager {
             report.stuck += 1;
             return Ok(());
         };
-        if !self.data.put_shard(dst, &c, bytes).await {
+        let r = self.data.put_shard_status(dst, &c, bytes).await;
+        if !matches!(r, Ok(owfs_wire::Status::Ok)) {
+            if matches!(r, Ok(owfs_wire::Status::NoSpace)) {
+                self.drain_full.lock().unwrap().insert(dst); // retried elsewhere next pass
+            }
             report.stuck += 1;
             return Ok(());
         }
@@ -211,18 +217,16 @@ impl Manager {
 
     /// Copy shard `i` of a segment epoch to a target, then switch the
     /// placement (conditional) and delete the sources. Copies segments 1..
-    /// from the source; a segment the source can't supply (read error,
-    /// failing drive, or a shard it never got) is rebuilt from the other
-    /// shards instead. The epoch ends only where a segment certainly wasn't
-    /// written (`seglog::rebuild_segment_shard`): taking the source's first
-    /// missing segment as the end dropped the rest of the epoch's copies of
-    /// this shard (D1 eject under load: "segment 256 unreadable").
+    /// until the source has no more (a writer abandons an epoch at its first
+    /// failed shard write, so a source's segments have no gaps but the tail).
     /// Returns whether the shard moved.
+    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     async fn drain_epoch_shard(
         &self,
         ino: u64,
         epoch: u64,
+        last: u64,
         nodes: &mut Vec<u32>,
         i: usize,
         state: &HashMap<u32, NodeState>,
@@ -230,66 +234,110 @@ impl Manager {
         report: &mut DrainReport,
     ) -> Result<bool, ClientError> {
         let sid = StripeId { inode: ino, stripe: SEG_STRIPE | epoch };
-        let src = nodes[i];
-        let Some(dst) = self.drain_target(sid, nodes, i, state) else {
-            report.stuck += 1;
-            return Ok(false);
-        };
-        let chunk = |seg: u64| ChunkId { stripe: sid, version: seg, index: i as u8 };
-        let mut rebuilder: Option<owfs_client::Client> = None;
-        let mut copied = 0u64;
         loop {
+            let Some(dst) = self.drain_target(sid, nodes, i, state) else {
+                report.stuck += 1;
+                return Ok(false);
+            };
+            match self.copy_epoch_shard(ino, epoch, last, nodes, i, dst, lease.as_deref_mut(), report).await? {
+                Copy::Full => {
+                    // Try the next-best target; this one is out for the pass.
+                    self.drain_full.lock().unwrap().insert(dst);
+                }
+                Copy::Done(moved) => return Ok(moved),
+            }
+        }
+    }
+
+    /// One attempt at moving shard `i` of an epoch to `dst`.
+    #[allow(clippy::too_many_arguments)]
+    async fn copy_epoch_shard(
+        &self,
+        ino: u64,
+        epoch: u64,
+        last: u64,
+        nodes: &mut Vec<u32>,
+        i: usize,
+        dst: u32,
+        mut lease: Option<&mut Lease<'_>>,
+        report: &mut DrainReport,
+    ) -> Result<Copy, ClientError> {
+        let sid = StripeId { inode: ino, stripe: SEG_STRIPE | epoch };
+        let src = nodes[i];
+        let chunk = |seg: u64| ChunkId { stripe: sid, version: seg, index: i as u8 };
+        // Every segment the epoch can have, not "until a read fails": a
+        // failed read is not the end of the epoch. A segment the source
+        // doesn't have (degraded write), or can't read (corrupt, I/O error:
+        // a failing drive), stays a gap on the target, exactly as it was;
+        // repair rebuilds it. Anything else (timeout, breaker open, refused,
+        // a put that fails) aborts the move: nothing is committed, the
+        // copies are deleted, and the next pass tries again. A partial copy
+        // must never become the placement.
+        let mut copied: Vec<u64> = Vec::new();
+        let mut gaps = 0u64;
+        let mut failure: Option<String> = None;
+        let mut full = false;
+        for seg in 1..=last {
             if let Some(l) = lease.as_deref_mut() {
                 l.keep().await?;
             }
-            let seg = copied + 1;
-            let ok = match self.data.get_raw(src, &chunk(seg)).await {
-                Some(bytes) => self.data.put_shard(dst, &chunk(seg), bytes).await,
-                None => {
-                    // Not from the source: from the other shards, or the end.
-                    if rebuilder.is_none() {
-                        rebuilder = self.file_client(ino, nodes.len()).await.ok();
-                    }
-                    let r = match &rebuilder {
-                        Some(dc) => owfs_client::seglog::rebuild_segment_shard(dc, ino, epoch, seg, nodes, i, dst).await,
-                        None => Err(ClientError::Meta(format!("volume {ino}: no client for its layout"))),
-                    };
-                    match r {
-                        Ok(true) => true,
-                        Ok(false) => break, // certainly never written: the end
-                        Err(e) => {
-                            tracing::warn!(ino, epoch, shard = i, seg, error = %e, "drain: segment neither readable from the source nor rebuildable");
-                            false
-                        }
-                    }
+            let bytes = match self.data.get_raw_status(src, &chunk(seg)).await {
+                Ok(Ok(b)) => b,
+                Ok(Err(owfs_wire::Status::NotFound | owfs_wire::Status::Corrupt | owfs_wire::Status::Io)) => {
+                    gaps += 1;
+                    continue;
+                }
+                Ok(Err(st)) => {
+                    failure = Some(format!("reading segment {seg} from node {src}: {st:?}"));
+                    break;
+                }
+                Err(e) => {
+                    failure = Some(format!("reading segment {seg} from node {src}: {e}"));
+                    break;
                 }
             };
-            if !ok {
-                for s in 1..=copied {
-                    self.data.delete_shard(dst, &chunk(s)).await;
+            match self.data.put_shard_status(dst, &chunk(seg), bytes).await {
+                Ok(owfs_wire::Status::Ok) => copied.push(seg),
+                Ok(owfs_wire::Status::NoSpace) => {
+                    full = true;
+                    failure = Some(format!("node {dst} is full (segment {seg})"));
+                    break;
                 }
-                report.stuck += 1;
-                return Ok(false);
+                r => {
+                    failure = Some(format!("writing segment {seg} to node {dst}: {r:?}"));
+                    break;
+                }
             }
-            copied += 1;
+        }
+        if let Some(why) = failure {
+            for seg in &copied {
+                self.data.delete_shard(dst, &chunk(*seg)).await;
+            }
+            if full {
+                tracing::info!(ino, epoch, shard = i, from = src, to = dst, %why, "drain: target full, trying another");
+                return Ok(Copy::Full);
+            }
+            tracing::warn!(ino, epoch, shard = i, from = src, to = dst, %why, "drain: epoch shard move aborted, retrying next pass");
+            report.stuck += 1;
+            return Ok(Copy::Done(false));
         }
         let mut next = nodes.clone();
         next[i] = dst;
         match self.meta.update_epoch_placement(ino, epoch, nodes.clone(), next.clone()).await {
             Ok(()) => {
-                for seg in 1..=copied {
-                    self.data.delete_shard(src, &chunk(seg)).await;
+                for seg in &copied {
+                    self.data.delete_shard(src, &chunk(*seg)).await;
                 }
-                tracing::info!(ino, epoch, shard = i, from = src, to = dst, segments = copied, "drained segment epoch shard");
+                tracing::info!(ino, epoch, shard = i, from = src, to = dst, segments = copied.len(), gaps, "drained segment epoch shard");
                 *nodes = next;
                 report.epoch_shards_moved += 1;
-                Ok(true)
+                Ok(Copy::Done(true))
             }
             Err(ClientError::Fs(FsError::Stale)) => {
-                for seg in 1..=copied {
-                    self.data.delete_shard(dst, &chunk(seg)).await;
+                for seg in &copied {
+                    self.data.delete_shard(dst, &chunk(*seg)).await;
                 }
-                Ok(false)
+                Ok(Copy::Done(false))
             }
             Err(e) => Err(e),
         }
@@ -339,7 +387,8 @@ impl Manager {
             if let Some((epoch, nodes)) = seg.epochs.last() {
                 let mut nodes = nodes.clone();
                 while let Some(i) = nodes.iter().position(|n| dset.contains(n)) {
-                    if !self.drain_epoch_shard(ino, *epoch, &mut nodes, i, state, Some(&mut *lease), report).await? {
+                    let last = epoch_last(seg, *epoch);
+                    if !self.drain_epoch_shard(ino, *epoch, last, &mut nodes, i, state, Some(&mut *lease), report).await? {
                         break;
                     }
                 }
@@ -388,25 +437,47 @@ impl Manager {
         let mut seq = w.applied + 1;
         'records: loop {
             lease.keep().await?;
+            // The log ends only where every replica answers "not found". If
+            // none has the record but one couldn't be asked (timeout, breaker
+            // open, down), the end is unknown: abort rather than commit a
+            // shortened log.
             let mut found = None;
+            let mut unsure = None;
             for (idx, &n) in old.iter().enumerate() {
                 if n == NO_NODE {
                     continue;
                 }
                 let c = ChunkId { stripe: sid, version: seq, index: idx as u8 };
-                if let Some(b) = self.data.get_raw(n, &c).await {
-                    found = Some(b);
-                    break;
+                match self.data.get_raw_status(n, &c).await {
+                    Ok(Ok(b)) => {
+                        found = Some(b);
+                        break;
+                    }
+                    Ok(Err(owfs_wire::Status::NotFound)) => {}
+                    Ok(Err(st)) => unsure = Some(format!("record {seq} on node {n}: {st:?}")),
+                    Err(e) => unsure = Some(format!("record {seq} on node {n}: {e}")),
                 }
             }
-            let Some(bytes) = found else { break 'records };
-            for &(from, to) in &moved {
-                let idx = old.iter().position(|&n| n == from).unwrap();
-                let c = ChunkId { stripe: sid, version: seq, index: idx as u8 };
-                if !self.data.put_shard(to, &c, bytes.clone()).await {
+            let Some(bytes) = found else {
+                if let Some(why) = unsure {
                     for (n, c) in &copied {
                         self.data.delete_shard(*n, c).await;
                     }
+                    tracing::warn!(ino, epoch = w.epoch, %why, "drain: write-ahead log move aborted, retrying next pass");
+                    report.stuck += 1;
+                    return Ok(());
+                }
+                break 'records;
+            };
+            for &(from, to) in &moved {
+                let idx = old.iter().position(|&n| n == from).unwrap();
+                let c = ChunkId { stripe: sid, version: seq, index: idx as u8 };
+                let r = self.data.put_shard_status(to, &c, bytes.clone()).await;
+                if !matches!(r, Ok(owfs_wire::Status::Ok)) {
+                    for (n, c) in &copied {
+                        self.data.delete_shard(*n, c).await;
+                    }
+                    tracing::warn!(ino, epoch = w.epoch, seq, to, result = ?r, "drain: write-ahead log move aborted, retrying next pass");
                     report.stuck += 1;
                     return Ok(());
                 }
@@ -434,4 +505,18 @@ impl Manager {
         }
         Ok(())
     }
+}
+
+/// The last segment an epoch can hold: recorded for sealed epochs, else the
+/// epoch's capacity (an open epoch's missing segments are just not found).
+fn epoch_last(seg: &owfs_meta::fs::SegLog, epoch: u64) -> u64 {
+    seg.sealed.iter().find(|(e, _)| *e == epoch).map_or(owfs_client::seglog::SEGS_PER_EPOCH, |(_, last)| *last)
+}
+
+/// Outcome of one epoch-shard copy attempt.
+enum Copy {
+    /// The target ran out of space: try another.
+    Full,
+    /// Moved (true) or not this pass (false).
+    Done(bool),
 }

@@ -1,0 +1,706 @@
+//! An owx endpoint: one AF_XDP socket (plus the XDP program steering its
+//! UDP port to it) driven by one I/O thread that owns every owx connection
+//! on it. Tokio code talks to the thread through channels: `Sender` queues
+//! messages (and wakes the thread through an eventfd), `Receiver` yields
+//! whole messages in order, or why the connection ended.
+//!
+//! Handshake, outside the reliable stream (frames with kind CONNECT /
+//! ACCEPT / REJECT, `conn` = the id the client picked):
+//! ```text
+//! CONNECT  C->S  rdma::proto::ConnectReq [42] | client isn u32
+//! ACCEPT   S->C  version u16 | server isn u32
+//! REJECT   S->C  status u8 | version u16 (server's max)
+//! ```
+//! The client repeats CONNECT every `connect_retry` until an answer or its
+//! timeout; the server answers a repeated CONNECT for a connection it
+//! already accepted with the same ACCEPT. A connection is identified by
+//! (peer address, conn id).
+//!
+//! Liveness: either side sends a pure ACK after `keepalive` without hearing
+//! from the peer; a connection with frames in flight and nothing heard for
+//! `dead_after`, or silent for `idle_timeout`, ends with `TimedOut`. CLOSE
+//! is sent once, best effort (the peer times out otherwise).
+
+use super::frame::{self, Path, HEADERS};
+use super::prog::{Mode, Program};
+use super::{Xsk, XskConfig};
+use crate::owx::conn::{Config, Conn};
+use crate::owx::proto::{Header, Kind, HEADER_LEN};
+use crate::rdma::proto::{ConnectReq, CONNECT_LEN};
+use crate::Status;
+use std::collections::HashMap;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc as tmpsc, oneshot};
+
+/// (peer address, conn id).
+pub type Key = (SocketAddrV4, u32);
+
+#[derive(Clone, Debug)]
+pub struct EndpointConfig {
+    pub ifname: String,
+    /// Our IPv4 address on `ifname` (the source of what we send).
+    pub ip: Ipv4Addr,
+    /// UDP port: 0 picks a free one (clients).
+    pub port: u16,
+    pub mode: Mode,
+    pub queue: u32,
+    pub xsk: XskConfig,
+    /// owx settings; `mtu_payload` is lowered to fit the interface MTU.
+    pub conn: Config,
+    pub connect_retry: Duration,
+    pub keepalive: Duration,
+    pub dead_after: Duration,
+    pub idle_timeout: Duration,
+}
+
+impl EndpointConfig {
+    pub fn new(ifname: &str, ip: Ipv4Addr, port: u16) -> Self {
+        Self {
+            ifname: ifname.into(),
+            ip,
+            port,
+            mode: Mode::Auto,
+            queue: 0,
+            xsk: XskConfig::default(),
+            conn: Config::default(),
+            connect_retry: Duration::from_millis(50),
+            keepalive: Duration::from_secs(5),
+            dead_after: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// What the I/O thread tells a connection's owner.
+#[derive(Debug)]
+pub enum Event {
+    Msg(Vec<u8>),
+    Closed(io::Error),
+}
+
+/// A connection the server accepted.
+pub struct Incoming {
+    pub peer: SocketAddrV4,
+    pub req: ConnectReq,
+    pub version: u16,
+    pub tx: Sender,
+    pub rx: Receiver,
+}
+
+/// Decides a CONNECT: the version to speak, or the status to reject with.
+pub type Authorizer = Box<dyn Fn(&ConnectReq) -> Result<u16, Status> + Send>;
+
+enum Cmd {
+    Send(Key, Vec<u8>),
+    /// Finish what's queued, then close.
+    Close(Key),
+    Open { key: Key, dst_mac: [u8; 6], req: ConnectReq, timeout: Duration, events: tmpsc::UnboundedSender<Event>, reply: oneshot::Sender<io::Result<u16>> },
+}
+
+struct EventFd(OwnedFd);
+
+impl EventFd {
+    fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+    fn wake(&self) {
+        let one = 1u64;
+        unsafe { libc::write(self.0.as_raw_fd(), &one as *const u64 as *const libc::c_void, 8) };
+    }
+    fn drain(&self) {
+        let mut v = 0u64;
+        unsafe { libc::read(self.0.as_raw_fd(), &mut v as *mut u64 as *mut libc::c_void, 8) };
+    }
+}
+
+struct Shared {
+    cmds: mpsc::Sender<Cmd>,
+    wake: EventFd,
+}
+
+impl Shared {
+    fn cmd(&self, c: Cmd) -> io::Result<()> {
+        self.cmds.send(c).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "owx endpoint stopped"))?;
+        self.wake.wake();
+        Ok(())
+    }
+}
+
+/// Queues messages on one connection.
+#[derive(Clone)]
+pub struct Sender {
+    key: Key,
+    shared: Arc<Shared>,
+}
+
+impl Sender {
+    pub fn send(&self, msg: Vec<u8>) -> io::Result<()> {
+        self.shared.cmd(Cmd::Send(self.key, msg))
+    }
+    /// Close after everything queued has been acknowledged.
+    pub fn close(&self) {
+        let _ = self.shared.cmd(Cmd::Close(self.key));
+    }
+    pub fn peer(&self) -> SocketAddrV4 {
+        self.key.0
+    }
+}
+
+pub struct Receiver(tmpsc::UnboundedReceiver<Event>);
+
+impl Receiver {
+    /// The next message; None after the connection ended (the reason was
+    /// the last `Event::Closed`).
+    pub async fn recv(&mut self) -> Event {
+        self.0.recv().await.unwrap_or_else(|| Event::Closed(io::Error::new(io::ErrorKind::BrokenPipe, "owx endpoint stopped")))
+    }
+}
+
+pub struct Endpoint {
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub local: SocketAddrV4,
+    pub mac: [u8; 6],
+    pub native: bool,
+    /// Reserves the UDP port against kernel users while we own it.
+    _port: UdpSocket,
+}
+
+impl Endpoint {
+    /// Attach the XDP program to `cfg.ifname`, open the AF_XDP socket and
+    /// start the I/O thread. `server`: accept CONNECTs (authorized by the
+    /// given function) and hand them to the channel; None for a client.
+    pub fn start(mut cfg: EndpointConfig, server: Option<(Authorizer, tmpsc::UnboundedSender<Incoming>)>) -> io::Result<Endpoint> {
+        let port_sock = UdpSocket::bind(SocketAddrV4::new(cfg.ip, cfg.port))?;
+        let port = match port_sock.local_addr()? {
+            std::net::SocketAddr::V4(a) => a.port(),
+            _ => unreachable!(),
+        };
+        let local = SocketAddrV4::new(cfg.ip, port);
+        let mac = if_mac(&cfg.ifname)?;
+        let mtu = if_mtu(&cfg.ifname)?;
+        let fit = (mtu.saturating_sub(20 + 8)).min(cfg.xsk.frame_size as usize - HEADERS).saturating_sub(HEADER_LEN);
+        if fit < 64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{}: MTU {mtu} too small for owx", cfg.ifname)));
+        }
+        cfg.conn.mtu_payload = cfg.conn.mtu_payload.min(fit);
+        let mut prog = Program::attach(&cfg.ifname, port, cfg.mode)?;
+        let xsk = Xsk::open(&cfg.ifname, cfg.queue, &cfg.xsk)?;
+        prog.add_socket(cfg.queue, &xsk)?;
+        let native = prog.native;
+        let (cmds, cmd_rx) = mpsc::channel();
+        let shared = Arc::new(Shared { cmds, wake: EventFd::new()? });
+        let stop = Arc::new(AtomicBool::new(false));
+        let io = Io {
+            cfg,
+            local,
+            mac,
+            xsk,
+            _prog: prog,
+            shared: shared.clone(),
+            cmd_rx,
+            stop: stop.clone(),
+            server,
+            conns: HashMap::new(),
+            opening: HashMap::new(),
+            control_q: Vec::new(),
+            start: Instant::now(),
+            ip_id: 0,
+            rng: seed(),
+        };
+        let thread = std::thread::Builder::new().name(format!("owx-{port}")).spawn(move || io.run())?;
+        Ok(Endpoint { shared, stop, thread: Some(thread), local, mac, native, _port: port_sock })
+    }
+
+    /// Open a connection to `peer` (next hop `dst_mac`) with this CONNECT;
+    /// returns the version the server chose.
+    pub async fn connect(&self, peer: SocketAddrV4, dst_mac: [u8; 6], req: ConnectReq, timeout: Duration) -> io::Result<(Sender, Receiver, u16)> {
+        let id = loop {
+            let v = rand_u32();
+            if v != 0 {
+                break v;
+            }
+        };
+        let key = (peer, id);
+        let (etx, erx) = tmpsc::unbounded_channel();
+        let (reply, answer) = oneshot::channel();
+        self.shared.cmd(Cmd::Open { key, dst_mac, req, timeout, events: etx, reply })?;
+        let version = answer.await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "owx endpoint stopped"))??;
+        Ok((Sender { key, shared: self.shared.clone() }, Receiver(erx), version))
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.shared.wake.wake();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Slot {
+    conn: Conn,
+    path: Path,
+    events: tmpsc::UnboundedSender<Event>,
+    last_rx: u64,
+    last_ka: u64,
+    closing: bool,
+    /// Server: the ACCEPT payload, repeated for a repeated CONNECT.
+    accept: Option<[u8; 6]>,
+}
+
+struct Opening {
+    dst_mac: [u8; 6],
+    payload: Vec<u8>,
+    isn: u32,
+    next_try: u64,
+    deadline: u64,
+    events: tmpsc::UnboundedSender<Event>,
+    reply: oneshot::Sender<io::Result<u16>>,
+}
+
+struct Io {
+    cfg: EndpointConfig,
+    local: SocketAddrV4,
+    mac: [u8; 6],
+    xsk: Xsk,
+    _prog: Program,
+    shared: Arc<Shared>,
+    cmd_rx: mpsc::Receiver<Cmd>,
+    stop: Arc<AtomicBool>,
+    server: Option<(Authorizer, tmpsc::UnboundedSender<Incoming>)>,
+    conns: HashMap<Key, Slot>,
+    opening: HashMap<Key, Opening>,
+    /// Control frames waiting for TX room: (path, kind, conn, payload).
+    control_q: Vec<(Path, Kind, u32, Vec<u8>)>,
+    start: Instant,
+    ip_id: u16,
+    rng: u64,
+}
+
+fn us(d: Duration) -> u64 {
+    d.as_micros() as u64
+}
+
+impl Io {
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+
+    fn run(mut self) {
+        let mut buf = Vec::new();
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                self.shutdown();
+                return;
+            }
+            let mut busy = self.commands();
+            busy |= self.receive(&mut buf);
+            let now = self.now();
+            self.timers(now);
+            busy |= self.transmit(now);
+            self.xsk.flush();
+            if !busy {
+                self.sleep();
+            }
+        }
+    }
+
+    /// Block until frames, a command or the next deadline.
+    fn sleep(&mut self) {
+        let now = self.now();
+        let mut next = now + 100_000;
+        for s in self.conns.values() {
+            if let Some(t) = s.conn.next_timeout() {
+                next = next.min(t);
+            }
+            next = next.min(s.last_rx + us(self.cfg.keepalive)).min(s.last_ka + us(self.cfg.keepalive));
+        }
+        for o in self.opening.values() {
+            next = next.min(o.next_try).min(o.deadline);
+        }
+        if next <= now {
+            return;
+        }
+        let wait = next - now;
+        let ts = libc::timespec { tv_sec: (wait / 1_000_000) as libc::time_t, tv_nsec: ((wait % 1_000_000) * 1000) as libc::c_long };
+        let mut fds = [
+            libc::pollfd { fd: self.xsk.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: self.shared.wake.0.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        unsafe { libc::ppoll(fds.as_mut_ptr(), 2, &ts, std::ptr::null()) };
+        if fds[1].revents != 0 {
+            self.shared.wake.drain();
+        }
+    }
+
+    fn commands(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(c) = self.cmd_rx.try_recv() {
+            any = true;
+            match c {
+                Cmd::Send(key, msg) => {
+                    if let Some(s) = self.conns.get_mut(&key) {
+                        if !msg.is_empty() && !s.closing {
+                            s.conn.send(msg);
+                        }
+                    }
+                }
+                Cmd::Close(key) => {
+                    if let Some(s) = self.conns.get_mut(&key) {
+                        s.closing = true;
+                    }
+                }
+                Cmd::Open { key, dst_mac, req, timeout, events, reply } => {
+                    let isn = self.next_rand();
+                    let mut payload = req.encode().to_vec();
+                    payload.extend_from_slice(&isn.to_le_bytes());
+                    let now = self.now();
+                    self.opening.insert(key, Opening { dst_mac, payload, isn, next_try: now, deadline: now + us(timeout), events, reply });
+                }
+            }
+        }
+        any
+    }
+
+    fn next_rand(&mut self) -> u32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 16) as u32
+    }
+
+    fn receive(&mut self, buf: &mut Vec<(Path, Header, Vec<u8>)>) -> bool {
+        // Copy frames out first: handling them needs `self` (and the UMEM
+        // frames go straight back to the kernel). Control and ACK frames are
+        // small; DATA is copied once more into the message by `Conn` anyway.
+        buf.clear();
+        let (local, mac) = (self.local, self.mac);
+        self.xsk.recv(|f| {
+            let Some((src_mac, src, dst, payload)) = frame::parse(f) else { return };
+            if dst != local {
+                return;
+            }
+            if let Ok((h, p)) = Header::decode(payload) {
+                buf.push((Path { src_mac: mac, dst_mac: src_mac, src: local, dst: src }, h, p.to_vec()));
+            }
+        });
+        if buf.is_empty() {
+            return false;
+        }
+        let now = self.now();
+        let mut touched = Vec::new();
+        for (path, h, p) in buf.drain(..) {
+            let key = (path.dst, h.conn);
+            match h.kind {
+                Kind::Data | Kind::Ack => {
+                    if let Some(s) = self.conns.get_mut(&key) {
+                        s.conn.on_frame(&h, &p, now);
+                        s.last_rx = now;
+                        if h.kind == Kind::Data {
+                            touched.push(key);
+                        }
+                    }
+                }
+                Kind::Connect => self.on_connect(key, path, &p, now),
+                Kind::Accept => {
+                    if let Some(o) = self.opening.remove(&key) {
+                        if p.len() < 6 {
+                            let _ = o.reply.send(Err(io::Error::new(io::ErrorKind::InvalidData, "short owx ACCEPT")));
+                            continue;
+                        }
+                        let version = u16::from_le_bytes([p[0], p[1]]);
+                        let peer_isn = u32::from_le_bytes(p[2..6].try_into().unwrap());
+                        let conn = Conn::new(self.cfg.conn.clone(), h.conn, o.isn, peer_isn);
+                        let path = Path { dst_mac: o.dst_mac, ..path };
+                        self.conns.insert(key, Slot { conn, path, events: o.events, last_rx: now, last_ka: now, closing: false, accept: None });
+                        let _ = o.reply.send(Ok(version));
+                    }
+                }
+                Kind::Reject => {
+                    if let Some(o) = self.opening.remove(&key) {
+                        let status = p.first().map_or(Status::Io, |b| Status::from_u8(*b));
+                        let kind = if status == Status::Denied { io::ErrorKind::PermissionDenied } else { io::ErrorKind::Unsupported };
+                        let _ = o.reply.send(Err(io::Error::new(kind, format!("owx connect rejected: {status:?}"))));
+                    }
+                }
+                Kind::Close => {
+                    if let Some(s) = self.conns.remove(&key) {
+                        let _ = s.events.send(Event::Closed(io::Error::new(io::ErrorKind::ConnectionReset, "owx peer closed")));
+                    }
+                }
+            }
+        }
+        for key in touched {
+            let Some(s) = self.conns.get_mut(&key) else { continue };
+            let mut gone = false;
+            while let Some(m) = s.conn.recv() {
+                gone |= s.events.send(Event::Msg(m)).is_err();
+            }
+            if gone {
+                // The owner dropped its Receiver: nobody wants this connection.
+                s.closing = true;
+            }
+        }
+        true
+    }
+
+    fn on_connect(&mut self, key: Key, path: Path, p: &[u8], now: u64) {
+        if let Some(s) = self.conns.get(&key) {
+            if let Some(a) = s.accept {
+                self.control(path, Kind::Accept, key.1, a.to_vec()); // our ACCEPT got lost
+            }
+            return;
+        }
+        let Some((auth, _)) = &self.server else { return };
+        let (Some(req), true) = (ConnectReq::decode(p), p.len() >= CONNECT_LEN + 4) else { return };
+        let peer_isn = u32::from_le_bytes(p[CONNECT_LEN..CONNECT_LEN + 4].try_into().unwrap());
+        let verdict = auth(&req);
+        match verdict {
+            Ok(version) => {
+                let isn = self.next_rand();
+                let Some((_, incoming)) = &self.server else { return };
+                let mut a = [0u8; 6];
+                a[0..2].copy_from_slice(&version.to_le_bytes());
+                a[2..6].copy_from_slice(&isn.to_le_bytes());
+                let (etx, erx) = tmpsc::unbounded_channel();
+                let tx = Sender { key, shared: self.shared.clone() };
+                if incoming.send(Incoming { peer: key.0, req, version, tx, rx: Receiver(erx) }).is_err() {
+                    return; // server going away
+                }
+                let conn = Conn::new(self.cfg.conn.clone(), key.1, isn, peer_isn);
+                self.conns.insert(key, Slot { conn, path, events: etx, last_rx: now, last_ka: now, closing: false, accept: Some(a) });
+                self.control(path, Kind::Accept, key.1, a.to_vec());
+            }
+            Err(status) => {
+                let mut r = vec![status as u8];
+                r.extend_from_slice(&crate::PROTO_MAX.to_le_bytes());
+                self.control(path, Kind::Reject, key.1, r);
+            }
+        }
+    }
+
+    /// Queue a control frame (sent before data at the next transmit).
+    fn control(&mut self, path: Path, kind: Kind, conn: u32, payload: Vec<u8>) {
+        self.control_q.push((path, kind, conn, payload));
+    }
+
+    fn timers(&mut self, now: u64) {
+        let (keepalive, dead, idle) = (us(self.cfg.keepalive), us(self.cfg.dead_after), us(self.cfg.idle_timeout));
+        let mut ended = Vec::new();
+        for (key, s) in self.conns.iter_mut() {
+            if s.conn.next_timeout().is_some_and(|t| t <= now) {
+                s.conn.on_timeout(now);
+            }
+            let quiet = now.saturating_sub(s.last_rx);
+            if (s.conn.in_flight() > 0 && quiet > dead) || quiet > idle {
+                ended.push((*key, false));
+            } else if s.closing && s.conn.idle() {
+                ended.push((*key, true));
+            } else if quiet > keepalive && now.saturating_sub(s.last_ka) > keepalive {
+                s.conn.ack_soon();
+                s.last_ka = now;
+            }
+        }
+        for (key, graceful) in ended {
+            let s = self.conns.remove(&key).unwrap();
+            if graceful {
+                self.control(s.path, Kind::Close, key.1, vec![]);
+                let _ = s.events.send(Event::Closed(io::Error::new(io::ErrorKind::ConnectionAborted, "owx connection closed")));
+            } else {
+                let _ = s.events.send(Event::Closed(io::Error::new(io::ErrorKind::TimedOut, "owx peer silent")));
+            }
+        }
+        let mut retry = Vec::new();
+        let mut expired = Vec::new();
+        for (key, o) in self.opening.iter_mut() {
+            if now >= o.deadline {
+                expired.push(*key);
+            } else if now >= o.next_try {
+                o.next_try = now + us(self.cfg.connect_retry);
+                retry.push((Path { src_mac: self.mac, dst_mac: o.dst_mac, src: self.local, dst: key.0 }, key.1, o.payload.clone()));
+            }
+        }
+        for key in expired {
+            let o = self.opening.remove(&key).unwrap();
+            let _ = o.reply.send(Err(io::Error::new(io::ErrorKind::TimedOut, "owx connect timeout")));
+        }
+        for (path, conn, payload) in retry {
+            self.control(path, Kind::Connect, conn, payload);
+        }
+    }
+
+    fn transmit(&mut self, now: u64) -> bool {
+        let mut sent = false;
+        // Control frames first.
+        while let Some((path, kind, conn, payload)) = self.control_q.first().cloned() {
+            let h = Header { flags: 0, kind, conn, seq: 0, ack: 0, sack: 0, len: payload.len() as u16, win: 0 };
+            self.ip_id = self.ip_id.wrapping_add(1);
+            let id = self.ip_id;
+            let ok = self.xsk.send_with(|f| {
+                h.encode(&mut f[HEADERS..]);
+                f[HEADERS + HEADER_LEN..HEADERS + HEADER_LEN + payload.len()].copy_from_slice(&payload);
+                frame::write_headers(f, &path, HEADER_LEN + payload.len(), id)
+            });
+            if !ok {
+                return true;
+            }
+            self.control_q.remove(0);
+            sent = true;
+        }
+        // Then each connection in turn, a burst at a time, while TX has room.
+        const BURST: usize = 32;
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for s in self.conns.values_mut() {
+                for _ in 0..BURST {
+                    let mut wrote = false;
+                    let path = s.path;
+                    let id = self.ip_id.wrapping_add(1);
+                    let ok = self.xsk.send_with(|f| match s.conn.poll_transmit(now, &mut f[HEADERS..]) {
+                        Some(n) => {
+                            wrote = true;
+                            frame::write_headers(f, &path, n, id)
+                        }
+                        None => 0,
+                    });
+                    if !ok {
+                        return true; // TX full: come back after completions
+                    }
+                    if !wrote {
+                        break;
+                    }
+                    self.ip_id = id;
+                    sent = true;
+                    progress = true;
+                }
+            }
+        }
+        sent
+    }
+
+    fn shutdown(&mut self) {
+        for (key, s) in std::mem::take(&mut self.conns) {
+            self.control(s.path, Kind::Close, key.1, vec![]);
+            let _ = s.events.send(Event::Closed(io::Error::new(io::ErrorKind::BrokenPipe, "owx endpoint stopped")));
+        }
+        for (_, o) in std::mem::take(&mut self.opening) {
+            let _ = o.reply.send(Err(io::Error::new(io::ErrorKind::BrokenPipe, "owx endpoint stopped")));
+        }
+        let now = self.now();
+        self.transmit(now);
+        self.xsk.flush();
+    }
+}
+
+fn seed() -> u64 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+    (t ^ (std::process::id() as u64).rotate_left(32)) | 1
+}
+
+fn rand_u32() -> u32 {
+    let mut b = [0u8; 4];
+    if unsafe { libc::getrandom(b.as_mut_ptr() as *mut libc::c_void, 4, 0) } == 4 {
+        u32::from_ne_bytes(b)
+    } else {
+        (seed() >> 13) as u32
+    }
+}
+
+fn ifreq(ifname: &str) -> libc::ifreq {
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (d, c) in ifr.ifr_name.iter_mut().zip(ifname.bytes().take(libc::IFNAMSIZ - 1)) {
+        *d = c as libc::c_char;
+    }
+    ifr
+}
+
+fn ioctl_sock(req: libc::c_ulong, ifr: &mut libc::ifreq, what: &str) -> io::Result<()> {
+    let s = UdpSocket::bind("0.0.0.0:0")?;
+    if unsafe { libc::ioctl(s.as_raw_fd(), req as _, ifr as *mut libc::ifreq) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(e.kind(), format!("{what}: {e}")));
+    }
+    Ok(())
+}
+
+/// The interface's MAC address.
+pub fn if_mac(ifname: &str) -> io::Result<[u8; 6]> {
+    let mut ifr = ifreq(ifname);
+    ioctl_sock(libc::SIOCGIFHWADDR, &mut ifr, ifname)?;
+    let d = unsafe { ifr.ifr_ifru.ifru_hwaddr.sa_data };
+    Ok([d[0] as u8, d[1] as u8, d[2] as u8, d[3] as u8, d[4] as u8, d[5] as u8])
+}
+
+pub fn if_mtu(ifname: &str) -> io::Result<usize> {
+    let mut ifr = ifreq(ifname);
+    ioctl_sock(libc::SIOCGIFMTU, &mut ifr, ifname)?;
+    Ok(unsafe { ifr.ifr_ifru.ifru_mtu } as usize)
+}
+
+/// The interface's (first) IPv4 address.
+pub fn if_ipv4(ifname: &str) -> io::Result<Ipv4Addr> {
+    let mut ifr = ifreq(ifname);
+    ioctl_sock(libc::SIOCGIFADDR, &mut ifr, ifname)?;
+    let sa = unsafe { ifr.ifr_ifru.ifru_addr };
+    let sin: libc::sockaddr_in = unsafe { std::mem::transmute_copy(&sa) };
+    Ok(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))
+}
+
+/// Whether `ifname` carries a default route in the calling thread's
+/// namespace (`/proc/thread-self/net/route`): the host's own uplink, which
+/// owx must not take over unless explicitly forced.
+pub fn carries_default_route(ifname: &str) -> io::Result<bool> {
+    let t = std::fs::read_to_string("/proc/thread-self/net/route")?;
+    Ok(default_route_ifaces(&t).iter().any(|i| i == ifname))
+}
+
+/// Interfaces with a 0.0.0.0/0 route in `/proc/net/route` text.
+pub fn default_route_ifaces(table: &str) -> Vec<String> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 8 && f[1] == "00000000" && f[7] == "00000000").then(|| f[0].to_string())
+        })
+        .collect()
+}
+
+/// Refuse loopback and a default-route interface unless `force`.
+pub fn check_interface(ifname: &str, force: bool) -> io::Result<()> {
+    if force {
+        return Ok(());
+    }
+    if ifname == "lo" || carries_default_route(ifname)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{ifname} is loopback or carries the default route: not attaching XDP to it (force to override)"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod unit {
+    #[test]
+    fn default_route_interfaces() {
+        let t = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n\
+ens3f0np0\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\n\
+owxa0\t0000EA0A\t00000000\t0001\t0\t0\t0\tFCFFFFFF\n";
+        assert_eq!(super::default_route_ifaces(t), vec!["ens3f0np0".to_string()]);
+    }
+}
