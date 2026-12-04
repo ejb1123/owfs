@@ -28,9 +28,36 @@ pub fn owfs_name(csi_name: &str) -> String {
     if valid_name(csi_name) && !csi_name.starts_with(CLONE_SNAP_PREFIX) {
         return csi_name.to_string();
     }
-    let h = Sha256::digest(csi_name.as_bytes());
+    hashed("csi-", csi_name)
+}
+
+/// owfs snapshot names are at most 64 bytes (owfs-meta `check_snap_name`).
+pub const MAX_SNAP_NAME: usize = 64;
+
+fn hashed(prefix: &str, s: &str) -> String {
+    let h = Sha256::digest(s.as_bytes());
     let hex: String = h.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    format!("csi-{hex}")
+    format!("{prefix}{hex}")
+}
+
+/// The owfs snapshot name for a CSI snapshot name (`snapshot-<uuid>` stays).
+pub fn owfs_snap_name(csi_name: &str) -> String {
+    let n = owfs_name(csi_name);
+    if n.len() <= MAX_SNAP_NAME {
+        n
+    } else {
+        hashed("csi-", csi_name)
+    }
+}
+
+/// The internal snapshot a clone of a volume is made from.
+pub fn clone_snap_name(new_volume: &str) -> String {
+    let n = format!("{CLONE_SNAP_PREFIX}{new_volume}");
+    if n.len() <= MAX_SNAP_NAME {
+        n
+    } else {
+        hashed(CLONE_SNAP_PREFIX, new_volume)
+    }
 }
 
 /// Size for a capacity range: at least `required` (or the default when
@@ -82,6 +109,11 @@ mod tests {
         assert_ne!(owfs_name(".hidden"), ".hidden");
         assert_ne!(owfs_name("csi-clone-x"), "csi-clone-x", "internal prefix is reserved");
         assert!(valid_name(&owfs_name(&"x".repeat(300))));
+        assert_eq!(owfs_snap_name("snapshot-0b1c2d3e-aaaa-bbbb-cccc-0123456789ab"), "snapshot-0b1c2d3e-aaaa-bbbb-cccc-0123456789ab");
+        let long = owfs_snap_name(&"a".repeat(128));
+        assert!(long.len() <= MAX_SNAP_NAME && long.starts_with("csi-"));
+        assert_eq!(clone_snap_name("pvc-1"), "csi-clone-pvc-1");
+        assert!(clone_snap_name(&"v".repeat(200)).len() <= MAX_SNAP_NAME);
     }
 
     #[test]

@@ -911,11 +911,10 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 12    | tiering: `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate` (`LEVEL_TIERING`) |
 /// | 13    | `LeaseFence`, `fence` on writer ops (write-lease fencing; `LEVEL_FENCING`) |
 /// | 14    | `FsSetKeys`, `Filesystem.crypt` (per-filesystem keys; `LEVEL_FS_KEYS`) |
-/// | 15*   | `SetNodeDrive`, `EjectNode`, `SetNodeHold`, `SetEjectPolicy`; `NodeInfo.drive/eject/hold` (drive health, auto-eject; `LEVEL_DRIVE`, placeholder) |
+/// | 15    | `SetNodeDrive`, `EjectNode`, `SetNodeHold`, `SetEjectPolicy`; `NodeInfo.drive/eject/hold` (drive health, auto-eject; `LEVEL_DRIVE`) |
 pub const MAX_LEVEL: u32 = LEVEL_DRIVE;
 
 /// Drive awareness and auto-eject (docs/design-drive-health.md).
-/// Placeholder: the main session assigns the real number at merge.
 pub const LEVEL_DRIVE: u32 = 15;
 
 /// Cluster level of the tiering ops (docs/design-tiering.md).
@@ -1057,6 +1056,7 @@ impl Op {
             Op::TierCopied { .. } => "tier_copied",
             Op::TierRelease { .. } => "tier_release",
             Op::TierRehydrate { .. } => "tier_rehydrate",
+            Op::SetRemoteBase { .. } => "set_remote_base",
             Op::LeaseFence { .. } => "lease_fence",
             Op::SetVolumeKeys { .. } => "set_volume_keys",
             Op::TenantCreate { .. } => "tenant_create",
@@ -1079,7 +1079,6 @@ impl Op {
             Op::Rename2 { .. } => "rename2",
             Op::Orphan { .. } => "orphan",
             Op::Reap { .. } => "reap",
-            Op::SetRemoteBase { .. } => "set_remote_base",
             Op::SetNodeDrive { .. } => "set_node_drive",
             Op::EjectNode { .. } => "eject_node",
             Op::SetNodeHold { .. } => "set_node_hold",
