@@ -2570,6 +2570,7 @@ name = "owfs-wire"
 version = "0.1.0"
 dependencies = [
  "aya",
+ "cc",
  "crc32c",
  "libc",
  "owfs-core",
