@@ -545,6 +545,47 @@ impl DriveState {
         }
     }
 
+    /// Metric series for this drive (`owfs_drive_*`, labelled by serial,
+    /// model and slot) from the last poll: a scrape never issues an ioctl.
+    /// SMART series appear only when SMART was read (no invented zeros).
+    pub fn collect(&self, o: &mut owfs_metrics::Out) {
+        let h = self.health.lock().unwrap().clone();
+        let i = &self.info;
+        let (serial, model, slot) =
+            (i.serial.as_deref().unwrap_or(""), i.model.as_deref().unwrap_or(""), i.slot.as_deref().unwrap_or(""));
+        let l: &[(&str, &str)] = &[("serial", serial), ("model", model), ("slot", slot)];
+        let fw = i.firmware.as_deref().unwrap_or("");
+        o.gauge(
+            "owfs_drive_info",
+            "The chunk server's drive (always 1)",
+            &[("serial", serial), ("model", model), ("slot", slot), ("firmware", fw), ("kind", &i.kind)],
+            1.0,
+        );
+        if i.size_bytes > 0 {
+            o.gauge("owfs_drive_size_bytes", "Drive capacity", l, i.size_bytes as f64);
+        }
+        if h.at == 0 {
+            return; // not polled yet
+        }
+        o.gauge("owfs_drive_smart_ok", "1 if the last SMART read succeeded, 0 if it failed", l, if h.smart.is_some() { 1.0 } else { 0.0 });
+        if let Some(sm) = &h.smart {
+            o.gauge("owfs_drive_critical_warning", "NVMe critical warning bits (0 = none)", l, sm.critical_warning as f64);
+            o.gauge("owfs_drive_temperature_celsius", "Composite temperature", l, sm.temperature_k as f64 - 273.0);
+            o.gauge("owfs_drive_available_spare_ratio", "Available spare capacity (0-1)", l, sm.available_spare as f64 / 100.0);
+            o.gauge("owfs_drive_spare_threshold_ratio", "Spare threshold below which the drive reports a failure (0-1)", l, sm.spare_threshold as f64 / 100.0);
+            o.gauge("owfs_drive_used_ratio", "Vendor estimate of life used (1 = rated endurance reached)", l, sm.percentage_used as f64 / 100.0);
+            o.counter("owfs_drive_media_errors_total", "Unrecovered data integrity errors (SMART)", l, sm.media_errors);
+            o.counter("owfs_drive_unsafe_shutdowns_total", "Unsafe shutdowns (SMART)", l, sm.unsafe_shutdowns);
+            o.counter("owfs_drive_power_on_hours_total", "Power-on hours (SMART)", l, sm.power_on_hours);
+            o.counter("owfs_drive_error_log_entries_total", "Error log entries, any kind (mostly harmless; see owfs_drive_errors_total)", l, sm.error_log_entries);
+        }
+        o.counter("owfs_drive_errors_total", "Error-log entries classified as drive errors since the chunk server started", l, h.drive_errors);
+        if let Some(on) = h.locate {
+            o.gauge("owfs_drive_locate_led", "Bay locate LED on (1) or off (0)", l, if on { 1.0 } else { 0.0 });
+        }
+        o.gauge("owfs_drive_health_timestamp_seconds", "Unix time of the last drive health poll", l, h.at as f64);
+    }
+
     /// Poll every `every` in the background.
     pub fn spawn_poller(self: &std::sync::Arc<Self>, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
         let me = self.clone();
@@ -608,4 +649,53 @@ pub fn routes(d: std::sync::Arc<DriveState>) -> axum::Router {
                 }
             }),
         )
+}
+
+#[cfg(test)]
+mod metric_tests {
+    use super::*;
+
+    #[test]
+    fn drive_metrics_come_from_the_last_poll() {
+        let info = DriveInfo {
+            kind: "nvme".into(),
+            model: Some("KCD61LUL7T68".into()),
+            serial: Some("31C0A0FYT7C8".into()),
+            slot: Some("167".into()),
+            size_bytes: 7_681_501_126_656,
+            ..Default::default()
+        };
+        let d = DriveState::with_poller(System::default(), info, HealthPoller::new(None));
+        let reg = owfs_metrics::Registry::new();
+        let m = d.clone();
+        reg.collect(move |o| m.collect(o)).forever();
+        let text = owfs_metrics::render(&[&reg]);
+        assert!(text.contains(r#"owfs_drive_info{serial="31C0A0FYT7C8",model="KCD61LUL7T68",slot="167""#), "{text}");
+        assert!(!text.contains("owfs_drive_smart_ok"), "nothing before the first poll: {text}");
+
+        // A poll with SMART (injected, as from nvme0's real page) and errors.
+        d.inject(|h| {
+            h.smart = Some(Smart { temperature_k: 308, available_spare: 100, spare_threshold: 36, percentage_used: 1, error_log_entries: 2386, ..Default::default() });
+            h.drive_errors = 2;
+        });
+        d.poll();
+        let text = owfs_metrics::render(&[&reg]);
+        // Value of one series (the renderer may use exponent notation).
+        let value = |name: &str| -> f64 {
+            let prefix = format!("{name}{{serial=\"31C0A0FYT7C8\",model=\"KCD61LUL7T68\",slot=\"167\"}} ");
+            let line = text.lines().find(|l| l.starts_with(&prefix)).unwrap_or_else(|| panic!("missing {name}: {text}"));
+            line[prefix.len()..].parse().unwrap()
+        };
+        assert_eq!(value("owfs_drive_smart_ok"), 1.0);
+        assert_eq!(value("owfs_drive_temperature_celsius"), 35.0);
+        assert_eq!(value("owfs_drive_spare_threshold_ratio"), 0.36);
+        assert_eq!(value("owfs_drive_error_log_entries_total"), 2386.0);
+        assert_eq!(value("owfs_drive_errors_total"), 2.0);
+        // No SMART (image files, no ioctl): the SMART series are absent, not zero.
+        d.inject(|h| h.smart = None);
+        d.poll();
+        let text = owfs_metrics::render(&[&reg]);
+        assert!(text.contains("owfs_drive_smart_ok{serial=\"31C0A0FYT7C8\",model=\"KCD61LUL7T68\",slot=\"167\"} 0"), "{text}");
+        assert!(!text.contains("owfs_drive_temperature_celsius"), "{text}");
+    }
 }

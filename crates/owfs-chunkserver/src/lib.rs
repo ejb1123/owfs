@@ -376,6 +376,9 @@ pub async fn serve_full(
     let reg = owfs_metrics::Registry::new();
     m.register(&reg, store.clone());
     owfs_wire::metrics::register();
+    if let Some(d) = drive.clone() {
+        reg.collect(move |o| d.collect(o)).forever();
+    }
     let router = router_full(store.clone(), endpoint.as_ref().map(|e| format!("{}:{}", e.host, e.port)), drive);
     // /metrics follows the token unless OWFS_METRICS_OPEN=1.
     let app = if owfs_metrics::open_metrics() {
