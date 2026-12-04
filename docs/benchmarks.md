@@ -305,6 +305,31 @@ Setup: 6 chunk servers, 4+2, 64 KiB chunks, 1 metadata server, `owfs-nbd`,
 `qemu-img bench` / `qemu-io` against the NBD export.
 Script: `scripts/bench-single-node.sh`.
 
+### In-process, perf round 3 vs phase2 (2026-12-04)
+Server, in-process cluster (`scripts/volbench-ab-server.sh 9ebdf01`,
+CLIENT_THREADS=4 SERVER_THREADS=8, 4 GiB volume, tmpfs drive images, 10 s
+per job, base and head alternating in one exclusive-lock session). Base =
+phase2 9ebdf01; head = the same plus perf round 3 (reads submitted on the
+caller's own io_uring, range bodies from the store buffer). CPU-s/GiB, or
+µs per I/O for 4k:
+
+| Job | segments base | segments head | stripes base | stripes head |
+|---|---|---|---|---|
+| seq read 512k qd32 | 3072 MiB/s, 3.53 | 3084 MiB/s, **3.32** | 2216 MiB/s, 5.24 | 2312 MiB/s, **4.71** |
+| rand read 64k qd32 | 2113 MiB/s, 6.15 | 2042 MiB/s, 5.98 | 943 MiB/s, 12.60 | 1019 MiB/s, **11.47** |
+| rand read 4k qd128 | 127k IOPS, 83.6 µs | 132k IOPS, 84.3 µs | 148k IOPS, 79.7 µs | 141k IOPS, 81.4 µs |
+| seq write 512k qd32 | 1458 MiB/s, 7.10 | 1498 MiB/s, 6.87 | 1435 MiB/s, 7.31 | 1256 MiB/s, 7.23 |
+| rand write 4k qd128 | 179k IOPS, 34.3 µs | 184k IOPS, 33.2 µs | (stripe RMW, ~2.3k IOPS both) | |
+
+The io-thread CPU drops to 0 on every read job (reads no longer pass through
+the driver thread), but most of it reappears in the chunk-server runtime.
+Large reads save 6–10% CPU. 4k random reads are unchanged within noise: the
+per-request cost is in loopback TCP and wakeups, not the drive hand-off.
+Writes are unchanged, as expected; the stripes seq-write dip is one run, and
+CPU per GiB is flat. On tmpfs, io_uring reads complete inline. On NVMe with
+O_DIRECT, each read waits for the device, so the saved driver hop is one
+cross-thread wakeup per read; that needs the live-cluster run to measure.
+
 ## Large I/O
 
 | Test | HTTP data path | Binary protocol + fixes |
