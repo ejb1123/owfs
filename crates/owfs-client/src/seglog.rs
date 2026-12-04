@@ -3309,7 +3309,8 @@ impl Shared {
                             },
                             r = &mut hedge => {
                                 if r.is_err() {
-                                    drop(hedge);
+                                    // The failed hedge is never polled again (an
+                                    // unpolled future does nothing).
                                     if let Some(d) = primary.await {
                                         return Ok(Some(d.into_vec()));
                                     }

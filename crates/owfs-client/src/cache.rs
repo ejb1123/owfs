@@ -251,6 +251,8 @@ struct Batch {
 }
 
 /// What a flush needs next (`StripeCache::flush_begin`).
+// A short-lived return value: its size doesn't matter.
+#[allow(clippy::large_enum_variant)]
 pub enum FlushStep {
     /// Everything up to the ticket is durable.
     Done,
