@@ -122,6 +122,7 @@ still works for offline use.
 | `remote.sh run scripts/gateway/s3-client-test.sh` | | boto3 against `owfs-s3d` on 127.0.0.1 (build `owfs-s3gw --release` first) |
 | `remote.sh run 'sudo scripts/gateway/smb-client-test.sh'` | | smbclient + kernel CIFS against Samba/`vfs_owfs` (after `build-samba.sh`) |
 | `remote.sh run 'cargo build --release && sudo scripts/gateway/cluster-e2e.sh'` | | all three client suites on a private 4+2 cluster (`--backend owfs:`) |
+| `remote.sh run 'cargo build --release && scripts/gateway/packaging-check.sh'` | | gateway units (`systemd-analyze verify`), clean SIGTERM stop, `--exports-file`, and the owfs deb's gateway contents (no GPLv3 module) |
 
 Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
 
