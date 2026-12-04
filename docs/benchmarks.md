@@ -443,6 +443,22 @@ segments  rand write 4k fua qd1             14 MiB/s      3575 IOPS   p50     24
 segments  rand write 4k fua qd32            79 MiB/s     20267 IOPS   p50    1374 us  p99    2880 us   cpu 127.81 s/GiB  487.6 us/IO (client 19.4 server 18.7 io 6.1 other 5.2 s)
 ```
 
+After grouped unit reads (reduce 543f599), read jobs only (`JOBS=seqwrite,seqread,randread,randread64k`):
+
+```text
+=== REDUCE=none
+segments  seq write 512k qd32             1196 MiB/s      2392 IOPS   p50    8767 us  p99   53519 us   cpu   8.69 s/GiB 4243.2 us/IO (client 14.3 server 11.3 io 2.3 other 6.8 s)
+segments  seq read 512k qd32              3921 MiB/s      7842 IOPS   p50    3968 us  p99    6824 us   cpu   4.63 s/GiB 2260.7 us/IO (client 8.0 server 8.9 io 0.0 other 1.7 s)
+segments  rand read 4k qd128               730 MiB/s    186955 IOPS   p50     571 us  p99    2109 us   cpu  26.58 s/GiB  101.4 us/IO (client 41.2 server 45.8 io 0.0 other 7.8 s)
+segments  rand read 64k qd32              2140 MiB/s     34247 IOPS   p50     854 us  p99    2223 us   cpu   7.57 s/GiB  461.8 us/IO (client 32.7 server 38.8 io 0.0 other 7.6 s)
+=== REDUCE=lz4
+segments  data reduction Reduce { compress: Lz4, unit: 8, zeros: false, dedup: false }, data from /dev/shm/reduce/db.sqlite
+segments  seq write 512k qd32             1714 MiB/s      3428 IOPS   p50    5688 us  p99   38136 us   cpu   6.39 s/GiB 3122.6 us/IO (client 13.7 server 6.6 io 2.1 other 3.2 s)
+segments  seq read 512k qd32              5030 MiB/s     10060 IOPS   p50    2976 us  p99    6886 us   cpu   3.22 s/GiB 1573.5 us/IO (client 7.0 server 5.1 io 0.0 other 0.8 s)
+segments  rand read 4k qd128               319 MiB/s     81563 IOPS   p50    1398 us  p99    3295 us   cpu  56.52 s/GiB  215.6 us/IO (client 40.5 server 40.4 io 0.1 other 6.9 s)
+segments  rand read 64k qd32              2750 MiB/s     43997 IOPS   p50     624 us  p99    1752 us   cpu   5.61 s/GiB  342.3 us/IO (client 36.6 server 32.8 io 0.0 other 5.8 s)
+```
+
 ## Clients on their own CPUs (offbox, 2026-12-03)
 
 `scripts/bench-cpu.sh 8` on the live shared cluster (5 chunk servers, 3+2,
