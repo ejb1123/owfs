@@ -20,7 +20,8 @@
 # volume, prefilled, default 2G), JOBS (default "randread randwrite"),
 # PERF=1 (top symbols by thread name, qd 64 only), THREADS=1 (per-thread
 # breakdown, not only per process type), BIN, IP; per config also CS_ARGS
-# (chunk server flags, e.g. --spin) and UBLK_ARGS (owfs-ublk map flags).
+# (chunk server flags, e.g. --spin), UBLK_ARGS (owfs-ublk map flags, e.g.
+# --queues=1) and UBLK_THREADS (tokio workers per owfs-ublk only).
 set -euo pipefail
 N=${1:-8}
 IP=${IP:-172.16.1.12}
@@ -98,7 +99,7 @@ start_cluster() {  # env for the daemons is already exported
   sleep 1
   for i in $(seq "$N"); do ctl volume create "poll$i" --size 8G --layout segments >/dev/null; done
   [ "$FRONT" = direct ] && return 0  # poll-direct.py opens the volumes itself
-  for i in $(seq "$N"); do DEVS+=("$(OWFS_CPUS=$(pick "${UBLK_CPUS:-}" $i) OWFS_RDMA=on $BIN/owfs-ublk --meta $META map "poll$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
+  for i in $(seq "$N"); do DEVS+=("$(env ${UBLK_THREADS:+OWFS_THREADS=$UBLK_THREADS} OWFS_CPUS=$(pick "${UBLK_CPUS:-}" $i) OWFS_RDMA=on $BIN/owfs-ublk --meta $META map "poll$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
 }
 
 pids() { echo "$(pgrep -d' ' -f "owfs-ublk --meta $META" || true) ${CS_PIDS[*]} $META_PID"; }
