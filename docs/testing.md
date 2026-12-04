@@ -107,6 +107,17 @@ start)"`, then `cargo test -p owfs-chunkserver --features spdk store::`
 (each image path a test creates becomes a zeroed window of the namespace);
 `scripts/spdk-target.sh stop` afterwards.
 
+## ublk teardown under load
+
+`scripts/stress-ublk-unmap.sh [N] [rounds]` (default 8 devices, 20 rounds,
+run alone: `remote.sh bench 'cargo build --release -q && sudo
+scripts/stress-ublk-unmap.sh'`): a throwaway cluster, N segment volumes
+through owfs-ublk, random reads at qd64 on all, then every device stopped
+under load (odd rounds `owfs-ublk unmap`, even rounds SIGTERM to the
+servers). Fails on any thread left in D state, any server that doesn't exit,
+or any device left behind. Never test teardown by `kill -9` of an owfs-ublk
+server: an orphaned device wedges the kernel until a reboot.
+
 ## End-to-end (real processes)
 
 On the dev server: `scripts/remote.sh e2e volumes|heal|ha|fuse` (release
