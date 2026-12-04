@@ -22,7 +22,9 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 if command -v systemd-analyze >/dev/null; then
   for u in owfs-nfsd owfs-s3d; do
     sed "s#/usr/bin/#$PWD/$BIN/#" packaging/systemd/$u.service > "$WORK/$u.service"
-    systemd-analyze verify "$WORK/$u.service" 2>&1 | grep -v 'EnvironmentFile\|/etc/owfs' | tee "$WORK/verify.$u" || true
+    # verify also loads the host's other units and prints their warnings;
+    # keep only lines about our unit (minus the not-installed config files).
+    systemd-analyze verify "$WORK/$u.service" 2>&1 | grep -F "$u.service" | grep -v 'EnvironmentFile\|/etc/owfs' | tee "$WORK/verify.$u" || true
     [ -s "$WORK/verify.$u" ] && fail "systemd-analyze verify $u"
   done
   echo "ok: units verify"
