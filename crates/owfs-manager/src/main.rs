@@ -38,6 +38,14 @@ struct Args {
     /// Seconds between cluster status samples (UI, metrics, rebuild events).
     #[arg(long, default_value_t = 5)]
     status_secs: u64,
+    /// Seconds between drive-health passes (SMART, errors, latency vs peers).
+    #[arg(long, default_value_t = 10)]
+    eject_secs: u64,
+    /// Act on drive-health verdicts: drain (eject) faulty drives, and slow
+    /// ones if the cluster policy allows (`owfsctl cluster eject-policy`).
+    /// Without it the manager only judges and logs.
+    #[arg(long)]
+    auto_eject: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -63,7 +71,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut m = loop {
         match Manager::connect(&args.meta, cfg.clone()).await {
-            Ok(m) => break m,
+            Ok(mut m) => {
+                m.set_eject_config(owfs_manager::EjectConfig { enabled: args.auto_eject, ..Default::default() });
+                break m;
+            }
             Err(e) => {
                 tracing::warn!(meta = %args.meta, error = %e, "metadata service unreachable; retrying");
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -76,6 +87,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let scrub = m.scrub_pass().await?;
         let repair = m.repair_pass().await?;
         let drain = m.drain_pass().await?;
+        let eject = m.eject_pass().await?;
+        println!("drive health: {eject:?}");
         let moves = m.rebalance_pass().await?;
         println!("health changes: {health:?}\nscrub: {scrub:?}\nrepair: {repair:?}\ndrain: {drain:?}\nrebalance moves: {moves}");
         return Ok(());
@@ -108,6 +121,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut tick = tokio::time::interval(Duration::from_secs(args.interval_secs));
     let mut last_rebalance = tokio::time::Instant::now();
     let mut last_scrub = tokio::time::Instant::now();
+    let mut last_eject = tokio::time::Instant::now() - Duration::from_secs(args.eject_secs);
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -126,6 +140,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 tracing::info!(?r, "repair");
             }
             m.drain_pass().await?;
+            if last_eject.elapsed() >= Duration::from_secs(args.eject_secs) {
+                let e = m.eject_pass().await?;
+                if e.ejected.is_some() || !e.removed.is_empty() || !e.swapped.is_empty() {
+                    tracing::warn!(?e, "drive health");
+                }
+                last_eject = tokio::time::Instant::now();
+            }
             if last_rebalance.elapsed() >= Duration::from_secs(args.rebalance_secs) {
                 let moves = timed(&obs, Pass::Rebalance, m.rebalance_pass()).await?;
                 obs.rebalance_done(moves).await;

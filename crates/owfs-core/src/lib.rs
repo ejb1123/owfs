@@ -1,6 +1,7 @@
 //! Core types shared by every owfs component: identifiers, stripe layout,
 //! and stripe placement.
 
+pub mod drive;
 pub mod format;
 pub mod lat;
 pub mod layout;
