@@ -31,6 +31,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 spdk = ["owfs-spdk/spdk"]
 # owx over AF_XDP (`--xdp-listen`, Linux, root). Off by default.
 xdp = ["owfs-wire/xdp"]
+# owx on a DPDK port (`--dpdk-device`; DPDK_PKG_CONFIG_PATH at build time).
+# Off by default; not together with `spdk` (both link DPDK).
+dpdk = ["xdp", "owfs-wire/dpdk"]
 
 [dev-dependencies]
 tempfile = "3"

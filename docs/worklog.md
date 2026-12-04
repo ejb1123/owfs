@@ -1030,6 +1030,16 @@ eject drain stuck). The admission is now an RAII guard that frees the probe
 slot on drop. Tests: owfs-wire `breaker_recovers_after_a_dropped_probe`, and
 owfs-chaos `wire::breaker_recovers_after_a_dropped_probe` un-ignored.
 
+## 2026-12-04 latency: W4 write cases rerun on phase2 7fa7f2a
+
+failbench `OPS=write` after reduce's quorum + grace and resil's parallel
+probes (docs/benchmarks.md, W4 section). The segment write no longer waits
+for the fifth shard's put timeout, but a silent node still stalls one write
+for about 11 s, now behind the session's `purge` (deletes of freed chunks
+under the cache read lock; with @cleaner). The stripe write waits out a 10 s
+put timeout inside `session.write` instead of in the session tick. Kill
+cases stay under 0.1 s; 0 errors.
+
 **Stripes: snapshots and rollbacks see what's only in the write-ahead log
 (pvelab's ct-snap-loop, stop-the-line).** A flush can make writes durable in
 the volume's log without writing them back; a stripe snapshot copied only

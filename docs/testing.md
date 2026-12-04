@@ -198,6 +198,10 @@ with 4 queues each way (one AF_XDP socket per queue). The owx reliability layer 
 tested without root or a network (`cargo test -p owfs-wire owx`).
 `scripts/bench-xdp.sh [mem|store]` (through `scripts/remote.sh bench`)
 compares TCP and owx on the same veth pair with `wirebench`.
+owx over DPDK (feature `dpdk`): `scripts/test-dpdk.sh` builds against the DPDK
+build in `target/dpdk` (or `DPDK_PKG_CONFIG_PATH`). In one namespace it runs a
+DPDK chunk server on a veth end (`net_af_packet`, no PCI or hugepages),
+reached by an AF_XDP client and by a DPDK client.
 
 ## Rules for ublk devices on shared hosts
 

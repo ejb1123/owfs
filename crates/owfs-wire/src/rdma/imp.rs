@@ -936,8 +936,8 @@ impl Conn {
             raw[last].send_flags |= sys::ibv_send_flags::IBV_SEND_SIGNALED.0;
         }
         let base = raw.as_mut_ptr();
-        for i in 0..last {
-            raw[i].next = unsafe { base.add(i + 1) };
+        for (i, wr) in raw[..last].iter_mut().enumerate() {
+            wr.next = unsafe { base.add(i + 1) };
         }
         let mut bad = null_mut();
         unsafe { sys::ibv_post_send(self.qp, base, &mut bad) }

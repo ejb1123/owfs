@@ -102,6 +102,18 @@ pub fn endpoint(ifname: &str) -> io::Result<Arc<Endpoint>> {
     Ok(e)
 }
 
+/// A DPDK endpoint for this process's owx connections (instead of the
+/// kernel's route and an AF_XDP endpoint per interface): peers must be on
+/// its port's subnet. Set once, before connecting.
+pub fn use_endpoint(ep: Arc<Endpoint>) {
+    *own_endpoint().lock().unwrap() = Some(ep);
+}
+
+fn own_endpoint() -> &'static Mutex<Option<Arc<Endpoint>>> {
+    static OWN: OnceLock<Mutex<Option<Arc<Endpoint>>>> = OnceLock::new();
+    OWN.get_or_init(Default::default)
+}
+
 type Reply = io::Result<(Status, Vec<u8>)>;
 type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Reply>>>>>;
 
@@ -125,10 +137,20 @@ impl ClientConn {
     /// string of this client's TCP handshake, so a capability's digest
     /// matches what the server verified there).
     pub async fn connect(peer: SocketAddrV4, token: Option<&str>, timeout: Duration) -> io::Result<ClientConn> {
-        let (ifname, mac) = next_hop(*peer.ip()).await?;
-        let ep = endpoint(&ifname)?;
         let req = ConnectReq { min: PROTO_MIN, max: PROTO_MAX, digest: token_digest(token) };
-        let (tx, mut rx, version) = ep.connect(peer, mac, req, timeout).await?;
+        let own = own_endpoint().lock().unwrap().clone();
+        let (ep, (tx, mut rx, version)) = match own {
+            Some(ep) => {
+                let c = ep.connect_resolving(peer, req, timeout).await?;
+                (ep, c)
+            }
+            None => {
+                let (ifname, mac) = next_hop(*peer.ip()).await?;
+                let ep = endpoint(&ifname)?;
+                let c = ep.connect(peer, mac, req, timeout).await?;
+                (ep, c)
+            }
+        };
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let alive = Arc::new(AtomicBool::new(true));
         let (p, a) = (pending.clone(), alive.clone());

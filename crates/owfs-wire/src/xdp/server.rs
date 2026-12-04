@@ -22,17 +22,16 @@ pub struct Server {
 impl Server {
     /// Attach and start listening (needs CAP_NET_ADMIN + CAP_BPF/root).
     pub fn bind(cfg: EndpointConfig, token: Option<&str>) -> io::Result<Server> {
-        let digest = token.map(|t| token_digest(Some(t)));
-        let auth: Authorizer = Box::new(move |req| {
-            let ok = digest.is_none_or(|d| constant_time_eq(&req.digest, &d)) || limits::for_digest(&req.digest).is_some();
-            match (ok, negotiate((req.min, req.max), (PROTO_MIN, PROTO_MAX))) {
-                (false, _) => Err(Status::Denied),
-                (true, None) => Err(Status::Unsupported),
-                (true, Some(v)) => Ok(v),
-            }
-        });
         let (tx, incoming) = mpsc::unbounded_channel();
-        let endpoint = Endpoint::start(cfg, Some((auth, tx)))?;
+        let endpoint = Endpoint::start(cfg, Some((authorizer(token), tx)))?;
+        Ok(Server { endpoint, incoming })
+    }
+
+    /// On a DPDK port (`cfg.ip`/`cfg.port`: the port's own address).
+    #[cfg(feature = "dpdk")]
+    pub fn bind_dpdk(cfg: EndpointConfig, dpdk: &super::dpdk::DpdkConfig, token: Option<&str>) -> io::Result<Server> {
+        let (tx, incoming) = mpsc::unbounded_channel();
+        let endpoint = Endpoint::start_dpdk(cfg, dpdk, Some((authorizer(token), tx)))?;
         Ok(Server { endpoint, incoming })
     }
 
@@ -49,6 +48,20 @@ impl Server {
         }
         Ok(())
     }
+}
+
+/// Accepts the cluster token, or a tenant capability verified on this
+/// client's TCP handshake, at a version both sides speak.
+fn authorizer(token: Option<&str>) -> Authorizer {
+    let digest = token.map(|t| token_digest(Some(t)));
+    Box::new(move |req| {
+        let ok = digest.is_none_or(|d| constant_time_eq(&req.digest, &d)) || limits::for_digest(&req.digest).is_some();
+        match (ok, negotiate((req.min, req.max), (PROTO_MIN, PROTO_MAX))) {
+            (false, _) => Err(Status::Denied),
+            (true, None) => Err(Status::Unsupported),
+            (true, Some(v)) => Ok(v),
+        }
+    })
 }
 
 async fn conn<B: Backend>(inc: Incoming, backend: B, limit: Option<limits::Limit>, max_payload: usize) {
