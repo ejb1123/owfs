@@ -417,3 +417,97 @@ fn owx_on_a_four_queue_interface() {
     stop_tx.send(()).unwrap();
     srv.join().unwrap();
 }
+
+/// owx over DPDK (feature `dpdk`), set up by scripts/test-dpdk.sh: one
+/// namespace owx-d with a veth pair, owxd0 (the kernel's, 10.234.1.1/24)
+/// and owxd1 (no kernel address). A DPDK chunk server owns owxd1 through
+/// `net_af_packet0` as 10.234.1.2; a second DPDK port, `net_af_packet1` on
+/// owxd0, is a DPDK client at 10.234.1.3. No PCI, no hugepages.
+#[cfg(feature = "dpdk")]
+mod dpdk {
+    use super::*;
+    use crate::xdp::dpdk::{eal_init, DpdkConfig};
+    use crate::xdp::endpoint::Endpoint;
+
+    const NS: &str = "owx-d";
+    const SERVER: &str = "10.234.1.2";
+    const PORT: u16 = 7730;
+
+    fn eal() -> Vec<String> {
+        ["--no-pci", "--no-huge", "-m", "512", "--vdev=net_af_packet0,iface=owxd1", "--vdev=net_af_packet1,iface=owxd0"].map(String::from).to_vec()
+    }
+
+    /// A DPDK chunk server on owxd1, its own thread in owx-d.
+    fn server(stop: tokio::sync::oneshot::Receiver<()>) -> std::thread::JoinHandle<()> {
+        let (rtx, rrx) = mpsc::channel();
+        let h = in_ns(NS, move || {
+            eal_init(&eal()).expect("EAL");
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let cfg = EndpointConfig::new("net_af_packet0", SERVER.parse().unwrap(), PORT);
+                let s = Server::bind_dpdk(cfg, &DpdkConfig::new(eal(), "net_af_packet0"), Some("s3cret")).expect("DPDK owx server");
+                eprintln!("DPDK server on {} ({} queue)", s.endpoint.local, s.endpoint.queues);
+                rtx.send(()).unwrap();
+                tokio::select! {
+                    r = s.serve(Mem::default(), Some(Arc::new("s3cret".into())), 8 << 20) => r.unwrap(),
+                    _ = stop => {}
+                }
+            });
+        });
+        rrx.recv().expect("server up");
+        h
+    }
+
+    async fn exercise(peer: SocketAddrV4) {
+        let denied = ClientConn::connect(peer, Some("wrong"), Duration::from_secs(3)).await.err().expect("wrong token rejected");
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied, "{denied}");
+        let c = Arc::new(ClientConn::connect(peer, Some("s3cret"), Duration::from_secs(3)).await.expect("connect"));
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..24u64 {
+            let c = c.clone();
+            set.spawn(async move {
+                assert_eq!(c.request(Op::Put, &cid(i), &chunk_data(i)).await.unwrap().0, Status::Ok);
+                let (s, body) = c.request(Op::Get, &cid(i), &[]).await.unwrap();
+                assert_eq!(s, Status::Ok);
+                assert!(body == chunk_data(i), "chunk {i}: {} bytes back", body.len());
+                if chunk_data(i).len() >= 3 * RANGE_BLOCK {
+                    let mut p = 1u32.to_le_bytes().to_vec();
+                    p.extend_from_slice(&2u32.to_le_bytes());
+                    let (s, body) = c.request(Op::GetRange, &cid(i), &p).await.unwrap();
+                    assert_eq!(s, Status::Ok);
+                    let rd = crate::parse_range(body).expect("range reply");
+                    assert!(rd.into_vec() == chunk_data(i)[RANGE_BLOCK..3 * RANGE_BLOCK], "chunk {i} range");
+                }
+                assert_eq!(c.request(Op::Delete, &cid(i), &[]).await.unwrap().0, Status::Ok);
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs root and scripts/test-dpdk.sh's namespace"]
+    fn dpdk_server_and_xsk_and_dpdk_clients() {
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let srv = server(stop_rx);
+        let peer = sa(SERVER, PORT);
+        // 1. An AF_XDP client on owxd0: the kernel ARPs for the DPDK port's
+        //    address and the DPDK endpoint answers.
+        in_ns(NS, move || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(exercise(peer)))
+            .join()
+            .unwrap();
+        // 2. A DPDK client (net_af_packet1 on owxd0) resolving the server
+        //    itself.
+        in_ns(NS, move || {
+            let cfg = EndpointConfig::new("net_af_packet1", "10.234.1.3".parse().unwrap(), 0);
+            let ep = Endpoint::start_dpdk(cfg, &DpdkConfig::new(eal(), "net_af_packet1"), None).expect("DPDK client endpoint");
+            super::super::client::use_endpoint(Arc::new(ep));
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(exercise(peer))
+        })
+        .join()
+        .unwrap();
+        stop_tx.send(()).unwrap();
+        srv.join().unwrap();
+    }
+}
