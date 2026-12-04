@@ -1067,30 +1067,42 @@ shards (owfs-wire's API).
 ## Segment read path, before/after the readpath branch (2026-12-04)
 
 In-process volbench (`scripts/bench-readpath-vol.sh`): one segment volume
-(3+2) on 5 in-process chunk servers on /dev/shm images, over TCP; client
-runtime 4 workers; the volume is filled by a sequential write, then read.
-Base = phase2 f55270a (the last phase2 without readpath); new = readpath
-8ce7ebf. Base and new ran back to back per queue depth under the exclusive
-lock; three runs at qd 1/64, one at qd 16. Ranges are min–max over runs.
+(3+2, 64 KiB chunks, so 192 KiB segments) on 5 in-process chunk servers on
+/dev/shm images, over TCP; client runtime 4 workers; filled by a 6 s
+sequential write, then read. Base = phase2 f55270a (the last phase2
+without readpath); new = readpath 78b1097. Builds ran back to back per
+queue depth under the exclusive lock, in both orders; ranges are over
+3–5 runs.
 
 | workload | base | readpath | change |
 |---|---|---|---|
-| rand read 4k qd1 | 16.1–17.0k IOPS, p50 56–59 µs, 72–76 µs CPU/IO | 15.5–15.9k IOPS, p50 62–64 µs, 70–72 µs CPU/IO | −4…−7% IOPS (+5 µs wait, less CPU) |
-| rand read 4k qd16 | 82.0k IOPS, p99 581 µs | 86.5k IOPS, p99 556 µs | +5% |
-| rand read 4k qd64 | 112.5–113.4k IOPS, p99 1491–1518 µs | 125.7–128.8k IOPS, p99 1196–1263 µs | **+11…+14%, p99 −17…−20%** |
-| seq read 512k qd32 | 3002–3080 MiB/s, 3.5–3.7 CPU-s/GiB | 2714–2767 MiB/s, 3.7 CPU-s/GiB | −9…−12% (p99 9 → 11 ms) |
-| rand read 64k qd32 | 1695–1729 MiB/s | 1601–1606 MiB/s | −6…−7% |
+| rand read 4k qd1 | 16.1–17.1k IOPS, p50 56–59 µs, 72–76 µs CPU/IO | 15.5–16.2k, p50 60–64 µs, 69–72 µs CPU/IO | −2…−7% (wait, not work) |
+| rand read 4k qd16 | 82.0k | 86.5k | +5% |
+| rand read 4k qd64, 2 GiB vol | 111–113k, p99 1.46–1.53 ms | 120–126k, p99 1.23–1.33 ms | **+8…+12%, p99 −13…−20%** |
+| rand read 4k qd64, 8 GiB vol | 108.9k, p99 1.51 ms | 118.4k, p99 1.31 ms | **+9%** |
+| seq read 512k qd32 | 2974–3127 MiB/s, 3.5–3.7 CPU-s/GiB | 2675–2767 MiB/s, 3.7–3.8 | −10…−12% |
+| rand read 64k qd32 | 1684–1731 MiB/s | 1554–1610 MiB/s | −6…−8% |
 
-- What wins: a random 4k read of a durable block is one range read into
-  one buffer (no zero-fill, futures set or copy), and slow shards are
-  hedged with a row rebuild. That cuts the tail at depth.
-- What still loses: multi-block reads and qd-1 latency. CPU per I/O or
-  per GiB is equal or lower, so the cost is waiting, not work. Hedging
-  timers are the first suspect: an earlier hedging-off run gave about +5%
-  on seq. Under investigation (profile next).
-- Fixed on the way: W1 verification loaded each segment's summary on its
-  first read. A writer never replays its own segments, so seq read paid an
-  extra summary read per segment (−32% before 8ce7ebf; the writer now
-  caches the tags it wrote).
+- Wins: a random 4k read of a durable block is one range read into one
+  buffer (no zero-fill, futures set or copy), and slow shards are hedged
+  with a row rebuild. Both help most at depth, and in the tail.
+- Costs: W1 checks every block against its integrity tag. With
+  verification switched off (diagnostic build, not committed) seq read was
+  +5% and 64k +4%; that is about half of the multi-block gap and is the
+  price of the check (CRC32C of every byte read, ~0.2 CPU-s/GiB). The rest
+  (~5% seq, ~3% 64k, and a worse seq p99) is not explained yet: not
+  hedging (off: no change), not the tag lookups' locking (moved to their
+  own lock: no change), not run order (reversed: same).
+- Fixed on the way, both W1: (1) the writer didn't know the tags of the
+  segments it wrote and loaded each summary on first read (seq −32%,
+  8ce7ebf); (2) the tag cache cleared itself at 16384 segments, so on an
+  8 GiB volume most reads paid a serial summary read (qd64 −46%, 78b1097;
+  now a 64 MiB per-volume budget with eviction, and misses load alongside
+  the data).
+- Open design question (posted for main): a random read of a segment
+  whose tags aren't cached costs one extra parallel read. Volumes larger
+  than the cache's ~16 GiB of tags see that on cold reads. Options: tags in
+  the block map (~0.1% of data in RAM), a bigger budget, or verify only
+  when cached.
 - The ublk numbers (8 volumes, RDMA, `scripts/bench-readpath.sh`) are not
   measured yet.

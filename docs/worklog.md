@@ -139,6 +139,18 @@ volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
 
+**readpath: read-path A/B and two W1 performance fixes:** in-process
+volbench, phase2 f55270a vs readpath. Random 4k at qd64 is +8…+12% (p99
+−13…−20%); seq 512k is −10…−12% and 64k −6…−8% (docs/benchmarks.md has the
+table and what is and isn't explained). Two W1 costs found and fixed on
+the way. The writer now caches the tags of the segments it writes (seq
+was −32%). The tag cache has a 64 MiB byte budget with eviction, and cold
+tags load alongside the data read (an 8 GiB volume was −46% at qd64: the
+old cache cleared itself at 16384 segments, and every miss was a serial
+summary read). About half of the remaining multi-block gap is the CRC
+check itself. Open question for main: tags in the block map vs a bigger
+cache vs verify only when cached.
+
 **readpath: chaos 1d, writer side (degraded epochs end when the node is back):**
 a node that failed a shard write stayed in the writer's `avoid` set for
 15 s, so the log kept opening degraded epochs (a position without a node)
