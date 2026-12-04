@@ -10,7 +10,11 @@ struct Args {
     /// Address to listen on.
     #[arg(long, default_value = "127.0.0.1:7100")]
     listen: String,
-    /// Block device (e.g. /dev/nvme0n1) or image file to own.
+    /// Block device (e.g. /dev/nvme0n1) or image file to own, or an NVMe
+    /// namespace driven by SPDK (builds with the `spdk` feature):
+    /// `spdk:trtype=PCIe,traddr=0000:5e:00.0[,ns=1]` for a drive bound to
+    /// vfio-pci, `spdk:trtype=TCP,adrfam=IPv4,traddr=...,trsvcid=...,subnqn=...`
+    /// for NVMe/TCP. Env: OWFS_SPDK_MEM_MB (DMA memory, 256), OWFS_SPDK_NO_HUGE.
     #[arg(long)]
     device: PathBuf,
     /// Create the image file with this size if it doesn't exist (e.g. 1G, 512M).
@@ -139,24 +143,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     owfs_auth::tls::init().await?; // OWFS_TLS: fail now on a bad configuration
 
-    if args.inspect && !args.device.exists() {
-        return Err(format!("{} does not exist", args.device.display()).into());
-    }
-    let (dev, created) = if args.device.exists() {
-        (FileDevice::open(&args.device)?, false)
-    } else if let Some(size) = args.create_size {
-        (FileDevice::create_image(&args.device, size)?, true)
-    } else {
-        return Err(format!("{} does not exist (pass --create-size to create an image)", args.device.display()).into());
-    };
-
     owfs_chunkserver::ioq::on_driver_start(|| {
         owfs_core::cpus::pin_thread();
     });
-    let io = IoEngine::start(
-        dev,
-        IoOptions { backend: args.io_backend, poll: poll_mode(args.spin, args.spin_us) },
-    )?;
+    let opts = IoOptions { backend: args.io_backend, poll: poll_mode(args.spin, args.spin_us) };
+    let dev_name = args.device.to_string_lossy().into_owned();
+    let (io, created) = if owfs_spdk::Spec::is_spdk(&dev_name) {
+        // SPDK user-space NVMe driver (feature `spdk`): the drive must be
+        // bound to vfio-pci (scripts/spdk-drive.sh), or an NVMe-oF target.
+        if args.create_size.is_some() {
+            return Err("--create-size is for image files, not spdk: devices".into());
+        }
+        (owfs_spdk::engine(&owfs_spdk::Spec::parse(&dev_name)?, opts)?, false)
+    } else {
+        if args.inspect && !args.device.exists() {
+            return Err(format!("{} does not exist", args.device.display()).into());
+        }
+        let (dev, created) = if args.device.exists() {
+            (FileDevice::open(&args.device)?, false)
+        } else if let Some(size) = args.create_size {
+            (FileDevice::create_image(&args.device, size)?, true)
+        } else {
+            return Err(format!("{} does not exist (pass --create-size to create an image)", args.device.display()).into());
+        };
+        (IoEngine::start(dev, opts)?, created)
+    };
 
     // Never format implicitly unless we just created the image ourselves.
     let store = if args.format || created {
