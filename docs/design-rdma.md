@@ -66,7 +66,7 @@ and segment writer allocate straight from registered memory.
 
 - Unit and integration tests run with **Soft-RoCE** (`rdma_rxe`) on any
   Linux box, so CI doesn't need a ConnectX. The dev server can also use the
-  real mlx5 devices: `mlx5_0` (172.16.1.12) and `mlx5_1` (172.16.1.20) are
+  real ConnectX-5 ports: `rocep65s0f0` (ens3f0np0, 172.16.1.12) and `rocep65s0f1` (ens3f1np1, 172.16.1.20; named `mlx5_0`/`mlx5_1` before a reboot) are
   both up.
 - Same test matrix as TCP: PUT/GET/GET_RANGE/DELETE, out-of-order replies,
   token rejection, version negotiation, server death and reconnect, fallback
@@ -170,9 +170,33 @@ Soft-RoCE (`sudo scripts/rdma-rxe-setup.sh`) or on a NIC
 (`OWFS_RDMA_TEST_IP`), and skip without either. All pass on rxe and on the
 dev server's mlx5.
 
-**Not done / next.** Shared receive queues (one ring per connection today:
-fine at tens of connections per server); jumbo MTU (ports run at RoCE MTU
-1024); registered memory up through the I/O engine, stripe cache and ublk buffers
-so the remaining copies go (see Copies).
+**Shared receive queue and pools.** Servers receive through one SRQ per
+device (8192 buffers) and both roles register one payload pool per device
+(client 64 MiB, server 256 MiB) shared by all connections, so pinned memory
+stays flat as volumes are added (it used to be 32 MiB per connection on
+each side). `OWFS_RDMA_SRQ=0` / `OWFS_RDMA_SHARED=0` restore the old
+layout. A QP on an SRQ hands back the receives it had taken as flush
+completions when it errors; the connection's completion task drains for a
+moment after close so those buffers return to the queue. Per-connection
+credits (in flight per client connection) stay 128; with more connections
+than SRQ buffers / 128 the RNR retry (infinite) is the flow control.
+
+**ublk zero-copy into registered memory: not possible.** ublk's zero-copy
+modes (`UBLK_F_SUPPORT_ZERO_COPY`, `UBLK_F_AUTO_BUF_REG`) lend a request's
+pages to io_uring as fixed buffers; kernel 7.0's header is explicit that
+"the ublk server can never directly access the request data memory". The
+NIC can only register user addresses, and the data must be checksummed and
+erasure coded in userspace anyway. With user copy, owfs-ublk makes no copy
+of its own (the kernel copies once, into the session's buffer). The copies
+left are downstream: seglog's pending set, EC into shard buffers, and the
+wire's copy of each shard into the registered pool (and the mirror on
+reads). Removing the wire copy needs the shard buffers themselves to live in
+registered memory: owfs-wire can provide a device-wide registered allocator
+(`RegBuf`) and `put`/`get_range` variants that skip the slot when handed
+one (the pool is already shared per device, so any connection can use any
+buffer), but seglog and EC have to allocate from it to benefit.
+
+**Not done / next.** Registered memory up through seglog/EC (above); jumbo
+MTU (ports run at RoCE MTU 1024 because the netdevs are at 1500).
 Every number so far is same-host (NIC loopback), so a second machine is
 needed for the real wire.

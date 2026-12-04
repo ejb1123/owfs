@@ -480,12 +480,128 @@ impl TierReader {
         m.get(&(ino, epoch)).cloned()
     }
 
+    /// Is (ino, epoch) known to be tiered (no metadata lookup)?
+    pub fn knows_epoch(&self, ino: u64, epoch: u64) -> bool {
+        self.epoch_refs.lock().unwrap().contains_key(&(ino, epoch))
+    }
+
     /// Remember epoch refs (from a replayed `SegLog`).
     pub fn learn_epochs(&self, ino: u64, tiered: &[(u64, TierRef)]) {
         let mut m = self.epoch_refs.lock().unwrap();
         for (e, r) in tiered {
             m.insert((ino, *e), r.clone());
         }
+    }
+}
+
+// ------------------------------------------------- mounted backups
+
+/// The parts of a backup manifest (`owfs_tier::backup::Manifest`, JSON)
+/// a mounted volume needs.
+#[derive(serde::Deserialize)]
+struct RemoteManifest {
+    format: String,
+    version: u32,
+    size: u64,
+    chunk_size: u64,
+    chunks: Vec<(u64, String)>,
+}
+
+/// A pushed snapshot read in place (`owfsctl backup mount`): the backing
+/// image of a segment volume whose own log hasn't written a block yet.
+/// Chunks are fetched on demand, checked against their SHA-256 (they are
+/// content addressed) and cached (`OWFS_REMOTE_CACHE_MB`, default 64).
+pub struct RemoteImage {
+    s3: S3,
+    prefix: String,
+    size: u64,
+    chunk: u64,
+    chunks: HashMap<u64, String>,
+    cache: Mutex<Lru>,
+    inflight: Mutex<HashMap<u64, Arc<tokio::sync::OnceCell<Piece>>>>,
+}
+
+impl RemoteImage {
+    pub async fn open(base: &owfs_meta::fs::RemoteBase) -> Result<Self, ClientError> {
+        let s3 = s3_for(&base.creds, &base.store)?;
+        let b = s3.get(&base.manifest).await.map_err(s3_err)?;
+        let m: RemoteManifest = serde_json::from_slice(&b).map_err(|e| ClientError::Meta(format!("backup manifest {}: {e}", base.manifest)))?;
+        if m.format != "owfs-backup" || m.version > 1 || m.chunk_size == 0 || m.size != base.size {
+            return Err(ClientError::Meta(format!("backup manifest {}: unsupported or inconsistent", base.manifest)));
+        }
+        let mb = std::env::var("OWFS_REMOTE_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+        Ok(Self {
+            s3,
+            prefix: base.store.prefix.clone(),
+            size: m.size,
+            chunk: m.chunk_size,
+            chunks: m.chunks.into_iter().collect(),
+            cache: Mutex::new(Lru { cap: mb << 20, used: 0, tick: 0, map: HashMap::new() }),
+            inflight: Mutex::default(),
+        })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Indexes of the chunks that hold data (the rest read as zeros).
+    pub fn chunk_indexes(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.chunks.keys().copied().collect();
+        v.sort();
+        v
+    }
+
+    pub fn chunk_size(&self) -> u64 {
+        self.chunk
+    }
+
+    /// Chunk `i`, verified; None if it is all zeros (not stored).
+    async fn chunk(&self, i: u64) -> Result<Option<Piece>, ClientError> {
+        let Some(h) = self.chunks.get(&i) else { return Ok(None) };
+        let ck = (String::new(), i);
+        let cell = {
+            let mut inflight = self.inflight.lock().unwrap();
+            if let Some(p) = self.cache.lock().unwrap().get(&ck) {
+                return Ok(Some(p));
+            }
+            inflight.entry(i).or_default().clone()
+        };
+        let res = cell
+            .get_or_try_init(|| async {
+                let key = format!("{}backup/v1/chunks/{}/{h}", self.prefix, &h[..2.min(h.len())]);
+                let b = self.s3.get(&key).await.map_err(s3_err)?;
+                use sha2::Digest;
+                if owfs_s3::sigv4::hex(&sha2::Sha256::digest(&b)) != *h {
+                    return Err(ClientError::Meta(format!("backup chunk {h} is corrupt")));
+                }
+                let p: Piece = Arc::new(b.to_vec());
+                self.cache.lock().unwrap().put(ck.clone(), p.clone());
+                Ok(p)
+            })
+            .await
+            .cloned();
+        self.inflight.lock().unwrap().remove(&i);
+        res.map(Some)
+    }
+
+    /// `len` bytes at `off` (zeros past the image's end and in zero chunks).
+    pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
+        let mut out = vec![0u8; len as usize];
+        let end = (off + len).min(self.size);
+        if off >= end {
+            return Ok(out);
+        }
+        let (first, last) = (off / self.chunk, (end - 1) / self.chunk);
+        let got = futures::future::try_join_all((first..=last).map(|i| async move { self.chunk(i).await.map(|c| (i, c)) })).await?;
+        for (i, c) in got {
+            let Some(c) = c else { continue };
+            let (cs, ce) = (i * self.chunk, (i + 1) * self.chunk);
+            let (a, b) = (off.max(cs), end.min(ce));
+            let src = c.get((a - cs) as usize..(b - cs) as usize).ok_or_else(|| ClientError::Meta("backup chunk too short".into()))?;
+            out[(a - off) as usize..(b - off) as usize].copy_from_slice(src);
+        }
+        Ok(out)
     }
 }
 

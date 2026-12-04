@@ -186,7 +186,8 @@ impl Fs {
             | Op::RemoveXattr { ino, .. }
             | Op::Reap { ino }
             | Op::LeaseFence { ino, .. }
-            | Op::SetVolumeKeys { ino, .. } => busy(Lock::Inode(*ino)),
+            | Op::SetVolumeKeys { ino, .. }
+            | Op::SetRemoteBase { ino, .. } => busy(Lock::Inode(*ino)),
             _ => Ok(()),
         }
     }

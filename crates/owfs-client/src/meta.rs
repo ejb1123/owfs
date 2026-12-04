@@ -617,6 +617,11 @@ impl MetaClient {
         let _: Mutated = self.post("/tier/rehydrate", &owfs_meta::TierNodesReq { units }).await?;
         Ok(())
     }
+    /// Mount (Some) or detach (None) a pushed snapshot under a segment volume.
+    pub async fn set_remote_base(&self, ino: u64, base: Option<owfs_meta::fs::RemoteBase>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/remote-base", &owfs_meta::RemoteBaseReq { ino, base }).await?;
+        Ok(())
+    }
     pub async fn tier_view(&self) -> Result<owfs_meta::fs::TierView, ClientError> {
         self.get("/tier/view").await
     }

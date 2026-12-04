@@ -220,7 +220,8 @@ impl Fs {
             | Op::SetReduce { ino, .. }
             | Op::LeaseFence { ino, .. }
             | Op::SetVolumeKeys { ino, .. }
-            | Op::TierPolicySet { ino, .. } => self.writable(*ino),
+            | Op::TierPolicySet { ino, .. }
+            | Op::SetRemoteBase { ino, .. } => self.writable(*ino),
             // Tier units of several volumes: all of them here, or none.
             Op::TierCopied { units, .. } => self.tier_units(units.iter().map(|(u, _)| u)),
             Op::TierRelease { units } | Op::TierRehydrate { units } => self.tier_units(units.iter().map(|(u, _)| u)),
