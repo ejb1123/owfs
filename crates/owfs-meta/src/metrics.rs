@@ -91,7 +91,7 @@ fn collect(s: &MetaService, o: &mut Out) {
     o.gauge("owfs_raft_commit_index", "Highest committed log index", &[], st.commit as f64);
     o.gauge("owfs_raft_applied_index", "Highest applied log index", &[], st.applied as f64);
     o.gauge("owfs_raft_snapshot_index", "Highest index folded into the snapshot", &[], st.snapshot_index as f64);
-    o.gauge("owfs_raft_peers", "Metadata servers in the Raft group", &[], s.raft.size() as f64);
+    o.gauge("owfs_raft_peers", "Metadata servers in the Raft group", &[], st.members.len().max(1) as f64);
     o.gauge("owfs_meta_max_level", "Highest cluster feature level this binary supports", &[], st.max_level as f64);
     o.gauge("owfs_meta_halted", "1 if this server stopped applying (needs a newer build)", &[], s.halted().is_some() as u8 as f64);
     o.gauge("owfs_meta_leases", "Write leases held (leader only)", &[], s.leases.lock().unwrap().len() as f64);

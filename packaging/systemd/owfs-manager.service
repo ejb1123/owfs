@@ -12,6 +12,11 @@ ExecStart=/usr/bin/owfs-manager --meta ${OWFS_META} $OWFS_MANAGER_ARGS
 Restart=on-failure
 RestartSec=5
 DynamicUser=yes
+# The cluster token is root-only (0600); a DynamicUser can't read it, and
+# without it every metadata call is 401 (failure detection, rebuild and
+# scrub silently stop). systemd hands the service a private copy instead.
+LoadCredential=token:/etc/owfs/token
+Environment=OWFS_TOKEN_FILE=%d/token
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

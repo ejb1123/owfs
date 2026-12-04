@@ -51,6 +51,40 @@ Reads use ~28 cores (saturated). One 100G port (~11 GiB/s) on ~24 cores
 needs ≤ 2 CPU-s/GiB end to end: 3–5× better. Writes use only ~14 cores, so
 they're also limited by latency/serialization, not just CPU.
 
+## Erasure coding, narrow and wide layouts (2026-12-03)
+
+Per core on the dev server (AMD EPYC 73F3), `reed-solomon-erasure` with
+SIMD, 256 MiB of data per case:
+`cargo test --release -p owfs-ec ec_throughput -- --ignored --nocapture`.
+Encode and decode are MiB/s of user data. Decode loses `m` data shards (the
+worst case). Rebuild is MiB/s of *rebuilt* shard bytes (one lost shard).
+Numbers with glibc's heap trimming disabled (see the note below):
+
+| layout | chunk | encode | decode, m data lost | rebuild 1 shard |
+|---|---|---|---|---|
+| 3+2  | 64 KiB | 10106 | 12544 | 9665 |
+| 4+2  | 64 KiB | 10124 | 12223 | 8565 |
+| 8+2  | 64 KiB | 10789 | 13446 | 4089 |
+| 16+2 | 64 KiB | 10313 | 12220 | 2592 |
+| 16+3 | 64 KiB | 8162 | 9236 | 2137 |
+| 16+4 | 64 KiB | 6771 | 8087 | 2152 |
+| 4+2  | 4 KiB | 12083 | 12630 | 5601 |
+| 16+2 | 4 KiB | 13257 | 14926 | 2110 |
+| 16+4 | 4 KiB | 8367 | 8934 | 2056 |
+
+- Encode and decode cost grows with parity, not width: 16+2 is as cheap per
+  byte as 4+2, and 16+4 costs about 1.5x. No faster codec is needed for wide
+  layouts.
+- Rebuilding one shard reads `k` others: 16+x rebuilds ~2.1-2.6 GiB/s of
+  shard per core (4+2: ~8.5). CPU still outruns a drive; the wide-stripe cost
+  is network and read volume (16 shards read per rebuilt shard, against 4).
+- **glibc allocator note:** with default malloc settings, 64 KiB encode
+  fell to ~3.2 GiB/s for 3+2, 8+2 and 16+2 (4+2 and 16+3 didn't), because
+  freed shard buffers were trimmed back to the kernel and page-faulted in
+  again on the next stripe. `MALLOC_TRIM_THRESHOLD_` / `MALLOC_TOP_PAD_` /
+  `MALLOC_MMAP_THRESHOLD_` set high removed it (the table above). The
+  daemons use glibc malloc too, so the write path likely pays this.
+
 ## RDMA vs TCP (2026-12-03)
 
 Data-path transport (roadmap #5, [design](design-rdma.md)). Same host:
@@ -322,3 +356,35 @@ Reading: the transport matters for large I/O. Small random I/O is the same
 on every path, so the limit there is owfs itself: a 4 KiB read fetches whole
 64 KiB chunks, and random 4 KiB writes rewrite whole stripes. Fixes: partial
 chunk reads, then 4 KiB redirect-on-write placement (roadmap #7).
+
+## Clients on their own CPUs (offbox, 2026-12-03)
+
+`scripts/bench-cpu.sh 8` on the live shared cluster (5 chunk servers, 3+2,
+8 segment volumes, ublk clients, RDMA through the NIC's loopback, 15 s per
+job). Two runs back to back in one exclusive session: shared CPUs, then
+split CPUs (`CLIENT_CPUS=8-15,24-31` for owfs-ublk and fio,
+`STORAGE_CPUS=0-7,16-23` for every owfs-* unit). CPU-s/GiB comes from
+pidstat, split by `bench_cpu_report.py`.
+
+| Job | shared GiB/s | split GiB/s | shared CPU-s/GiB (storage / clients) | split CPU-s/GiB (storage / clients) |
+|---|---|---|---|---|
+| seq write 1M qd32 | 3.99 | 4.18 | 4.35 (2.10 / 2.22) | 4.24 (2.07 / 2.15) |
+| seq read 1M qd32 | 5.84 | 6.31 | 4.12 (1.96 / 2.15) | 4.16 (1.93 / 2.22) |
+| rand write 4k qd64 | 2.09 (549k IOPS) | 2.11 (554k IOPS) | 9.26 (2.86 / 6.37) | 8.40 (2.80 / 5.56) |
+
+What the numbers say:
+- Clients cost as much CPU as storage, or more. For large I/O, about half of
+  each GiB's CPU is the client (owfs-ublk is about 2 CPU-s/GiB). For 4 KiB
+  random writes the client is two thirds (owfs-ublk 4.2–5.0 plus fio 1.4).
+  The same-host totals therefore overstate the storage cost per GiB about 2×
+  for large I/O and 3× for 4 KiB writes.
+- The storage side barely moves when clients get their own cores
+  (2.07–2.10, 1.93–1.96 and 2.80–2.86 CPU-s/GiB). Storage CPU per GiB is
+  therefore a property of the storage code, not of contention.
+- Splitting CPUs helps throughput a little (+5% seq write, +8% seq read, +1%
+  rand write) and cuts the client's 4 KiB cost by 13%. That fits less SMT
+  and cache sharing with the chunk servers; one run each, so treat ±5% as noise.
+- Not yet measured: a separate kernel or a real wire (both need the SR-IOV
+  firmware step or the netns plan, docs/hardware.md). Here the client kernel
+  work for io_uring/ublk counts with the client because it runs on the
+  client's CPUs, and the NIC still loops back.

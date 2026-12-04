@@ -28,6 +28,9 @@ wait_http() { curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max
 ctl() { $BIN/owfsctl --meta $META "$@"; }
 sum() { sha256sum | cut -c1-16; }
 cleanup() {
+  # A check can fail while S3 is frozen (kill -STOP): resume it first, or it
+  # never acts on the TERM and `wait` hangs (and so does the server lock).
+  [ -n "${S3_PID:-}" ] && kill -CONT "$S3_PID" 2>/dev/null || true
   for p in "${PIDS[@]}" ${S3_PID:-}; do kill "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
   rm -rf "$W"
@@ -102,6 +105,19 @@ for layout in segments stripes; do
   ctl backup --endpoint http://127.0.0.1:$S3PORT --bucket bkt --prefix e2e --creds dr restore "${ids[1]}" r2-$layout >/dev/null
   eq "restore of s1 (into a segment volume)" "$(ctl volume export r1-$layout | sum)" "$(sum < "$W/d1")"
   eq "restore of s2 by endpoint (DR path, stripe volume)" "$(ctl volume export r2-$layout | sum)" "$(sum < "$W/d2")"
+
+  say "mount a push ($layout volume)"
+  ctl backup --target s3t mount "${ids[1]}" m-$layout
+  eq "mounted push reads from S3" "$(ctl volume export m-$layout | sum)" "$(sum < "$W/d2")"
+  ctl tier fetch m-$layout
+  kill -STOP $S3_PID
+  eq "after fetch, mounted volume readable with S3 frozen" "$(timeout 60 $BIN/owfsctl --meta $META volume export m-$layout | sum)" "$(sum < "$W/d2")"
+  kill -CONT $S3_PID
+  # Writes to a mounted push win over the backup: mount s1, overwrite with d2.
+  # (S3 stays up: until fetched, opening a mounted volume reads its manifest.)
+  ctl backup --target s3t mount "${ids[0]}" mw-$layout >/dev/null
+  ctl volume import mw-$layout < "$W/d2"
+  eq "writes to a mounted push read back over the backup" "$(ctl volume export mw-$layout | sum)" "$(sum < "$W/d2")"
 
   say "tiering ($layout volume)"
   # More writer sessions so the segment volume has sealed epochs.
