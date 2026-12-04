@@ -38,9 +38,9 @@ pub fn unit(id: &ChunkId) -> Option<(u64, u64)> {
     let s = id.stripe.stripe;
     if s & WAL_STRIPE != 0 {
         None
+    } else if s & SEG_STRIPE != 0 {
+        Some((id.stripe.inode, s))
     } else {
-        // Segment chunks (SEG_STRIPE set) and stripe chunks both tier per
-        // (inode, stripe): the segment id is the stripe number.
         Some((id.stripe.inode, s))
     }
 }
