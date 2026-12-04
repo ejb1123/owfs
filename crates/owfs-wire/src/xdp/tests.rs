@@ -1,5 +1,6 @@
 //! AF_XDP over a veth pair between two network namespaces, set up by
-//! scripts/test-xdp.sh (owx-a: owxa0 10.234.0.1, owx-b: owxb0 10.234.0.2).
+//! scripts/test-xdp.sh (owx-a: owxa0 10.234.0.1, owx-b: owxb0 10.234.0.2;
+//! a second pair with 4 queues each way: owxa1 10.234.0.5, owxb1 10.234.0.6).
 //! Needs root, so `#[ignore]`: run with `sudo scripts/test-xdp.sh`.
 //! Each side runs on its own thread, which joins its namespace with setns(2)
 //! (that only moves the calling thread).
@@ -364,4 +365,53 @@ fn owx_client_sees_the_server_go_away() {
     stopped_tx.send(()).unwrap();
     let took = client.join().unwrap();
     assert!(took < Duration::from_secs(3), "failed after {took:?} (CLOSE, or dead_after at worst)");
+}
+
+#[test]
+#[ignore = "needs root and scripts/test-xdp.sh's namespaces"]
+fn owx_on_a_four_queue_interface() {
+    // A veth hands a frame sent on TX queue i to the peer's RX queue i. The
+    // client sends each connection on queue (id % 4), so the server sees
+    // CONNECTs and DATA on every queue and must answer on the same one.
+    // With a socket on queue 0 only, connections on queues 1-3 would fail.
+    const PORT4: u16 = 7721;
+    let (rtx, rrx) = mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv = in_ns(B.0, move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            let s = Server::bind(EndpointConfig::new("owxb1", "10.234.0.6".parse().unwrap(), PORT4), None).expect("owx server");
+            assert_eq!(s.endpoint.queues, 4, "server queues");
+            rtx.send(()).unwrap();
+            tokio::select! {
+                r = s.serve(Mem::default(), None, 8 << 20) => r.unwrap(),
+                _ = stop_rx => {}
+            }
+        });
+    });
+    rrx.recv().unwrap();
+    client_a(async {
+        let peer = sa("10.234.0.6", PORT4);
+        let mut set = tokio::task::JoinSet::new();
+        for k in 0..16u64 {
+            set.spawn(async move {
+                let c = ClientConn::connect(peer, None, Duration::from_secs(3)).await.expect("connect");
+                for i in 0..8u64 {
+                    let id = cid(k * 100 + i);
+                    let data = chunk_data(k * 7 + i);
+                    assert_eq!(c.request(Op::Put, &id, &data).await.unwrap().0, Status::Ok);
+                    let (st, body) = c.request(Op::Get, &id, &[]).await.unwrap();
+                    assert_eq!(st, Status::Ok);
+                    assert!(body == data, "conn {k} chunk {i}");
+                }
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+        let ep = super::client::endpoint("owxa1").unwrap();
+        assert_eq!(ep.queues, 4, "client queues");
+    });
+    stop_tx.send(()).unwrap();
+    srv.join().unwrap();
 }

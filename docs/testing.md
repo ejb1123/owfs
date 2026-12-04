@@ -193,8 +193,11 @@ creates a veth pair between two network namespaces (owx-a/owx-b,
 namespaces. It touches no host interface. Besides raw frames, it runs an owx
 chunk server (`xdp::server`) in owx-b against `ClientConn` in owx-a:
 PUT/GET/GET_RANGE/DELETE up to 1.5 MiB, a wrong token rejected, and the client
-noticing the server going away. The owx reliability layer itself is
+noticing the server going away, and 16 connections over a second veth pair
+with 4 queues each way (one AF_XDP socket per queue). The owx reliability layer itself is
 tested without root or a network (`cargo test -p owfs-wire owx`).
+`scripts/bench-xdp.sh [mem|store]` (through `scripts/remote.sh bench`)
+compares TCP and owx on the same veth pair with `wirebench`.
 
 ## Rules for ublk devices on shared hosts
 
