@@ -901,3 +901,15 @@ Failpoint `meta.commit.reply` (applied, then an error); test
 (the kernel grew the device after `owfsctl volume resize`) refreshes the
 size once before it's served (csi online expansion on NBD). Test
 `nbd::grown_volume_is_served_past_its_old_end`.
+
+**Stripes: snapshots and rollbacks see what's only in the write-ahead log
+(pvelab's ct-snap-loop, stop-the-line).** A flush can make writes durable in
+the volume's log without writing them back; a stripe snapshot copied only
+the committed map, so it missed them (pvelab: `pct unmount` returns before
+owfs-nbd's close has written back, then `pct snapshot`). Rollback didn't
+touch the log either, so records from before it could be replayed onto the
+restored contents. Both now run as the writer, like segment volumes: take
+the lease (a running writer hands over, writing back), fold any log left
+behind into stripes (`reload(true)`), then snapshot / roll back. Test
+`snap_rollback::snapshot_after_rollback_attached_small_writes` (fails
+without the fix: the snapshot reads the pre-write contents).
