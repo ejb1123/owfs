@@ -177,6 +177,18 @@ Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
 - io_uring teardown can hold a device lock briefly after `kill -9`; the chunk
   server waits up to 5 s for the lock.
 
+`scripts/e2e-volumes.sh` also maps a segment and a stripe volume with
+`--write-through`, checks sysfs `write_cache` is "write through", writes with
+O_DIRECT and no flush, and reads the data back through a second mapping opened
+afterwards (its own session, so it sees only what reached the cluster) while
+the writer is still mapped.
+
+AF_XDP (owfs-wire feature `xdp`): `scripts/test-xdp.sh` builds the tests,
+creates a veth pair between two network namespaces (owx-a/owx-b,
+10.234.0.0/30), runs the ignored `xdp::` tests as root and deletes the
+namespaces. It touches no host interface. The owx reliability layer itself is
+tested without root or a network (`cargo test -p owfs-wire owx`).
+
 ## Rules for ublk devices on shared hosts
 
 Never `kill -9` an `owfs-ublk map` server. Stop it with `owfs-ublk unmap
