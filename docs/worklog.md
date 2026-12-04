@@ -139,6 +139,21 @@ volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
 
+**readpath: hedge only slower-than-peer nodes; reads wait out a brief loss
+of shards:** a late read now hedges only if its node's mean latency is
+above 1.5x its peers' median (with the 5% budget as a backstop). Under
+uniform load hedging cost 6–14% of IOPS and now costs 1–3%. GitHub CI
+failed `integrity_tags_catch_misdirected_writes` with "Unreadable got 0"
+on a 4-vCPU runner. It didn't reproduce here (2 and 4 pinned cores with
+busy loops, 5/5 green). The class is real, though: request timeouts (3 s)
+and open circuit breakers (1–10 s) made degraded reads give up while every
+shard existed. `SegVolume::read` now retries `Unreadable` with backoff for
+up to 15 s. W1's "no rebuild matches the tag with every shard read" is a
+distinct, immediate error (data lost); only "couldn't read enough" is
+retried. Test `reads_wait_out_a_brief_loss_of_shards` (three of six holders
+down for 1.2 s during a read). Reconciled with poll's qd64 −45% in
+docs/benchmarks.md.
+
 **readpath: snap_rollback stack overflow (phase2 8446fa1):** size, not
 recursion (passes with an 8 MiB stack). gdb frame sizes in the debug
 build: Session::write_inner 116 KB, its lat::timed wrapper 115 KB,

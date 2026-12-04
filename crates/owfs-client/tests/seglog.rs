@@ -1008,3 +1008,32 @@ async fn degraded_epochs_end_soon_after_the_node_returns() {
     }
     assert_eq!(c.open(ino, false).await.read(0, want.len() as u64).await.unwrap(), want);
 }
+
+/// Too few shards readable for a moment (nodes restarting, request
+/// timeouts and open circuit breakers on a loaded host) must not fail a
+/// read: it waits and retries (GitHub CI's 4-vCPU runner failed a read with
+/// "got 0" while every shard existed). Data loss still fails at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_wait_out_a_brief_loss_of_shards() {
+    let mut c = Cluster::start(6).await; // 4+2: three holders down = unreadable
+    let ino = c.volume("brief", 1 << 20).await;
+    let w = c.open(ino, true).await;
+    let a = pattern(64 * 1024, 7);
+    w.write(0, &a).await.unwrap();
+    w.flush().await.unwrap();
+    let nodes = c.meta().inode(ino).await.unwrap().seg.unwrap().epochs.last().unwrap().1.clone();
+    let r = std::sync::Arc::new(c.open(ino, false).await);
+    for &n in &nodes[..3] {
+        c.kill(n as usize).await;
+    }
+    let reader = {
+        let r = r.clone();
+        tokio::spawn(async move { r.read(0, 64 * 1024).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    for &n in &nodes[..3] {
+        c.restart(n as usize).await;
+    }
+    let got = reader.await.unwrap().expect("the read waits for the shards to come back");
+    assert_eq!(got, a);
+}
