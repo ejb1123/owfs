@@ -148,6 +148,12 @@ has() { [[ " $JOBS " == *" $1 "* ]]; }
 for pair in $BINS; do
   label=${pair%%=*}; BIN=${pair#*=}
   for front in $FRONTS; do
+    # Builds without W11 ignore OWFS_WRITE_THROUGH: their "-wt" run would
+    # silently be write-back, so skip it.
+    if [[ $front == *-wt ]] && ! grep -q OWFS_WRITE_THROUGH "$BIN/owfs-nbd"; then
+      echo "== $label ($BIN), $front: skipped (no write-through support)"
+      continue
+    fi
     start_cluster
     attach $front
     echo "== $label ($BIN), $front: $N stripe volumes"
