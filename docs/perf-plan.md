@@ -59,6 +59,7 @@ limited by serialization. That puts one port (~11 GiB/s) within reach of
 | 4 | Dedicated polling cores (io_uring SQPOLL / spin) and core pinning | `poll` agent | measured (benchmarks.md "Small I/O"): per-CCD chunk servers (`OWFS_CPUS=l3:<k>`) −15–32% CPU per 4k read, +21–51% IOPS at qd16–64; spin budget trades +10–20% CPU for −4 µs (dedicated core only); SQPOLL slower; IOPOLL neutral on null_blk (NVMe: K1). Next: client (ublk) side, which costs 2× the chunk side per read |
 | 5 | Registered/zero-copy buffers end to end (ublk → segment → RDMA) | later | removes the remaining copies |
 | 6 | SPDK userspace NVMe | later | the last stretch on the drive side |
+| 7 | qd-1 latency (gap 6): per-stage breakdown done (benchmarks.md "qd-1 latency breakdown"): segments 4k read 181 µs (drive 94), 4k FUA write 178 µs (drive ~33) | `latency` agent → reduce (quorum ack), perf (FUA store put, server/io overhead), rdma (wire RTT, ublk handoff), cleaner (tick-lock stalls up to 0.4 s), stripes (deletes, flush tail) | −45–80 µs per synced write, −20–40 µs per read |
 
 ## How to measure
 
