@@ -693,6 +693,12 @@ async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u6
 /// acknowledged segment whose holders are just unavailable.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_segment_counted(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: Option<usize>) -> (Option<Decoded>, usize) {
+    // Boxed: k + m wire GETs joined is a large future, on cold paths only.
+    Box::pin(fetch_segment_counted_inner(data, ino, k, m, epoch, seg, nodes, skip)).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_segment_counted_inner(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: Option<usize>) -> (Option<Decoded>, usize) {
     if nodes.len() != k + m {
         return (None, 0);
     }
@@ -1434,7 +1440,13 @@ impl SegVolume {
     /// Replay from the latest checkpoint. Returns the replayed data
     /// segments that are missing shards near the end of their epoch (see
     /// `replay_forward`).
+    /// Boxed: a cold path with deep futures that would otherwise be
+    /// embedded in every read and write future.
     async fn replay_all(&self) -> Result<Vec<(u64, u64)>, ClientError> {
+        Box::pin(self.replay_all_inner()).await
+    }
+
+    async fn replay_all_inner(&self) -> Result<Vec<(u64, u64)>, ClientError> {
         let (size, seg) = self.seglog().await?;
         if let Some(t) = self.sh.data.tier() {
             t.learn_epochs(self.sh.ino, &seg.tiered);
@@ -1472,7 +1484,13 @@ impl SegVolume {
     /// within the last `WINDOW` positions replayed that lack shards their
     /// epoch placed. Those may have been in flight when their writer died (a
     /// put cut short): they decode, but with less redundancy than promised.
+    /// Boxed: a cold path with deep futures that would otherwise be
+    /// embedded in every read and write future.
     async fn replay_forward(&self) -> Result<Vec<(u64, u64)>, ClientError> {
+        Box::pin(self.replay_forward_inner()).await
+    }
+
+    async fn replay_forward_inner(&self) -> Result<Vec<(u64, u64)>, ClientError> {
         let (cursor, epochs, sealed) = {
             let st = self.st();
             (st.cursor, st.epochs.iter().filter(|e| e.0 >= st.cursor.0).cloned().collect::<Vec<_>>(), st.sealed.clone())
@@ -2425,7 +2443,14 @@ impl Shared {
     async fn verify_run(&self, lba: u64, t: Target, len: u64, nodes: &[u32], data: &mut [u8]) -> Result<(), ClientError> {
         use std::sync::atomic::Ordering::Relaxed;
         let Some((epoch, seg)) = t.segment() else { return Ok(()) };
-        let Some(sum) = self.seg_summary(epoch, seg, nodes).await else { return Ok(()) };
+        // Cold paths (summary load, rebuild, repair) are boxed so the hot
+        // read future stays small.
+        let cached = self.st.lock().unwrap().seg_tags.get(&(epoch, seg)).cloned();
+        let sum = match cached {
+            Some(c) => c,
+            None => Box::pin(self.seg_summary(epoch, seg, nodes)).await,
+        };
+        let Some(sum) = sum else { return Ok(()) };
         let tags = sum.tags.as_deref().unwrap_or_default();
         let tag = |i: u64| sum.tag_index(t.advance(i)).and_then(|x| tags.get(x).copied());
         let block = |d: &[u8], i: u64| crc32c::crc32c(&d[i as usize * BLOCK..(i as usize + 1) * BLOCK]);
@@ -2434,6 +2459,15 @@ impl Shared {
             return Ok(());
         }
         self.bad_blocks.fetch_add(bad.len() as u64, Relaxed);
+        Box::pin(self.fix_blocks(lba, t, nodes, data, &sum, bad)).await
+    }
+
+    /// `verify_run`'s repair of the blocks `bad` (indexes into the run).
+    async fn fix_blocks(&self, lba: u64, t: Target, nodes: &[u32], data: &mut [u8], sum: &Summary, bad: Vec<u64>) -> Result<(), ClientError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (epoch, seg) = t.segment().expect("a segment target");
+        let tags = sum.tags.as_deref().unwrap_or_default();
+        let tag = |i: u64| sum.tag_index(t.advance(i)).and_then(|x| tags.get(x).copied());
         // Shards of this segment already rewritten in place by this read
         // (true) or refused (false).
         let mut shard_fixed: HashMap<usize, bool> = HashMap::new();
@@ -2896,6 +2930,13 @@ impl Shared {
     /// segment from any k shards.
     #[allow(clippy::too_many_arguments)]
     async fn read_degraded(&self, epoch: u64, seg: u64, s0: usize, n: usize, nodes: &[u32], avoid: &[usize], out: &mut [u8]) -> Result<(), ClientError> {
+        // Boxed: a cold path with deep futures (row rebuild, whole-segment
+        // fetch, tier fallback) that would otherwise inflate every read.
+        Box::pin(self.read_degraded_inner(epoch, seg, s0, n, nodes, avoid, out)).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_degraded_inner(&self, epoch: u64, seg: u64, s0: usize, n: usize, nodes: &[u32], avoid: &[usize], out: &mut [u8]) -> Result<(), ClientError> {
         let k = self.k;
         let (r0, rows) = (s0 / k, (s0 + n - 1) / k - s0 / k + 1);
         if let Some(d) = self.read_rows(epoch, seg, r0, rows, nodes, avoid).await {
