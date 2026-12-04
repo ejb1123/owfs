@@ -1,0 +1,147 @@
+//! Stripe volumes: snapshots taken after a rollback capture what was written
+//! after it (pvelab's ct-snap-loop: snapshot c1, rollback c1, write s,
+//! snapshot c2, write t, rollback c2 must read s).
+
+use owfs_blockio::blockdev::FileDevice;
+use owfs_blockio::ioq::{IoEngine, IoOptions};
+use owfs_chunkserver::store::ChunkStore;
+use owfs_meta::fs::Layout;
+use owfs_meta::MetaService;
+use owfs_volume::session::Session;
+use owfs_volume::volume::{VolumeLayout, Volumes};
+use std::sync::Arc;
+
+async fn cluster(dir: &tempfile::TempDir, nodes: usize) -> String {
+    let mut urls = Vec::new();
+    for i in 0..nodes {
+        let store = ChunkStore::create_image(dir.path().join(format!("cs{i}.img")), 64 << 20, 16384).await.unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        urls.push(format!("http://{}", l.local_addr().unwrap()));
+        tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() });
+    }
+    let io = IoEngine::start(FileDevice::create_image(dir.path().join("meta.img"), 8 << 20).unwrap(), IoOptions::default()).unwrap();
+    let layout = if nodes >= 6 { Layout { data: 4, parity: 2, chunk_size: 16384 } } else { Layout { data: 3, parity: 2, chunk_size: 16384 } };
+    let svc = MetaService::format(io, layout, &urls).await.unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let router = owfs_meta::router(Arc::new(svc));
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+    url
+}
+
+fn fill(n: usize, seed: u8) -> Vec<u8> {
+    (0..n).map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed).wrapping_add((i >> 13) as u8)).collect()
+}
+
+const N: usize = 300_000;
+
+/// One session per step: open, write, flush, close (a stopped container).
+async fn write_detached(vols: &Volumes, off: u64, data: &[u8]) {
+    let s = Session::open(vols, "ct", 64).await.unwrap();
+    s.write(off, data, false).await.unwrap();
+    s.flush().await.unwrap();
+    s.close().await;
+}
+
+async fn read_detached(vols: &Volumes) -> Vec<u8> {
+    let s = Session::open(vols, "ct", 64).await.unwrap();
+    let d = s.read(0, N as u64).await.unwrap();
+    s.close().await;
+    d
+}
+
+fn same(got: &[u8], want: &[u8], what: &str, names: &[(&str, &[u8])]) {
+    if got != want {
+        let like = names.iter().find(|(_, d)| *d == got).map_or("something else", |(n, _)| n);
+        panic!("{what}: read back {like}");
+    }
+}
+
+/// `small`: s and t are a few KiB inside one stripe (what `echo s > m` on
+/// ext4 amounts to), so a flush can make them durable in the write-ahead
+/// log without writing them back.
+async fn run(nodes: usize, attached: bool, small: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = cluster(&dir, nodes).await;
+    let vols = Volumes::connect(&meta).await.unwrap();
+    vols.create_with("ct", 4 << 20, VolumeLayout::Stripes).await.unwrap();
+    let (a, b) = (fill(N, 1), fill(N, 2));
+    let (off, len) = if small { (70_000usize, 3_000usize) } else { (0, N) };
+    let (ps, pt) = (fill(len, 3), fill(len, 4));
+    let patched = |base: &[u8], p: &[u8]| {
+        let mut v = base.to_vec();
+        v[off..off + len].copy_from_slice(p);
+        v
+    };
+    let s_img = patched(&a, &ps);
+    let t_img = patched(&s_img, &pt);
+    let names: [(&str, &[u8]); 4] = [("a", &a), ("b", &b), ("s", &s_img), ("t", &t_img)];
+
+    write_detached(&vols, 0, &a).await;
+    vols.snapshot("ct", "c1").await.unwrap();
+    write_detached(&vols, 0, &b).await;
+    vols.rollback("ct", "c1").await.unwrap();
+    same(&read_detached(&vols).await, &a, "after rollback c1", &names);
+
+    if attached {
+        // A running container: one writer across the snapshot (flushed
+        // before it, as PVE's freeze/sync does).
+        // Its front end ticks it (lease renewal, handover), as NBD does.
+        let w = Arc::new(Session::open(&vols, "ct", 64).await.unwrap());
+        let ticker = tokio::spawn({
+            let w = w.clone();
+            async move {
+                loop {
+                    w.tick().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        });
+        w.write(off as u64, &ps, false).await.unwrap();
+        w.flush().await.unwrap();
+        vols.snapshot("ct", "c2").await.unwrap();
+        w.write(off as u64, &pt, false).await.unwrap();
+        w.flush().await.unwrap();
+        ticker.abort();
+        w.close().await;
+    } else {
+        write_detached(&vols, off as u64, &ps).await;
+        vols.snapshot("ct", "c2").await.unwrap();
+        write_detached(&vols, off as u64, &pt).await;
+    }
+    same(&read_detached(&vols).await, &t_img, "live after writing t", &names);
+    let snap = {
+        let r = Session::open(&vols, "ct@c2", 64).await.unwrap();
+        r.read(0, N as u64).await.unwrap()
+    };
+    same(&snap, &s_img, "snapshot c2 itself", &names);
+    vols.rollback("ct", "c2").await.unwrap();
+    same(&read_detached(&vols).await, &s_img, "after rollback c2", &names);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_after_rollback_detached_writers() {
+    Box::pin(run(6, false, false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_after_rollback_attached_writer() {
+    Box::pin(run(6, true, false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_after_rollback_detached_small_writes() {
+    Box::pin(run(6, false, true)).await;
+}
+
+/// The writer still attached, its last flush in the write-ahead log only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_after_rollback_attached_small_writes() {
+    Box::pin(run(6, true, true)).await;
+}
+
+/// Five chunk servers, as on the shared cluster (3+2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_after_rollback_attached_small_writes_five_nodes() {
+    Box::pin(run(5, true, true)).await;
+}
