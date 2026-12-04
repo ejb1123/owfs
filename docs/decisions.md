@@ -634,6 +634,15 @@ Rejected: one append per write in parallel (records must stay contiguous
 for replay; parallel puts of separate records already happen within one
 append), and a background flusher thread (adds a hop to every FUA ack).
 
+### 2026-12-04 — The writer leaves a degraded epoch as soon as the node takes writes
+Avoiding a failed node for 15 s keeps an outage from burning epochs, but
+it also kept the log degraded for 15 s after a quick restart (chaos 1d:
+degraded epochs are one failure from loss until repaired). The writer
+now probes avoided nodes while degraded (write+delete of an epoch-0
+chunk, at most once per 2 s per volume, nodes avoided ≥ 2 s) and
+readmits those that take the write. A read probe was rejected: a failing
+drive can still read, and readmitting it would cost an epoch per probe.
+
 ### 2026-12-04 — Repair fills holes; a newest epoch only when idle and under the write lease
 Repair used to rebuild only epochs with a shard on an Out node. A shard a
 node missed while briefly down (the writer acknowledges at k + 1) and the
