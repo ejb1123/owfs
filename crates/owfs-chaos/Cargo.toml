@@ -13,7 +13,6 @@ owfs-chunkserver = { path = "../owfs-chunkserver" }
 owfs-client = { path = "../owfs-client" }
 owfs-wire = { path = "../owfs-wire" }
 owfs-meta = { path = "../owfs-meta" }
-owfs-manager = { path = "../owfs-manager" }
 owfs-volume = { path = "../owfs-volume" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
 axum = "0.8"
@@ -28,3 +27,4 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Failpoints exist only in test builds (never in release binaries).
 owfs-fault = { path = "../owfs-fault", features = ["enabled"] }
 tempfile = "3"
+owfs-manager = { path = "../owfs-manager" }

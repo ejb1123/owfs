@@ -46,6 +46,15 @@ struct Args {
     /// close-to-open consistency instead.
     #[arg(long)]
     no_cache_grants: bool,
+    /// Kernel writeback cache: writes are buffered in the page cache and
+    /// sent in big chunks (fast small writes). Only for a mount that is the
+    /// sole client of the files it uses: with it, Linux keeps a cached
+    /// file's size and ignores the size the server reports
+    /// (`fuse_change_attributes`), so another client's rewrite of a file
+    /// this mount has cached is read at the old size. (Dirty pages are
+    /// still written back before a revoke completes.)
+    #[arg(long)]
+    writeback_cache: bool,
 }
 
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -64,7 +73,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fs = rt.block_on(async {
         let meta = owfs_client::meta::MetaClient::new(&args.meta)?;
         let data = owfs_client::meta::data_client(&meta.config().await?)?.with_quorum(quorum)?;
-        PosixFs::new(meta, data, Options { kernel_checks: true, ..Default::default() }).await.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+        PosixFs::new(meta, data, Options { kernel_checks: true, writeback: args.writeback_cache, ..Default::default() }).await.map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
     })?;
     tracing::info!(mountpoint = %args.mountpoint.display(), posix = fs.posix_enabled(), "mounting owfs");
     let mut opts = vec![MountOption::FSName("owfs".into()), MountOption::Subtype("owfs".into()), MountOption::DefaultPermissions];
@@ -77,7 +86,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _guard = rt.enter();
         fs.start_caching();
     }
-    let fuse = OwfsFuse { rt: rt.handle().clone(), fs: fs.clone(), ttl: Duration::from_millis(args.attr_ttl_ms) };
+    let fuse = OwfsFuse { rt: rt.handle().clone(), fs: fs.clone(), ttl: Duration::from_millis(args.attr_ttl_ms), writeback: args.writeback_cache };
     let mut session = fuser::Session::new(fuse, &args.mountpoint, &opts)?;
     // A revoke drops the kernel's cached pages of the file. (Sent from a
     // tokio task, never from inside a request handler.)
@@ -96,6 +105,7 @@ struct OwfsFuse {
     rt: tokio::runtime::Handle,
     fs: Arc<PosixFs>,
     ttl: Duration,
+    writeback: bool,
 }
 
 fn caller(req: &Request<'_>, umask: Option<u32>) -> Caller {
@@ -189,6 +199,9 @@ impl Filesystem for OwfsFuse {
         }
         if self.fs.posix_enabled() {
             caps |= FUSE_POSIX_ACL;
+        }
+        if self.writeback {
+            caps |= FUSE_WRITEBACK_CACHE;
         }
         // Ask for each one; an older kernel just lacks some.
         for bit in 0..32 {
