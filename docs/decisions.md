@@ -214,9 +214,14 @@ namespace. SMB is Samba with our VFS module `vfs_owfs` over a C ABI
 (`libowfs_gw`), like vfs_ceph does with libcephfs: a native SMB server
 (auth, signing, leases, AD, Windows ACLs) is years of work. Cost: Samba's
 VFS ABI is tied to one Samba build, so the module is built inside a Samba
-source tree; the module is GPLv3 (Samba's licence), the rest stays
-Apache-2.0. All three sit on a dependency-free `owfs-vfs` trait that
+source tree; `samba/vfs_owfs.c` is a separate GPLv3 module (Samba's
+licence; it links only Samba and libowfs_gw's C ABI), the rest of owfs
+stays LGPL-3.0-only. All three sit on a dependency-free `owfs-vfs` trait that
 posixfs's `owfs-posix` is adapted to; an in-memory `MemFs` backs the tests.
+Packaging follows the licences: the owfs deb ships owfs-nfsd, owfs-s3d and
+libowfs_gw (LGPL); vfs_owfs is never in it and is built per site against
+the Samba it will load into. The gateway units are disabled by default and
+listen on 127.0.0.1 until the admin opens them up.
 ### 2026-12-03 — Inode numbers carry their filesystem
 `ino = fs << 40 | local`. Filesystem 0 is the existing namespace, unchanged.
 Anything holding an inode or chunk id knows its filesystem (and tenant)

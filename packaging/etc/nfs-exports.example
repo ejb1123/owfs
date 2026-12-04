@@ -1,0 +1,8 @@
+# owfs-nfsd exports: copy to /etc/owfs/nfs-exports. One export per line:
+#   <path>[:<opt>,<opt>...]
+# opts: ro | rw | root_squash (default) | no_root_squash | all_squash |
+#       anonuid=N | anongid=N | clients=CIDR+CIDR (default: everyone)
+# NFSv4 clients see the exports under a pseudo root; NFSv3 mounts the path.
+/:rw,clients=127.0.0.1/32
+# /projects:rw,root_squash,clients=10.0.0.0/8
+# /public:ro,all_squash,anonuid=65534,anongid=65534
