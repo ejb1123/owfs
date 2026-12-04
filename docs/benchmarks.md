@@ -715,3 +715,12 @@ zero pages (`kernel_init_pages` in the profile). On drives the first write
 doesn't pay that. So **rewrite is this setup's steady-state write number**
 (2.1–2.3 GiB/s on ublk at ~9 CPU-s/GiB), and that is where the remaining
 CPU work is.
+
+### EC encode without zero-filling data shards (stripes, 2026-12-04)
+ublk, 8 volumes, same setup, two rounds, `prev` = before the owfs-ec change:
+front-end (owfs-ublk) CPU on seq rewrite 3.21 / 3.26 → 3.10 / 3.07 CPU-s/GiB
+(~4–5%), on first write 3.36 / 3.03 → 3.12 / 3.10; throughput unchanged
+(rewrite 2.07–2.14 GiB/s). The rest of the front end's ~3.1 CPU-s/GiB is
+mostly copies: ublk buffer → stripe slot, slot → shards, shards → wire/RDMA
+pool. Removing the latter two needs a wire PUT that sends from borrowed
+shards (owfs-wire's API).
