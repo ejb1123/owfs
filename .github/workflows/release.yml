@@ -1,0 +1,104 @@
+# A tag v* builds the release: .debs (owfs for amd64 and arm64, plus the
+# Proxmox plugin) on Debian 12 so they install on Debian 12/13, Ubuntu 24.04
+# and Proxmox VE 8/9, and static musl binaries for any Linux. Then it creates
+# the GitHub release with SHA256SUMS. Only the publish job can write.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build; the release is created only for tag pushes"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  deb:
+    name: .deb (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      # Debian 12 (glibc 2.36): the oldest target, Proxmox VE 8. A docker
+      # run rather than `container:` keeps the JS actions on the host (they
+      # don't run inside containers on the arm64 runners).
+      - name: Build on Debian 12
+        run: docker run --rm -v "$PWD:/src" -w /src debian:bookworm scripts/ci/deb-build.sh
+      - name: Collect
+        run: |
+          mkdir -p out
+          cp target/debian/owfs_*_${{ matrix.arch }}.deb out/
+          # The plugin is architecture-independent: ship it once.
+          if [ "${{ matrix.arch }}" = amd64 ]; then cp target/debian/libpve-storage-owfs-perl_*_all.deb out/; fi
+          ls -la out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deb-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+  static:
+    name: static binaries (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      # Native musl on Alpine (kernel headers, musl gcc). Static binaries
+      # can't load rdma-core at run time: these use TCP; the .debs have RDMA.
+      - name: Build on Alpine
+        run: docker run --rm -v "$PWD:/src" -w /src alpine:3.22 scripts/ci/static-build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-${{ matrix.arch }}
+          path: target/dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: GitHub release
+    needs: [deb, static]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * | tee SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          pre=; case "$TAG" in *-*) pre=--prerelease ;; esac
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "owfs $TAG" --generate-notes --verify-tag $pre

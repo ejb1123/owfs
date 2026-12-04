@@ -293,8 +293,8 @@ mod tests {
         let (a, b, c) = (own(1, 1), own(2, 1), own(3, 1));
         // b waits for c, c waits for a: a waiting for b closes the cycle.
         let wf = |o: &Owner| if *o == b { vec![c.clone()] } else if *o == c { vec![a.clone()] } else { vec![] };
-        assert!(would_deadlock(&a, &[b.clone()], wf));
-        assert!(!would_deadlock(&a, &[b.clone()], |_| vec![]));
+        assert!(would_deadlock(&a, std::slice::from_ref(&b), wf));
+        assert!(!would_deadlock(&a, std::slice::from_ref(&b), |_| vec![]));
     }
 
     #[test]

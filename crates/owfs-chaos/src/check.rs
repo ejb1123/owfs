@@ -316,7 +316,7 @@ pub fn check(events: &[Event], staleness: Duration) -> Report {
         let mut lo = if e.writer { floor(e.vol, *block, ws, ri) } else { floor(e.vol, *block, ws, ri.saturating_sub(stale_us)) };
         let mut why = "durability";
         if e.writer {
-            if let Some(w) = ws.iter().filter(|w| w.session == e.session && w.acked.is_some_and(|a| a <= ri)).last() {
+            if let Some(w) = ws.iter().rfind(|w| w.session == e.session && w.acked.is_some_and(|a| a <= ri)) {
                 if w.version > lo {
                     lo = w.version;
                     why = "read-your-writes";

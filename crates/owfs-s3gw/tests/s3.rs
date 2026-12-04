@@ -202,7 +202,7 @@ async fn multipart_copy_tagging() {
     let x = s.text(&format!("/bkt/big/obj?uploadId={id}")).await;
     assert_eq!(tags(&x, "PartNumber"), ["1", "2", "3"]);
     let x = s.text("/bkt?uploads").await;
-    assert_eq!(tags(&x, "UploadId"), [id.clone()]);
+    assert_eq!(tags(&x, "UploadId"), std::slice::from_ref(&id));
     // The upload isn't visible as an object.
     assert_eq!(tags(&s.text("/bkt?list-type=2").await, "Key"), Vec::<String>::new());
     // Out-of-order parts are refused.

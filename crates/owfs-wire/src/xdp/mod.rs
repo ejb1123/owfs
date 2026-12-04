@@ -9,8 +9,11 @@
 //! traffic flows no syscalls are made; the kernel flags a ring when it went
 //! idle and needs a kick.
 
+pub mod client;
+pub mod endpoint;
 pub mod frame;
 pub mod prog;
+pub mod server;
 
 #[cfg(test)]
 mod tests;

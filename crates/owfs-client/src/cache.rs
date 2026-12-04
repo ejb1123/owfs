@@ -6,6 +6,7 @@
 //!   1. stores every dirty stripe as a *new version* (in parallel),
 //!   2. commits all of them, plus the size, in one metadata operation,
 //!   3. deletes the versions that were replaced.
+//!
 //! A crash or failure before step 2 leaves the previous versions untouched,
 //! so a stripe never mixes old and new shards.
 //!

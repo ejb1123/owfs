@@ -165,6 +165,12 @@ impl Conn {
         self.queue.is_empty() && self.inflight.is_empty() && self.ack_pending == 0 && !self.ack_now
     }
 
+    /// Send a pure ACK at the next `poll_transmit` (keepalive: tells an
+    /// idle peer we're still here).
+    pub fn ack_soon(&mut self) {
+        self.ack_now = true;
+    }
+
     /// Queue one message (a request or a response) for sending.
     pub fn send(&mut self, msg: impl Into<Arc<[u8]>>) {
         let msg = msg.into();

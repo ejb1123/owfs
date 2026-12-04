@@ -22,9 +22,11 @@ const OPS: [(Op, &str); 4] = [(Op::Put, "put"), (Op::Get, "get"), (Op::GetRange,
 pub enum Transport {
     Tcp = 0,
     Rdma = 1,
+    /// owx over AF_XDP.
+    Xdp = 2,
 }
 
-const TRANSPORTS: [(Transport, &str); 2] = [(Transport::Tcp, "tcp"), (Transport::Rdma, "rdma")];
+const TRANSPORTS: [(Transport, &str); 3] = [(Transport::Tcp, "tcp"), (Transport::Rdma, "rdma"), (Transport::Xdp, "xdp")];
 
 #[derive(Default)]
 struct OpStats {
@@ -37,7 +39,7 @@ struct OpStats {
 /// Per-server counters (one per `serve` call, so several chunk servers in
 /// one test process keep separate numbers).
 pub struct ChunkMetrics {
-    ops: [[OpStats; 4]; 2],
+    ops: [[OpStats; 4]; 3],
     inflight: Gauge,
 }
 
