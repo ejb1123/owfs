@@ -23,7 +23,7 @@ then a cluster) it's much shorter.
 
 | WEKA has | owfs today | Work |
 |---|---|---|
-| SPDK userspace NVMe driver, polling on dedicated cores | io_uring through the kernel | SPDK backend behind the existing `IoEngine`, plus core pinning |
+| SPDK userspace NVMe driver, polling on dedicated cores | io_uring through the kernel; SPDK backend built (feature `spdk`, `--device spdk:…`), tested on NVMe/TCP | measure on a real drive, core pinning, DMA arena (no bounce copy) |
 | DPDK / RDMA networking | TCP | RDMA (RoCE v2) transport for the wire protocol; fits the ConnectX-5s |
 | Writes placed in 4 KiB blocks, no read-modify-write | Whole-stripe copy-on-write (64 KiB slots) | Block allocator, a block map per file, garbage collection of dead blocks |
 | Kernel client (`wekafs`) | FUSE (concurrent, POSIX: see design-posixfs.md) and NBD | A kernel module is a big job. A `ublk` block device (Linux 6.0+) is the practical step up from NBD for Proxmox |
