@@ -181,3 +181,88 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} fell back from RDMA to TCP {{ $value }} times in 15 minutes"
           description: "Data still flows, at TCP speed. Check the RDMA devices, RoCE config and locked-memory limits."
+
+  # Drive health and auto-eject (docs/design-drive-health.md). Chunk-server
+  # rules join owfs_drive_info for model, serial and slot.
+  - name: owfs-drives
+    rules:
+      - alert: OwfsDriveFailing
+        expr: owfs_drive_failing * on(instance) group_left(model, serial, slot) owfs_drive_info == 1
+        labels: { severity: critical }
+        annotations:
+          summary: "Drive {{ $labels.model }} {{ $labels.serial }} (slot {{ $labels.slot }}) on {{ $labels.instance }} reports it is failing"
+          description: "NVMe critical warning: spare below threshold, reliability degraded, read-only or backup failed. The manager ejects it if the eject policy allows; plan a replacement."
+
+      - alert: OwfsDriveMediaErrors
+        expr: increase(owfs_drive_media_errors_total[1h]) * on(instance) group_left(model, serial, slot) owfs_drive_info > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Drive {{ $labels.serial }} (slot {{ $labels.slot }}) on {{ $labels.instance }}: {{ $value }} new media errors in an hour"
+
+      - alert: OwfsDriveIoErrors
+        expr: (increase(owfs_drive_io_errors_total[10m]) + increase(owfs_drive_checksum_errors_total[10m])) * on(instance) group_left(model, serial, slot) owfs_drive_info > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Drive {{ $labels.serial }} (slot {{ $labels.slot }}) on {{ $labels.instance }}: {{ $value }} I/O or checksum errors in 10 minutes"
+          description: "Repair and scrub fix the data; more than 5 in 10 minutes makes the manager judge the drive faulty."
+
+      - alert: OwfsDriveSpareLow
+        expr: owfs_drive_available_spare_ratio < 2 * owfs_drive_spare_threshold_ratio
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "Drive on {{ $labels.instance }} has {{ $value | humanizePercentage }} spare left (under twice its threshold)"
+
+      - alert: OwfsDriveWornOut
+        expr: owfs_drive_endurance_used_ratio >= 0.9
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "Drive on {{ $labels.instance }} used {{ $value | humanizePercentage }} of its rated endurance"
+          description: "At 100 % the manager judges it faulty and ejects it. Plan the replacement."
+
+      - alert: OwfsDriveHot
+        expr: owfs_drive_temperature_warning == 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Drive on {{ $labels.instance }} has been above its warning temperature for 10 minutes"
+          description: "Check airflow and fans; NVMe drives throttle when hot, and the slow-drive check may flag it."
+
+      - alert: OwfsDriveSuspect
+        expr: owfs_drive_verdict{verdict=~"suspect|slow"} == 1
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "The manager has judged node {{ $labels.node }}'s drive {{ $labels.verdict }} for 15 minutes"
+          description: "`owfsctl events` has the reason. Slow drives are not auto-ejected unless `owfsctl cluster eject-policy --slow on`."
+
+      - alert: OwfsDriveFaultyNotEjected
+        expr: owfs_drive_verdict{verdict="faulty"} == 1 and on(instance, node) owfs_node_ejecting == 0
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "Node {{ $labels.node }}'s drive is faulty and not being ejected"
+          description: "Auto-eject is off (manager --auto-eject, cluster eject-policy, node hold) or held back (see OwfsDriveEjectBlocked). Eject it by hand: owfsctl node eject {{ $labels.node }}."
+
+      - alert: OwfsDriveEjectBlocked
+        expr: owfs_manager_eject_blocked == 1
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "A wanted drive eject has been held back by a safety rule for 30 minutes"
+          description: "`owfsctl events` (kind drive_eject_blocked) says why: a degraded cluster, a node down, too little free space, or the rate limit."
+
+      - alert: OwfsDriveReplace
+        expr: increase(owfs_manager_drives_removed_total[1d]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "An ejected drive was drained and removed: replace it"
+          description: "The drive_ejected event names the slot, model and serial; the bay's locate LED is on where the chassis has one."
+
+      - alert: OwfsDriveSwapped
+        expr: increase(owfs_manager_drives_swapped_total[1h]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "A different drive answers behind a registered chunk server"
+          description: "Its old shards are gone and repair rebuilds them. Register a replacement drive with `owfsctl node add` instead."

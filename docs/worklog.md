@@ -1,5 +1,19 @@
 # Worklog
 
+## 2026-12-04
+
+**observe, D1 part (drive health visible):** chunk servers export their
+drive (`owfs_drive_info` with model/serial/slot, SMART values when the
+drive has them, store I/O/checksum counters and latency window, LED);
+the manager turns each eject pass into events on changes only
+(suspect/slow/faulty/healthy, eject start/blocked, "replace drive in slot
+… (model serial)" on removal, swapped drive), verdict/ejecting/hold
+gauges, Drain and Eject pass timings, health reasons and two UI columns.
+11 alert rules (group owfs-drives). Tested end to end with fsck's
+injected-fault drive: suspect → faulty → eject → drained → removed.
+Also fixed: the manager's node-latency gauges were hidden until the first
+cluster status sample.
+
 ## 2026-12-03
 
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
