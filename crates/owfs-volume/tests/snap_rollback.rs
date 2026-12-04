@@ -9,7 +9,50 @@ use owfs_meta::fs::Layout;
 use owfs_meta::MetaService;
 use owfs_volume::session::Session;
 use owfs_volume::volume::{VolumeLayout, Volumes};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+
+// In a debug build an async fn's poll keeps a stack slot for every future
+// it awaits inline, and `Box::pin(f)` still builds `f` in the caller's frame
+// first; session and volume futures are big (tens of KiB each), and the
+// test once overflowed the 2 MiB test thread. So every session/volume call
+// below goes through a helper that builds and boxes the future in a frame
+// of its own: the test's own frames hold only pointers.
+type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+fn open<'a>(v: &'a Volumes, name: &'a str) -> Fut<'a, Session> {
+    Box::pin(async move { Session::open(v, name, 64).await.unwrap() })
+}
+fn write<'a>(s: &'a Session, off: u64, data: &'a [u8]) -> Fut<'a, ()> {
+    Box::pin(async move { s.write(off, data, false).await.unwrap() })
+}
+fn flush(s: &Session) -> Fut<'_, ()> {
+    Box::pin(async move { s.flush().await.unwrap() })
+}
+fn close(s: &Session) -> Fut<'_, ()> {
+    Box::pin(s.close())
+}
+fn read(s: &Session, len: usize) -> Fut<'_, Vec<u8>> {
+    Box::pin(async move { s.read(0, len as u64).await.unwrap() })
+}
+fn tick(s: &Session) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+    Box::pin(s.tick())
+}
+fn snapshot<'a>(v: &'a Volumes, snap: &'a str) -> Fut<'a, ()> {
+    Box::pin(async move { v.snapshot("ct", snap).await.unwrap() })
+}
+fn rollback<'a>(v: &'a Volumes, snap: &'a str) -> Fut<'a, ()> {
+    Box::pin(async move { v.rollback("ct", snap).await.unwrap() })
+}
+fn setup(dir: &tempfile::TempDir, nodes: usize) -> Fut<'_, Volumes> {
+    Box::pin(async move {
+        let meta = cluster(dir, nodes).await;
+        let vols = Volumes::connect(&meta).await.unwrap();
+        vols.create_with("ct", 4 << 20, VolumeLayout::Stripes).await.unwrap();
+        vols
+    })
+}
 
 async fn cluster(dir: &tempfile::TempDir, nodes: usize) -> String {
     let mut urls = Vec::new();
@@ -36,18 +79,22 @@ fn fill(n: usize, seed: u8) -> Vec<u8> {
 const N: usize = 300_000;
 
 /// One session per step: open, write, flush, close (a stopped container).
-async fn write_detached(vols: &Volumes, off: u64, data: &[u8]) {
-    let s = Session::open(vols, "ct", 64).await.unwrap();
-    s.write(off, data, false).await.unwrap();
-    s.flush().await.unwrap();
-    s.close().await;
+fn write_detached<'a>(vols: &'a Volumes, off: u64, data: &'a [u8]) -> Fut<'a, ()> {
+    Box::pin(async move {
+        let s = open(vols, "ct").await;
+        write(&s, off, data).await;
+        flush(&s).await;
+        close(&s).await;
+    })
 }
 
-async fn read_detached(vols: &Volumes) -> Vec<u8> {
-    let s = Session::open(vols, "ct", 64).await.unwrap();
-    let d = s.read(0, N as u64).await.unwrap();
-    s.close().await;
-    d
+fn read_detached(vols: &Volumes) -> Fut<'_, Vec<u8>> {
+    Box::pin(async move {
+        let s = open(vols, "ct").await;
+        let d = read(&s, N).await;
+        close(&s).await;
+        d
+    })
 }
 
 fn same(got: &[u8], want: &[u8], what: &str, names: &[(&str, &[u8])]) {
@@ -62,9 +109,7 @@ fn same(got: &[u8], want: &[u8], what: &str, names: &[(&str, &[u8])]) {
 /// log without writing them back.
 async fn run(nodes: usize, attached: bool, small: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let meta = cluster(&dir, nodes).await;
-    let vols = Volumes::connect(&meta).await.unwrap();
-    vols.create_with("ct", 4 << 20, VolumeLayout::Stripes).await.unwrap();
+    let vols = setup(&dir, nodes).await;
     let (a, b) = (fill(N, 1), fill(N, 2));
     let (off, len) = if small { (70_000usize, 3_000usize) } else { (0, N) };
     let (ps, pt) = (fill(len, 3), fill(len, 4));
@@ -78,44 +123,44 @@ async fn run(nodes: usize, attached: bool, small: bool) {
     let names: [(&str, &[u8]); 4] = [("a", &a), ("b", &b), ("s", &s_img), ("t", &t_img)];
 
     write_detached(&vols, 0, &a).await;
-    vols.snapshot("ct", "c1").await.unwrap();
+    snapshot(&vols, "c1").await;
     write_detached(&vols, 0, &b).await;
-    vols.rollback("ct", "c1").await.unwrap();
+    rollback(&vols, "c1").await;
     same(&read_detached(&vols).await, &a, "after rollback c1", &names);
 
     if attached {
         // A running container: one writer across the snapshot (flushed
         // before it, as PVE's freeze/sync does).
         // Its front end ticks it (lease renewal, handover), as NBD does.
-        let w = Arc::new(Session::open(&vols, "ct", 64).await.unwrap());
+        let w = Arc::new(open(&vols, "ct").await);
         let ticker = tokio::spawn({
             let w = w.clone();
             async move {
                 loop {
-                    w.tick().await;
+                    tick(&w).await;
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
         });
-        w.write(off as u64, &ps, false).await.unwrap();
-        w.flush().await.unwrap();
-        vols.snapshot("ct", "c2").await.unwrap();
-        w.write(off as u64, &pt, false).await.unwrap();
-        w.flush().await.unwrap();
+        write(&w, off as u64, &ps).await;
+        flush(&w).await;
+        snapshot(&vols, "c2").await;
+        write(&w, off as u64, &pt).await;
+        flush(&w).await;
         ticker.abort();
-        w.close().await;
+        close(&w).await;
     } else {
         write_detached(&vols, off as u64, &ps).await;
-        vols.snapshot("ct", "c2").await.unwrap();
+        snapshot(&vols, "c2").await;
         write_detached(&vols, off as u64, &pt).await;
     }
     same(&read_detached(&vols).await, &t_img, "live after writing t", &names);
     let snap = {
-        let r = Session::open(&vols, "ct@c2", 64).await.unwrap();
-        r.read(0, N as u64).await.unwrap()
+        let r = open(&vols, "ct@c2").await;
+        read(&r, N).await
     };
     same(&snap, &s_img, "snapshot c2 itself", &names);
-    vols.rollback("ct", "c2").await.unwrap();
+    rollback(&vols, "c2").await;
     same(&read_detached(&vols).await, &s_img, "after rollback c2", &names);
 }
 
