@@ -85,7 +85,7 @@ start_cluster() {  # env for the daemons is already exported
   local cs=()
   for i in 1 2 3 4 5; do
     if [ "$CS_DEV" = nullb ]; then dev=(--device /dev/nullb$((i - 1)) --format); else dev=(--device $W/cs$i.img --create-size 16G); fi
-    OWFS_CPUS=$(pick "${CS_CPUS:-}" $i) $BIN/owfs-chunkserver --listen $IP:750$i "${dev[@]}" --max-chunk 1M ${CS_ARGS:-} >$W/cs$i.log 2>&1 &
+    RUST_LOG=${RUST_LOG:-info,owfs_wire::rdma=debug} OWFS_CPUS=$(pick "${CS_CPUS:-}" $i) $BIN/owfs-chunkserver --listen $IP:750$i "${dev[@]}" --max-chunk 1M ${CS_ARGS:-} >$W/cs$i.log 2>&1 &
     CS_PIDS+=($!)
     cs+=(--chunkserver http://$IP:750$i)
   done
