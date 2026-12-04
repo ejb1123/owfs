@@ -2104,7 +2104,7 @@ impl SegVolume {
             .collect();
         tracing::info!(ino = self.sh.ino, segments = segs.len(), runs = runs.len(), "re-protecting segments a previous writer left incomplete");
         for (lba, n) in runs {
-            let d = self.read_blocks(lba, n).await?;
+            let d = Box::pin(self.read_blocks(lba, n)).await?; // cold: takeover only
             self.write(lba * BLOCK as u64, &d).await?;
         }
         self.flush().await
@@ -2291,7 +2291,8 @@ impl SegVolume {
         let mut edges: HashMap<u64, Vec<u8>> = HashMap::new();
         for b in [first, last] {
             if partial(b) && !edges.contains_key(&b) {
-                edges.insert(b, self.read_blocks(b, 1).await?);
+                // Boxed: keeps the read path out of every write future.
+                edges.insert(b, Box::pin(self.read_blocks(b, 1)).await?);
             }
         }
         // Whole blocks: one slab, one copy of the caller's data.
@@ -2870,7 +2871,7 @@ impl SegVolume {
             while j < other.len() && other[j].0 == other[j - 1].0 + 1 && j - i < 256 {
                 j += 1;
             }
-            let d: Arc<[u8]> = self.read_blocks(other[i].0, (j - i) as u64).await.ok()?.into();
+            let d: Arc<[u8]> = Box::pin(self.read_blocks(other[i].0, (j - i) as u64)).await.ok()?.into();
             out.extend(other[i..j].iter().zip(BlockRef::split(d)).map(|((lba, t), r)| (*lba, *t, r)));
             i = j;
         }

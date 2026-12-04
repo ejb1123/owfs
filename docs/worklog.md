@@ -139,6 +139,17 @@ volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
 
+**readpath: snap_rollback stack overflow (phase2 8446fa1):** size, not
+recursion (passes with an 8 MiB stack). gdb frame sizes in the debug
+build: Session::write_inner 116 KB, its lat::timed wrapper 115 KB,
+Session::write 69 KB, stripes_mutate 69 KB, Mutation::apply 68 KB. A
+write's future embedded the lease's reload (segment replay, takeover
+rewrite) and the read path (read-modify-write of partial blocks). Now
+boxed: `Data::reload`, the partial-block read in `SegVolume::write`, the
+takeover `rewrite` read and the cleaner's relocation read. snap_rollback
+passes at 2 MiB and at 1.5 MiB (fails at 1 MiB, where the test's own
+`run` future is ~1.2 MB of one frame).
+
 **readpath: W2 hedge budget and slow-node signal; tag cache knob:** poll
 measured qd64 x 8 volumes (512 reads outstanding) fall from 320k to 177k
 IOPS with hedging on. Queueing pushed most shard reads past the hedge
