@@ -356,7 +356,7 @@ async fn manager_rebuilds_wide_stripes_with_their_layout() {
     let victim = c.placements(ino).await[0][4];
     c.kill(victim).await;
 
-    let cfg = ManagerConfig { down_out: std::time::Duration::ZERO, orphan_grace: std::time::Duration::ZERO, max_moves: 1000 };
+    let cfg = ManagerConfig { down_out: std::time::Duration::ZERO, orphan_grace: std::time::Duration::ZERO, max_moves: 1000, ..Default::default() };
     let mut m = Manager::connect(&c.meta_url, cfg).await.unwrap();
     m.health_pass().await.unwrap(); // down
     m.health_pass().await.unwrap(); // out

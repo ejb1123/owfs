@@ -1,6 +1,6 @@
 # Design: Kubernetes CSI driver (`owfs-csi`)
 
-Status: done (csi-sanity clean; k3s e2e green on ublk; on NBD everything but online expansion). Owner: csi agent.
+Status: done (csi-sanity clean; k3s e2e green on ublk and NBD). Owner: csi agent.
 
 ## Goal
 
@@ -106,9 +106,10 @@ read-write on two nodes is refused.
 - `NodeUnpublish`/`NodeUnstage`: unmount, unmap (writes back, releases the
   lease). Everything is idempotent and keyed by state files in
   `--state-dir` (`/var/lib/owfs-csi/<vol>.json`: device, attach kind).
-- `NodeExpandVolume`: ask the device server to re-read the size (SIGHUP for
-  ublk; NBD can't grow live, so the device is remapped while unstaged), wait
-  until the device has the new size, then `resize2fs` / `xfs_growfs`.
+- `NodeExpandVolume`: grow the device (SIGHUP makes the ublk server re-read
+  the size; NBD devices get `NBD_SET_SIZE`, and owfs-nbd picks up the new
+  size on the first request past the old end), wait until the device has
+  the new size, then `resize2fs` / `xfs_growfs`.
 - `NodeGetVolumeStats`: `statvfs` for filesystems, device size for block.
 
 ### Device servers must outlive the plugin pod
@@ -127,11 +128,24 @@ children. The cluster token reaches servers as a file
 properties. The units refuse `systemctl stop/restart` (`RefuseManualStop`):
 needrestart on Ubuntu restarts services after `apt upgrade`, which would
 pull a device from under a mounted filesystem. Servers are stopped by
-`owfs-ublk unmap` / `nbd-client -d`; host shutdown still stops them.
+`owfs-ublk unmap` / an NBD disconnect; host shutdown still stops them.
+
 With NBD one `owfs-nbd` unit (`owfs-csi-nbd`, `Restart=always`) serves
-every volume on the node through `/var/lib/owfs-csi/nbd.sock`; a signal
-that ends it cleanly still brings it back, and every NodeStage checks the
-socket answers (and starts the unit) before mapping.
+every volume on the node through `/var/lib/owfs-csi/nbd.sock`. A signal
+that ends it cleanly still brings it back, and every NodeStage checks that
+the socket answers (and starts the unit) before mapping.
+
+The kernel side of each NBD volume is connected through the nbd ioctl
+interface, not netlink, because the kernel refuses `NBD_SET_SIZE` on
+netlink-configured devices, so a netlink device couldn't grow live. In the
+ioctl interface a process has to stay in `NBD_DO_IT` for as long as the
+device is connected. That process is `owfs-csi nbd-connect <socket>
+<volume> /dev/nbdN`, the plugin's own binary copied to the host. It does the
+fixed-newstyle handshake (`NBD_OPT_GO`), sets the size, flags and socket,
+and forks a child that stays in `NBD_DO_IT`. It runs as a host unit
+(`owfs-csi-nbdc-<vol>`, `Type=forking`), like the ublk servers. Unmap is
+`NBD_DISCONNECT`; the child returns and the unit goes away. The image no
+longer needs `nbd-client`, apart from csi-sanity's cleanup.
 
 ## Topology
 

@@ -2336,6 +2336,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "futures",
  "owfs-auth",
  "owfs-blockio",
  "owfs-chunkserver",
