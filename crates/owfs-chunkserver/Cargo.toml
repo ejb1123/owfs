@@ -12,6 +12,7 @@ owfs-auth = { path = "../owfs-auth" }
 owfs-core.workspace = true
 owfs-metrics = { path = "../owfs-metrics" }
 owfs-blockio = { path = "../owfs-blockio" }
+owfs-spdk = { path = "../owfs-spdk" }
 thiserror.workspace = true
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
@@ -23,6 +24,11 @@ serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+# SPDK user-space NVMe backend (`--device spdk:...`). Needs an SPDK build
+# (SPDK_DIR, default /var/lib/spdk/src); off by default.
+spdk = ["owfs-spdk/spdk"]
 
 [dev-dependencies]
 tempfile = "3"
