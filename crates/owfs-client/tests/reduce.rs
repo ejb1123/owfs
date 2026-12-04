@@ -316,3 +316,59 @@ async fn reduce_setting_is_validated() {
     meta.seg_set_reduce(ino, Reduce { compress: Compress::Lz4, ..Reduce::default() }).await.unwrap();
     assert_eq!(meta.inode(ino).await.unwrap().seg.unwrap().reduce.compress, Compress::Lz4);
 }
+
+/// W1: a shard replaced behind the volume's back with other valid-looking
+/// data (a misdirected or lost write: the chunk server's own CRCs match) is
+/// caught by the integrity tags in the summary, and repaired from the
+/// other shards, for plain and compressed volumes, including a shard that
+/// holds the summary itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn integrity_tags_catch_misdirected_shards_and_repair() {
+    use owfs_core::{ChunkId, StripeId};
+    use owfs_meta::fs::SEG_STRIPE;
+    let c = Cluster::start(6).await;
+    let size: u64 = 2 << 20;
+    for (name, red) in [("plain", Reduce::default()), ("lz4", Reduce { compress: Compress::Lz4, dedup: true, ..Reduce::default() })] {
+        let ino = c.volume(name, size, red).await;
+        let v = c.open(ino, true).await;
+        let mut image = text(size as usize, 3);
+        image[(1 << 20)..].copy_from_slice(&noise(1 << 20, 4));
+        v.write(0, &image).await.unwrap();
+        v.flush().await.unwrap();
+        let clean = v.verify(0, size / BLOCK as u64, false).await.unwrap();
+        assert!(clean.bad.is_empty() && clean.bad_summaries.is_empty(), "{name}: {clean:?}");
+        assert_eq!(clean.untagged, 0, "{name}: every segment has tags at this level");
+        assert!(clean.checked >= size / BLOCK as u64, "{name}: {clean:?}");
+
+        let meta = c.meta();
+        let dc = data_client(&meta.config().await.unwrap()).unwrap();
+        let seg = meta.inode(ino).await.unwrap().seg.unwrap();
+        let (epoch, nodes) = seg.epochs.last().cloned().unwrap();
+        let id = |s: u64, i: usize| ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: s, index: i as u8 };
+        // Shards 1 and 0 of two segments get another segment's bytes.
+        let mut damaged = 0;
+        for (victim, donor, shard) in [(1u64, 3u64, 1usize), (2, 4, 0)] {
+            let orig = dc.get_raw(nodes[shard], &id(victim, shard)).await.expect("victim shard");
+            let mut other = dc.get_raw(nodes[shard], &id(donor, shard)).await.expect("donor shard");
+            other.resize(orig.len(), 0x5a);
+            if other == orig {
+                continue;
+            }
+            assert!(dc.put_shard(nodes[shard], &id(victim, shard), other).await);
+            damaged += 1;
+        }
+        assert_eq!(damaged, 2);
+        let found = v.verify(0, size / BLOCK as u64, false).await.unwrap();
+        assert!(!found.bad.is_empty(), "{name}: damage detected: {found:?}");
+        assert_eq!(found.bad_summaries.len(), 1, "{name}: the shard holding segment 2's summary: {found:?}");
+        let fixed = v.verify(0, size / BLOCK as u64, true).await.unwrap();
+        assert_eq!(fixed.repaired as usize, fixed.bad.len(), "{name}: every bad block rebuilt: {fixed:?}");
+        let got = v.read(0, size).await.unwrap();
+        let diff: Vec<usize> = (0..image.len() / BLOCK).filter(|&b| got[b * BLOCK..(b + 1) * BLOCK] != image[b * BLOCK..(b + 1) * BLOCK]).collect();
+        assert!(diff.is_empty(), "{name}: wrong blocks after repair {diff:?}; found {:?} fixed {:?}", found.bad.iter().map(|b| b.0).collect::<Vec<_>>(), fixed);
+        assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image, "{name}: and after replay");
+        let again = v.verify(0, size / BLOCK as u64, false).await.unwrap();
+        assert!(again.bad.is_empty(), "{name}: {again:?}");
+        drop(v);
+    }
+}

@@ -9,7 +9,11 @@
 //! Environment (both sides):
 //! - `OWFS_RDMA`: `off` disables the client side (default: use RDMA when the
 //!   server offers it and it connects);
-//! - `OWFS_RDMA_POOL_MB`: registered payload pool per connection (default 32);
+//! - `OWFS_RDMA_POOL_MB`: client payload pool (default 64), shared by all
+//!   connections on a device; `OWFS_RDMA_SERVER_POOL_MB` (default 256) the
+//!   server's; `OWFS_RDMA_SHARED=0` makes them per connection (as before);
+//! - `OWFS_RDMA_SRQ=0`: a receive ring per server connection instead of one
+//!   shared receive queue per device (`OWFS_RDMA_SRQ_DEPTH`, default 8192);
 //! - `OWFS_RDMA_CONNS`: RDMA connections per chunk server (client, default 2);
 //! - `OWFS_RDMA_SPIN`: unset/0 (default) handles completions on the tokio
 //!   runtime (a task per connection, woken by its completion channel);
@@ -123,8 +127,20 @@ mod tests;
 
 #[derive(Debug, Clone)]
 pub struct RdmaConfig {
-    /// Registered payload pool per connection, bytes.
+    /// Client payload pool, bytes: shared by all of this process's
+    /// connections on a device (`shared_pools`), else per connection.
     pub pool_bytes: usize,
+    /// Server payload pool, bytes (shared per device; per connection
+    /// `pool_bytes` otherwise).
+    pub server_pool_bytes: usize,
+    /// One registered pool per device and role instead of one per
+    /// connection: pinned memory no longer grows with the connection count.
+    pub shared_pools: bool,
+    /// Server receives through one shared receive queue per device instead
+    /// of a ring per connection.
+    pub srq: bool,
+    /// Receive buffers in that queue.
+    pub srq_depth: u32,
     /// Receive buffers posted per connection (in-flight requests).
     pub recv_depth: u16,
     /// RDMA connections a client opens per chunk server.
@@ -134,7 +150,16 @@ pub struct RdmaConfig {
 
 impl Default for RdmaConfig {
     fn default() -> Self {
-        Self { pool_bytes: 32 << 20, recv_depth: 128, conns: 2, spin: Spin::Adaptive(Duration::ZERO) }
+        Self {
+            pool_bytes: 64 << 20,
+            server_pool_bytes: 256 << 20,
+            shared_pools: true,
+            srq: true,
+            srq_depth: 8192,
+            recv_depth: 128,
+            conns: 2,
+            spin: Spin::Adaptive(Duration::ZERO),
+        }
     }
 }
 
@@ -147,6 +172,15 @@ impl RdmaConfig {
         }
         if let Some(kb) = num("OWFS_RDMA_POOL_KB") {
             c.pool_bytes = (kb.max(64) as usize) << 10; // finer, for tests
+        }
+        if let Some(mb) = num("OWFS_RDMA_SERVER_POOL_MB") {
+            c.server_pool_bytes = (mb.max(1) as usize) << 20;
+        }
+        let off = |k: &str| matches!(std::env::var(k).ok().as_deref().map(str::trim), Some("0" | "off" | "false" | "no"));
+        c.shared_pools = !off("OWFS_RDMA_SHARED");
+        c.srq = !off("OWFS_RDMA_SRQ");
+        if let Some(n) = num("OWFS_RDMA_SRQ_DEPTH") {
+            c.srq_depth = (n as u32).clamp(64, 1 << 20);
         }
         if let Some(n) = num("OWFS_RDMA_CONNS") {
             c.conns = (n as usize).clamp(1, 64);

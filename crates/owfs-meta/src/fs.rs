@@ -227,6 +227,10 @@ pub struct SegLog {
     /// node list is empty is *released*: its data is only there. Level 12.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiered: Vec<(u64, TierRef)>,
+    /// Mounted backup: blocks this log has never written read from a
+    /// snapshot pushed to an object store (`owfsctl backup mount`). Level 12.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteBase>,
 }
 
 /// Compression algorithm of a segment volume.
@@ -345,6 +349,19 @@ pub struct TierTarget {
     pub virtual_host: bool,
 }
 
+/// A pushed snapshot (backup manifest) a segment volume reads through to.
+/// The store is inline (not a target name) so a cluster that never
+/// registered the bucket can mount it; credentials stay local, by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteBase {
+    pub store: TierTarget,
+    /// Credentials name (`owfs_s3::Credentials::lookup`).
+    pub creds: String,
+    /// Object key of the backup manifest.
+    pub manifest: String,
+    pub size: u64,
+}
+
 /// When a volume's cold data moves to an object store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierPolicy {
@@ -355,8 +372,9 @@ pub struct TierPolicy {
     pub release_after_secs: u64,
 }
 
-/// A unit of tiering: a sealed epoch of a segment volume, or one stripe
-/// version (stripe versions are tiered in groups, one op per group).
+/// A unit of tiering in metadata: a sealed epoch of a segment volume, or
+/// one stripe version (the mover selects stripes in ~1 MiB units and packs
+/// them into objects of up to 64 MiB, one op per object).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TierUnit {
@@ -364,8 +382,6 @@ pub enum TierUnit {
     Stripe { ino: u64, stripe: u64, version: u64 },
 }
 
-/// Stripes per tiering group of a stripe volume.
-pub const TIER_GROUP_STRIPES: u64 = 256;
 
 /// The tier mover's view of the namespace (`Fs::tier_view`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -799,6 +815,9 @@ pub enum Op {
     /// Released units were written back to these nodes. Conditional on
     /// their node lists still being empty. Level 12.
     TierRehydrate { units: Vec<(TierUnit, Vec<u32>)> },
+    /// Mount (Some) a pushed snapshot under an empty segment volume, or
+    /// detach it (None) once every block is local. Level 12.
+    SetRemoteBase { ino: u64, base: Option<RemoteBase> },
 }
 
 /// Cluster level of encryption at rest (`SetVolumeKeys`, `Inode.crypt`).
@@ -824,8 +843,7 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 6     | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; new `Kind`s; `change` counting (`LEVEL_POSIX`) |
 /// | 7     | tenants, filesystems, credentials, quotas (`LEVEL_TENANCY`) |
 /// | 8     | `Create` with a non-default layout; `Create.layout` validated (`LEVEL_FILE_LAYOUT`) |
-/// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries and map checkpoints (`LEVEL_REDUCE`) |
-
+/// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries (with integrity tags for every segment volume, `LEVEL_BLOCK_CRC`) and map checkpoints (`LEVEL_REDUCE`) |
 /// | 10    | `SetVolumeKeys`, `Inode.crypt` (encryption at rest; `LEVEL_ENCRYPTION`) |
 /// | 11    | `Event`: cluster event log (`events::LEVEL_EVENTS`) |
 /// | 12    | tiering: `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate` (`LEVEL_TIERING`) |
@@ -854,6 +872,12 @@ pub const LEVEL_FILE_LAYOUT: u32 = 8;
 /// segment summaries and map checkpoints). Placeholder number; the real one
 /// is assigned at merge time (see LEVELS.md).
 pub const LEVEL_REDUCE: u32 = 9;
+
+/// Cluster level from which segment-volume writers store per-block
+/// integrity tags (segment summary v2) in every data segment (W1). No op of
+/// its own: clients check the level. The same level as `LEVEL_REDUCE`: the
+/// tags shipped with summary v2 there.
+pub const LEVEL_BLOCK_CRC: u32 = LEVEL_REDUCE;
 
 /// Write-lease fencing: `LeaseFence`, `Inode.lease_gen`/`lease_holder`, and
 /// `fence` on `CommitStripes`, `WalStart`, `EpochStart`, `MapCheckpoint`,
@@ -918,7 +942,12 @@ impl Op {
             op if op.fence().is_some() => LEVEL_FENCING,
             Op::SetVolumeKeys { .. } => LEVEL_ENCRYPTION,
             Op::FsSetKeys { .. } => LEVEL_FS_KEYS,
-            Op::TierTargetSet { .. } | Op::TierPolicySet { .. } | Op::TierCopied { .. } | Op::TierRelease { .. } | Op::TierRehydrate { .. } => {
+            Op::TierTargetSet { .. }
+            | Op::TierPolicySet { .. }
+            | Op::TierCopied { .. }
+            | Op::TierRelease { .. }
+            | Op::TierRehydrate { .. }
+            | Op::SetRemoteBase { .. } => {
                 LEVEL_TIERING
             }
             _ => 1,
@@ -2191,6 +2220,29 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
             }
+            Op::SetRemoteBase { ino, base } => {
+                let i = self.get(*ino)?;
+                let seg = i.seg.as_ref().ok_or(FsError::Invalid)?;
+                match base {
+                    Some(b) => {
+                        let ok = (b.store.endpoint.starts_with("http://") || b.store.endpoint.starts_with("https://"))
+                            && !b.store.bucket.is_empty()
+                            && !b.manifest.is_empty()
+                            && !b.creds.is_empty()
+                            && b.size <= i.size;
+                        if !ok {
+                            return Err(FsError::Invalid);
+                        }
+                        // Only under an empty volume of its own.
+                        if !seg.epochs.is_empty() || i.origin.is_some() || seg.remote.is_some() {
+                            return Err(FsError::Busy);
+                        }
+                    }
+                    None => {
+                        seg.remote.as_ref().ok_or(FsError::NotFound)?;
+                    }
+                }
+            }
             Op::TierTargetSet { name, target } => {
                 check_snap_name(name)?;
                 match target {
@@ -2652,6 +2704,9 @@ impl Fs {
                 for (u, nodes) in units {
                     self.set_unit_nodes(&u, nodes);
                 }
+            }
+            Op::SetRemoteBase { ino, base } => {
+                self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().remote = base;
             }
             Op::UpdateEpochPlacement { ino, epoch, nodes, .. } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();

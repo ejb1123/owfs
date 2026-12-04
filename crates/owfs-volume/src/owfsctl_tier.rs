@@ -122,6 +122,10 @@ pub enum BackupCmd {
         #[arg(long, default_value = "stripes")]
         layout: VolumeLayout,
     },
+    /// Mount VOLUME/ID as a new segment volume without copying it: blocks
+    /// are read from the bucket until written (writes stay local);
+    /// `owfsctl tier fetch` makes it fully local.
+    Mount { backup: String, new_volume: String },
     /// Delete a push (its data goes at the next prune).
     Delete { backup: String },
     /// Delete data no push references any more.
@@ -240,12 +244,33 @@ pub async fn tier(cmd: TierCmd, meta: &MetaClient, meta_url: &str, json: bool) -
             if !json {
                 println!("{volume}: {n} units back on SSD");
             }
+            // A mounted backup: copy every block it still reads from the bucket.
+            if let Some(remote) = vols.get(&volume).await?.seg.and_then(|s| s.remote) {
+                let img = owfs_client::tier::RemoteImage::open(&remote).await?;
+                let s = open(&vols, &volume).await?;
+                let size = s.size().await;
+                let both = SessionSource { s, size };
+                let r = backup::hydrate(&img, &both, &both).await;
+                let flushed = both.s.flush().await;
+                both.s.close().await;
+                let bytes = r.map_err(err)?;
+                flushed?;
+                meta.set_remote_base(ino, None).await?;
+                if !json {
+                    println!("{volume}: mounted backup copied in ({}), detached", crate::human(bytes));
+                }
+            }
         }
     }
     Ok(())
 }
 
 async fn store(meta: &MetaClient, w: &Where) -> Result<Store, VolumeError> {
+    Ok(store_at(meta, w).await?.0)
+}
+
+/// The backup store, plus the credentials name and bucket it uses.
+async fn store_at(meta: &MetaClient, w: &Where) -> Result<(Store, String, TierTarget), VolumeError> {
     let (name, t) = match (&w.target, &w.endpoint, &w.bucket) {
         (Some(n), None, None) => {
             let ts = meta.tier_targets().await?;
@@ -256,7 +281,7 @@ async fn store(meta: &MetaClient, w: &Where) -> Result<Store, VolumeError> {
         _ => return Err(VolumeError::Invalid("give --target NAME, or --endpoint URL --bucket NAME".into())),
     };
     let s3 = owfs_client::tier::s3_for(&name, &t)?;
-    Ok(Store::new(s3, &t.prefix))
+    Ok((Store::new(s3, &t.prefix), name, t))
 }
 
 fn split(b: &str) -> Result<(&str, &str), VolumeError> {
@@ -273,6 +298,12 @@ impl Source for SessionSource {
     }
     async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, TierError> {
         Ok(self.s.read(off, len).await?)
+    }
+}
+
+impl Sink for SessionSource {
+    async fn write(&self, off: u64, data: &[u8]) -> Result<(), TierError> {
+        Ok(self.s.write(off, data, false).await?)
     }
 }
 
@@ -295,7 +326,7 @@ fn show(m: &Manifest) {
 }
 
 pub async fn backup(cmd: BackupCmd, w: &Where, meta: &MetaClient, meta_url: &str, json: bool) -> Result<(), VolumeError> {
-    let st = store(meta, w).await?;
+    let (st, creds, target) = store_at(meta, w).await?;
     match cmd {
         BackupCmd::Push { volume, snapshot, from, incremental } => {
             let vols = Volumes::connect(meta_url).await?;
@@ -368,6 +399,20 @@ pub async fn backup(cmd: BackupCmd, w: &Where, meta: &MetaClient, meta_url: &str
             let r = r.map_err(err)?;
             flushed?;
             print(json, &r, |r| println!("restored {b} into {new_volume}: {} written", crate::human(r.bytes)));
+        }
+        BackupCmd::Mount { backup: b, new_volume } => {
+            let (v, id) = split(&b)?;
+            let m = st.load(v, id).await.map_err(err)?;
+            let vols = Volumes::connect(meta_url).await?;
+            let info = vols.create_with(&new_volume, m.size, VolumeLayout::Segments).await?;
+            let base = owfs_meta::fs::RemoteBase { store: target.clone(), creds: creds.clone(), manifest: st.manifest_key(v, id), size: m.size };
+            if let Err(e) = meta.set_remote_base(info.ino, Some(base)).await {
+                let _ = vols.delete(&new_volume).await;
+                return Err(e.into());
+            }
+            if !json {
+                println!("mounted {b} as {new_volume} ({}); `owfsctl tier fetch {new_volume}` makes it local", crate::human(m.size));
+            }
         }
         BackupCmd::Delete { backup: b } => {
             let (v, id) = split(&b)?;
