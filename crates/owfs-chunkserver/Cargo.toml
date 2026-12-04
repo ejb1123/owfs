@@ -29,6 +29,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # SPDK user-space NVMe backend (`--device spdk:...`). Needs an SPDK build
 # (SPDK_DIR, default /var/lib/spdk/src); off by default.
 spdk = ["owfs-spdk/spdk"]
+# owx over AF_XDP (`--xdp-listen`, Linux, root). Off by default.
+xdp = ["owfs-wire/xdp"]
 
 [dev-dependencies]
 tempfile = "3"

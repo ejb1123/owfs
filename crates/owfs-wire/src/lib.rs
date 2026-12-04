@@ -18,7 +18,12 @@
 //! chunk server's RDMA endpoint to a successful handshake reply:
 //! `rdma_port u16 (0 = none) | host_len u8 | host` (empty host = the host
 //! this TCP connection went to). Clients that can do RDMA move their
-//! requests there (module `rdma`); TCP stays as the fallback.
+//! requests there (module `rdma`); TCP stays as the fallback. Version 4
+//! appends extensions after that: `ext_len u16 | ext[ext_len]`, `ext` a
+//! list of `kind u8 | len u8 | body[len]`; clients skip kinds they don't
+//! know. Kind 1 (`EXT_OWX`) is the server's owx endpoint (AF_XDP / UDP,
+//! module `xdp`): `port u16 | ipv4 [4]` (0.0.0.0 = the host this TCP
+//! connection went to). See docs/on-disk-formats.md.
 //!
 //! All integers little-endian. Responses may come back in any order (matched
 //! by `id`), so a slow GET never blocks the requests behind it. The chunk
@@ -49,7 +54,7 @@ use tokio::sync::{oneshot, Semaphore};
 pub const MAGIC: &[u8; 4] = b"OWD1";
 /// Protocol versions this build speaks.
 pub const PROTO_MIN: u16 = 1;
-pub const PROTO_MAX: u16 = 3;
+pub const PROTO_MAX: u16 = 4;
 /// Block size for GET_RANGE.
 pub const RANGE_BLOCK: usize = 4096;
 pub(crate) const REQ_HDR: usize = 40;
@@ -125,6 +130,56 @@ pub(crate) fn u64_at(b: &[u8], o: usize) -> u64 {
 }
 pub(crate) fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+/// Handshake extension (v4): the server's owx (AF_XDP) endpoint.
+pub const EXT_OWX: u8 = 1;
+
+/// Where a chunk server takes owx connections (UDP), as advertised in the
+/// v4 handshake. An unspecified `ip` means the host the client reached
+/// over TCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XdpEndpoint {
+    pub ip: std::net::Ipv4Addr,
+    pub port: u16,
+}
+
+/// What a chunk server advertises in its handshake reply.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Adverts {
+    pub rdma: Option<RdmaEndpoint>,
+    pub xdp: Option<XdpEndpoint>,
+}
+
+/// The v4 extension block, `ext_len` included.
+fn encode_ext(a: &Adverts) -> Vec<u8> {
+    let mut ext = Vec::new();
+    if let Some(x) = &a.xdp {
+        ext.extend_from_slice(&[EXT_OWX, 6]);
+        ext.extend_from_slice(&x.port.to_le_bytes());
+        ext.extend_from_slice(&x.ip.octets());
+    }
+    let mut b = (ext.len() as u16).to_le_bytes().to_vec();
+    b.extend_from_slice(&ext);
+    b
+}
+
+/// The extensions this build knows, from a v4 extension block (without
+/// `ext_len`). Unknown kinds are skipped; a truncated entry ends the list.
+fn decode_ext(mut ext: &[u8]) -> Option<XdpEndpoint> {
+    let mut xdp = None;
+    while ext.len() >= 2 {
+        let (kind, len) = (ext[0], ext[1] as usize);
+        let Some(body) = ext.get(2..2 + len) else { break };
+        if kind == EXT_OWX && len >= 6 {
+            let port = u16::from_le_bytes([body[0], body[1]]);
+            if port != 0 {
+                xdp = Some(XdpEndpoint { ip: std::net::Ipv4Addr::new(body[2], body[3], body[4], body[5]), port });
+            }
+        }
+        ext = &ext[2 + len..];
+    }
+    xdp
 }
 
 /// Where a chunk server takes RDMA connections, as advertised in the
@@ -453,6 +508,33 @@ pub trait Backend: Clone + Send + Sync + 'static {
     }
 }
 
+/// One request against the backend: (status, reply head, reply body).
+/// Shared by the TCP and owx servers.
+pub(crate) async fn dispatch<B: Backend>(backend: &B, op: u8, chunk: ChunkId, payload: Vec<u8>, version: u16) -> (Status, Vec<u8>, Option<Body>) {
+    match op {
+        1 => (backend.put(chunk, payload).await, vec![], None),
+        2 => match backend.get(chunk).await {
+            Ok(d) => (Status::Ok, vec![], Some(Box::new(d))),
+            Err(s) => (s, vec![], None),
+        },
+        3 => (backend.delete(chunk).await, vec![], None),
+        4 if version >= 2 && payload.len() == 8 => {
+            match backend.get_range_body(chunk, u32_at(&payload, 0), u32_at(&payload, 4)).await {
+                Ok((data, crcs)) => {
+                    let mut head = Vec::with_capacity(4 + crcs.len() * 4);
+                    head.extend_from_slice(&(crcs.len() as u32).to_le_bytes());
+                    for c in &crcs {
+                        head.extend_from_slice(&c.to_le_bytes());
+                    }
+                    (Status::Ok, head, Some(data))
+                }
+                Err(s) => (s, vec![], None),
+            }
+        }
+        _ => (Status::BadRequest, vec![], None),
+    }
+}
+
 /// Requests processed concurrently per connection.
 const SERVER_CONCURRENCY: usize = 256;
 
@@ -470,6 +552,12 @@ pub async fn serve_conn_advertising<B: Backend>(
     max_payload: usize,
     rdma: Option<RdmaEndpoint>,
 ) -> io::Result<()> {
+    serve_conn_with(stream, backend, token, max_payload, Adverts { rdma, xdp: None }).await
+}
+
+/// `serve_conn`, advertising this server's other transports (RDMA to v3+
+/// clients, owx to v4+).
+pub async fn serve_conn_with<B: Backend>(stream: TcpStream, backend: B, token: Option<Arc<String>>, max_payload: usize, adverts: Adverts) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (r, w) = stream.into_split();
     let mut r = BufReader::with_capacity(READ_BUF, r);
@@ -495,7 +583,10 @@ pub async fn serve_conn_advertising<B: Backend>(
     w.write_u8(status as u8).await?;
     w.write_u16_le(version.unwrap_or(PROTO_MAX)).await?;
     if status == Status::Ok && version.is_some_and(|v| v >= 3) {
-        w.write_all(&RdmaEndpoint::encode(rdma.as_ref())).await?;
+        w.write_all(&RdmaEndpoint::encode(adverts.rdma.as_ref())).await?;
+    }
+    if status == Status::Ok && version.is_some_and(|v| v >= 4) {
+        w.write_all(&encode_ext(&adverts)).await?;
     }
     w.flush().await?;
     if magic != *MAGIC || status != Status::Ok {
@@ -545,28 +636,7 @@ pub async fn serve_conn_advertising<B: Backend>(
             let op = h[0];
             tasks.spawn(async move {
                 lat::record(Stage::SrvTcpDispatch, t);
-                let (status, head, body): (Status, Vec<u8>, Option<Body>) = match op {
-                    1 => (backend.put(chunk, payload).await, vec![], None),
-                    2 => match backend.get(chunk).await {
-                        Ok(d) => (Status::Ok, vec![], Some(Box::new(d))),
-                        Err(s) => (s, vec![], None),
-                    },
-                    3 => (backend.delete(chunk).await, vec![], None),
-                    4 if version >= 2 && payload.len() == 8 => {
-                        match backend.get_range_body(chunk, u32_at(&payload, 0), u32_at(&payload, 4)).await {
-                            Ok((data, crcs)) => {
-                                let mut head = Vec::with_capacity(4 + crcs.len() * 4);
-                                head.extend_from_slice(&(crcs.len() as u32).to_le_bytes());
-                                for c in &crcs {
-                                    head.extend_from_slice(&c.to_le_bytes());
-                                }
-                                (Status::Ok, head, Some(data))
-                            }
-                            Err(s) => (s, vec![], None),
-                        }
-                    }
-                    _ => (Status::BadRequest, vec![], None),
-                };
+                let (status, head, body) = dispatch(&backend, op, chunk, payload, version).await;
                 let blen = body.as_ref().map_or(0, |b| (**b).as_ref().len());
                 let mut rh = [0u8; RESP_HDR];
                 rh[0..8].copy_from_slice(&id.to_le_bytes());
@@ -597,6 +667,8 @@ struct Conn {
     version: u16,
     /// The server's RDMA endpoint (v3+), if it has one.
     rdma: Option<RdmaEndpoint>,
+    /// The server's owx endpoint (v4+), if it has one.
+    xdp: Option<XdpEndpoint>,
     sink: Arc<FrameSink>,
     pending: Arc<Pending>,
     alive: Arc<AtomicBool>,
@@ -688,7 +760,7 @@ impl Conn {
         // that accepts but never answers (blackholed, wedged) must not hang
         // the caller.
         let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
-        let (mut r, w, status, version, rdma) = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        let (mut r, w, status, version, rdma, xdp) = tokio::time::timeout(CONNECT_TIMEOUT, async {
             let s = TcpStream::connect(addr).await?;
             s.set_nodelay(true)?;
             let stream = owfs_tls::global().connect_data(s, host).await?;
@@ -713,7 +785,13 @@ impl Conn {
                     rdma = Some(RdmaEndpoint { host: String::from_utf8_lossy(&host).into_owned(), port });
                 }
             }
-            io::Result::Ok((r, w, status, version, rdma))
+            let mut xdp = None;
+            if status == Status::Ok && version >= 4 {
+                let mut ext = vec![0u8; r.read_u16_le().await? as usize];
+                r.read_exact(&mut ext).await?;
+                xdp = decode_ext(&ext);
+            }
+            io::Result::Ok((r, w, status, version, rdma, xdp))
         })
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timeout"))??;
@@ -775,7 +853,7 @@ impl Conn {
             born: std::time::Instant::now(),
         });
         let retire_at = limits::retire_at(token);
-        Ok(Self { version, rdma, sink, pending, alive, budget, token: token.map(String::from), retire_at })
+        Ok(Self { version, rdma, xdp, sink, pending, alive, budget, token: token.map(String::from), retire_at })
     }
 }
 
@@ -793,6 +871,8 @@ fn fail_all(p: &Pending) {
 pub enum Transport {
     Tcp,
     Rdma,
+    /// owx over AF_XDP (feature `xdp`).
+    Xdp,
 }
 
 /// When a `WireClient` uses RDMA.
@@ -814,6 +894,42 @@ enum RdmaState {
     /// Not tried yet (`None`), or not before this instant.
     Idle(Option<std::time::Instant>),
     On { target: std::net::SocketAddr, conns: Vec<Option<Arc<rdma::ClientConn>>> },
+}
+
+enum XdpState {
+    /// Not tried yet (`None`), or not before this instant.
+    Idle(Option<std::time::Instant>),
+    On(Arc<XdpConn>),
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+type XdpConn = xdp::client::ClientConn;
+
+/// Without the `xdp` feature: never connects (so never constructed).
+#[allow(dead_code)]
+#[cfg(not(all(target_os = "linux", feature = "xdp")))]
+struct XdpConn {
+    version: u16,
+}
+
+#[cfg(not(all(target_os = "linux", feature = "xdp")))]
+impl XdpConn {
+    async fn connect(_: std::net::SocketAddrV4, _: Option<&str>, _: Duration) -> io::Result<XdpConn> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "built without the xdp feature"))
+    }
+    fn alive(&self) -> bool {
+        false
+    }
+    async fn request(&self, _: Op, _: &ChunkId, _: &[u8]) -> Reply {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "built without the xdp feature"))
+    }
+}
+
+/// Whether clients use owx by default: built with `xdp`, `OWFS_XDP` isn't
+/// `off`, and (owx isn't covered by TLS, like RDMA) data TLS is off or
+/// `OWFS_TLS_RDMA=allow`.
+fn xdp_client_enabled() -> bool {
+    cfg!(all(target_os = "linux", feature = "xdp")) && std::env::var("OWFS_XDP").map_or(true, |v| v != "off" && v != "0") && owfs_tls::global().rdma_ok()
 }
 
 /// Where a client gets its handshake token, read on every (re)connect:
@@ -841,6 +957,10 @@ pub struct WireClient {
     /// Serializes RDMA connection attempts.
     rdma_connecting: tokio::sync::Mutex<()>,
     rdma_next: AtomicUsize,
+    /// owx (AF_XDP): Off/Auto/Require like RDMA.
+    xdp_policy: RdmaPolicy,
+    xdp: Mutex<XdpState>,
+    xdp_connecting: tokio::sync::Mutex<()>,
 }
 
 /// Connections per chunk server (requests are spread round-robin).
@@ -992,6 +1112,9 @@ impl WireClient {
             rdma: Mutex::new(RdmaState::Idle(None)),
             rdma_connecting: tokio::sync::Mutex::new(()),
             rdma_next: AtomicUsize::new(0),
+            xdp_policy: if xdp_client_enabled() { RdmaPolicy::Auto } else { RdmaPolicy::Off },
+            xdp: Mutex::new(XdpState::Idle(None)),
+            xdp_connecting: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1032,12 +1155,109 @@ impl WireClient {
         self
     }
 
+    /// Override the owx (AF_XDP) policy.
+    pub fn with_xdp(mut self, policy: RdmaPolicy) -> Self {
+        self.xdp_policy = policy;
+        self
+    }
+
     /// The transport requests go over now (connecting if needed).
     pub async fn transport(&self) -> io::Result<Transport> {
-        Ok(match self.rdma_conn().await? {
-            Some(_) => Transport::Rdma,
+        if self.rdma_conn().await?.is_some() {
+            return Ok(Transport::Rdma);
+        }
+        Ok(match self.xdp_conn().await? {
+            Some(_) => Transport::Xdp,
             None => Transport::Tcp,
         })
+    }
+
+    /// No owx: fine under `Auto`, an error under `Require`.
+    fn no_xdp(&self, why: io::Error, retry: bool) -> io::Result<Option<Arc<XdpConn>>> {
+        if retry {
+            *self.xdp.lock().unwrap() = XdpState::Idle(Some(std::time::Instant::now() + RDMA_RETRY));
+        }
+        match self.xdp_policy {
+            RdmaPolicy::Require => Err(why),
+            _ => Ok(None),
+        }
+    }
+
+    /// An owx connection to use, or None (RDMA or TCP).
+    async fn xdp_conn(&self) -> io::Result<Option<Arc<XdpConn>>> {
+        if self.xdp_policy == RdmaPolicy::Off {
+            return Ok(None);
+        }
+        let pick = |st: &XdpState| match st {
+            XdpState::On(c) if c.alive() => Some(c.clone()),
+            _ => None,
+        };
+        if let Some(c) = pick(&self.xdp.lock().unwrap()) {
+            return Ok(Some(c));
+        }
+        let _g = self.xdp_connecting.lock().await;
+        {
+            let st = self.xdp.lock().unwrap();
+            if let Some(c) = pick(&st) {
+                return Ok(Some(c));
+            }
+            if let XdpState::Idle(Some(t)) = &*st {
+                if self.xdp_policy == RdmaPolicy::Auto && std::time::Instant::now() < *t {
+                    drop(st);
+                    return self.no_xdp(io::Error::new(io::ErrorKind::Unsupported, "owx unavailable (retrying later)"), false);
+                }
+            }
+        }
+        // A TCP handshake first, every time (as for RDMA): it carries the
+        // advert, teaches a restarted server the capability digest, and the
+        // owx connect presents the very token it used.
+        let tcp = self.conn().await?;
+        let Some(ep) = tcp.xdp else {
+            return self.no_xdp(io::Error::new(io::ErrorKind::Unsupported, "chunk server offers no owx endpoint"), true);
+        };
+        let ip = if ep.ip.is_unspecified() {
+            let found = tokio::net::lookup_host(self.addr.as_str()).await.ok().and_then(|mut a| a.find_map(|a| match a {
+                std::net::SocketAddr::V4(v) => Some(*v.ip()),
+                _ => None,
+            }));
+            match found {
+                Some(ip) => ip,
+                None => return self.no_xdp(io::Error::new(io::ErrorKind::NotFound, format!("no IPv4 address for {}", self.addr)), true),
+            }
+        } else {
+            ep.ip
+        };
+        let target = std::net::SocketAddrV4::new(ip, ep.port);
+        match XdpConn::connect(target, tcp.token.as_deref(), CONNECT_TIMEOUT).await {
+            Ok(c) => {
+                let c = Arc::new(c);
+                *self.xdp.lock().unwrap() = XdpState::On(c.clone());
+                tracing::debug!(server = %self.addr, %target, "data path over owx (AF_XDP)");
+                Ok(Some(c))
+            }
+            Err(e) => {
+                tracing::warn!(server = %self.addr, %target, error = %e, "owx connection failed; not using AF_XDP for {:?}", RDMA_RETRY);
+                self.no_xdp(e, true)
+            }
+        }
+    }
+
+    /// Run a request over owx if possible. None: use TCP (no owx, or the
+    /// connection broke under `Auto`).
+    async fn try_xdp(&self, op: Op, chunk: &ChunkId, payload: &[u8]) -> io::Result<Option<(Status, Vec<u8>)>> {
+        let Some(c) = self.xdp_conn().await? else { return Ok(None) };
+        if op == Op::GetRange && c.version < 2 {
+            return Ok(None);
+        }
+        match tokio::time::timeout(self.timeout_for(op), c.request(op, chunk, payload)).await {
+            Ok(Ok(r)) => Ok(Some(r)),
+            Ok(Err(e)) if self.xdp_policy != RdmaPolicy::Require => {
+                tracing::debug!(server = %self.addr, error = %e, "owx request failed; retrying over TCP");
+                Ok(None)
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "request timed out")),
+        }
     }
 
     async fn conn(&self) -> io::Result<Arc<Conn>> {
@@ -1245,6 +1465,9 @@ impl WireClient {
         if let Some((s, _)) = self.try_rdma(Op::Put, chunk, &data, &[], Some(0)).await? {
             return Ok(s);
         }
+        if let Some((s, _)) = self.try_xdp(Op::Put, chunk, &data).await? {
+            return Ok(s);
+        }
         Ok(self.call(Op::Put, chunk, data).await?.0)
     }
 
@@ -1257,13 +1480,19 @@ impl WireClient {
     async fn get_sized_inner(&self, chunk: &ChunkId, expect: Option<usize>) -> io::Result<Result<Vec<u8>, Status>> {
         let (s, body) = match self.try_rdma(Op::Get, chunk, &[], &[], expect).await? {
             Some(r) => r,
-            None => self.call(Op::Get, chunk, vec![]).await?,
+            None => match self.try_xdp(Op::Get, chunk, &[]).await? {
+                Some(r) => r,
+                None => self.call(Op::Get, chunk, vec![]).await?,
+            },
         };
         Ok(if s == Status::Ok { Ok(body) } else { Err(s) })
     }
 
     async fn delete_inner(&self, chunk: &ChunkId) -> io::Result<Status> {
         if let Some((s, _)) = self.try_rdma(Op::Delete, chunk, &[], &[], Some(0)).await? {
+            return Ok(s);
+        }
+        if let Some((s, _)) = self.try_xdp(Op::Delete, chunk, &[]).await? {
             return Ok(s);
         }
         Ok(self.call(Op::Delete, chunk, vec![]).await?.0)
@@ -1278,6 +1507,9 @@ impl WireClient {
         p.extend_from_slice(&count.to_le_bytes());
         if let Some(r) = self.try_rdma_range(chunk, &p, count).await? {
             return Ok(r);
+        }
+        if let Some((s, body)) = self.try_xdp(Op::GetRange, chunk, &p).await? {
+            return Ok(if s == Status::Ok { parse_range(body).ok_or(Status::Corrupt) } else { Err(s) });
         }
         let conn = self.conn().await?;
         if conn.version < 2 {
@@ -1440,6 +1672,45 @@ mod tests {
     /// A chunk of filesystem `fs` (inode numbers carry it in the top 24 bits).
     fn fs_cid(fs: u64, i: u64) -> ChunkId {
         ChunkId { stripe: StripeId { inode: (fs << 40) | 7, stripe: i }, version: 3, index: 1 }
+    }
+
+    #[test]
+    fn handshake_extensions_roundtrip_and_skip_unknown_kinds() {
+        let x = XdpEndpoint { ip: "10.1.2.3".parse().unwrap(), port: 7720 };
+        let b = encode_ext(&Adverts { rdma: None, xdp: Some(x) });
+        assert_eq!(u16::from_le_bytes([b[0], b[1]]) as usize, b.len() - 2);
+        assert_eq!(decode_ext(&b[2..]), Some(x));
+        assert_eq!(encode_ext(&Adverts::default()), vec![0, 0], "nothing to advertise: ext_len 0");
+        // An unknown kind first, then ours; a truncated entry ends the list.
+        let mut ext = vec![200, 3, 1, 2, 3];
+        ext.extend_from_slice(&b[2..]);
+        assert_eq!(decode_ext(&ext), Some(x));
+        assert_eq!(decode_ext(&[EXT_OWX, 6, 1, 2]), None);
+        assert_eq!(decode_ext(&[EXT_OWX, 6, 0, 0, 1, 2, 3, 4]), None, "port 0 = none");
+    }
+
+    #[tokio::test]
+    async fn v4_handshake_carries_both_adverts_and_owx_falls_back_to_tcp() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let adverts = Adverts { rdma: Some(RdmaEndpoint { host: "rdma-host".into(), port: 7471 }), xdp: Some(XdpEndpoint { ip: "127.0.0.1".parse().unwrap(), port: 9 }) };
+        let a = adverts.clone();
+        tokio::spawn(async move {
+            let mem = Mem::default();
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(serve_conn_with(tls_accept(s).await, mem.clone(), None, 1 << 20, a.clone()));
+            }
+        });
+        let c = Conn::connect(&addr, None).await.unwrap();
+        assert_eq!((c.version, c.rdma.clone(), c.xdp), (4, adverts.rdma.clone(), adverts.xdp));
+        // A client that can't do owx (built without it) tries under Auto and ends up on TCP.
+        // (With the feature it would attach XDP to lo: the xdp tests cover that side.)
+        let xp = if cfg!(feature = "xdp") { RdmaPolicy::Off } else { RdmaPolicy::Auto };
+        let w = WireClient::new(addr, None).with_rdma(RdmaPolicy::Off, None).with_xdp(xp);
+        assert_eq!(w.put(&cid(1), vec![7; 100]).await.unwrap(), Status::Ok);
+        assert_eq!(w.get(&cid(1)).await.unwrap(), Ok(vec![7; 100]));
+        assert_eq!(w.transport().await.unwrap(), Transport::Tcp);
     }
 
     #[tokio::test]
