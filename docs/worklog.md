@@ -2,6 +2,20 @@
 
 ## 2026-12-04
 
+**Cleaner v2 in steady state (cleaner agent):** before/after with
+`examples/steadybench` (docs/benchmarks.md): the v1 cleaner wedges within
+3–6 s of random overwrites at every fill; v2 sustains 107.5 / 51.1 / 17.8
+MiB/s of 4k (440 / 204 / 60 MiB/s of 64k) at 50 / 70 / 85% fill. Getting
+85% to hold took: a stripe view of free space (fullest node), a reserve for
+two map checkpoints, the gate opening only when there's no garbage (not
+when no victim qualifies yet), freeing victims an existing checkpoint
+covers without a new one (the checkpoint per batch ate the whole gain),
+budget-paced writes instead of a hysteresis gate, and passes sized by what
+they move. Tests: concurrent cleaner model tests (one frees only
+checkpoint-covered victims, zeroes included, replay every round),
+`stripe_usage`, session gate tests. Also found the D1 eject data loss's
+likely cause in drain (board post).
+
 **Kubernetes CSI driver done (csi, design-csi.md).** `owfs-csi` passes
 csi-sanity v5.3.1: 76 of 76 run specs. The 16 not run are optional
 features: group snapshots, ModifyVolume, the attach-limit test, and one

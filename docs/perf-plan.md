@@ -43,6 +43,21 @@ core, RDMA between ublk clients and chunk servers (same host, NIC loopback).
 Reads are now the laggard: one ublk queue per device and several thread
 hand-offs per request (perf report: next steps).
 
+### Full volumes: random overwrites in steady state (cleaner, 2026-12-04)
+
+In-process, 5 × 4 GiB /dev/shm drives, 3+2 (docs/benchmarks.md "Segment
+volumes in steady state"). Before (v1 cleaner): the drives fill within
+3–6 s of random overwrites at 50–85% fill and writes hang. After (v2):
+
+| Fill | 4k random, steady | 64k random, steady | Write amp 4k / 64k |
+|---|---|---|---|
+| 50% | 107.5 MiB/s (27.5k IOPS) | 440 MiB/s | 4.1 / 2.6 |
+| 70% | 51.1 MiB/s | 204 MiB/s | 6.8 / 4.7 |
+| 85% | 17.8 MiB/s | 60 MiB/s | 24 / 15 |
+
+Bounded by cleaning cost (u/(1−u) of the victims) and, for 4k, the
+map checkpoint (~40 B per block).
+
 ## Target
 
 ≤ 2 CPU-seconds per GiB end to end (client + server), with writes not

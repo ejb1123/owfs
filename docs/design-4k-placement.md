@@ -351,47 +351,59 @@ from the design above, and why:
   Rollback makes the snapshot's map current and checkpoints it. Linked
   clones of segment volumes are still refused (they need maps that point
   into another volume's log).
-- **Cleaner (v2, 2026-12-03).** Four steps on `SegVolume`, driven by a
+- **Cleaner (v2, 2026-12-04).** Four steps on `SegVolume`, driven by a
   background task per writer session (`session::cleaner_loop`), not by the
-  lease tick: `clean_plan` picks up to 4 sealed victims by **cost-benefit**
+  lease tick: `clean_plan_within` picks sealed victims by **cost-benefit**
   `(1-u)·age/(1+u)` (`u` = physical live fraction from the map, capacity =
   segments × slots; age = epochs since it was opened), never the newest,
-  current, checkpoint or snapshot-pinned epoch; `clean_batch` reads 16
-  victim segments at a time (whole data shards; compressed units and
-  released epochs through the read path) and queues the live blocks in
-  **segments of their own**, in LBA order, behind everything already cut.
-  It holds the session's cache lock only *shared*, batch by batch, so guest
-  I/O continues: a block is relocated only if, at that moment, the map
-  still points at the copy read and no newer pending, cut or hole write
-  exists (otherwise the newer write wins anyway). `clean_finish` flushes;
-  victims now without live blocks wait for a **checkpoint** before
-  `free_cleaned` frees them (`EpochFree`): the checkpoint is not optional,
-  because a TRIM hole lives only in the map once its segment's entry is
-  gone, and replay from an older checkpoint would bring back the data under
-  it. Frees are batched (emptied capacity ≥ 2× the map size, space short, or
-  the cleaner idle) because a checkpoint is a full map dump; periodic
-  checkpoints likewise wait until the log has grown 8× the map size.
-  **Pacing** from the cluster's free fraction (chunk servers' `/usage`,
-  counting space already reclaimed but not yet deleted): ≥ 30% free, only
+  current, checkpoint or snapshot-pinned epoch, best first while their live
+  blocks fit the pass budget; `clean_batch` reads 16 victim segments at a
+  time (whole data shards; compressed units and released epochs through the
+  read path) and queues the live blocks in **segments of their own**, in
+  LBA order, behind everything already cut. It holds the session's cache
+  lock only *shared*, batch by batch, so guest I/O continues: a block is
+  relocated only if, at that moment, the map still points at the copy read
+  and no newer pending, cut or hole write exists (otherwise the newer write
+  wins anyway). `clean_finish` flushes and checks each victim empty in the
+  map.
+  **Freeing.** A TRIM hole lives only in the map once its segment's entry
+  is gone, so a victim may be freed (`EpochFree`) only once a checkpoint
+  covers it, or replay from an older checkpoint would bring back the data
+  under the hole. A victim **older than the latest checkpoint's epoch** is
+  covered already (that map holds its holes, replay starts after it, and
+  its live blocks were relocated): `free_covered` frees those with no new
+  checkpoint, every cleaner step. Newer victims wait for a checkpoint
+  (`free_cleaned`) until their net gain (capacity minus blocks moved out)
+  covers two checkpoints, or the cleaner is out of room or work, or a
+  periodic checkpoint (log grown 8× the map size) covers them. Measured
+  reason: a randomly overwritten map is ~40 B per 4k block (20–50 MB per
+  dump), and at 85% fill a victim is ~87% live, so a checkpoint per batch
+  cost as much as cleaning won back.
+  **Space.** A watcher polls the chunk servers' `/usage` every 250 ms; the
+  fullest node decides (`stripe_usage`: every epoch puts a shard on each of
+  its nodes). Kept free: 5% of the cluster plus room for two map
+  checkpoints (`ckpt_reserve`, set from the map size each step). Each poll
+  grants guest writes a **budget** of what's free above that; every write
+  charges its raw size (parity and chunk headers) before taking any lock,
+  and waits while the budget is spent (or the cleaner reports nothing left
+  to free: less than one segment of garbage in sealed epochs). So near full,
+  writes are metered by what the cleaner frees, poll by poll; an
+  open/closed gate with a hysteresis band starved them for seconds and let
+  them through in bursts. Relocations aren't charged: the reserve is
+  theirs, down to a floor of 1% plus the checkpoint room, checked before
+  each batch (a pass that doesn't fit is abandoned until frees land).
+  **Pacing** from the free fraction (counting only freed epochs in their
+  grace, not victims still waiting for a checkpoint): ≥ 30% free, only
   epochs under 50% live, a pass a second; below that, continuous, with the
-  victim limit rising to 98% live at 5% free, one victim per pass under
-  15% free (a pass writes its relocations before anything is freed). A
-  watcher polls the chunk servers every 250 ms; under 5% actually free,
-  guest writes wait (before taking any lock) until 8% is free or the
-  cleaner has nothing left. Each poll also grants a **write budget** (free
-  bytes above the 5% reserve) that every guest write charges with its raw
-  size (parity and chunk headers included), so writes faster than the
-  polls close the gate on time instead of running the drives full (found
-  on a small test cluster: 15% of free space went in under a second, and a
-  full cluster wedged: relocations need space too, and lease-tick flushes
-  held the exclusive lock waiting for it). Relocations aren't charged: the
-  reserve is theirs. The cleaner starts with the lease, not at the next
-  tick. Freed chunks are deleted after 10 s
-  (`OWFS_CLEAN_GRACE_MS`; readers elsewhere refresh within ~1 s, and before
-  any read once that's due). While victims are emptied, dedup never
-  references them (`cleaning`). Released (object-tier) epochs: background
-  cleaning only under 10% live. `clean()` runs all four steps at once
-  (tests, tools).
+  victim limit rising to 98% live at 5% free. A pass may move a quarter of
+  the room (up to 8 victims): many cheap victims at 50% fill, one or two
+  costly ones at 85%. The cleaner starts with the lease, not at the next
+  tick. Freed chunks are deleted after 10 s (`OWFS_CLEAN_GRACE_MS`; readers
+  elsewhere refresh within ~1 s, and before any read once that's due).
+  While victims are emptied, dedup never references them (`cleaning`).
+  Released (object-tier) epochs: background cleaning only under 10% live.
+  `clean()` runs all four steps at once (tests, tools). Numbers:
+  docs/benchmarks.md "Segment volumes in steady state".
 - **Sealed epochs.** When a writer leaves an epoch, the next `EpochStart`
   records `(epoch, last segment)` as sealed (a new writer seals its
   predecessor's newest epoch at what replay could read). Replay then knows

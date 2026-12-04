@@ -452,3 +452,19 @@ for up to one back-off (≤ 10 s); its shards are read degraded meanwhile.
 Reads get a shorter timeout (3 s) than writes (10 s), because a reader can
 fall back to other shards. A put may legitimately wait behind a group commit
 on a loaded drive.
+
+### 2026-12-04 — Cleaner frees victims a checkpoint already covers; writes paced by a budget
+At 85% fill, freeing behind a checkpoint per batch cost as much space as
+cleaning won back: a randomly overwritten map is ~40 B per 4k block
+(20–50 MB per dump) and victims are ~87% live. A victim older than the
+latest checkpoint's epoch needs no new one: that map holds its holes,
+replay starts after it, and its live blocks were relocated and checked
+empty. Those are freed every cleaner step; newer victims wait for a
+checkpoint until their net gain covers two dumps. Guest writes near full
+are metered by a per-poll budget (free above 5% + two checkpoints) rather
+than an open/closed gate with hysteresis: the band starved writes for
+seconds, then released them in bursts. Free space is the fullest node's:
+every epoch puts a shard on each of its nodes. Rejected: re-emitting a
+victim's still-valid holes into the log so any victim can be freed without
+a checkpoint (needs summary reads of every victim segment, even empty
+ones; the age-first victim order makes it unnecessary in practice).

@@ -411,3 +411,52 @@ What the two pairs say together:
   firmware step or the netns plan, docs/hardware.md). Here the client kernel
   work for io_uring/ublk counts with the client because it runs on the
   client's CPUs, and the NIC still loops back.
+
+## Segment volumes in steady state: the cleaner (2026-12-04)
+
+`crates/owfs-volume/examples/steadybench.rs`: in-process cluster, 5 v3 chunk
+servers on 4 GiB /dev/shm images (19.7 GiB raw), 3+2, 64 KiB chunks. The
+volume is sized so a sequential fill takes the given share of the drives
+(everything counted: parity, summaries, chunk headers), then random
+overwrites at qd 64 for 30 s. "Steady" = mean of the second half. Write amp
+= bytes to the drives / guest bytes (3+2 alone is 1.81). Space× = sealed
+capacity / live data. `OWFS_CLEAN_GRACE_MS=1000` (v1 ignores it: fixed
+30 s). Exclusive, back to back: v1 = cleaner as of 0129be9, v2 = branch
+cleaner 7c7ff87, same bench code.
+
+| Fill | Overwrites | v1 | v2 guest MiB/s | v2 write amp | v2 cleaner moved MiB/s | v2 space× | v2 CPU-s per guest GiB |
+|---|---|---|---|---|---|---|---|
+| 50% | 4k | wedged at 6 s (drives 94%, writes hang) | **107.5** (27.5k IOPS) | 4.1 | 78 | 1.88 | 34 |
+| 70% | 4k | wedged at 3 s (94%) | **51.1** (13.1k IOPS) | 6.8 | 118 | 1.36 | 60 |
+| 85% | 4k | wedged at 3 s (100%) | **17.8** (4.6k IOPS) | 24.0 | 210 | 1.12 | 203 |
+| 50% | 64k | not run | **440** | 2.6 | 188 | 1.80 | 16 |
+| 70% | 64k | not run | **204** | 4.7 | 317 | 1.35 | 32 |
+| 85% | 64k | wedged at 3 s (100%) | **60** | 15.1 | 440 | 1.11 | 108 |
+
+Over time (MiB/s guest / raw used %, 3 s intervals):
+- v2 50% 4k: 707/71 614/90 179/94 116/93 127/98 80/94 69/97 128/97 131/93
+- v2 85% 4k: 351/98, then 0 for ~15 s while the cleaner digs out of the
+  post-fill overshoot, then 12/96 26/95 17/95 33/94
+- v2 85% 64k: 366/97, 0 for ~9 s, then 18/95 83/95 77/95 82/95 32/95 25/95
+- v1 (4k at 50/70/85%, 64k at 85%): full speed until the drives fill
+  (3–6 s), then nothing until the 110 s timeout.
+
+Reading:
+- v1 can't sustain random overwrites at any fill: it reclaims one 48 MiB
+  epoch per lease tick inside the tick, so the drives fill and writes hang.
+- v2's steady state follows the LFS curve: cleaning cost grows as
+  u/(1−u) of the victims (≈ 0.4 at 50% fill, ≈ 0.87 at 85%), so the
+  cleaner moves 0.7× to 12× the guest data. At 85% the cluster is near its
+  limit with a 5% reserve; real deployments over-provision more.
+- Space came from two non-obvious costs: (1) a map checkpoint per freed
+  batch cost as much as cleaning won back at 85% (a randomly overwritten
+  map is ~40 B per 4k block: 500k–1.3M extents, 20–50 MB per dump) — victims
+  older than the latest checkpoint are now freed without one; (2) passes
+  sized by count either starved writes (seven 87%-live victims = ~500 MB
+  moved before anything is freed) or cleaned too slowly at 50% — they're now
+  sized by what they move (a quarter of the room).
+- Max latency stays high at 85% (seconds, while a pass's relocations hold
+  the write budget at zero); the catch-up stall after a sequential fill is
+  inherent to starting with no garbage.
+- Hot/cold separation: relocated blocks already go to cleaner-only
+  segments; a skewed workload (HOT=0.9/0.1) is the next measurement.
