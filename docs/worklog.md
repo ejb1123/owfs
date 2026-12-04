@@ -31,6 +31,18 @@ client (`crates/owfs-volume/examples/polldrive.rs`, `FRONT=direct` in
 Fixed on the way: chunk store v3 `--format` replayed the old index
 (old chunks back, no free space) and IOPOLL rings failed flushes (EINVAL).
 
+**observe, D1 part (drive health visible):** fsck's `owfs_drive_*`
+collector gains failing/temperature-warning flags, store I/O/checksum
+counters and the latency window (store counters read at scrape time);
+the manager turns each eject pass into events on changes only
+(suspect/slow/faulty/healthy, eject start/blocked, "replace drive in slot
+… (model serial)" on removal, swapped drive), verdict/ejecting/hold
+gauges, Drain and Eject pass timings, health reasons and two UI columns.
+11 alert rules (group owfs-drives). Tested end to end with fsck's
+injected-fault drive: suspect → faulty → eject → drained → removed.
+Also fixed: the manager's node-latency gauges were hidden until the first
+cluster status sample.
+
 **Kubernetes CSI driver done (csi, design-csi.md).** `owfs-csi` passes
 csi-sanity v5.3.1: 76 of 76 run specs. The 16 not run are optional
 features: group snapshots, ModifyVolume, the attach-limit test, and one
