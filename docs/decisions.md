@@ -576,7 +576,11 @@ epochs). The 500 ms bound keeps what queues up for a silent node to half a
 second of writes. The durability promise doesn't change; a segment was
 already acknowledged at `k + 1` when the other puts failed. Grace floor 5 ms
 rather than the proposed 1 ms, as a margin (1 ms was not measured); a late
-put now costs nothing more than running in the background. Result: longest request 10.1 s → 0.06 s.
+put now costs nothing more than running in the background. Result:
+longest request 10.1 s → 0.06 s on phase2 f55270a; on 262c4bd the straggler
+wait is gone too but a second stall (the cleaner's chunk deletes against the
+silent node, under the session cache lock) still holds one request ~9 s.
+Cost: FUA qd1 about 3% (p50 +8 µs).
 
 ### 2026-12-04 — Unreadable is never "the end of the epoch"
 Anything that walks an epoch's segments stops only where it certainly

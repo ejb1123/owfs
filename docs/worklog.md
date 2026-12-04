@@ -8,13 +8,19 @@ grace period (`max(2 × time to quorum, 5 ms)`); the remaining puts keep
 running, and only one that fails or is still out after 500 ms gets its node
 avoided and the epoch closed (first version: every put missing the grace
 counted as failed, which closed epochs for healthy nodes under test-suite
-load). failbench `LAYOUTS=segments OPS=write FAULTS=blackhole`:
-longest request **10.1 s → 0.06 s**, 0 errors (the remaining slow requests,
-≤ 55 ms, are `session.tick_locked`/`maintain`). volbench writes, same
-session, 2 runs each without/with: seq write 1468-1469 / 1463-1511 MiB/s,
-4k qd128 155-161k / 156-159k IOPS, FUA qd1 4078-4139 / 4038-4112 IOPS, FUA
-qd32 17.0-17.4k / 17.1-17.5k: no change; 0 straggler events in both runs
-(one earlier run had a single burst of 7). volbench now logs when
+load). failbench `LAYOUTS=segments OPS=write FAULTS=blackhole`, first
+version on phase2 f55270a: longest request **10.1 s → 0.06 s**, 0 errors.
+On phase2 262c4bd, same session, phase2's put_segment vs this one: longest
+10.05 s (held in `seglog.flush`, the straggler wait) vs 9.53 s with
+`seglog.flush` no longer among the slow stages, and 28k vs 43k requests in
+the 40 s after the fault. What remains is in `session.write` alongside
+9.7 s `wire.delete`s, in both: the session cleaner's `purge` deletes freed
+epochs' chunks under the cache read lock, 64 at a time, and against the
+silent node each batch waits out the put timeout (likely; to @cleaner).
+FUA volbench in that pair: qd1 4333-4404 vs 4182-4250 IOPS (p50 +8 µs,
+-3%), qd32 21.1-21.2k vs 20.6-20.9k. Earlier, on f55270a, 2 runs each:
+seq write, 4k qd128, FUA qd1/qd32 all within run-to-run noise. 0 epoch
+closes from late puts in healthy volbench runs. volbench now logs when
 `RUST_LOG` is set (off by default).
 
 **Cleaner v2 in steady state (cleaner agent):** before/after with
