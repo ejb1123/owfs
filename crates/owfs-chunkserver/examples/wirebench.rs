@@ -74,8 +74,10 @@ fn size(s: &str) -> Result<u64, String> {
     n.parse::<u64>().map(|n| n * m).map_err(|e| e.to_string())
 }
 
+type Key = (u64, u64, u64, u8);
+
 #[derive(Clone, Default)]
-struct Mem(Arc<Mutex<HashMap<(u64, u64, u64, u8), Arc<Vec<u8>>>>>);
+struct Mem(Arc<Mutex<HashMap<Key, Arc<Vec<u8>>>>>);
 
 impl Backend for Mem {
     async fn put(&self, id: ChunkId, data: Vec<u8>) -> Status {

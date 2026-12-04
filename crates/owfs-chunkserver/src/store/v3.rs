@@ -1287,7 +1287,8 @@ mod tests {
         s.put(&c, b"kept").await.unwrap();
         assert_eq!(s.format_info().version, 3);
         drop(s);
-        let patch = |edit: Box<dyn FnOnce(&mut [u8])>| {
+        type Edit = Box<dyn FnOnce(&mut [u8])>;
+        let patch = |edit: Edit| {
             let p = p.clone();
             async move {
                 let io = engine(&p, Backend::Threads);
