@@ -8,6 +8,8 @@
 //!   mode returns to `Up`, held data flows again, like TCP after a healed
 //!   partition.
 //! - `Delay(d)`: every forwarded read waits `d` first.
+//! - `HoldReplies`: client-to-server bytes flow, server-to-client bytes are
+//!   held (the request is acted on, the outcome never arrives).
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -22,6 +24,10 @@ pub enum Mode {
     Down,
     Blackhole,
     Delay(Duration),
+    /// Requests go through, replies are held (a half partition: the server
+    /// acts on a request but the client never learns the outcome). Held
+    /// replies flow again once the mode changes back to `Up`.
+    HoldReplies,
 }
 
 /// A forwarder from a local port to a target address. Cheap to clone; the
@@ -124,8 +130,8 @@ async fn conn(client: TcpStream, target: SocketAddr, mut mode: watch::Receiver<M
     let killed = {
         let (cr, cw) = client.split();
         let (sr, sw) = server.split();
-        let up = pump(cr, sw, mode.clone());
-        let down = pump(sr, cw, mode.clone());
+        let up = pump(cr, sw, mode.clone(), false);
+        let down = pump(sr, cw, mode.clone(), true);
         tokio::pin!(up, down);
         // Both directions closed cleanly, or either failed (or mode Down).
         let (mut up_done, mut down_done) = (false, false);
@@ -152,7 +158,8 @@ async fn conn(client: TcpStream, target: SocketAddr, mut mode: watch::Receiver<M
 }
 
 /// Copy `r` to `w` under the mode. `Err` = reset the connection.
-async fn pump<R, W>(mut r: R, mut w: W, mut mode: watch::Receiver<Mode>) -> Result<(), ()>
+/// `reply`: this pump carries server-to-client bytes.
+async fn pump<R, W>(mut r: R, mut w: W, mut mode: watch::Receiver<Mode>, reply: bool) -> Result<(), ()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -186,11 +193,16 @@ where
                         return Err(());
                     }
                 }
+                Mode::HoldReplies if reply => {
+                    if mode.changed().await.is_err() {
+                        return Err(());
+                    }
+                }
                 Mode::Delay(d) => {
                     tokio::time::sleep(d).await;
                     break;
                 }
-                Mode::Up => break,
+                Mode::Up | Mode::HoldReplies => break,
             }
         }
         if w.write_all(&buf[..n]).await.is_err() {
@@ -265,6 +277,16 @@ mod tests {
         p.set(Mode::Up);
         let mut s4 = TcpStream::connect(p.addr()).await.unwrap();
         assert_eq!(roundtrip(&mut s4, b"back").await.unwrap(), b"back");
+
+        // Half partition: the request reaches the server, the reply waits.
+        p.set(Mode::HoldReplies);
+        let mut s6 = TcpStream::connect(p.addr()).await.unwrap();
+        s6.write_all(b"half").await.unwrap();
+        let mut b4 = [0u8; 4];
+        assert!(tokio::time::timeout(Duration::from_millis(200), s6.read_exact(&mut b4)).await.is_err());
+        p.set(Mode::Up);
+        s6.read_exact(&mut b4).await.unwrap();
+        assert_eq!(&b4, b"half");
 
         // Retarget.
         p.retarget(echo_server().await);

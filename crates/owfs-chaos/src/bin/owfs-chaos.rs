@@ -30,6 +30,13 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Re-check a Jepsen history (`history-*.jsonl`) and print its violations.
+    Check {
+        history: PathBuf,
+        /// Reader staleness bound in ms (tests/jepsen.rs READER_LAG).
+        #[arg(long, default_value_t = 6500)]
+        lag_ms: u64,
+    },
     Powerload {
         #[arg(long, value_delimiter = ',')]
         meta: Vec<PathBuf>,
@@ -119,6 +126,15 @@ async fn main() {
         .with_writer(std::io::stderr)
         .init();
     match Args::parse().cmd {
+        Cmd::Check { history, lag_ms } => {
+            let events = owfs_chaos::check::History::load(&history).unwrap_or_else(|e| panic!("{}: {e}", history.display()));
+            let rep = owfs_chaos::check::check(&events, std::time::Duration::from_millis(lag_ms));
+            for v in &rep.violations {
+                println!("{}", serde_json::to_string(v).unwrap());
+            }
+            eprintln!("{} events, {} violations", events.len(), rep.violations.len());
+            std::process::exit(if rep.ok() { 0 } else { 1 })
+        }
         Cmd::Powerload { meta, cs, mark_devs, layout, secs, blocks, ops, seed, port_base } => {
             powerload(meta, cs, mark_devs, &layout, secs, blocks, ops, seed, port_base).await
         }

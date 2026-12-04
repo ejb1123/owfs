@@ -2,6 +2,18 @@
 
 ## 2026-12-04
 
+**reduce, codec measurements:** `reducebench` on the dev server, first GiB
+of a VM image / a pgbench-shaped SQLite DB / logs. The VM image is 91 %
+zero blocks (zeros alone ~11×, compression of the rest 1.5-1.6×). The DB
+compresses 4.0-4.4× with lz4 and 6.2-6.7× with zstd, logs 8-9× and 12-15×.
+lz4 compresses at 1.1-2 GB/s per core, zstd:1 at 0.7-1.5 GB/s; zstd:3
+gains 0-4 % for 20-35 % more CPU. Volume level (volbench,
+DB data): sequential writes +22-32 % with 23-35 % less CPU per GiB; reads of
+compressed data pay: sequential read about half, random 4k reads 89-99k vs
+201k IOPS (each fetches and decompresses its whole 32 KiB unit), FUA qd1
++40 µs. Next: coalesced unit reads, a decompressed-unit cache. Numbers in
+design-reduce.md "Measurements" and benchmarks.md.
+
 **Kubernetes CSI driver done (csi, design-csi.md).** `owfs-csi` passes
 csi-sanity v5.3.1: 76 of 76 run specs. The 16 not run are optional
 features: group snapshots, ModifyVolume, the attach-limit test, and one
@@ -500,6 +512,12 @@ a write done" assumption with its test. First findings: a writer frozen
 past its lease TTL could still commit an old stripe write-back over the
 new writer's flushed data (open; fencing proposal in design-fencing.md), and
 `Session::close()` wrote a stale cache back after the lease was lost (fixed).
+Later rounds: fencing landed (client side by chaos); power loss holds (40
+cuts); k+1 replay bugs 1a/1c fixed on readpath; Jepsen green with readpath's
+READER_STALE_MAX; open: owfs-wire handshake without timeout (4a, perf) and
+stripe write-back deleting the versions of a commit that was applied but
+whose reply was lost (6a, stripes). `owfs-chaos check <history>` re-checks a
+saved Jepsen history.
 **Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
 new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
 in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
@@ -572,3 +590,14 @@ that timed out give up instead of dialing in turn. Refused connections
 (breaker_trips, breaker_rejects). Tests in owfs-wire: silent host fails the
 handshake in time, breaker fails fast/probes/closes, refused connections
 don't trip it.
+
+**Drive health gets the store's counters (perf, D1).** The chunk server
+now feeds `DriveState::set_io_source` from `store::IoWindow`: device read
+and write op counts and p50/p99 over the last minute (diffed from the
+store's cumulative log2-µs histograms, a snapshot every 10 s), plus device
+I/O errors and checksum mismatches since start. So `owfs_drive_io_errors_total`,
+`owfs_drive_checksum_errors_total` and the `owfs_drive_window_*` series, and
+the eject policy's store triggers, now have data outside tests. Test:
+`io_window_reports_only_the_last_window`. Also: `v3::replay_scales` checks
+its 5 s bound only in optimized builds (a debug build on the loaded server
+took 7-8 s).

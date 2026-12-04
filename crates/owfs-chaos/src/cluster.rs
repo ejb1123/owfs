@@ -10,6 +10,7 @@
 use crate::net::{FaultProxy, Mode};
 use owfs_blockio::blockdev::FileDevice;
 use owfs_blockio::ioq::{IoEngine, IoOptions};
+use owfs_chunkserver::drive::{DriveInfo, DriveState, HealthPoller, IoStats, System};
 use owfs_chunkserver::store::ChunkStore;
 use owfs_client::meta::MetaClient;
 use owfs_meta::fs::Layout;
@@ -17,6 +18,7 @@ use owfs_meta::raft::{RaftConfig, Role};
 use owfs_meta::MetaService;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -112,6 +114,53 @@ struct CsNode {
     dev: PathBuf,
     rt: Option<Runtime>,
     proxy: FaultProxy,
+    drive: Drive,
+}
+
+/// Chunk server `i`'s drive as its health endpoint reports it (fsck's
+/// `DriveState`): identity, plus I/O counters a test sets to make the drive
+/// look failing or slow. Survives restarts of the chunk server.
+#[derive(Clone)]
+pub struct Drive {
+    pub state: Arc<DriveState>,
+    io_errors: Arc<AtomicU64>,
+    read_p99_us: Arc<AtomicU64>,
+}
+
+impl Drive {
+    fn new(i: usize) -> Self {
+        let info = DriveInfo {
+            kind: "nvme".into(),
+            model: Some("CHAOSDRIVE".into()),
+            serial: Some(format!("CHAOS{i:04}")),
+            slot: Some(format!("{}", 200 + i)),
+            ..Default::default()
+        };
+        let d = Self {
+            state: DriveState::with_poller(System::default(), info, HealthPoller::new(None)),
+            io_errors: Arc::new(AtomicU64::new(0)),
+            read_p99_us: Arc::new(AtomicU64::new(200)),
+        };
+        let (e, p) = (d.io_errors.clone(), d.read_p99_us.clone());
+        d.state.set_io_source(move || IoStats {
+            io_errors: e.load(Ordering::SeqCst),
+            // Per window: enough ops for a latency verdict.
+            read_ops: 5000,
+            read_p99_us: p.load(Ordering::SeqCst).min(u32::MAX as u64) as u32,
+            ..Default::default()
+        });
+        d
+    }
+
+    /// Cumulative I/O errors the drive reports.
+    pub fn set_io_errors(&self, n: u64) {
+        self.io_errors.store(n, Ordering::SeqCst);
+    }
+
+    /// Read p99 the drive reports (µs).
+    pub fn set_read_p99_us(&self, us: u64) {
+        self.read_p99_us.store(us, Ordering::SeqCst);
+    }
 }
 
 struct State {
@@ -188,7 +237,7 @@ async fn on<T: Send + 'static>(rt: &Runtime, f: impl std::future::Future<Output 
     rt.spawn(f).await.expect("node task panicked")
 }
 
-async fn start_cs(rt: &Runtime, dev: PathBuf, size: u64, max_chunk: usize, format: bool) -> SocketAddr {
+async fn start_cs(rt: &Runtime, dev: PathBuf, size: u64, max_chunk: usize, format: bool, drive: Arc<DriveState>) -> SocketAddr {
     on(rt, async move {
         let store = if format && !dev.exists() {
             ChunkStore::create_image(&dev, size, max_chunk).await.expect("create chunk store")
@@ -204,7 +253,7 @@ async fn start_cs(rt: &Runtime, dev: PathBuf, size: u64, max_chunk: usize, forma
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move {
-            let _ = owfs_chunkserver::serve(l, store, None).await;
+            let _ = owfs_chunkserver::serve_full(l, store, None, None, Some(drive)).await;
         });
         addr
     })
@@ -300,9 +349,10 @@ impl ChaosCluster {
         for (i, proxy) in cs_proxies.into_iter().enumerate() {
             let rt = runtime(&cs_name(i));
             let dev = cs_devs[i].clone();
-            let addr = start_cs(&rt, dev.clone(), cfg.cs_size, cfg.max_chunk, format).await;
+            let drive = Drive::new(i);
+            let addr = start_cs(&rt, dev.clone(), cfg.cs_size, cfg.max_chunk, format, drive.state.clone()).await;
             proxy.retarget(addr);
-            css.push(CsNode { dev, rt: Some(rt), proxy });
+            css.push(CsNode { dev, rt: Some(rt), proxy, drive });
         }
 
         let inner = Inner {
@@ -332,12 +382,13 @@ impl ChaosCluster {
             let node = meta.add_node(p).await.expect("register chunk server");
             assert_eq!(node.id as usize, i, "node ids follow registration order");
         }
+        // Failure domains need cluster level 2: raise first.
+        meta.raise_level(None).await.expect("raise cluster level");
         for (srv, css) in cfg.servers.iter().enumerate() {
             for &i in css {
                 meta.set_node_domain(i as u32, &format!("server{srv}")).await.expect("set failure domain");
             }
         }
-        meta.raise_level(None).await.expect("raise cluster level");
         c
     }
 
@@ -474,17 +525,27 @@ impl ChaosCluster {
 
     /// Restart chunk server `i` on its device.
     pub async fn restart_cs(&self, i: usize) {
-        let (dev, proxy) = {
+        let (dev, proxy, drive) = {
             let st = self.inner.state.lock().unwrap();
             assert!(st.css[i].rt.is_none(), "cs{i} is running");
-            (st.css[i].dev.clone(), st.css[i].proxy.clone())
+            (st.css[i].dev.clone(), st.css[i].proxy.clone(), st.css[i].drive.state.clone())
         };
         let rt = runtime(&cs_name(i));
         let cfg = &self.inner.cfg;
-        let addr = start_cs(&rt, dev, cfg.cs_size, cfg.max_chunk, false).await;
+        let addr = start_cs(&rt, dev, cfg.cs_size, cfg.max_chunk, false, drive).await;
         proxy.retarget(addr);
         proxy.set(Mode::Up);
         self.inner.state.lock().unwrap().css[i].rt = Some(rt);
+    }
+
+    /// Chunk server `i`'s drive (health as the manager's eject pass sees it).
+    pub fn drive(&self, i: usize) -> Drive {
+        self.inner.state.lock().unwrap().css[i].drive.clone()
+    }
+
+    /// Whether chunk server `i` is running.
+    pub fn cs_running(&self, i: usize) -> bool {
+        self.inner.state.lock().unwrap().css[i].rt.is_some()
     }
 
     /// The fault proxy in front of chunk server `i`.

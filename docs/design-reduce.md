@@ -279,12 +279,103 @@ volumes.
 | segment summary | v2 (PACKED, REF, integrity tags) | old readers refuse v2; written at `LEVEL_BLOCK_CRC` (tags) or with reduction on |
 | map checkpoint | v2 (48-byte records), written only when a `Packed` target exists | old readers refuse v2 |
 
-## Measurements (to fill in)
+## Measurements
 
-CPU per GiB and ratio for lz4 and zstd (levels 1, 3) at unit sizes 4, 8,
-16 blocks on: a VM image (Ubuntu cloud image), a database (PostgreSQL
-pgbench data), logs (syslog/journal export). Then a volume-level benchmark
-(volbench) with and without reduction.
+### Codec: ratio and CPU on real data (2026-12-04)
+
+`reducebench` (crates/owfs-client/examples/reducebench.rs) on the dev server,
+one core, data in tmpfs, first 1 GiB of each file (`MAX_MB=1024`). Data sets
+from `scripts/reduce-datasets.sh`: **vm** = the Ubuntu 24.04 cloud image
+converted to raw (3.5 GiB, first 1 GiB used); **db** = a pgbench-shaped
+SQLite database plus an orders table with text and indexes, after some
+churn (661 MiB); **logs** = the server's journal + syslog/kern as text
+(22 MiB, small sample). "Stored" is what the writer would lay out: zero
+blocks as holes, aligned units, a unit kept compressed only when it saves
+at least 1/8, byte-packed. "ratio" = logical non-zero / stored;
+"total" adds zero blocks and dedup within the file. Throughput is MiB/s of
+logical data per core.
+
+| data | zero blocks | dup (non-zero) | alg | unit | ratio | total | compress | decompress |
+|---|---|---|---|---|---|---|---|---|
+| vm | 91.4 % | 5.7 % | lz4 | 8 | 1.49 | 18.2 | 1544 | 1833 |
+| | | | lz4 | 16 | 1.51 | 18.5 | 1795 | 2151 |
+| | | | zstd1 | 8 | 1.60 | 19.3 | 899 | 1530 |
+| | | | zstd3 | 16 | 1.62 | 19.6 | 772 | 1803 |
+| db | 0 | 0 | lz4 | 4 | 4.02 | 4.02 | 1173 | 6409 |
+| | | | lz4 | 8 | 4.18 | 4.18 | 1170 | 3811 |
+| | | | lz4 | 16 | 4.42 | 4.42 | 1120 | 4029 |
+| | | | zstd1 | 8 | 6.18 | 6.18 | 688 | 1927 |
+| | | | zstd3 | 16 | 6.68 | 6.68 | 587 | 2192 |
+| logs | 0 | 0 | lz4 | 8 | 8.40 | 8.40 | 2021 | 4716 |
+| | | | zstd1 | 8 | 13.7 | 13.7 | 1338 | 3405 |
+| | | | zstd1 | 16 | 14.8 | 14.8 | 1480 | 3800 |
+
+Full output (lz4/zstd1/zstd3 × units 4/8/16) is in docs/benchmarks.md.
+BLAKE3-128 hashing for dedup runs at ~2.6 GB/s per core.
+
+What it says:
+- **Zero blocks dominate VM images.** 91 % of the image's first GiB is
+  zero, so `zeros` alone gives ~11×. Compression of the remaining data
+  adds only 1.5-1.6×.
+- **Databases and logs compress well**: 4-4.4× with lz4, 6-6.7× with zstd.
+  zstd:3 adds 0-4 % over zstd:1 at 20-35 % more CPU, so zstd:1 is the
+  sensible "dense" setting.
+- **Unit size.** Going from 4 to 16 blocks gains 1 % (vm) to 10 % (db)
+  in ratio, 18-25 % on logs. Small random reads of a 16-block unit decompress 64
+  KiB, but decompression runs at 2-4 GB/s, so that's ~15-35 µs per read.
+  The default of 8 stays as a middle ground.
+- **CPU cost.** lz4 compresses at ~1.1-2 GB/s per core, about 0.5-0.9
+  core-seconds per GiB written. zstd:1 runs at 0.7-1.3 GB/s, about 0.8-1.5
+  core-seconds per GiB. At the server's NVMe write rates, a volume writing
+  2 GB/s with lz4 needs one to two cores in the log writer's
+  spawn_blocking pool.
+- **Dedup within a file** finds little in these sets (5.7 % of the VM's
+  non-zero blocks, none in db/logs). Its value is across clones and VM
+  images of the same OS, which this benchmark doesn't measure.
+
+### Volume level (volbench, 2026-12-04)
+
+`crates/owfs-volume/examples/volbench.rs`, in-process cluster on the dev
+server (5 v3 chunk servers on tmpfs images, 3+2, 64 KiB chunks), 4 GiB
+segment volume, `DRIVE_MB=12288 SECS=5`, the same settings as perf's table
+in benchmarks.md. All writes copy bytes from the SQLite data set
+(`DATA=db.sqlite`), so the data compresses about 4× (lz4) and 6× (zstd:1).
+Exclusive lock, nothing else running. CPU is the whole process per GiB
+moved.
+
+| job | off | lz4 | zstd:1 | lz4+zeros+dedup |
+|---|---|---|---|---|
+| seq write 512k qd32 | 1311 MiB/s, 8.8 s/GiB | **1726 MiB/s, 6.2 s/GiB** | 1605 MiB/s, 6.8 s/GiB | 1675 MiB/s, 5.8 s/GiB |
+| seq read 512k qd32 | **3565 MiB/s**, 4.8 s/GiB | 1585 MiB/s, 7.0 s/GiB | 1733 MiB/s, 6.4 s/GiB | 1715 MiB/s, 7.1 s/GiB |
+| rand read 4k qd128 | **201k IOPS**, 89 µs/IO | 89k IOPS, 187 µs/IO | 99k IOPS, 171 µs/IO | 93k IOPS, 186 µs/IO |
+| rand read 64k qd32 | 35.6k IOPS | 32.6k IOPS | 35.3k IOPS | 27.4k IOPS |
+| rand write 4k qd128 | 181k IOPS, 85 µs/IO | 175k IOPS, 80 µs/IO | 165k IOPS, 84 µs/IO | 165k IOPS, 72 µs/IO |
+| 4k write+FUA qd1 | 3750 IOPS, p50 206 µs | 2923 IOPS, p50 245 µs | 2859 IOPS, p50 257 µs | 3575 IOPS, p50 240 µs |
+| 4k write+FUA qd32 | 19.7k IOPS | 18.7k IOPS | 18.2k IOPS | 20.3k IOPS |
+
+What it says:
+- **Writes get faster and cheaper.** Sequential write is +22-32 % with
+  23-35 % less CPU per GiB: compressing costs less than erasure-coding and
+  sending the bytes it saves. Random 4k writes are within 10 %.
+- **Reads of compressed data are the cost.** Sequential read is about
+  half of unreduced, and random 4k reads drop from 201k to 89-99k IOPS at
+  twice the CPU per I/O. A 4k read of a packed block fetches and
+  decompresses its whole unit (32 KiB at unit 8), and a 512k read fetches
+  each unit separately instead of one contiguous range. 64k random reads,
+  which line up with whole units, lose only 0-8 % (23 % with dedup on:
+  volbench writes the 512 MiB file over and over across the 4 GiB volume,
+  so most blocks dedup into earlier segments and a 64k read scatters).
+- **Sync writes (FUA qd1)** add ~40 µs at p50 (206 → 245 µs), the hop
+  to the blocking pool that builds the segment. At qd32 the hop is hidden.
+
+Next steps, in order:
+1. Coalesce adjacent packed units into one ranged read (sequential and
+   large reads).
+2. A small per-volume cache of decompressed units, so neighbouring 4k
+   reads hit the same unit once.
+3. Smaller units (`--unit 2` or 4) for volumes dominated by random 4k
+   reads: worse ratio (see the codec table), cheaper reads.
+4. Build small segments inline instead of in spawn_blocking (FUA qd1).
 
 ## Plan
 
