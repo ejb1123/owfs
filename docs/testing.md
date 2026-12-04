@@ -185,8 +185,11 @@ owfs cluster on image files; `csi-k2` 10.78.0.12 is a k3s agent) on their
 own libvirt network `owfs-csi`. Subcommands: `up`, `owfs`, `image`,
 `deploy`, `sanity [csi-sanity args]`, `e2e`, `ssh k1|k2 [cmd]`, `down`.
 `sanity` runs csi-sanity (v5.3.1) against `owfs-csi --mode all` with the
-direct launcher inside csi-k1; `e2e` runs `scripts/csi-e2e.sh` there:
+direct launcher inside csi-k1 (`scripts/csi-sanity.sh`; the full log and a
+JUnit report naming skipped specs stay in csi-k1:/var/lib/csi-sanity, and
+cleanup only touches what that driver mapped); `e2e` runs `scripts/csi-e2e.sh` there:
 filesystem volume written on one node and read on the other, online
 expansion, snapshot + restore, clone of an in-use volume, raw block, a
 segment volume on xfs, a node-plugin restart under mounted volumes, and a
-teardown that must leave no PVs, attachments, owfs volumes or ublk devices.
+teardown that must leave no PVs, attachments, owfs volumes or ublk/nbd devices. `ATTACH=nbd` (env) runs the nodes on
+NBD instead of ublk.
