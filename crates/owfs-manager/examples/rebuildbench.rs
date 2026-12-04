@@ -273,6 +273,7 @@ async fn rebuild(meta_url: &str, dead: &[u32], cs: usize) -> (RepairReport, Opti
         total.epochs_repaired += r.epochs_repaired;
         total.segments_rebuilt += r.segments_rebuilt;
         total.stuck = r.stuck;
+        total.epochs_stale += r.epochs_stale;
         let left = exposure(&meta, dead).await;
         if left == (0, 0) {
             break;
@@ -300,13 +301,14 @@ async fn rebuild(meta_url: &str, dead: &[u32], cs: usize) -> (RepairReport, Opti
     let shards = total.segments_rebuilt + total.shards_rebuilt as u64;
     let mib = shards as f64 * cs as f64 / (1 << 20) as f64;
     println!(
-        "rebuild    {:.2} s: {} epochs ({} segment shards), {} stripes ({} shards), stuck {}; ~{:.0} MiB rebuilt, {:.0} MiB/s; no 2-lost after {}",
+        "rebuild    {:.2} s: {} epochs ({} segment shards), {} stripes ({} shards), stuck {}, stale {}; ~{:.0} MiB rebuilt, {:.0} MiB/s; no 2-lost after {}",
         secs,
         total.epochs_repaired,
         total.segments_rebuilt,
         total.stripes_repaired,
         total.shards_rebuilt,
         total.stuck,
+        total.epochs_stale,
         mib,
         mib / secs,
         safe.map(|s| format!("{s:.2} s")).unwrap_or_else(|| "never".into()),

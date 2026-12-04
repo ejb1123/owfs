@@ -55,7 +55,7 @@ Notes from building it:
 
 ## Results
 
-**Latest (round 15, 2026-12-04 20:11, phase2 `abb274b`):
+**Latest (round 16, 2026-12-04 21:13, phase2 `a63aeae`):
 all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
 mode). This build has the fix for round 11's stripe snapshot data loss; the
 container snapshot/rollback reproducers pass on both storages. Linked clones on the segments layout now pass too (cluster level 4,
@@ -337,4 +337,10 @@ Packages built from abb274b (lease generation fencing in the volume
 session, ublk host daemon changes). **51 PASS + online resize on `owfs`
 refused as designed**, no leaks. Raw logs:
 `/var/lib/pvelab/results/20261204-201200/`.
+
+### Round 16: 2026-12-04 21:13, phase2 `a63aeae`, full matrix
+
+Packages built from a63aeae (ublk host daemon: socket bind without
+touching the umask). **51 PASS + online resize on `owfs` refused as
+designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261204-211342/`.
 
