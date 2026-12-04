@@ -51,8 +51,16 @@ impl std::fmt::Display for OpenError {
 }
 
 /// Positive errno for a failed request.
+/// How much older than its last successful refresh a passive reader's
+/// view may be when it serves a read (main's decision on the jepsen reader
+/// violations). Past it, reads fail (EIO) until a refresh succeeds. Writer
+/// and snapshot sessions are exempt: they are their own source of truth.
+pub const READER_STALE_MAX: Duration = Duration::from_secs(5);
+
 pub fn errno(e: &ClientError) -> i32 {
     match e {
+        // Logged (rate-limited) by the session, not once per request.
+        ClientError::Stale { .. } => 5, // EIO
         ClientError::OutOfRange { .. } => 22, // EINVAL
         ClientError::ReadOnly(_) => 1,         // EPERM
         // ENOSPC on purpose: QEMU's default werror=enospc pauses the VM
@@ -77,6 +85,10 @@ pub struct Session {
     holding: Arc<AtomicBool>,
     /// `WriteLease::valid_until` (see module docs).
     valid_until: Arc<AtomicU64>,
+    /// `WriteLease::fresh_ms`: when this view was last known current.
+    fresh_ms: Arc<AtomicU64>,
+    /// When a refused stale read was last logged (`now_ms()`).
+    stale_logged_ms: AtomicU64,
     stats: Arc<crate::metrics::VolumeStats>,
 }
 
@@ -215,7 +227,7 @@ impl Session {
                 e => OpenError::Invalid(e.to_string()),
             })?;
             let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
-            let (holding, valid_until) = (lease.holding.clone(), lease.valid_until.clone());
+            let (holding, valid_until, fresh_ms) = (lease.holding.clone(), lease.valid_until.clone(), lease.fresh_ms.clone());
             let read_only = v.read_only();
             return Ok(Self {
                 name: export.to_string(),
@@ -226,6 +238,8 @@ impl Session {
                 lease: Mutex::new(lease),
                 holding,
                 valid_until,
+                fresh_ms,
+                stale_logged_ms: AtomicU64::new(0),
                 stats: crate::metrics::volume(export),
             });
         }
@@ -241,7 +255,7 @@ impl Session {
             e => OpenError::Invalid(e.to_string()),
         })?;
         let lease = WriteLease::new(vols.meta().clone(), vol.ino, export);
-        let (holding, valid_until) = (lease.holding.clone(), lease.valid_until.clone());
+        let (holding, valid_until, fresh_ms) = (lease.holding.clone(), lease.valid_until.clone(), lease.fresh_ms.clone());
         Ok(Self {
             name: export.to_string(),
             ino: vol.ino,
@@ -251,6 +265,8 @@ impl Session {
             lease: Mutex::new(lease),
             holding,
             valid_until,
+            fresh_ms,
+            stale_logged_ms: AtomicU64::new(0),
             stats: crate::metrics::volume(export),
         })
     }
@@ -297,9 +313,33 @@ impl Session {
     pub async fn read(&self, off: u64, len: u64) -> Result<Vec<u8>, ClientError> {
         use crate::metrics::Op;
         let op = self.stats.start(Op::Read);
+        if let Err(e) = self.check_fresh() {
+            op.done(len, false);
+            return Err(e);
+        }
         let r = self.cache.read().await.read(off, len).await;
         op.done(len, r.is_ok());
         r
+    }
+
+    /// A passive reader may serve its view only while it is at most
+    /// `READER_STALE_MAX` older than its last successful refresh.
+    fn check_fresh(&self) -> Result<(), ClientError> {
+        if self.read_only || self.holding.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let now = now_ms();
+        let age_ms = now.saturating_sub(self.fresh_ms.load(Ordering::Acquire));
+        if age_ms <= READER_STALE_MAX.as_millis() as u64 {
+            return Ok(());
+        }
+        let last = self.stale_logged_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 10_000
+            && self.stale_logged_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            tracing::warn!(volume = %self.name, age_ms, "reader view too old (refreshes failing): refusing reads");
+        }
+        Err(ClientError::Stale { age_ms })
     }
 
     /// Write; with `fua`, durable before returning.
@@ -451,6 +491,12 @@ impl Session {
         self.valid_until.store(0, Ordering::Release);
     }
 
+    #[doc(hidden)]
+    /// Test hook: a reader's refreshes fail (as with metadata unreachable).
+    pub async fn fail_refreshes_for_test(&self, on: bool) {
+        self.lease.lock().await.fail_refresh_for_test = on;
+    }
+
     /// Periodic (every `RENEW_EVERY`): renew the lease, hand over if asked,
     /// write back logged data when idle.
     pub async fn tick(&self) {
@@ -518,6 +564,13 @@ struct WriteLease {
     /// successful acquire/renew request was sent, plus TTL, minus margin.
     valid_until: Arc<AtomicU64>,
     last_reload: Instant,
+    /// `now_ms()` when the view was last known current: opened, refreshed
+    /// successfully, or the lease changed hands (shared with `Session`).
+    fresh_ms: Arc<AtomicU64>,
+    /// Refreshes that failed in a row, and when that was last logged.
+    refresh_failures: u64,
+    refresh_logged: Option<Instant>,
+    fail_refresh_for_test: bool,
 }
 
 impl WriteLease {
@@ -527,7 +580,18 @@ impl WriteLease {
             .map(|h| h.trim().to_string())
             .unwrap_or_else(|_| "host".into());
         let holder = format!("{host}:{}:{}:{export}", std::process::id(), CONN.fetch_add(1, Ordering::Relaxed));
-        Self { meta, ino, holder, holding: Arc::default(), valid_until: Arc::default(), last_reload: Instant::now() }
+        Self {
+            meta,
+            ino,
+            holder,
+            holding: Arc::default(),
+            valid_until: Arc::default(),
+            last_reload: Instant::now(),
+            fresh_ms: Arc::new(AtomicU64::new(now_ms())), // opening replayed the log
+            refresh_failures: 0,
+            refresh_logged: None,
+            fail_refresh_for_test: false,
+        }
     }
 
     fn holding(&self) -> bool {
@@ -544,6 +608,8 @@ impl WriteLease {
         if !h {
             self.valid_until.store(0, Ordering::Release);
         }
+        // Either way the view is current right now (a writer's always is).
+        self.fresh_ms.store(now_ms(), Ordering::Release);
         self.holding.store(h, Ordering::Release);
     }
 
@@ -628,7 +694,28 @@ impl WriteLease {
 
     async fn before_read(&mut self, cache: &mut Data) {
         if !self.holding() && !cache.read_only() && self.last_reload.elapsed() > Duration::from_secs(1) {
-            let _ = cache.reload(false).await;
+            let r = match self.fail_refresh_for_test {
+                true => Err(ClientError::Meta("refresh failure injected (test)".into())),
+                false => cache.reload(false).await,
+            };
+            match r {
+                Ok(()) => {
+                    self.fresh_ms.store(now_ms(), Ordering::Release);
+                    if self.refresh_failures > 0 {
+                        tracing::info!(ino = self.ino, failed = self.refresh_failures, "reader refresh works again");
+                    }
+                    self.refresh_failures = 0;
+                }
+                Err(e) => {
+                    // Reads keep being served from the old view only up to
+                    // READER_STALE_MAX (Session::check_fresh).
+                    self.refresh_failures += 1;
+                    if self.refresh_logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                        self.refresh_logged = Some(Instant::now());
+                        tracing::warn!(ino = self.ino, failed = self.refresh_failures, error = %e, "reader refresh failed");
+                    }
+                }
+            }
             self.last_reload = Instant::now();
         }
     }

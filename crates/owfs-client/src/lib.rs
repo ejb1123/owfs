@@ -65,6 +65,10 @@ pub enum ClientError {
     TooNew(String),
     #[error("encryption: {0}")]
     Crypt(String),
+    /// A passive reader's view is older than it may serve (its refreshes
+    /// keep failing): `owfs_volume::session::READER_STALE_MAX`.
+    #[error("reader view is {age_ms} ms old (refreshes failing)")]
+    Stale { age_ms: u64 },
 }
 
 /// How many shards of a stripe must be durably stored before a write is

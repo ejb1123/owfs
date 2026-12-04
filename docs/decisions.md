@@ -384,3 +384,11 @@ busy cluster doesn't hedge. Degraded reads use range reads of the needed
 rows only, not whole shards. Next (W2): a hard bound on hedge volume and a
 per-node slow signal.
 
+### 2026-12-03 — Passive readers: at most 5 s past their last successful refresh
+A non-writer session refreshes about once a second; if refreshes fail it
+used to keep serving its old view forever, silently. Now it serves it for
+at most READER_STALE_MAX = 5 s after its last successful refresh, then
+fails reads (EIO) until a refresh works. Writers are exempt (they are the
+source of truth), as are snapshots (immutable). Rejected: blocking reads
+until a refresh succeeds (hangs VMs on a metadata outage).
+

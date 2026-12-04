@@ -2,6 +2,13 @@
 
 ## 2026-12-03
 
+**readpath: reader staleness bound:**
+- **Reader staleness bound** (main's decision on chaos's jepsen reader
+  violations): a passive reader serves its view at most
+  `READER_STALE_MAX` (5 s) past its last successful refresh, then reads fail
+  with EIO until a refresh succeeds; refresh failures are counted and
+  logged (they were silently dropped). Writer and snapshot sessions exempt.
+
 **readpath round 1 (segment read path, W2 hedged reads, replay data-loss fix):**
 - Replay **data loss** (found by chaos, durability.md 1a/1c): in an open
   epoch, replay took "segment won't decode" as the end of the log. With
