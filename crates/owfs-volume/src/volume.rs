@@ -463,8 +463,12 @@ impl Volumes {
         if i.seg.is_some() {
             return self.as_seg_writer(i.ino, |mut v| async move { v.snapshot(snap).await }).await.map_err(|e| map_err(&what, e));
         }
-        self.meta.snapshot(i.ino, snap).await.map_err(|e| map_err(&what, e))?;
-        Ok(())
+        // A writer's last flush may be durable only in its write-ahead log,
+        // which a snapshot (a copy of the stripe map) doesn't see: become the
+        // writer, which folds the log into stripes, then snapshot.
+        let meta = self.meta.clone();
+        let ino = i.ino;
+        self.as_stripe_writer(ino, |_| async move { meta.snapshot(ino, snap).await.map(|_| ()) }).await.map_err(|e| map_err(&what, e))
     }
 
     pub async fn delete_snapshot(&self, name: &str, snap: &str) -> Result<(), VolumeError> {
@@ -483,16 +487,25 @@ impl Volumes {
         Ok(())
     }
 
-    /// Revert the volume to a snapshot. The volume must not be in use.
+    /// Revert the volume to a snapshot. The volume must not be in use (a
+    /// running writer is made to hand over, and then reads the old contents).
     pub async fn rollback(&self, name: &str, snap: &str) -> Result<(), VolumeError> {
         let i = self.get(name).await?;
         let what = format!("{name}@{snap}");
         if i.seg.is_some() {
             return self.as_seg_writer(i.ino, |mut v| async move { v.rollback(snap).await }).await.map_err(|e| map_err(&what, e));
         }
-        let m = self.meta.rollback(i.ino, snap).await.map_err(|e| map_err(&what, e))?;
-        self.data.delete_freed(&m.freed).await?;
-        Ok(())
+        // Fold any write-ahead log into stripes first: records left over
+        // from before the rollback would otherwise be replayed by the next
+        // writer on top of the restored contents.
+        let (meta, data) = (self.meta.clone(), self.data.clone());
+        let ino = i.ino;
+        self.as_stripe_writer(ino, |_| async move {
+            let m = meta.rollback(ino, snap).await?;
+            data.delete_freed(&m.freed).await
+        })
+        .await
+        .map_err(|e| map_err(&what, e))
     }
 
     /// Run `f` as a segment volume's writer: take the write lease (a
@@ -503,24 +516,50 @@ impl Volumes {
         F: FnOnce(owfs_client::seglog::SegVolume) -> Fut,
         Fut: std::future::Future<Output = Result<(), ClientError>>,
     {
+        self.as_writer(ino, |_| async move {
+            let mut v = owfs_client::seglog::SegVolume::open(self.meta.clone(), self.data.clone(), ino).await?;
+            v.reload(true).await?;
+            f(v).await
+        })
+        .await
+    }
+
+    /// Run `f` as a stripe volume's writer: take the write lease (a running
+    /// writer hands over, writing everything back), fold any write-ahead log
+    /// left behind into stripes, run, release.
+    async fn as_stripe_writer<F, Fut>(&self, ino: u64, f: F) -> Result<(), ClientError>
+    where
+        F: FnOnce(owfs_client::cache::StripeCache) -> Fut,
+        Fut: std::future::Future<Output = Result<(), ClientError>>,
+    {
+        self.as_writer(ino, |gen| async move {
+            let mut c = owfs_client::cache::StripeCache::open(self.meta.clone(), self.data.clone(), ino, false, 64).await?;
+            c.set_fence(gen);
+            c.reload(true).await?;
+            f(c).await
+        })
+        .await
+    }
+
+    /// Hold `ino`'s write lease around `f` (given the lease generation).
+    async fn as_writer<F, Fut>(&self, ino: u64, f: F) -> Result<(), ClientError>
+    where
+        F: FnOnce(Option<u64>) -> Fut,
+        Fut: std::future::Future<Output = Result<(), ClientError>>,
+    {
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").map(|h| h.trim().to_string()).unwrap_or_else(|_| "host".into());
         let holder = format!("{host}:{}:admin", std::process::id());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        loop {
+        let gen = loop {
             match self.meta.lease_acquire(ino, &holder, false).await {
-                Ok(_) => break,
+                Ok(r) => break r.gen,
                 Err(ClientError::Fs(FsError::Busy)) if std::time::Instant::now() < deadline => {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
                 Err(e) => return Err(e),
             }
-        }
-        let result = async {
-            let mut v = owfs_client::seglog::SegVolume::open(self.meta.clone(), self.data.clone(), ino).await?;
-            v.reload(true).await?;
-            f(v).await
-        }
-        .await;
+        };
+        let result = f(gen).await;
         let _ = self.meta.lease_release(ino, &holder).await;
         result
     }

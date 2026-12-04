@@ -32,7 +32,6 @@ async fn read_fresh(vols: &Volumes, b: u64) -> Result<Seen, String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "known bug: degraded segments/epochs are never repaired (durability.md 1d)"]
 async fn segments_degraded_ack_is_repaired_after_the_node_returns() {
     let _g = owfs_fault::serial();
     owfs_client::set_write_patience(Duration::from_secs(3));

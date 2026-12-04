@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 /// until the client gives up. The client then deletes the shards of the
 /// version it "failed" to commit, which metadata now points at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "known bug: commit_oldest deletes the versions of an applied commit (durability.md 6a)"]
 async fn stripes_commit_applied_but_reply_lost() {
     let _g = owfs_fault::serial();
     owfs_client::set_write_patience(Duration::from_secs(3));
