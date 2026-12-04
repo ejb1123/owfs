@@ -71,7 +71,7 @@ below). Summary blocks = ⌈(64 + 16·words + 4·tags) / 4096⌉.
 
 When v2 is written: a data segment is v2 if it has packed units or
 references, or if the writer writes tags. The writer writes tags once the
-cluster level is ≥ `LEVEL_REDUCE` (it reads `/cluster/level` when it
+cluster level is ≥ `LEVEL_BLOCK_CRC` (it reads `/cluster/level` when it
 becomes the writer) or the volume has reduction on. Below that level,
 volumes with reduction off keep writing exactly v1. Map segments stay v1.
 
@@ -276,7 +276,7 @@ volumes.
 | what | change | gate |
 |---|---|---|
 | `SegLog.reduce` | new field, serde default (off) | `Op::SetReduce`, `LEVEL_REDUCE` |
-| segment summary | v2 (PACKED, REF, integrity tags) | old readers refuse v2; written at `LEVEL_REDUCE` or with reduction on |
+| segment summary | v2 (PACKED, REF, integrity tags) | old readers refuse v2; written at `LEVEL_BLOCK_CRC` (tags) or with reduction on |
 | map checkpoint | v2 (48-byte records), written only when a `Packed` target exists | old readers refuse v2 |
 
 ## Measurements (to fill in)

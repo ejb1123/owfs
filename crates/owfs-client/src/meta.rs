@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A failpoint fired (fault-injection tests only).
+fn fault(f: owfs_fault::Fault) -> ClientError {
+    ClientError::Meta(f.to_string())
+}
+
 /// Default metadata service URL(s): `$OWFS_META`, else `OWFS_META=` from
 /// `/etc/owfs/owfs.env` (written by packaging/setup), else localhost.
 pub fn default_meta_url() -> String {
@@ -271,6 +276,7 @@ impl MetaClient {
     /// Take or renew the exclusive write lease (`FsError::Busy` if another
     /// live holder has it; that holder is then asked to hand over).
     pub async fn lease_acquire(&self, ino: u64, holder: &str, renewal: bool) -> Result<LeaseResp, ClientError> {
+        owfs_fault::point("meta.lease").map_err(fault)?;
         self.post("/lease/acquire", &LeaseReq { ino, holder: holder.into(), renewal }).await
     }
     pub async fn lease_release(&self, ino: u64, holder: &str) -> Result<(), ClientError> {
@@ -310,12 +316,14 @@ impl MetaClient {
         seal: Option<(u64, u64)>,
         fence: Option<u64>,
     ) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.epoch_start").map_err(fault)?;
         self.post("/seg/epoch", &owfs_meta::EpochStartReq { ino, nodes, seal, fence }).await
     }
     pub async fn map_checkpoint(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint) -> Result<Mutated, ClientError> {
         self.map_checkpoint_fenced(ino, ckpt, None).await
     }
     pub async fn map_checkpoint_fenced(&self, ino: u64, ckpt: owfs_meta::fs::MapCheckpoint, fence: Option<u64>) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.checkpoint").map_err(fault)?;
         self.post("/seg/checkpoint", &owfs_meta::CheckpointReq { ino, ckpt, fence }).await
     }
     /// Every segment-log volume (scrub).
@@ -355,6 +363,43 @@ impl MetaClient {
     pub async fn seglogs(&self) -> Result<Vec<(u64, owfs_meta::fs::SegLog)>, ClientError> {
         self.get("/seglogs").await
     }
+
+    // Tiering (docs/design-tiering.md).
+    pub async fn tier_targets(&self) -> Result<Vec<(String, owfs_meta::fs::TierTarget)>, ClientError> {
+        self.get("/tier/targets").await
+    }
+    /// Add/replace (Some) or remove (None) a tier target.
+    pub async fn tier_target_set(&self, name: &str, target: Option<owfs_meta::fs::TierTarget>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/targets", &owfs_meta::TierTargetReq { name: name.into(), target }).await?;
+        Ok(())
+    }
+    pub async fn tier_policy_set(&self, ino: u64, policy: Option<owfs_meta::fs::TierPolicy>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/policy", &owfs_meta::TierPolicyReq { ino, policy }).await?;
+        Ok(())
+    }
+    /// Record units copied to an object (ESTALE unless their current ref's key is `old`).
+    pub async fn tier_copied(&self, units: Vec<(owfs_meta::fs::TierUnit, owfs_meta::fs::TierRef)>, old: Option<String>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/copied", &owfs_meta::TierCopiedReq { units, old }).await?;
+        Ok(())
+    }
+    /// Drop the SSD copies (ESTALE unless each unit's nodes are still these).
+    pub async fn tier_release(&self, units: Vec<(owfs_meta::fs::TierUnit, Vec<u32>)>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/release", &owfs_meta::TierNodesReq { units }).await?;
+        Ok(())
+    }
+    /// Released units are on these nodes again (ESTALE unless still released).
+    pub async fn tier_rehydrate(&self, units: Vec<(owfs_meta::fs::TierUnit, Vec<u32>)>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/rehydrate", &owfs_meta::TierNodesReq { units }).await?;
+        Ok(())
+    }
+    /// Mount (Some) or detach (None) a pushed snapshot under a segment volume.
+    pub async fn set_remote_base(&self, ino: u64, base: Option<owfs_meta::fs::RemoteBase>) -> Result<(), ClientError> {
+        let _: Mutated = self.post("/tier/remote-base", &owfs_meta::RemoteBaseReq { ino, base }).await?;
+        Ok(())
+    }
+    pub async fn tier_view(&self) -> Result<owfs_meta::fs::TierView, ClientError> {
+        self.get("/tier/view").await
+    }
     /// Cluster feature level and what every metadata server supports.
     pub async fn level(&self) -> Result<owfs_meta::LevelInfo, ClientError> {
         self.get("/cluster/level").await
@@ -362,6 +407,14 @@ impl MetaClient {
     /// Raise the cluster feature level (default: highest all servers support).
     pub async fn raise_level(&self, level: Option<u32>) -> Result<owfs_meta::LevelInfo, ClientError> {
         self.post("/cluster/level", &owfs_meta::RaiseLevelReq { level }).await
+    }
+    /// Append to the cluster event log; returns its sequence number.
+    pub async fn post_event(&self, ev: &owfs_meta::events::NewEvent) -> Result<u64, ClientError> {
+        Ok(self.post::<_, owfs_meta::EventAppended>("/events", ev).await?.seq)
+    }
+    /// Events with `seq > since`, oldest first, at most `limit`.
+    pub async fn events(&self, since: u64, limit: usize) -> Result<owfs_meta::events::EventPage, ClientError> {
+        self.get(&format!("/events?since={since}&limit={limit}")).await
     }
     pub async fn add_node(&self, url: &str) -> Result<NodeInfo, ClientError> {
         self.post("/nodes", &AddNodeReq { url: url.into() }).await
@@ -392,6 +445,7 @@ impl MetaClient {
     }
     /// Commit newly written stripe versions (the commit point of a write).
     pub async fn commit(&self, req: CommitReq) -> Result<Mutated, ClientError> {
+        owfs_fault::point("meta.commit").map_err(fault)?;
         self.post("/commit", &req).await
     }
 }
@@ -443,6 +497,10 @@ impl MetaClient {
     }
     pub async fn fs_delete(&self, id: u32) -> Result<(), ClientError> {
         self.post(&format!("/fs/{id}/delete"), &()).await
+    }
+    /// Replace a filesystem's keys (W9), conditional on `expect_gens`.
+    pub async fn fs_set_keys(&self, id: u32, req: &access::FsKeysReq) -> Result<access::FsInfo, ClientError> {
+        self.post(&format!("/fs/{id}/keys"), req).await
     }
     pub async fn fs_usage(&self, id: u32) -> Result<access::FsUsage, ClientError> {
         self.get(&format!("/fs/{id}/usage")).await

@@ -46,7 +46,7 @@ use owfs_core::layout::StripeLayout;
 use owfs_core::{ChunkId, StripeId};
 use owfs_ec::decode_stripe;
 use crate::reduce::{self, DedupIndex, Hash, Seen};
-use owfs_meta::fs::{Compress, FsError, MapCheckpoint, Reduce, SegLog, LEVEL_REDUCE, NO_NODE, SEG_STRIPE};
+use owfs_meta::fs::{Compress, FsError, MapCheckpoint, Reduce, SegLog, LEVEL_BLOCK_CRC, NO_NODE, SEG_STRIPE};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -401,7 +401,6 @@ impl Summary {
     }
 
     /// Index into `tags` of the block at `t` (a target in this segment).
-    #[allow(dead_code)] // the read-side verification (readpath) uses it
     fn tag_index(&self, t: Target) -> Option<usize> {
         let plain = self.plain_slots() as usize;
         match t {
@@ -670,8 +669,47 @@ pub(crate) fn encode_segment_parts(k: usize, m: usize, parts: &[&[u8]]) -> Resul
 /// Read and decode a whole segment of volume `ino` stored on `nodes` (one
 /// per shard), from any `k` shards. `skip`: a shard index not to read (a
 /// node known to be gone).
+///
+/// If every shard is there but the summary doesn't check out, one shard may
+/// hold the wrong bytes (a lost or misdirected write, which the chunk
+/// server's own CRCs can't see): the segment is decoded again without each
+/// data shard in turn. (A segment that was never written has no shards, so
+/// the end of a log costs nothing extra.)
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: Option<usize>) -> Option<Decoded> {
+    let (d, present) = fetch_segment_once(data, ino, k, m, epoch, seg, nodes, skip).await;
+    if d.is_some() || skip.is_some() || present <= k {
+        return d;
+    }
+    for s in 0..k {
+        if let (Some(d), _) = fetch_segment_once(data, ino, k, m, epoch, seg, nodes, Some(s)).await {
+            tracing::error!(ino, epoch, seg, shard = s, node = nodes[s], "segment shard holds wrong data; decoded without it");
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// One attempt of `fetch_segment_on`; also returns how many shards answered.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_segment_once(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: Option<usize>) -> (Option<Decoded>, usize) {
+    let mut present = 0;
+    let d = fetch_segment_core(data, ino, k, m, epoch, seg, nodes, skip, &mut present).await;
+    (d, present)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_segment_core(
+    data: &Client,
+    ino: u64,
+    k: usize,
+    m: usize,
+    epoch: u64,
+    seg: u64,
+    nodes: &[u32],
+    skip: Option<usize>,
+    present_out: &mut usize,
+) -> Option<Decoded> {
     if nodes.len() != k + m {
         return None;
     }
@@ -684,6 +722,7 @@ pub(crate) async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize
         }),
     )
     .await;
+    *present_out = fetched.iter().filter(|s| s.is_some()).count();
     decode_fetched(ino, k, m, epoch, seg, fetched)
 }
 
@@ -717,13 +756,38 @@ fn decode_fetched(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, fetched: V
         let layout = StripeLayout::new(k as u8, m as u8, rows * BLOCK).ok()?;
         decode_stripe(&layout, padded, k * rows * BLOCK).ok()?
     };
-    let mut d = Decoded {
-        summary: Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![], tags: None },
-        present,
-        k,
-        rows,
-        data,
-    };
+    with_summary(
+        ino,
+        Decoded {
+            summary: Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![], tags: None },
+            present,
+            k,
+            rows,
+            data,
+        },
+    )
+}
+
+/// A segment from its slots in log order (summary first), as a tiered
+/// epoch's object stores them: laid out like decoded shards.
+fn decoded_from_slots(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, slots: &[u8]) -> Option<Decoded> {
+    let n = slots.len() / BLOCK;
+    if n == 0 || slots.len() % BLOCK != 0 {
+        return None;
+    }
+    let rows = n.div_ceil(k);
+    let mut data = vec![0u8; k * rows * BLOCK];
+    for s in 0..n {
+        let o = ((s % k) * rows + s / k) * BLOCK;
+        data[o..o + BLOCK].copy_from_slice(&slots[s * BLOCK..(s + 1) * BLOCK]);
+    }
+    let summary = Summary { kind: 0, epoch, seg, slots: 0, sum_blocks: 0, map_bytes: 0, entries: vec![], tags: None };
+    with_summary(ino, Decoded { summary, present: k + m, k, rows, data })
+}
+
+/// Parse and check the summary of decoded segment data.
+fn with_summary(ino: u64, mut d: Decoded) -> Option<Decoded> {
+    let (k, rows, epoch, seg) = (d.k, d.rows, d.summary.epoch, d.summary.seg);
     let need = summary_len(d.slot(0))?;
     if need > k * rows {
         return None;
@@ -737,6 +801,30 @@ fn decode_fetched(ino: u64, k: usize, m: usize, epoch: u64, seg: u64, fetched: V
     Some(d)
 }
 
+
+/// Tiering: the slots (summary first, then data, as the writer laid them
+/// out) of segment `seg` of epoch `epoch` stored on `nodes`, decoded from
+/// any `k` shards. None if the segment doesn't decode (past the end).
+pub async fn read_segment_slots(data: &Client, ino: u64, epoch: u64, seg: u64, nodes: &[u32]) -> Option<Vec<u8>> {
+    let l = *data.layout();
+    let d = fetch_segment_on(data, ino, l.data_shards(), l.parity_shards(), epoch, seg, nodes, None).await?;
+    Some((0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect())
+}
+
+/// Tiering (rehydrate): the `k + m` shards of a segment from its slots,
+/// byte-identical to what the writer stored, and their chunk ids.
+pub fn segment_shards(data: &Client, ino: u64, epoch: u64, seg: u64, slots: &[u8]) -> Result<Vec<(ChunkId, Vec<u8>)>, ClientError> {
+    let l = *data.layout();
+    let shards = encode_segment(l.data_shards(), l.parity_shards(), slots)?;
+    Ok(shards.into_iter().enumerate().map(|(i, b)| (seg_chunk(ino, epoch, seg, i), b)).collect())
+}
+
+/// Tiering: check that `slots` are a well-formed segment of (ino, epoch,
+/// seg) (summary magic, ids, CRC, slot count).
+pub fn check_segment_slots(data: &Client, ino: u64, epoch: u64, seg: u64, slots: &[u8]) -> bool {
+    let l = *data.layout();
+    decoded_from_slots(ino, l.data_shards(), l.parity_shards(), epoch, seg, slots).is_some_and(|d| d.summary.slots as usize * BLOCK == slots.len())
+}
 
 /// Rebuild shard `shard` of every segment of one epoch onto node `target`
 /// (repair). Walks segments 1, 2, ... while they decode (the same rule
@@ -982,6 +1070,15 @@ struct Shared {
     writer_dead: std::sync::atomic::AtomicBool,
     /// How long writes ride out unavailable nodes (milliseconds).
     patience_ms: std::sync::atomic::AtomicU64,
+    /// Write-lease generation + 1 (0: none), sent with epoch starts,
+    /// checkpoints and snapshots (design-fencing.md).
+    fence: std::sync::atomic::AtomicU64,
+}
+
+impl Shared {
+    fn fence(&self) -> Option<u64> {
+        self.fence.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+    }
 }
 
 /// A segment-log volume: open as a reader (replayed map, refreshed from the
@@ -1012,10 +1109,31 @@ pub struct SegVolume {
     /// concurrent writes to different bytes of one block both land.
     rmw: tokio::sync::Mutex<()>,
     /// Linked clone: the snapshot this volume was cloned from (the inode's
-    /// `origin`). Blocks this volume's own map has never seen (neither
-    /// written nor zeroed) read from it. A snapshot never changes, so it's
-    /// opened once.
-    base: Option<Arc<SegVolume>>,
+    /// `origin`), or a mounted backup (`SegLog.remote`). Blocks this
+    /// volume's own map has never seen (neither written nor zeroed) read
+    /// from it. A base never changes, so it's opened once.
+    base: Option<Base>,
+}
+
+/// What a volume's unwritten blocks read from.
+enum Base {
+    Snapshot(Arc<SegVolume>),
+    Remote(Arc<crate::tier::RemoteImage>),
+}
+
+impl Base {
+    fn size(&self) -> u64 {
+        match self {
+            Base::Snapshot(v) => v.size(),
+            Base::Remote(r) => r.size(),
+        }
+    }
+    fn read_blocks(&self, lba: u64, n: u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, ClientError>> + Send + '_>> {
+        match self {
+            Base::Snapshot(v) => Box::pin(v.read_blocks(lba, n)),
+            Base::Remote(r) => Box::pin(r.read(lba * BLOCK as u64, n * BLOCK as u64)),
+        }
+    }
 }
 
 impl Drop for SegVolume {
@@ -1071,6 +1189,7 @@ impl SegVolume {
         };
         let sh = Shared {
             patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
+            fence: Default::default(),
             meta,
             ino,
             k: l.data_shards(),
@@ -1085,10 +1204,13 @@ impl SegVolume {
             panic_next_put: Default::default(),
             writer_dead: Default::default(),
         };
+        sh.data.ensure_tier(&sh.meta);
         let origin = inode.origin;
-        let base = match origin {
-            Some(o) => Some(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?)),
-            None => None,
+        let remote = inode.seg.as_ref().and_then(|s| s.remote.clone());
+        let base = match (origin, remote) {
+            (Some(o), _) => Some(Base::Snapshot(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?))),
+            (None, Some(r)) => Some(Base::Remote(Arc::new(crate::tier::RemoteImage::open(&r).await?))),
+            (None, None) => None,
         };
         let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()), base };
         v.replay_all().await?;
@@ -1097,7 +1219,12 @@ impl SegVolume {
 
     /// A linked clone (reads fall through to the snapshot it came from).
     pub fn is_clone(&self) -> bool {
-        self.base.is_some()
+        matches!(self.base, Some(Base::Snapshot(_)))
+    }
+
+    /// A mounted backup (reads of unwritten blocks go to the object store).
+    pub fn is_mounted_backup(&self) -> bool {
+        matches!(self.base, Some(Base::Remote(_)))
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1135,6 +1262,11 @@ impl SegVolume {
         self.st().map.len()
     }
 
+    /// A copy of the block map (snapshot diffs for incremental backups).
+    pub fn block_map(&self) -> ExtentMap {
+        self.st().map.clone()
+    }
+
     /// Open snapshot `name` read-only: the map it pinned, nothing replayed.
     pub async fn open_snapshot(meta: MetaClient, data: Client, ino: u64, name: &str) -> Result<Self, ClientError> {
         let v = Self::open(meta, data, ino).await?;
@@ -1148,6 +1280,11 @@ impl SegVolume {
             st.snapshot = Some(name.to_string());
         }
         Ok(v)
+    }
+
+    /// The write-lease generation this writer holds (from the lease grant).
+    pub fn set_fence(&self, gen: Option<u64>) {
+        self.sh.fence.store(gen.map_or(0, |g| g + 1), std::sync::atomic::Ordering::Release);
     }
 
     pub fn read_only(&self) -> bool {
@@ -1178,7 +1315,7 @@ impl SegVolume {
             let st = self.st();
             (st.checkpoint.expect("just checkpointed"), st.size)
         };
-        self.sh.meta.seg_snapshot(self.sh.ino, name, ckpt, size).await
+        self.sh.meta.seg_snapshot_fenced(self.sh.ino, name, ckpt, size, self.sh.fence()).await
     }
 
     /// Make the volume's contents those of snapshot `name` again (writer
@@ -1245,6 +1382,9 @@ impl SegVolume {
     /// `replay_forward`).
     async fn replay_all(&self) -> Result<Vec<(u64, u64)>, ClientError> {
         let (size, seg) = self.seglog().await?;
+        if let Some(t) = self.sh.data.tier() {
+            t.learn_epochs(self.sh.ino, &seg.tiered);
+        }
         let (map, cursor) = match seg.checkpoint {
             Some(c) => (self.load_checkpoint(&seg.epochs, &c).await?, (c.epoch, c.first_seg + c.nsegs)),
             None => (ExtentMap::default(), (seg.epochs.first().map_or(0, |e| e.0), 1)),
@@ -1367,7 +1507,7 @@ impl SegVolume {
         }
         if as_writer {
             // Segment format v2 (integrity tags) once the whole cluster reads it.
-            let v2 = self.sh.meta.level().await.is_ok_and(|l| l.level >= LEVEL_REDUCE);
+            let v2 = self.sh.meta.level().await.is_ok_and(|l| l.level >= LEVEL_BLOCK_CRC);
             let suspects = self.replay_all().await?;
             {
                 let mut st = self.st();
@@ -1766,7 +1906,7 @@ impl SegVolume {
             }
             let (epoch, first_seg) = first.expect("at least one map segment");
             let ckpt = MapCheckpoint { epoch, first_seg, nsegs, bytes: bytes.len() as u64 };
-            sh.meta.map_checkpoint(sh.ino, ckpt).await?;
+            sh.meta.map_checkpoint_fenced(sh.ino, ckpt, sh.fence()).await?;
             let mut st = sh.st.lock().unwrap();
             st.checkpoint = Some(ckpt);
             st.segs_since_ckpt = 0;
@@ -1784,6 +1924,109 @@ impl SegVolume {
         let live = live_blocks(&st.map);
         let per_seg = self.sh.max_slots as u64;
         st.sealed.iter().map(|&(e, last)| (e, live.get(&e).copied().unwrap_or(0), last * per_seg, last)).collect()
+    }
+
+    /// Check every durable block of `[lba, lba + n)` against the integrity
+    /// tag its segment's summary stores (apart from the data: W1). A block
+    /// that doesn't match (a lost or misdirected write the chunk server's
+    /// own CRC can't see) is reported; with `repair` (writer only) the shard
+    /// holding the wrong bytes is found (the block decodes to its tag
+    /// without it), rebuilt from the others, checked, and put back in place.
+    /// Pending (not yet durable) blocks are not checked: they are in memory.
+    pub async fn verify(&self, lba: u64, n: u64, repair: bool) -> Result<VerifyReport, ClientError> {
+        if repair {
+            self.require_writer("repair")?;
+        }
+        let runs: Vec<(u64, u64, Target, Vec<u32>)> = {
+            let st = self.st();
+            st.map
+                .runs(lba, n)
+                .into_iter()
+                .filter_map(|(s, l, t)| {
+                    let t = t?;
+                    let (epoch, _) = t.segment()?;
+                    let nodes = st.epochs.iter().find(|e| e.0 == epoch).map(|e| e.1.clone()).unwrap_or_default();
+                    Some((s, l, t, nodes))
+                })
+                .collect()
+        };
+        let mut rep = VerifyReport::default();
+        let mut sums: HashMap<(u64, u64), Option<Arc<Summary>>> = HashMap::new();
+        // Shards already rewritten in this pass: (epoch, segment, shard).
+        let mut fixed: HashSet<(u64, u64, usize)> = HashSet::new();
+        for (s, len, t, nodes) in runs {
+            let key = t.segment().unwrap();
+            if !sums.contains_key(&key) {
+                let mut sum = self.sh.read_summary(key.0, key.1, &nodes).await?;
+                if sum.is_none() {
+                    // A damaged shard under the summary: decode without it.
+                    for skip in 0..self.sh.k {
+                        if let Some(d) = fetch_segment_on(&self.sh.data, self.sh.ino, self.sh.k, self.sh.m, key.0, key.1, &nodes, Some(skip)).await {
+                            tracing::error!(ino = self.sh.ino, epoch = key.0, seg = key.1, shard = skip, "segment summary damaged in one shard");
+                            rep.bad_summaries.push(key);
+                            sum = Some(d.summary);
+                            if repair && fixed.insert((key.0, key.1, skip)) {
+                                self.sh.repair_shard(key.0, key.1, &nodes, skip).await;
+                            }
+                            break;
+                        }
+                    }
+                }
+                sums.insert(key, sum.filter(|s| s.tags.is_some()).map(Arc::new));
+            }
+            let Some(sum) = sums[&key].clone() else {
+                rep.untagged += len;
+                continue;
+            };
+            let tags = sum.tags.as_ref().unwrap();
+            // Block by block (runs within one unit or slot range).
+            let mut at = 0;
+            while at < len {
+                let take = (len - at).min(256);
+                let tb = t.advance(at);
+                let mut buf = vec![0u8; take as usize * BLOCK];
+                // As stored: no healing here, or damage would go unseen.
+                let readable = match tb {
+                    Target::Packed { .. } => match self.sh.unit_bytes(tb, &nodes).await? {
+                        Some(unit) => copy_unit_blocks(tb, take, &unit, &mut buf).is_some(),
+                        None => false,
+                    },
+                    _ => {
+                        self.sh.read_slots(tb, take, nodes.clone(), &mut buf).await?;
+                        true
+                    }
+                };
+                for i in 0..take {
+                    let ti = tb.advance(i);
+                    let want = sum.tag_index(ti).and_then(|x| tags.get(x)).copied();
+                    let got = crc32c::crc32c(&buf[i as usize * BLOCK..(i as usize + 1) * BLOCK]);
+                    rep.checked += 1;
+                    if readable && want == Some(got) {
+                        continue;
+                    }
+                    let b = s + at + i;
+                    tracing::error!(ino = self.sh.ino, lba = b, target = ?ti, "block does not match its integrity tag");
+                    rep.bad.push((b, ti));
+                    if repair {
+                        // Find the damaged shard (the block decodes right
+                        // without it) and rewrite it in place: that fixes
+                        // the block for every map pointing at it (snapshots,
+                        // clones, dedup references), not just this one.
+                        if let Some((_, shard)) = self.sh.reconstruct_block(ti, &nodes, want).await {
+                            let (e, sg) = ti.segment().unwrap();
+                            if !fixed.contains(&(e, sg, shard)) && self.sh.repair_shard(e, sg, &nodes, shard).await {
+                                fixed.insert((e, sg, shard));
+                            }
+                            if fixed.contains(&(e, sg, shard)) {
+                                rep.repaired += 1;
+                            }
+                        }
+                    }
+                }
+                at += take;
+            }
+        }
+        Ok(rep)
     }
 
     /// How much the volume's mapped data is reduced (durable data only).
@@ -1960,7 +2203,35 @@ impl Shared {
 
     /// Read and decode a whole segment (needs any `k` of its shards).
     async fn fetch_segment_on(&self, epoch: u64, seg: u64, nodes: &[u32]) -> Option<Decoded> {
-        fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, None).await
+        if !nodes.is_empty() {
+            if let Some(d) = fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, None).await {
+                return Some(d);
+            }
+        }
+        // Released to (or also copied to) an object store. Only an epoch
+        // that can be tiered: released (no nodes), sealed, or one the tier
+        // reader knows. The tail of an open epoch fails to decode all the
+        // time (replay stops there) and must not cost a metadata lookup.
+        let sealed = self.st.lock().unwrap().sealed.iter().any(|(e, _)| *e == epoch);
+        let known = self.data.tier().is_some_and(|t| t.knows_epoch(self.ino, epoch));
+        if !(nodes.is_empty() || sealed || known) {
+            return None;
+        }
+        self.tiered_segment(epoch, seg).await
+    }
+
+    /// A segment of a tiered epoch, from its object (cached).
+    async fn tiered_segment(&self, epoch: u64, seg: u64) -> Option<Decoded> {
+        let tier = self.data.tier()?;
+        let r = tier.epoch_ref(self.ino, epoch).await?;
+        match tier.read_segment(&r, seg).await {
+            Ok(Some(slots)) => decoded_from_slots(self.ino, self.k, self.m, epoch, seg, &slots),
+            Ok(None) => None, // past the epoch's last segment
+            Err(e) => {
+                tracing::warn!(ino = self.ino, epoch, seg, error = %e, "reading a tiered segment failed");
+                None
+            }
+        }
     }
 
     /// `len` consecutive slots of one segment: range reads of just those
@@ -1973,28 +2244,148 @@ impl Shared {
         }
     }
 
+    /// A segment's summary (reading just its summary slots), or None if it
+    /// doesn't decode.
+    async fn read_summary(&self, epoch: u64, seg: u64, nodes: &[u32]) -> Result<Option<Summary>, ClientError> {
+        let mut first = vec![0u8; BLOCK];
+        self.read_slots(Target::At { epoch, seg, slot: 0 }, 1, nodes.to_vec(), &mut first).await?;
+        let Some(n) = summary_len(&first) else { return Ok(None) };
+        let mut b = vec![0u8; n * BLOCK];
+        b[..BLOCK].copy_from_slice(&first);
+        if n > 1 {
+            self.read_slots(Target::At { epoch, seg, slot: 1 }, n as u64 - 1, nodes.to_vec(), &mut b[BLOCK..]).await?;
+        }
+        Ok(decode_summary(self.ino, epoch, seg, &b))
+    }
+
+    /// Rebuild the block at `t` from the segment's other shards: for each
+    /// data shard the block's bytes touch, decode the segment without that
+    /// shard and take the first result that matches `want` (its tag).
+    async fn reconstruct_block(&self, t: Target, nodes: &[u32], want: Option<u32>) -> Option<(Vec<u8>, usize)> {
+        let want = want?;
+        let (epoch, seg) = t.segment()?;
+        let slots: Vec<usize> = match t {
+            Target::At { slot, .. } => vec![slot as usize],
+            Target::Packed { pos, clen, .. } => (pos as usize / BLOCK..(pos as usize + clen as usize).div_ceil(BLOCK)).collect(),
+            Target::Hole => return None,
+        };
+        let mut shards: Vec<usize> = slots.iter().map(|s| s % self.k).collect();
+        shards.dedup();
+        for skip in shards {
+            let Some(d) = fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, Some(skip)).await else { continue };
+            let block = match t {
+                Target::At { slot, .. } => d.slot(slot as usize).to_vec(),
+                Target::Packed { pos, clen, alg, ulen, idx, .. } => {
+                    let bytes: Vec<u8> = slots.iter().flat_map(|&s| d.slot(s).to_vec()).collect();
+                    let off = pos as usize - slots[0] * BLOCK;
+                    let mut unit = vec![0u8; ulen as usize * BLOCK];
+                    if reduce::decompress(alg, &bytes[off..off + clen as usize], &mut unit).is_err() {
+                        continue;
+                    }
+                    unit[idx as usize * BLOCK..(idx as usize + 1) * BLOCK].to_vec()
+                }
+                Target::Hole => unreachable!(),
+            };
+            if crc32c::crc32c(&block) == want {
+                return Some((block, skip));
+            }
+        }
+        None
+    }
+
+    /// Rewrite shard `shard` of a segment from the others (a shard that
+    /// holds wrong bytes): decode without it, check every tagged block of
+    /// the result, re-encode (byte-identical to what the writer stored, as
+    /// `rebuild_shard` does) and put it back on its node.
+    async fn repair_shard(&self, epoch: u64, seg: u64, nodes: &[u32], shard: usize) -> bool {
+        let Some(d) = fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, Some(shard)).await else { return false };
+        if let Some(tags) = &d.summary.tags {
+            let sum = &d.summary;
+            let plain = sum.plain_slots() as usize;
+            for i in 0..plain {
+                if crc32c::crc32c(d.slot(sum.sum_blocks as usize + i)) != tags[i] {
+                    return false;
+                }
+            }
+            // Packed units: decompress and check each block.
+            let mut pos = (sum.sum_blocks as usize + plain) * BLOCK;
+            let mut n = plain;
+            let bytes: Vec<u8> = (0..sum.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
+            for e in &sum.entries {
+                if let Kind::Packed { alg, clen } = e.kind {
+                    let mut unit = vec![0u8; e.count as usize * BLOCK];
+                    let Some(src) = bytes.get(pos..pos + clen as usize) else { return false };
+                    if reduce::decompress(alg, src, &mut unit).is_err() {
+                        return false;
+                    }
+                    for (j, b) in unit.chunks_exact(BLOCK).enumerate() {
+                        if crc32c::crc32c(b) != tags[n + j] {
+                            return false;
+                        }
+                    }
+                    pos += clen as usize;
+                    n += e.count as usize;
+                }
+            }
+        }
+        let slots: Vec<u8> = (0..d.summary.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
+        let Ok(shards) = encode_segment(self.k, self.m, &slots) else { return false };
+        let ok = self.data.put_shard(nodes[shard], &seg_chunk(self.ino, epoch, seg, shard), shards[shard].clone()).await;
+        tracing::warn!(ino = self.ino, epoch, seg, shard, node = nodes[shard], ok, "rewrote a damaged segment shard");
+        ok
+    }
+
     /// `len` blocks of one compressed unit: read the slots holding its
     /// bytes (range reads, degraded like any other slots), decompress,
-    /// copy out the blocks wanted.
+    /// copy out the blocks wanted. A unit that won't decompress (a shard
+    /// with wrong bytes) is decoded again without each shard it spans.
     async fn read_packed(&self, t: Target, len: u64, nodes: Vec<u32>, out: &mut [u8]) -> Result<(), ClientError> {
-        let Target::Packed { epoch, seg, pos, clen, alg, ulen, idx } = t else { unreachable!() };
+        let Target::Packed { epoch, seg, pos, .. } = t else { unreachable!() };
+        let unit = match self.unit_bytes(t, &nodes).await? {
+            Some(u) => u,
+            None => self.unit_rebuilt(t, &nodes).await.ok_or_else(|| {
+                ClientError::Meta(format!("volume {}: segment {epoch}/{seg}: compressed unit at byte {pos} is corrupt", self.ino))
+            })?,
+        };
+        copy_unit_blocks(t, len, &unit, out).ok_or_else(|| ClientError::Meta(format!("volume {}: segment {epoch}/{seg}: bad unit reference", self.ino)))
+    }
+
+    /// The decompressed unit `t` points into, or None if its bytes don't
+    /// decompress.
+    async fn unit_bytes(&self, t: Target, nodes: &[u32]) -> Result<Option<Vec<u8>>, ClientError> {
+        let Target::Packed { epoch, seg, pos, clen, alg, ulen, .. } = t else { unreachable!() };
         let (pos, clen) = (pos as usize, clen as usize);
         let first = pos / BLOCK;
         let nslots = (pos + clen).div_ceil(BLOCK) - first;
         let mut buf = vec![0u8; nslots * BLOCK];
-        self.read_slots(Target::At { epoch, seg, slot: first as u32 }, nslots as u64, nodes, &mut buf).await?;
+        self.read_slots(Target::At { epoch, seg, slot: first as u32 }, nslots as u64, nodes.to_vec(), &mut buf).await?;
         let mut unit = vec![0u8; ulen as usize * BLOCK];
         let off = pos - first * BLOCK;
-        reduce::decompress(alg, &buf[off..off + clen], &mut unit).map_err(|e| {
-            ClientError::Meta(format!("volume {}: segment {epoch}/{seg}: compressed unit at byte {pos} is corrupt: {e}", self.ino))
-        })?;
-        let a = idx as usize * BLOCK;
-        let b = a + len as usize * BLOCK;
-        if b > unit.len() || out.len() != b - a {
-            return Err(ClientError::Meta(format!("volume {}: segment {epoch}/{seg}: bad unit reference", self.ino)));
+        Ok(reduce::decompress(alg, &buf[off..off + clen], &mut unit).is_ok().then_some(unit))
+    }
+
+    /// The unit `t` points into, decoded without each shard it spans in turn
+    /// until it decompresses.
+    async fn unit_rebuilt(&self, t: Target, nodes: &[u32]) -> Option<Vec<u8>> {
+        let Target::Packed { epoch, seg, pos, clen, alg, ulen, .. } = t else { return None };
+        let slots: Vec<usize> = (pos as usize / BLOCK..(pos as usize + clen as usize).div_ceil(BLOCK)).collect();
+        let mut shards: Vec<usize> = slots.iter().map(|s| s % self.k).collect();
+        shards.sort_unstable();
+        shards.dedup();
+        for skip in shards {
+            let Some(d) = fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, Some(skip)).await else { continue };
+            if slots.last().is_some_and(|&l| l >= d.summary.slots as usize) {
+                continue;
+            }
+            let bytes: Vec<u8> = slots.iter().flat_map(|&s| d.slot(s).to_vec()).collect();
+            let off = pos as usize - slots[0] * BLOCK;
+            let mut unit = vec![0u8; ulen as usize * BLOCK];
+            if reduce::decompress(alg, &bytes[off..off + clen as usize], &mut unit).is_ok() {
+                tracing::error!(ino = self.ino, epoch, seg, shard = skip, "compressed unit damaged in one shard; decoded without it");
+                return Some(unit);
+            }
         }
-        out.copy_from_slice(&unit[a..b]);
-        Ok(())
+        None
     }
 
     /// `len` consecutive slots of one segment from slot `t` (`Target::At`).
@@ -2005,7 +2396,16 @@ impl Shared {
         };
         let unreadable = || ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k };
         if nodes.len() != self.k + self.m {
-            return Err(unreadable());
+            // No shards (a released epoch): the whole segment from its object.
+            let d = self.fetch_segment_on(epoch, seg, &[]).await.ok_or_else(unreadable)?;
+            let (s0, n) = (slot as usize, len as usize);
+            if s0 + n > d.summary.slots as usize {
+                return Err(unreadable());
+            }
+            for s in s0..s0 + n {
+                out[(s - s0) * BLOCK..(s - s0 + 1) * BLOCK].copy_from_slice(d.slot(s));
+            }
+            return Ok(());
         }
         let k = self.k;
         let (s0, n) = (slot as usize, len as usize);
@@ -2387,7 +2787,7 @@ impl Shared {
             tracing::warn!(ino = self.ino, up = nodes.len(), width, "opening a degraded segment epoch");
             nodes.resize(width, NO_NODE);
         }
-        let inode = self.meta.epoch_start(self.ino, nodes.clone(), to_seal).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
+        let inode = self.meta.epoch_start_fenced(self.ino, nodes.clone(), to_seal, self.fence()).await?.inode.ok_or(ClientError::Fs(FsError::NotFound))?;
         let seg = inode.seg.ok_or(ClientError::Fs(FsError::Invalid))?;
         let (epoch, recorded) = seg.epochs.last().cloned().ok_or(ClientError::Fs(FsError::Invalid))?;
         if recorded != nodes {
@@ -2754,6 +3154,34 @@ impl ReduceStats {
             self.logical_blocks as f64 / self.stored_blocks as f64
         }
     }
+}
+
+/// Copy blocks `idx..idx + len` of a decompressed unit (`t` is Packed).
+fn copy_unit_blocks(t: Target, len: u64, unit: &[u8], out: &mut [u8]) -> Option<()> {
+    let Target::Packed { idx, .. } = t else { return None };
+    let a = idx as usize * BLOCK;
+    let b = a + len as usize * BLOCK;
+    if b > unit.len() || out.len() != b - a {
+        return None;
+    }
+    out.copy_from_slice(&unit[a..b]);
+    Some(())
+}
+
+/// What `SegVolume::verify` found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    /// Blocks checked against their integrity tag.
+    pub checked: u64,
+    /// Blocks in segments without tags (written before `LEVEL_BLOCK_CRC`).
+    pub untagged: u64,
+    /// Blocks whose data didn't match its tag: (lba, where it lives).
+    pub bad: Vec<(u64, Target)>,
+    /// Of those, rewritten from a reconstruction that matched (repair).
+    pub repaired: u64,
+    /// Segments whose summary only decoded without one of its shards (that
+    /// shard is damaged): (epoch, segment).
+    pub bad_summaries: Vec<(u64, u64)>,
 }
 
 /// Apply a data segment's summary to a map: data runs take consecutive

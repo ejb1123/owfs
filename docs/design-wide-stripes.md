@@ -19,7 +19,7 @@ the cluster-wide default.
 - The data path ignores it. `owfs-client::Client` holds one `StripeLayout`,
   built from `ClusterConfig.layout`, and every consumer (stripe cache,
   segment log, manager repair/rebalance, FUSE, owfsctl health) uses that.
-- `StripeLayout` accepts 3..=16 data and 2..=4 parity shards; Reed-Solomon
+- `StripeLayout` accepted 3..=16 data and 2..=4 parity shards; Reed-Solomon
   (`reed-solomon-erasure`, GF(2^8), SIMD) handles any of them. Placement
   (rendezvous ranking + `spread_domains`) works for any width. So the core
   pieces already allow 16+4; what's missing is choosing it per file and
@@ -43,7 +43,9 @@ Where a new file's layout comes from, first match wins:
 
 ### 2. Limits
 
-- data shards 3..=16, parity shards 2..=4 (unchanged; WEKA's range);
+- data shards 1..=16, parity shards 1..=4 (WEKA's range is 3..=16 and 2..=4;
+  1+1 mirroring and 2+2 exist for two-server clusters, where no server may
+  hold more than `parity` shards);
 - chunk size: a multiple of 4 KiB, 4 KiB..=1 MiB;
 - width (data + parity) must not exceed the nodes that aren't Out, or no
   stripe could be placed. Checked when creating with an explicit layout.
@@ -158,6 +160,15 @@ chunks is 1 MiB (4+2: 256 KiB), so the same `max_dirty` holds 4× more. For
 stripe volumes `--chunk-size 16K` with 16+2 keeps 256 KiB stripes and the
 same read-modify-write size. Segment volumes are unaffected: a segment is
 `k × chunk_size` of new blocks, trimmed to the rows used.
+
+## Known limits
+
+- The physical stripe table (`all_stripes`) names a stripe's *owner* inode,
+  not its layout. If the owner is deleted while linked clones still share
+  its stripes, the manager infers the layout from the placement's width
+  among the layouts it has seen, and skips the stripe (warning) if that is
+  ambiguous. Storing the layout in the stripe record removes this; it is a
+  metadata format change, left for later.
 
 ## Not in scope
 

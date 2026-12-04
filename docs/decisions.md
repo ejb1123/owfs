@@ -144,6 +144,29 @@ copy but lets the daemon choose the destination, so the session's own
 buffer receives write data and read results go straight out: one userspace
 copy fewer each way (live seq read +16%, CPU per GiB −14%).
 
+### 2026-12-03 — Metrics: our own tiny crate, sharded atomics
+`owfs-metrics` (std only) instead of the `prometheus`/`metrics` crates: no
+dependencies for `owfs-blockio`/`owfs-wire`, `const fn` statics, and a hot
+path that's one or two relaxed `fetch_add`s on a per-thread, cache-line
+padded shard (8 shards), so cores don't bounce one line per I/O. Log2
+histogram buckets (index = bit length) need no search or float math.
+Collectors run at scrape time for anything computed (Raft state, capacity).
+Per-instance registries keep in-process test clusters apart; process-wide
+library metrics go to `global()`.
+
+### 2026-12-03 — Cluster events live in the replicated metadata
+The event log is an `Op::Event` in the Raft log, kept as a bounded ring
+(10 000) in the state machine and snapshot, rather than a separate store:
+it survives failover and restarts for free and every reader sees the same
+sequence numbers. Gated by `LEVEL_EVENTS`. Node state changes and level
+raises are recorded by the metadata service itself (so any caller, manager
+or fsck, produces them); rebuild start/done comes from the manager's
+degraded-stripe count, so it needs no hooks in the repair code.
+
+### 2026-12-03 — The web UI is one embedded page on the manager
+The manager already polls the whole cluster, so it serves the UI and a
+small JSON API from its periodic status sample; the page is plain HTML/JS
+compiled in with `include_str!` (no build step, no CDN, works offline).
 ### 2026-12-03 — Drain by copying under the write lease; fsck never rewrites metadata
 Retiring a drive by marking it Out rebuilds its shards from parity and runs
 degraded meanwhile. Draining instead copies everything off while the node
@@ -301,3 +324,52 @@ writer onto the same nodes and loses rendezvous' spread and rebuild
 parallelism); a background-only rebalancer (fills full nodes first, then
 moves data, doubling the writes). Quantizing free space keeps placement
 identical to plain rendezvous on an even cluster.
+
+### 2026-12-03 — Layout limits widened to 1..=16 data, 1..=4 parity
+For two-server clusters (resil's small-cluster task) no server may hold
+more than `parity` shards of a stripe, so k <= m: 1+1 (mirroring) and 2+2
+are the natural layouts and WEKA's 3+2 minimum excludes them. Reed-Solomon
+handles k, m >= 1. This changes what `Create` accepts at LEVEL_FILE_LAYOUT
+(8), done before any cluster was raised to 8. A parity of 1 has no
+redundancy left after one failure; owfsctl documents the range, the
+choice stays the operator's.
+### 2026-12-03 — Tiering: copy, then release, by immutable unit
+Cold data moves to S3 in units that never change once written: sealed
+segment epochs, and groups of 256 stripes' versions (copy-on-write, so
+versions are immutable too). A unit is first copied (metadata records the
+object, SSD copy kept), then released: its node list becomes empty, so
+repair, rebalance and scrub skip it with no change and its chunks become
+orphans. Every step is a conditional metadata op, so the mover keeps no
+state that matters and races with the cleaner, repair or a second mover
+end in ESTALE, never in lost data. Objects hold decoded data only (no
+parity: the object store is the redundancy) plus a per-block CRC index.
+Rejected: tiering individual 4 KiB blocks or stripes (millions of tiny
+objects), and per-read metadata updates for heat (a Raft op per read).
+Heat comes from chunk servers instead (a drained in-memory map per
+process), and the mover's own state file only records when it first saw
+each unit, so a lost or moved mover tiers later, never earlier. Clients
+read S3 directly with local credentials (never stored in metadata).
+
+### 2026-12-03 — Backups: content-addressed 4 MiB chunks, self-contained manifests
+A push stores each non-zero 4 MiB chunk once under its SHA-256 and writes
+a manifest listing every chunk, so any manifest restores alone (no chain
+to replay), deleting a backup is deleting one manifest, and dedup works
+across pushes and volumes for free. Incrementals skip reading chunks that
+metadata proves unchanged (stripe versions, block-map locations), only if
+the parent's snapshot is still the same one (creation time recorded).
+Reads go through the volume session, so backups work for both layouts and
+need no cluster level. Rejected: shipping raw chunk-server shards (ties
+the backup to the layout and node set: useless for DR into another cluster).
+
+### 2026-12-03 — ublk: the server never stops its own device
+STOP_DEV (and DEL_DEV) wait for every in-flight request of the device to be
+answered. If the process that serves the device issues the stop and then
+exits or is killed while it waits, its open /dev/ublkcN keeps the kernel from
+aborting those requests, and nothing answers them either: the device wedges
+in the kernel (D state in `ublk_stop_dev` → `blk_mq_freeze_queue_wait`) and
+takes udev and every `sync()` on the host with it, until a reboot. So, as
+in ublksrv (`ublk del` stops from the CLI process): `owfs-ublk unmap` issues
+the stop from its own process and waits for the server to write back and
+exit; on SIGTERM the server starts a helper process (`owfs-ublk stop-dev N`)
+and keeps serving until its queues abort; nobody SIGKILLs a server; a tag
+never drops a request it holds. Test: `scripts/stress-ublk-unmap.sh`.

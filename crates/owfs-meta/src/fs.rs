@@ -19,7 +19,7 @@ mod files;
 mod posix;
 pub use files::*;
 pub use posix::*;
-use crate::tenancy::{self, fs_of, fs_root, Quota, Role, Tenancy, TenancyState, Usage, VolumeLayout, LEVEL_TENANCY};
+use crate::tenancy::{self, fs_of, fs_root, FsCrypt, Quota, Role, Tenancy, TenancyState, Usage, VolumeLayout, LEVEL_FS_KEYS, LEVEL_TENANCY};
 
 pub const ROOT: u64 = 1;
 
@@ -46,10 +46,11 @@ pub struct Layout {
     pub chunk_size: u32,
 }
 
-/// Data shards a layout may have (WEKA's range; `owfs_core::layout` agrees).
-pub const LAYOUT_DATA: std::ops::RangeInclusive<u8> = 3..=16;
+/// Data shards a layout may have (`owfs_core::layout` agrees). WEKA allows
+/// 3..=16; 1 and 2 are for two-server clusters (1+1 mirroring, 2+2).
+pub const LAYOUT_DATA: std::ops::RangeInclusive<u8> = 1..=16;
 /// Parity shards a layout may have.
-pub const LAYOUT_PARITY: std::ops::RangeInclusive<u8> = 2..=4;
+pub const LAYOUT_PARITY: std::ops::RangeInclusive<u8> = 1..=4;
 /// Largest chunk (shard) size a layout may use.
 pub const LAYOUT_MAX_CHUNK: u32 = 1 << 20;
 
@@ -59,14 +60,14 @@ impl Layout {
         self.data as usize + self.parity as usize
     }
 
-    /// Whether this layout is one owfs can store: 3..=16 data shards, 2..=4
+    /// Whether this layout is one owfs can store: 1..=16 data shards, 1..=4
     /// parity shards, chunks a multiple of 4 KiB up to 1 MiB.
     pub fn validate(&self) -> Result<(), String> {
         if !LAYOUT_DATA.contains(&self.data) {
-            return Err(format!("data shards must be in 3..=16, got {}", self.data));
+            return Err(format!("data shards must be in 1..=16, got {}", self.data));
         }
         if !LAYOUT_PARITY.contains(&self.parity) {
-            return Err(format!("parity shards must be in 2..=4, got {}", self.parity));
+            return Err(format!("parity shards must be in 1..=4, got {}", self.parity));
         }
         if self.chunk_size == 0 || self.chunk_size % 4096 != 0 || self.chunk_size > LAYOUT_MAX_CHUNK {
             return Err(format!("chunk size must be a multiple of 4 KiB up to 1 MiB, got {}", self.chunk_size));
@@ -155,6 +156,9 @@ pub struct Inode {
     /// Level `LEVEL_ENCRYPTION`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crypt: Option<VolCrypt>,
+    /// Tiering policy (when cold data moves to an object store). Level 12.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<TierPolicy>,
 }
 
 fn is_zero_u64(n: &u64) -> bool {
@@ -221,6 +225,14 @@ pub struct SegLog {
     /// Data reduction for new writes (docs/design-reduce.md). Absent = off.
     #[serde(default, skip_serializing_if = "Reduce::is_off")]
     pub reduce: Reduce,
+    /// Epochs copied to an object store: (epoch, object). An epoch whose
+    /// node list is empty is *released*: its data is only there. Level 12.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiered: Vec<(u64, TierRef)>,
+    /// Mounted backup: blocks this log has never written read from a
+    /// snapshot pushed to an object store (`owfsctl backup mount`). Level 12.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteBase>,
 }
 
 /// Compression algorithm of a segment volume.
@@ -300,6 +312,97 @@ impl SegLog {
     pub fn nodes(&self, epoch: u64) -> Option<&[u32]> {
         self.epochs.iter().find(|(e, _)| *e == epoch).map(|(_, n)| n.as_slice())
     }
+
+    /// Where a tiered epoch's object is.
+    pub fn tier(&self, epoch: u64) -> Option<&TierRef> {
+        self.tiered.iter().find(|(e, _)| *e == epoch).map(|(_, t)| t)
+    }
+}
+
+/// Where a tiered unit's data is in an object store (docs/design-tiering.md).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TierRef {
+    /// Tier target name (`Fs::tier_targets`).
+    pub target: String,
+    /// Object key (including the target's prefix).
+    pub key: String,
+    /// Byte offset of this unit's data in the object (epochs: 0).
+    pub off: u64,
+    /// Bytes (epochs: the whole object).
+    pub len: u64,
+    /// CRC-32C of those bytes (epochs: of the object's index).
+    pub crc: u32,
+}
+
+/// An S3 bucket data can be tiered or backed up to. Credentials are never
+/// stored in metadata: see `owfs_s3::Credentials::lookup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierTarget {
+    /// `http://host:port` or `https://host`.
+    pub endpoint: String,
+    pub bucket: String,
+    #[serde(default)]
+    pub region: String,
+    /// Key prefix (e.g. a cluster name), "" or ending in `/`.
+    #[serde(default)]
+    pub prefix: String,
+    /// `bucket.host` addressing instead of `host/bucket`.
+    #[serde(default)]
+    pub virtual_host: bool,
+}
+
+/// A pushed snapshot (backup manifest) a segment volume reads through to.
+/// The store is inline (not a target name) so a cluster that never
+/// registered the bucket can mount it; credentials stay local, by name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteBase {
+    pub store: TierTarget,
+    /// Credentials name (`owfs_s3::Credentials::lookup`).
+    pub creds: String,
+    /// Object key of the backup manifest.
+    pub manifest: String,
+    pub size: u64,
+}
+
+/// When a volume's cold data moves to an object store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierPolicy {
+    pub target: String,
+    /// Copy units not written or read for this long.
+    pub copy_after_secs: u64,
+    /// Drop the SSD copy of units cold this long (0: never, copy only).
+    pub release_after_secs: u64,
+}
+
+/// A unit of tiering in metadata: a sealed epoch of a segment volume, or
+/// one stripe version (the mover selects stripes in ~1 MiB units and packs
+/// them into objects of up to 64 MiB, one op per object).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TierUnit {
+    Epoch { ino: u64, epoch: u64 },
+    Stripe { ino: u64, stripe: u64, version: u64 },
+}
+
+
+/// The tier mover's view of the namespace (`Fs::tier_view`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierView {
+    pub targets: Vec<(String, TierTarget)>,
+    pub volumes: Vec<TierVolume>,
+    /// (owner inode, stripe, location) of every stripe version owned by a
+    /// volume with a policy, or by an inode that owns tiered stripes (it
+    /// may be gone: a linked clone keeps its origin's stripes alive).
+    pub stripes: Vec<(u64, u64, StripeLoc)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TierVolume {
+    pub ino: u64,
+    pub size: u64,
+    pub policy: Option<TierPolicy>,
+    pub layout: Option<Layout>,
+    pub seg: Option<SegLog>,
 }
 
 /// A block-map checkpoint: `nsegs` map segments from `first_seg` in
@@ -355,6 +458,10 @@ pub struct StripeLoc {
     pub ino: u64,
     pub version: u64,
     pub nodes: Vec<u32>,
+    /// Copied to an object store (level 12). With an empty `nodes`, the
+    /// stripe is released: only the object has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<TierRef>,
 }
 
 /// A newly written stripe version to commit (version 0 = make it a hole).
@@ -383,6 +490,25 @@ pub enum NodeState {
     Up,
     Down,
     Out,
+}
+
+impl NodeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NodeState::Up => "up",
+            NodeState::Down => "down",
+            NodeState::Out => "out",
+        }
+    }
+}
+
+/// Sizes of the namespace (metrics).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FsCounts {
+    pub inodes: usize,
+    pub files: usize,
+    pub chunks: usize,
+    pub event_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -565,6 +691,8 @@ pub enum Op {
     },
     /// Drop a segment-volume snapshot (its epochs become cleanable). Level 3.
     SegSnapshotDelete { ino: u64, name: String },
+    /// Append to the cluster event log (`events`). Level `LEVEL_EVENTS`.
+    Event { ev: crate::events::NewEvent },
     /// Start (`drain`) or stop draining a node: it stays readable, new data
     /// avoids it, the manager moves its shards away. Starting is refused
     /// (EBUSY) unless at least `keep` other nodes are Up and not draining
@@ -686,6 +814,31 @@ pub enum Op {
     /// and then the volume must hold no data yet). Generations can be added
     /// (rekey), rewrapped (KEK rotation) or dropped once no data uses them.
     SetVolumeKeys { ino: u64, expect: Vec<u8>, crypt: VolCrypt },
+    /// Replace a filesystem's keys (`None`: none). Conditional: ESTALE
+    /// unless its current key generations are `expect_gens` (in order).
+    /// `LEVEL_FS_KEYS`.
+    FsSetKeys { id: u32, expect_gens: Vec<u8>, crypt: Option<FsCrypt> },
+    /// Add, replace (Some) or remove (None) a tier target. Level 12.
+    TierTargetSet { name: String, target: Option<TierTarget> },
+    /// Set or clear a volume's tiering policy. Level 12.
+    TierPolicySet { ino: u64, policy: Option<TierPolicy> },
+    /// Units were copied to an object (one op per object). Conditional:
+    /// each unit's current ref must have key `old` (None: no ref yet), else
+    /// ESTALE. Level 12.
+    TierCopied {
+        units: Vec<(TierUnit, TierRef)>,
+        #[serde(default)]
+        old: Option<String>,
+    },
+    /// Drop the SSD copy of copied units: their node lists become empty.
+    /// Conditional on each unit's nodes still being the given ones. Level 12.
+    TierRelease { units: Vec<(TierUnit, Vec<u32>)> },
+    /// Released units were written back to these nodes. Conditional on
+    /// their node lists still being empty. Level 12.
+    TierRehydrate { units: Vec<(TierUnit, Vec<u32>)> },
+    /// Mount (Some) a pushed snapshot under an empty segment volume, or
+    /// detach it (None) once every block is local. Level 12.
+    SetRemoteBase { ino: u64, base: Option<RemoteBase> },
 }
 
 /// Cluster level of encryption at rest (`SetVolumeKeys`, `Inode.crypt`).
@@ -711,12 +864,17 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 6     | `MkNode`, `Link`, `SetAttrs`, `SetXattr`, `RemoveXattr`, `Rename2`, `Orphan`, `Reap`; new `Kind`s; `change` counting (`LEVEL_POSIX`) |
 /// | 7     | tenants, filesystems, credentials, quotas (`LEVEL_TENANCY`) |
 /// | 8     | `Create` with a non-default layout; `Create.layout` validated (`LEVEL_FILE_LAYOUT`) |
-/// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries and map checkpoints (`LEVEL_REDUCE`) |
-
+/// | 9     | `SetReduce`: data reduction on segment volumes, v2 segment summaries (with integrity tags for every segment volume, `LEVEL_BLOCK_CRC`) and map checkpoints (`LEVEL_REDUCE`) |
 /// | 10    | `SetVolumeKeys`, `Inode.crypt` (encryption at rest; `LEVEL_ENCRYPTION`) |
-/// | 11-12 | reserved: observe, tiering (assigned, merged separately) |
+/// | 11    | `Event`: cluster event log (`events::LEVEL_EVENTS`) |
+/// | 12    | tiering: `TierTargetSet`, `TierPolicySet`, `TierCopied`, `TierRelease`, `TierRehydrate` (`LEVEL_TIERING`) |
 /// | 13    | `LeaseFence`, `fence` on writer ops (write-lease fencing; `LEVEL_FENCING`) |
+/// | 14    | `FsSetKeys`, `Filesystem.crypt` (per-filesystem keys; `LEVEL_FS_KEYS`) |
+/// | 16    | file logs, packed files (`LEVEL_FILE_SEGS`, placeholder) |
 pub const MAX_LEVEL: u32 = LEVEL_FILE_SEGS;
+
+/// Cluster level of the tiering ops (docs/design-tiering.md).
+pub const LEVEL_TIERING: u32 = 12;
 
 /// Cluster level at which `Clone` accepts a segment volume.
 pub const SEG_CLONE_LEVEL: u32 = 4;
@@ -736,6 +894,12 @@ pub const LEVEL_FILE_LAYOUT: u32 = 8;
 /// segment summaries and map checkpoints). Placeholder number; the real one
 /// is assigned at merge time (see LEVELS.md).
 pub const LEVEL_REDUCE: u32 = 9;
+
+/// Cluster level from which segment-volume writers store per-block
+/// integrity tags (segment summary v2) in every data segment (W1). No op of
+/// its own: clients check the level. The same level as `LEVEL_REDUCE`: the
+/// tags shipped with summary v2 there.
+pub const LEVEL_BLOCK_CRC: u32 = LEVEL_REDUCE;
 
 /// Write-lease fencing: `LeaseFence`, `Inode.lease_gen`/`lease_holder`, and
 /// `fence` on `CommitStripes`, `WalStart`, `EpochStart`, `MapCheckpoint`,
@@ -775,6 +939,7 @@ impl Op {
             | Op::EpochFree { .. }
             | Op::SegSnapshot { .. }
             | Op::SegSnapshotDelete { .. } => 3,
+            Op::Event { .. } => crate::events::LEVEL_EVENTS,
             Op::SetNodeDrain { .. } | Op::RemoveNode { .. } | Op::UpdateWalPlacement { .. } => LEVEL_DRAIN,
             Op::MkNode { .. }
             | Op::Link { .. }
@@ -799,7 +964,76 @@ impl Op {
             // every server checks fences.
             op if op.fence().is_some() => LEVEL_FENCING,
             Op::SetVolumeKeys { .. } => LEVEL_ENCRYPTION,
+            Op::FsSetKeys { .. } => LEVEL_FS_KEYS,
+            Op::TierTargetSet { .. }
+            | Op::TierPolicySet { .. }
+            | Op::TierCopied { .. }
+            | Op::TierRelease { .. }
+            | Op::TierRehydrate { .. }
+            | Op::SetRemoteBase { .. } => {
+                LEVEL_TIERING
+            }
             _ => 1,
+        }
+    }
+
+    /// Short name of the op kind (metrics labels).
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Op::Mkdir { .. } => "mkdir",
+            Op::Create { .. } => "create",
+            Op::Unlink { .. } => "unlink",
+            Op::Rmdir { .. } => "rmdir",
+            Op::Rename { .. } => "rename",
+            Op::SetAttr { .. } => "setattr",
+            Op::CommitStripes { .. } => "commit_stripes",
+            Op::WalStart { .. } => "wal_start",
+            Op::UpdatePlacement { .. } => "update_placement",
+            Op::AddNode { .. } => "add_node",
+            Op::SetNodeState { .. } => "set_node_state",
+            Op::Snapshot { .. } => "snapshot",
+            Op::DeleteSnapshot { .. } => "delete_snapshot",
+            Op::Rollback { .. } => "rollback",
+            Op::Clone { .. } => "clone",
+            Op::Noop => "noop",
+            Op::SetLevel { .. } => "set_level",
+            Op::SetNodeDomain { .. } => "set_node_domain",
+            Op::SegInit { .. } => "seg_init",
+            Op::EpochStart { .. } => "epoch_start",
+            Op::MapCheckpoint { .. } => "map_checkpoint",
+            Op::UpdateEpochPlacement { .. } => "update_epoch_placement",
+            Op::EpochFree { .. } => "epoch_free",
+            Op::SegSnapshot { .. } => "seg_snapshot",
+            Op::SegSnapshotDelete { .. } => "seg_snapshot_delete",
+            Op::Event { .. } => "event",
+            Op::FsSetKeys { .. } => "fs_set_keys",
+            Op::TierTargetSet { .. } => "tier_target_set",
+            Op::TierPolicySet { .. } => "tier_policy_set",
+            Op::TierCopied { .. } => "tier_copied",
+            Op::TierRelease { .. } => "tier_release",
+            Op::TierRehydrate { .. } => "tier_rehydrate",
+            Op::LeaseFence { .. } => "lease_fence",
+            Op::SetVolumeKeys { .. } => "set_volume_keys",
+            Op::TenantCreate { .. } => "tenant_create",
+            Op::TenantUpdate { .. } => "tenant_update",
+            Op::TenantDelete { .. } => "tenant_delete",
+            Op::FsCreate { .. } => "fs_create",
+            Op::FsUpdate { .. } => "fs_update",
+            Op::FsDelete { .. } => "fs_delete",
+            Op::CredCreate { .. } => "cred_create",
+            Op::CredDelete { .. } => "cred_delete",
+            Op::SetReduce { .. } => "set_reduce",
+            Op::SetNodeDrain { .. } => "set_node_drain",
+            Op::RemoveNode { .. } => "remove_node",
+            Op::UpdateWalPlacement { .. } => "update_wal_placement",
+            Op::MkNode { .. } => "mk_node",
+            Op::Link { .. } => "link",
+            Op::SetAttrs { .. } => "set_attrs",
+            Op::SetXattr { .. } => "set_xattr",
+            Op::RemoveXattr { .. } => "remove_xattr",
+            Op::Rename2 { .. } => "rename2",
+            Op::Orphan { .. } => "orphan",
+            Op::Reap { .. } => "reap",
         }
     }
 }
@@ -905,6 +1139,7 @@ struct Chunk {
     nodes: Vec<u32>,
     data: u8,
     refs: u32,
+    tier: Option<TierRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -924,6 +1159,10 @@ pub struct Fs {
     nodes: BTreeMap<u32, NodeInfo>,
     next_ino: u64,
     level: u32,
+    /// Cluster event log, oldest first, at most `events::EVENT_CAP`.
+    events: std::collections::VecDeque<crate::events::Event>,
+    /// Sequence number of the newest event ever appended.
+    event_seq: u64,
     /// Node ids below this were handed out before (some since removed):
     /// never reuse them.
     node_floor: u32,
@@ -934,6 +1173,7 @@ pub struct Fs {
     fs_next: BTreeMap<u32, u64>,
     /// File logs and packed files' extents (fs/files.rs).
     files: Files,
+    tier_targets: BTreeMap<String, TierTarget>,
 }
 
 /// Complete serializable state of the namespace (Raft snapshot payload).
@@ -951,6 +1191,11 @@ pub struct FsSnapshot {
     /// Cluster feature level (absent in snapshots from before levels: 1).
     #[serde(default = "level_one")]
     level: u32,
+    /// Event log (absent before `LEVEL_EVENTS`: empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    events: Vec<crate::events::Event>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    event_seq: u64,
     /// Lowest node id never handed out (only set once a node was removed).
     #[serde(default, skip_serializing_if = "is_zero")]
     node_floor: u32,
@@ -962,7 +1207,14 @@ pub struct FsSnapshot {
     /// File logs and packed files (absent before `LEVEL_FILE_SEGS`).
     #[serde(default, skip_serializing_if = "FilesState::is_empty")]
     files: FilesState,
+    /// Tier targets (level 12; absent before).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tier_targets: Vec<(String, TierTarget)>,
+    /// Object refs of tiered stripe versions: (owner, stripe, version, ref).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tiered: Vec<(u64, u64, u64, TierRef)>,
 }
+
 
 impl Fs {
     /// Capture the whole state machine (for log compaction / InstallSnapshot).
@@ -981,10 +1233,14 @@ impl Fs {
             nodes: self.nodes.values().cloned().collect(),
             next_ino: self.next_ino,
             level: self.level,
+            events: self.events.iter().cloned().collect(),
+            event_seq: self.event_seq,
             node_floor: self.node_floor,
             tenancy: self.tenancy.state(),
             fs_next: self.fs_next.iter().map(|(&f, &n)| (f, n)).collect(),
             files: self.files.state(),
+            tier_targets: self.tier_targets.iter().map(|(n, t)| (n.clone(), t.clone())).collect(),
+            tiered: self.chunks.iter().filter_map(|(&(o, s, v), c)| c.tier.clone().map(|t| (o, s, v, t))).collect(),
         };
         // Deterministic order, so identical states give identical snapshots.
         snap.inodes.sort_by_key(|i| i.ino);
@@ -992,11 +1248,19 @@ impl Fs {
         snap.maps.sort_by_key(|m| m.0);
         snap.snaps.sort_by_key(|s| s.0);
         snap.chunks.sort_by_key(|c| (c.0, c.1, c.2));
+        snap.tiered.sort_by_key(|c| (c.0, c.1, c.2));
         snap
     }
 
     pub fn restore(s: FsSnapshot) -> Self {
         let unflat = |v: Vec<(u64, u64, u64)>| v.into_iter().map(|(s, o, ver)| (s, (o, ver))).collect::<BTreeMap<_, _>>();
+        let mut chunks: HashMap<ChunkKey, Chunk> =
+            s.chunks.into_iter().map(|(o, st, v, nodes, data, refs)| ((o, st, v), Chunk { nodes, data, refs, tier: None })).collect();
+        for (o, st, v, t) in s.tiered {
+            if let Some(c) = chunks.get_mut(&(o, st, v)) {
+                c.tier = Some(t);
+            }
+        }
         Self {
             inodes: s.inodes.into_iter().map(|i| (i.ino, i)).collect(),
             dirs: s.dirs.into_iter().map(|(i, d)| (i, d.into_iter().collect())).collect(),
@@ -1009,14 +1273,17 @@ impl Fs {
                     (i, ss)
                 })
                 .collect(),
-            chunks: s.chunks.into_iter().map(|(o, st, v, nodes, data, refs)| ((o, st, v), Chunk { nodes, data, refs })).collect(),
+            chunks,
             nodes: s.nodes.into_iter().map(|n| (n.id, n)).collect(),
             next_ino: s.next_ino,
             level: s.level,
+            events: s.events.into(),
+            event_seq: s.event_seq,
             node_floor: s.node_floor,
             tenancy: Tenancy::restore(s.tenancy),
             fs_next: s.fs_next.into_iter().collect(),
             files: Files::restore(s.files),
+            tier_targets: s.tier_targets.into_iter().collect(),
         }
         .with_usage()
     }
@@ -1080,6 +1347,7 @@ impl Fs {
             posix: Posix::default(),
             lease_gen: 0,
             lease_holder: String::new(),
+            tier: None,
         };
         Self {
             inodes: HashMap::from([(ROOT, root)]),
@@ -1090,6 +1358,9 @@ impl Fs {
             nodes: BTreeMap::new(),
             next_ino: ROOT + 1,
             level: 1,
+            tier_targets: BTreeMap::new(),
+            events: Default::default(),
+            event_seq: 0,
             node_floor: 0,
             tenancy: Tenancy::default(),
             fs_next: BTreeMap::new(),
@@ -1145,6 +1416,29 @@ impl Fs {
         self.level
     }
 
+    pub fn counts(&self) -> FsCounts {
+        FsCounts {
+            inodes: self.inodes.len(),
+            files: self.inodes.values().filter(|i| i.kind == Kind::File).count(),
+            chunks: self.chunks.len(),
+            event_seq: self.event_seq,
+        }
+    }
+
+    /// Up to `limit` events with `seq > since`, oldest first, and the newest seq.
+    pub fn events(&self, since: u64, limit: usize) -> (Vec<crate::events::Event>, u64) {
+        // seqs are contiguous: the first kept event is event_seq - len + 1.
+        let first = self.event_seq + 1 - self.events.len() as u64;
+        let skip = since.saturating_add(1).saturating_sub(first) as usize;
+        (self.events.iter().skip(skip).take(limit).cloned().collect(), self.event_seq)
+    }
+
+    /// The newest `limit` events, oldest first.
+    pub fn recent_events(&self, limit: usize) -> Vec<crate::events::Event> {
+        let skip = self.events.len().saturating_sub(limit);
+        self.events.iter().skip(skip).cloned().collect()
+    }
+
     /// The inode number the next Mkdir/Create should use.
     pub fn next_ino(&self) -> u64 {
         self.next_ino
@@ -1169,8 +1463,8 @@ impl Fs {
     fn resolve(&self, map: &BTreeMap<u64, MapEntry>) -> Vec<(u64, StripeLoc)> {
         map.iter()
             .map(|(&s, &(owner, version))| {
-                let nodes = self.chunks[&(owner, s, version)].nodes.clone();
-                (s, StripeLoc { ino: owner, version, nodes })
+                let c = &self.chunks[&(owner, s, version)];
+                (s, StripeLoc { ino: owner, version, nodes: c.nodes.clone(), tier: c.tier.clone() })
             })
             .collect()
     }
@@ -1210,7 +1504,7 @@ impl Fs {
         let mut v: Vec<_> = self
             .chunks
             .iter()
-            .map(|(&(ino, s, version), c)| (ino, s, StripeLoc { ino, version, nodes: c.nodes.clone() }))
+            .map(|(&(ino, s, version), c)| (ino, s, StripeLoc { ino, version, nodes: c.nodes.clone(), tier: c.tier.clone() }))
             .collect();
         v.sort_by_key(|(i, s, l)| (*i, *s, l.version));
         v
@@ -1409,6 +1703,39 @@ impl Fs {
         }
     }
 
+    /// (object ref, nodes) of a tiering unit. Epochs must be sealed and not
+    /// their volume's newest (a writer may still append to it).
+    fn unit(&self, u: &TierUnit) -> FsResult<(Option<&TierRef>, &[u32])> {
+        match u {
+            TierUnit::Epoch { ino, epoch } => {
+                let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
+                let nodes = seg.nodes(*epoch).ok_or(FsError::Stale)?;
+                if seg.sealed(*epoch).is_none() || seg.epochs.last().is_some_and(|(e, _)| e == epoch) {
+                    return Err(FsError::Busy);
+                }
+                Ok((seg.tier(*epoch), nodes))
+            }
+            TierUnit::Stripe { ino, stripe, version } => {
+                let c = self.chunks.get(&(*ino, *stripe, *version)).ok_or(FsError::Stale)?;
+                Ok((c.tier.as_ref(), c.nodes.as_slice()))
+            }
+        }
+    }
+
+    /// A batch of units: not empty, no duplicates.
+    fn check_units<'a>(&self, units: impl Iterator<Item = &'a TierUnit>) -> FsResult<()> {
+        let mut seen = std::collections::HashSet::new();
+        for u in units {
+            if !seen.insert(u) {
+                return Err(FsError::Invalid);
+            }
+        }
+        if seen.is_empty() {
+            return Err(FsError::Invalid);
+        }
+        Ok(())
+    }
+
     /// Does any data of `ino` (its map, its snapshots) use key generation
     /// `gen`? Stripe versions of encrypted volumes carry it in the low byte.
     fn gen_in_use(&self, ino: u64, gen: u8) -> bool {
@@ -1422,6 +1749,53 @@ impl Fs {
             return Err(FsError::Invalid);
         }
         Ok(())
+    }
+
+    fn set_unit_nodes(&mut self, u: &TierUnit, nodes: Vec<u32>) {
+        match u {
+            TierUnit::Epoch { ino, epoch } => {
+                let seg = self.inodes.get_mut(ino).unwrap().seg.as_mut().unwrap();
+                if let Some(e) = seg.epochs.iter_mut().find(|(e, _)| e == epoch) {
+                    e.1 = nodes;
+                }
+            }
+            TierUnit::Stripe { ino, stripe, version } => {
+                self.chunks.get_mut(&(*ino, *stripe, *version)).unwrap().nodes = nodes;
+            }
+        }
+    }
+
+    pub fn tier_targets(&self) -> Vec<(String, TierTarget)> {
+        self.tier_targets.iter().map(|(n, t)| (n.clone(), t.clone())).collect()
+    }
+
+    pub fn tier_target(&self, name: &str) -> Option<&TierTarget> {
+        self.tier_targets.get(name)
+    }
+
+    /// Everything the tier mover and its garbage collector need, in one
+    /// read: targets, policies, the stripe versions of every inode that has
+    /// a policy or owns tiered stripes, and the segment logs of every volume
+    /// that has a policy or tiered epochs.
+    pub fn tier_view(&self) -> TierView {
+        let mut owners: std::collections::BTreeSet<u64> =
+            self.inodes.values().filter(|i| i.tier.is_some() && i.seg.is_none()).map(|i| i.ino).collect();
+        owners.extend(self.chunks.iter().filter(|(_, c)| c.tier.is_some()).map(|(k, _)| k.0));
+        let mut stripes: Vec<(u64, u64, StripeLoc)> = self
+            .chunks
+            .iter()
+            .filter(|(k, _)| owners.contains(&k.0))
+            .map(|(&(ino, s, version), c)| (ino, s, StripeLoc { ino, version, nodes: c.nodes.clone(), tier: c.tier.clone() }))
+            .collect();
+        stripes.sort_by_key(|(i, s, l)| (*i, *s, l.version));
+        let mut volumes: Vec<TierVolume> = self
+            .inodes
+            .values()
+            .filter(|i| i.tier.is_some() || i.seg.as_ref().is_some_and(|s| !s.tiered.is_empty()) || owners.contains(&i.ino))
+            .map(|i| TierVolume { ino: i.ino, size: i.size, policy: i.tier.clone(), layout: i.layout, seg: i.seg.clone() })
+            .collect();
+        volumes.sort_by_key(|v| v.ino);
+        TierView { targets: self.tier_targets(), volumes, stripes }
     }
 
     /// Quota check for setting file `i`'s size to `size` (growing only).
@@ -1512,6 +1886,11 @@ impl Fs {
                 return Ok(());
             }
             Op::Noop => {}
+            Op::Event { ev } => {
+                if !ev.valid() {
+                    return Err(FsError::Invalid);
+                }
+            }
             // Deterministic on every replica: only monotonic. Whether servers
             // *support* the level is checked by the leader before proposing.
             Op::SetLevel { level } => {
@@ -1717,6 +2096,16 @@ impl Fs {
             Op::CredDelete { id } => {
                 self.tenancy.credential(*id).ok_or(FsError::NotFound)?;
             }
+            Op::FsSetKeys { id, expect_gens, crypt } => {
+                let f = self.tenancy.filesystem(*id)?;
+                let have: Vec<u8> = f.crypt.iter().flat_map(|c| c.keys.iter().map(|k| k.gen)).collect();
+                if &have != expect_gens {
+                    return Err(FsError::Stale);
+                }
+                if let Some(c) = crypt {
+                    tenancy::check_crypt(c)?;
+                }
+            }
             Op::AddNode { id, url } => {
                 if url.is_empty() {
                     return Err(FsError::Invalid);
@@ -1874,6 +2263,116 @@ impl Fs {
                     return Err(FsError::Invalid);
                 }
             }
+            Op::SetRemoteBase { ino, base } => {
+                let i = self.get(*ino)?;
+                let seg = i.seg.as_ref().ok_or(FsError::Invalid)?;
+                match base {
+                    Some(b) => {
+                        let ok = (b.store.endpoint.starts_with("http://") || b.store.endpoint.starts_with("https://"))
+                            && !b.store.bucket.is_empty()
+                            && !b.manifest.is_empty()
+                            && !b.creds.is_empty()
+                            && b.size <= i.size;
+                        if !ok {
+                            return Err(FsError::Invalid);
+                        }
+                        // Only under an empty volume of its own.
+                        if !seg.epochs.is_empty() || i.origin.is_some() || seg.remote.is_some() {
+                            return Err(FsError::Busy);
+                        }
+                    }
+                    None => {
+                        seg.remote.as_ref().ok_or(FsError::NotFound)?;
+                    }
+                }
+            }
+            Op::TierTargetSet { name, target } => {
+                check_snap_name(name)?;
+                match target {
+                    Some(t) => {
+                        let scheme_ok = t.endpoint.starts_with("http://") || t.endpoint.starts_with("https://");
+                        let prefix_ok = t.prefix.is_empty() || (t.prefix.ends_with('/') && !t.prefix.starts_with('/'));
+                        if !scheme_ok || t.bucket.is_empty() || t.bucket.contains('/') || !prefix_ok {
+                            return Err(FsError::Invalid);
+                        }
+                    }
+                    None => {
+                        if !self.tier_targets.contains_key(name) {
+                            return Err(FsError::NotFound);
+                        }
+                        let used = self.inodes.values().any(|i| {
+                            i.tier.as_ref().is_some_and(|p| &p.target == name)
+                                || i.seg.as_ref().is_some_and(|s| s.tiered.iter().any(|(_, t)| &t.target == name))
+                        }) || self.chunks.values().any(|c| c.tier.as_ref().is_some_and(|t| &t.target == name));
+                        if used {
+                            return Err(FsError::Busy);
+                        }
+                    }
+                }
+            }
+            Op::TierPolicySet { ino, policy } => {
+                if self.get(*ino)?.kind != Kind::File {
+                    return Err(FsError::IsDir);
+                }
+                if let Some(p) = policy {
+                    if !self.tier_targets.contains_key(&p.target) {
+                        return Err(FsError::NotFound);
+                    }
+                    if p.release_after_secs != 0 && p.release_after_secs < p.copy_after_secs {
+                        return Err(FsError::Invalid);
+                    }
+                }
+            }
+            Op::TierCopied { units, old } => {
+                self.check_units(units.iter().map(|(u, _)| u))?;
+                for (u, r) in units {
+                    if !self.tier_targets.contains_key(&r.target) || r.key.is_empty() {
+                        return Err(FsError::Invalid);
+                    }
+                    let (cur, _) = self.unit(u)?;
+                    if cur.map(|t| &t.key) != old.as_ref() {
+                        return Err(FsError::Stale);
+                    }
+                }
+            }
+            Op::TierRelease { units } => {
+                self.check_units(units.iter().map(|(u, _)| u))?;
+                for (u, nodes) in units {
+                    let (cur, now) = self.unit(u)?;
+                    if cur.is_none() || nodes.is_empty() {
+                        return Err(FsError::Invalid);
+                    }
+                    if now != nodes.as_slice() {
+                        return Err(FsError::Stale);
+                    }
+                }
+            }
+            Op::TierRehydrate { units } => {
+                self.check_units(units.iter().map(|(u, _)| u))?;
+                for (u, nodes) in units {
+                    let (cur, now) = self.unit(u)?;
+                    if cur.is_none() {
+                        return Err(FsError::Invalid);
+                    }
+                    if !now.is_empty() {
+                        return Err(FsError::Stale);
+                    }
+                    let (width, data) = match u {
+                        TierUnit::Epoch { ino, .. } | TierUnit::Stripe { ino, .. } => {
+                            let l = self.inodes.get(ino).and_then(|i| i.layout);
+                            match (l, u) {
+                                (Some(l), _) => (l.data as usize + l.parity as usize, l.data as usize),
+                                (None, TierUnit::Stripe { ino, stripe, version }) => {
+                                    let c = &self.chunks[&(*ino, *stripe, *version)];
+                                    (nodes.len().max(c.data as usize), c.data as usize)
+                                }
+                                (None, _) => return Err(FsError::Invalid),
+                            }
+                        }
+                    };
+                    self.check_nodes(width, data, nodes)?;
+                }
+            }
             Op::MapCheckpoint { ino, ckpt, .. } => {
                 let seg = self.get(*ino)?.seg.as_ref().ok_or(FsError::Invalid)?;
                 if seg.nodes(ckpt.epoch).is_none() || ckpt.nsegs == 0 {
@@ -1919,6 +2418,13 @@ impl Fs {
             Op::FlogCreate { .. } | Op::FileWrite { .. } | Op::FilePunch { .. } | Op::FileRelocate { .. } => return self.apply_files(op),
             Op::Noop => {}
             Op::SetLevel { level } => self.level = level,
+            Op::Event { ev } => {
+                self.event_seq += 1;
+                self.events.push_back(crate::events::Event { seq: self.event_seq, ev });
+                while self.events.len() > crate::events::EVENT_CAP {
+                    self.events.pop_front();
+                }
+            }
             Op::Mkdir { parent, name, ino, mode, now } => {
                 self.inodes.insert(
                     ino,
@@ -1939,6 +2445,7 @@ impl Fs {
                         lease_gen: 0,
                         lease_holder: String::new(),
                         crypt: None,
+                        tier: None,
                     },
                 );
                 self.dirs.insert(ino, BTreeMap::new());
@@ -1966,6 +2473,7 @@ impl Fs {
                         lease_gen: 0,
                         lease_holder: String::new(),
                         crypt: None,
+                        tier: None,
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -2043,7 +2551,7 @@ impl Fs {
                     } else {
                         let key = (ino, w.stripe, w.version);
                         let old = map.insert(w.stripe, (ino, w.version));
-                        self.chunks.entry(key).or_insert(Chunk { nodes: w.nodes, data, refs: 0 }).refs += 1;
+                        self.chunks.entry(key).or_insert(Chunk { nodes: w.nodes, data, refs: 0, tier: None }).refs += 1;
                         old
                     };
                     if let Some((owner, v)) = old {
@@ -2108,6 +2616,7 @@ impl Fs {
                         posix: Posix::default(),
                         lease_gen: 0,
                         lease_holder: String::new(),
+                        tier: None,
                     },
                 );
                 self.link(parent, name, ino, now);
@@ -2136,6 +2645,7 @@ impl Fs {
                         lease_gen: 0,
                         lease_holder: String::new(),
                         crypt: self.inodes[&src].crypt.clone(),
+                        tier: None,
                     },
                 );
                 self.maps.insert(ino, snap.map);
@@ -2200,6 +2710,47 @@ impl Fs {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
                 seg.epochs.retain(|(e, _)| *e != epoch);
                 seg.sealed.retain(|(e, _)| *e != epoch);
+                // Its object (if any) is garbage now; the tier mover collects it.
+                seg.tiered.retain(|(e, _)| *e != epoch);
+            }
+            Op::TierTargetSet { name, target } => match target {
+                Some(t) => {
+                    self.tier_targets.insert(name, t);
+                }
+                None => {
+                    self.tier_targets.remove(&name);
+                }
+            },
+            Op::TierPolicySet { ino, policy } => {
+                self.inodes.get_mut(&ino).unwrap().tier = policy;
+            }
+            Op::TierCopied { units, .. } => {
+                for (u, r) in units {
+                    match u {
+                        TierUnit::Epoch { ino, epoch } => {
+                            let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
+                            seg.tiered.retain(|(e, _)| *e != epoch);
+                            seg.tiered.push((epoch, r));
+                            seg.tiered.sort_by_key(|(e, _)| *e);
+                        }
+                        TierUnit::Stripe { ino, stripe, version } => {
+                            self.chunks.get_mut(&(ino, stripe, version)).unwrap().tier = Some(r);
+                        }
+                    }
+                }
+            }
+            Op::TierRelease { units } => {
+                for (u, _) in units {
+                    self.set_unit_nodes(&u, Vec::new());
+                }
+            }
+            Op::TierRehydrate { units } => {
+                for (u, nodes) in units {
+                    self.set_unit_nodes(&u, nodes);
+                }
+            }
+            Op::SetRemoteBase { ino, base } => {
+                self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap().remote = base;
             }
             Op::UpdateEpochPlacement { ino, epoch, nodes, .. } => {
                 let seg = self.inodes.get_mut(&ino).unwrap().seg.as_mut().unwrap();
@@ -2245,13 +2796,14 @@ impl Fs {
                         lease_gen: 0,
                         lease_holder: String::new(),
                         crypt: None,
+                        tier: None,
                     },
                 );
                 self.dirs.insert(root, BTreeMap::new());
                 self.note_ino(root);
                 self.tenancy
                     .filesystems
-                    .insert(id, tenancy::Filesystem { id, name, tenant, layout, volume_layout, quota, created: now });
+                    .insert(id, tenancy::Filesystem { id, name, tenant, layout, volume_layout, quota, created: now, crypt: None });
                 self.tenancy.next_fs = self.tenancy.next_fs.max(id + 1);
             }
             Op::FsUpdate { id, name, layout, clear_layout, volume_layout, quota } => {
@@ -2286,6 +2838,9 @@ impl Fs {
             }
             Op::CredDelete { id } => {
                 self.tenancy.credentials.remove(&id);
+            }
+            Op::FsSetKeys { id, crypt, .. } => {
+                self.tenancy.filesystems.get_mut(&id).unwrap().crypt = crypt;
             }
         }
         freed
@@ -2361,6 +2916,55 @@ mod tests {
     fn run(fs: &mut Fs, op: Op) -> FsResult<Vec<FreedStripe>> {
         fs.check(&op)?;
         Ok(fs.apply(&op))
+    }
+
+    fn ev(kind: &str, msg: &str) -> Op {
+        Op::Event { ev: crate::events::NewEvent::new(crate::events::Severity::Warning, kind, "test", msg).node(3) }
+    }
+
+    #[test]
+    fn event_log_needs_its_level() {
+        let mut fs = Fs::new();
+        assert_eq!(run(&mut fs, ev("node_down", "x")), Err(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: crate::events::LEVEL_EVENTS }).unwrap();
+        run(&mut fs, ev("node_down", "x")).unwrap();
+        assert_eq!(fs.events(0, 10).1, 1);
+        // Size limits are checked deterministically at apply time.
+        assert_eq!(run(&mut fs, ev("", "x")), Err(FsError::Invalid));
+        assert_eq!(run(&mut fs, ev("k", &"m".repeat(crate::events::MAX_MESSAGE + 1))), Err(FsError::Invalid));
+        assert_eq!(Op::Event { ev: crate::events::NewEvent::new(Default::default(), "k", "s", "") }.kind_name(), "event");
+    }
+
+    #[test]
+    fn event_log_is_bounded_paged_and_snapshotted() {
+        use crate::events::EVENT_CAP;
+        let mut fs = Fs::new();
+        run(&mut fs, Op::SetLevel { level: crate::events::LEVEL_EVENTS }).unwrap();
+        for i in 0..EVENT_CAP + 5 {
+            run(&mut fs, ev("tick", &i.to_string())).unwrap();
+        }
+        let (all, last) = fs.events(0, usize::MAX);
+        assert_eq!(last, EVENT_CAP as u64 + 5);
+        assert_eq!(all.len(), EVENT_CAP);
+        assert_eq!(all[0].seq, 6, "the 5 oldest were dropped");
+        assert_eq!(all[0].ev.message, "5");
+        assert!(all.windows(2).all(|w| w[1].seq == w[0].seq + 1));
+        let (page, _) = fs.events(100, 3);
+        assert_eq!(page.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![101, 102, 103]);
+        assert!(fs.events(last, 10).0.is_empty());
+        assert!(fs.events(u64::MAX, 10).0.is_empty());
+        assert_eq!(fs.recent_events(2).iter().map(|e| e.seq).collect::<Vec<_>>(), vec![last - 1, last]);
+        // Snapshot round trip keeps the log and the sequence.
+        let snap = fs.snapshot();
+        let mut back = Fs::restore(serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap());
+        assert_eq!(back.events(0, usize::MAX), fs.events(0, usize::MAX));
+        run(&mut back, ev("after", "restore")).unwrap();
+        assert_eq!(back.events(last, 10).0[0].seq, last + 1);
+        // A snapshot from before the event log has no `events` keys.
+        let old = serde_json::to_value(Fs::new().snapshot()).unwrap();
+        assert!(old.get("events").is_none() && old.get("event_seq").is_none());
+        let restored = Fs::restore(serde_json::from_value(old).unwrap());
+        assert_eq!(restored.events(0, 10), (vec![], 0));
     }
     fn mkdir(fs: &mut Fs, parent: u64, name: &str) -> FsResult<u64> {
         let ino = fs.next_ino();
@@ -2506,7 +3110,7 @@ mod tests {
         run(&mut fs, Op::Clone { src: f, snapshot: "s1".into(), parent: ROOT, name: "clone".into(), ino: c, mode: 0o600, now: 4 })
             .unwrap();
         let cm = fs.stripe_map(c).unwrap();
-        assert_eq!(cm[0].1, StripeLoc { ino: f, version: 10, nodes: (0..6).collect() }, "clone reads the base's chunks");
+        assert_eq!(cm[0].1, StripeLoc { ino: f, version: 10, nodes: (0..6).collect(), tier: None }, "clone reads the base's chunks");
         assert_eq!(fs.get(c).unwrap().origin, Some(Origin { ino: f, snapshot: "s1".into() }));
         assert!(commit(&mut fs, c, vec![w(1, 31)]).unwrap().is_empty(), "base + s1 still use v11");
         assert_eq!(fs.stripe_map(c).unwrap()[1].1.ino, c, "rewritten stripe is owned by the clone");
@@ -2538,7 +3142,8 @@ mod tests {
         assert_eq!(Layout { data: 16, parity: 2, chunk_size: 65536 }.to_string(), "16+2");
         let ok = |d, p, cs| Layout { data: d, parity: p, chunk_size: cs }.validate().is_ok();
         assert!(ok(16, 2, 65536) && ok(16, 4, 4096) && ok(3, 2, 1 << 20) && ok(4, 2, 16384));
-        assert!(!ok(2, 2, 4096) && !ok(17, 2, 4096) && !ok(16, 1, 4096) && !ok(16, 5, 4096));
+        assert!(ok(1, 1, 4096) && ok(2, 2, 4096) && ok(16, 1, 4096), "small-cluster layouts");
+        assert!(!ok(0, 2, 4096) && !ok(17, 2, 4096) && !ok(4, 0, 4096) && !ok(16, 5, 4096));
         assert!(!ok(16, 2, 0) && !ok(16, 2, 6000) && !ok(16, 2, 2 << 20));
         let domains = |d, p| Layout { data: d, parity: p, chunk_size: 4096 }.domains_for_domain_loss();
         assert_eq!((domains(4, 2), domains(16, 2), domains(16, 4), domains(8, 2)), (3, 9, 5, 5));
@@ -2548,7 +3153,7 @@ mod tests {
     fn create_validates_its_layout_from_the_file_layout_level() {
         let mut fs = new_fs();
         run(&mut fs, Op::SetLevel { level: LEVEL_FILE_LAYOUT - 1 }).unwrap();
-        let bad = Layout { data: 40, parity: 1, chunk_size: 3 };
+        let bad = Layout { data: 40, parity: 0, chunk_size: 3 };
         let mk = |fs: &Fs, name: &str, layout| Op::Create { parent: ROOT, name: name.into(), ino: fs.next_ino(), mode: 0o644, now: 1, layout };
         // Before the level an old leader could have journaled anything: it
         // must replay exactly as before.
@@ -2697,6 +3302,121 @@ mod tests {
         assert_eq!(fs.get(f).unwrap().wal, Some(Wal { epoch: 2, nodes: vec![3, 4, 5], applied: 0 }));
         assert_eq!(run(&mut fs, Op::WalStart { ino: f, nodes: vec![77], fence: None }), Err(FsError::Invalid));
         assert_eq!(fs.wals().len(), 1);
+    }
+
+    fn target() -> TierTarget {
+        TierTarget { endpoint: "http://127.0.0.1:9000".into(), bucket: "b".into(), region: String::new(), prefix: "c1/".into(), virtual_host: false }
+    }
+    fn tref(key: &str) -> TierRef {
+        TierRef { target: "s3".into(), key: key.into(), off: 0, len: 4096, crc: 7 }
+    }
+
+    #[test]
+    fn tiering_targets_and_policies() {
+        let mut fs = new_fs();
+        let f = create(&mut fs, ROOT, "v").unwrap();
+        let set = |name: &str, t: Option<TierTarget>| Op::TierTargetSet { name: name.into(), target: t };
+        assert_eq!(run(&mut fs, set("s3", Some(target()))), Err(FsError::NotSupported), "needs LEVEL_TIERING");
+        run(&mut fs, Op::SetLevel { level: LEVEL_TIERING }).unwrap();
+        assert_eq!(run(&mut fs, set("bad/name", Some(target()))), Err(FsError::Invalid));
+        assert_eq!(run(&mut fs, set("s3", Some(TierTarget { endpoint: "ftp://x".into(), ..target() }))), Err(FsError::Invalid));
+        assert_eq!(run(&mut fs, set("s3", Some(TierTarget { prefix: "/abs/".into(), ..target() }))), Err(FsError::Invalid));
+        assert_eq!(run(&mut fs, set("s3", None)), Err(FsError::NotFound));
+        let pol = |t: &str, c, r| Op::TierPolicySet { ino: f, policy: Some(TierPolicy { target: t.into(), copy_after_secs: c, release_after_secs: r }) };
+        assert_eq!(run(&mut fs, pol("s3", 10, 20)), Err(FsError::NotFound), "unknown target");
+        run(&mut fs, set("s3", Some(target()))).unwrap();
+        assert_eq!(run(&mut fs, pol("s3", 10, 5)), Err(FsError::Invalid), "release before copy");
+        run(&mut fs, pol("s3", 10, 0)).unwrap();
+        assert_eq!(fs.get(f).unwrap().tier.as_ref().unwrap().copy_after_secs, 10);
+        assert_eq!(run(&mut fs, set("s3", None)), Err(FsError::Busy), "a policy uses it");
+        run(&mut fs, Op::TierPolicySet { ino: f, policy: None }).unwrap();
+        run(&mut fs, set("s3", None)).unwrap();
+        assert!(fs.tier_targets().is_empty());
+    }
+
+    /// Stripe versions: copy (conditional on the old key), release
+    /// (conditional on nodes), rehydrate; refs survive snapshots and clones,
+    /// and Raft snapshots.
+    #[test]
+    fn tiering_stripes() {
+        let mut fs = new_fs();
+        run(&mut fs, Op::SetLevel { level: LEVEL_TIERING }).unwrap();
+        run(&mut fs, Op::TierTargetSet { name: "s3".into(), target: Some(target()) }).unwrap();
+        let f = create(&mut fs, ROOT, "v").unwrap();
+        run(&mut fs, Op::CommitStripes { ino: f, stripes: vec![w(0, 10), w(1, 11)], size: Some(2 * 4 * 65536), now: 1, wal: None, fence: None }).unwrap();
+        let u0 = TierUnit::Stripe { ino: f, stripe: 0, version: 10 };
+        let u1 = TierUnit::Stripe { ino: f, stripe: 1, version: 11 };
+        let copied = |units: Vec<(TierUnit, TierRef)>, old: Option<&str>| Op::TierCopied { units, old: old.map(String::from) };
+        assert_eq!(run(&mut fs, copied(vec![], None)), Err(FsError::Invalid), "empty");
+        assert_eq!(run(&mut fs, copied(vec![(u0.clone(), tref("k")), (u0.clone(), tref("k"))], None)), Err(FsError::Invalid), "duplicate");
+        let gone = TierUnit::Stripe { ino: f, stripe: 0, version: 99 };
+        assert_eq!(run(&mut fs, copied(vec![(gone, tref("k"))], None)), Err(FsError::Stale), "no such version");
+        run(&mut fs, copied(vec![(u0.clone(), tref("g0")), (u1.clone(), tref("g0"))], None)).unwrap();
+        assert_eq!(run(&mut fs, copied(vec![(u0.clone(), tref("g1"))], None)), Err(FsError::Stale), "already copied");
+        assert_eq!(run(&mut fs, copied(vec![(u0.clone(), tref("g1"))], Some("zz"))), Err(FsError::Stale), "wrong old key");
+        assert_eq!(fs.stripe_map(f).unwrap()[0].1.tier, Some(tref("g0")));
+
+        // Release: nodes must match; then the map shows no nodes but the ref.
+        let all: Vec<u32> = (0..6).collect();
+        assert_eq!(run(&mut fs, Op::TierRelease { units: vec![(u0.clone(), vec![1, 2, 3, 4, 5, 0])] }), Err(FsError::Stale));
+        run(&mut fs, Op::TierRelease { units: vec![(u0.clone(), all.clone())] }).unwrap();
+        let loc = fs.stripe_map(f).unwrap()[0].1.clone();
+        assert!(loc.nodes.is_empty());
+        assert_eq!(loc.tier, Some(tref("g0")));
+        assert_eq!(run(&mut fs, Op::TierRelease { units: vec![(u0.clone(), all.clone())] }), Err(FsError::Stale), "already released");
+
+        // Compaction: move to a new object, conditional on the old key.
+        run(&mut fs, copied(vec![(u0.clone(), tref("g1"))], Some("g0"))).unwrap();
+
+        // A snapshot and a clone share the released version.
+        run(&mut fs, Op::Snapshot { ino: f, name: "s".into(), now: 2 }).unwrap();
+        let c = fs.next_ino();
+        run(&mut fs, Op::Clone { src: f, snapshot: "s".into(), parent: ROOT, name: "c".into(), ino: c, mode: 0o600, now: 3 }).unwrap();
+        assert_eq!(fs.stripe_map(c).unwrap()[0].1.tier, Some(tref("g1")));
+
+        // Raft snapshot round trip keeps refs and targets.
+        let back = Fs::restore(serde_json::from_str(&serde_json::to_string(&fs.snapshot()).unwrap()).unwrap());
+        assert_eq!(back.snapshot(), fs.snapshot());
+        assert_eq!(back.stripe_map(c).unwrap()[0].1.tier, Some(tref("g1")));
+
+        // The mover's view: f owns the stripes.
+        let view = fs.tier_view();
+        assert_eq!(view.stripes.len(), 2);
+        assert_eq!(view.targets.len(), 1);
+
+        // Rehydrate: only while released; nodes must be valid.
+        assert_eq!(run(&mut fs, Op::TierRehydrate { units: vec![(u1.clone(), all.clone())] }), Err(FsError::Stale), "not released");
+        assert_eq!(run(&mut fs, Op::TierRehydrate { units: vec![(u0.clone(), vec![0, 1, 2])] }), Err(FsError::Invalid), "wrong width");
+        run(&mut fs, Op::TierRehydrate { units: vec![(u0.clone(), all.clone())] }).unwrap();
+        assert_eq!(fs.stripe_map(f).unwrap()[0].1.nodes, all);
+        assert_eq!(run(&mut fs, Op::TierTargetSet { name: "s3".into(), target: None }), Err(FsError::Busy), "refs use it");
+    }
+
+    #[test]
+    fn tiering_epochs() {
+        let mut fs = new_fs();
+        run(&mut fs, Op::SetLevel { level: LEVEL_TIERING }).unwrap();
+        run(&mut fs, Op::TierTargetSet { name: "s3".into(), target: Some(target()) }).unwrap();
+        let f = create(&mut fs, ROOT, "v").unwrap();
+        run(&mut fs, Op::SegInit { ino: f }).unwrap();
+        let nodes: Vec<u32> = (0..6).collect();
+        run(&mut fs, Op::EpochStart { ino: f, nodes: nodes.clone(), seal: None, fence: None }).unwrap();
+        let e1 = TierUnit::Epoch { ino: f, epoch: 1 };
+        let copied = |u: &TierUnit| Op::TierCopied { units: vec![(u.clone(), tref("e1"))], old: None };
+        assert_eq!(run(&mut fs, copied(&e1)), Err(FsError::Busy), "unsealed, newest");
+        run(&mut fs, Op::EpochStart { ino: f, nodes: nodes.clone(), seal: Some((1, 9)), fence: None }).unwrap();
+        run(&mut fs, copied(&e1)).unwrap();
+        assert_eq!(run(&mut fs, copied(&TierUnit::Epoch { ino: f, epoch: 2 })), Err(FsError::Busy), "newest");
+        assert_eq!(run(&mut fs, copied(&TierUnit::Epoch { ino: f, epoch: 7 })), Err(FsError::Stale), "no such epoch");
+        run(&mut fs, Op::TierRelease { units: vec![(e1.clone(), nodes.clone())] }).unwrap();
+        let seg = fs.get(f).unwrap().seg.clone().unwrap();
+        assert_eq!(seg.nodes(1), Some(&[][..]));
+        assert_eq!(seg.tier(1), Some(&tref("e1")));
+        assert_eq!(fs.tier_view().volumes.len(), 1);
+        // Freeing the epoch drops its ref.
+        run(&mut fs, Op::EpochStart { ino: f, nodes: nodes.clone(), seal: Some((2, 3)), fence: None }).unwrap();
+        run(&mut fs, Op::EpochFree { ino: f, epoch: 1 }).unwrap();
+        assert!(fs.get(f).unwrap().seg.as_ref().unwrap().tiered.is_empty());
     }
 
     #[test]
@@ -3192,5 +3912,66 @@ mod tests {
         // Same usage after snapshot/restore.
         let back = Fs::restore(fs.snapshot());
         assert_eq!(back.dump(), fs.dump());
+    }
+
+    #[test]
+    fn fsck_understands_filesystems() {
+        let mut fs = tenancy_fs();
+        let t = new_tenant(&mut fs, "acme", Quota::default());
+        let a = new_filesystem(&mut fs, t, "vms", Quota::default()).unwrap();
+        let d = mk(&mut fs, fs_root(a), "dir", true).unwrap();
+        let f = mk(&mut fs, d, "disk", false).unwrap();
+        size(&mut fs, f, 4096).unwrap();
+        exec(&mut fs, Op::CredCreate { id: ALLOCATE_ID, tenant: t, name: "ci".into(), role: Role::User, hash: "0f".repeat(32), now: 1 }).unwrap();
+        assert_eq!(fs.fsck(), vec![], "a consistent namespace with filesystems");
+        assert_eq!(fs.path_of(f), "vms:/dir/disk");
+        assert_eq!(Fs::restore(fs.snapshot()).fsck(), vec![]);
+        // Damage: usage counter off, a filesystem's root gone, an inode past
+        // its filesystem's counter.
+        fs.tenancy.usage.get_mut(&a).unwrap().bytes += 1;
+        let kinds = |fs: &Fs| fs.fsck().into_iter().map(|p| p.kind).collect::<Vec<_>>();
+        assert_eq!(kinds(&fs), ["usage"]);
+        fs.tenancy.usage.get_mut(&a).unwrap().bytes -= 1;
+        fs.fs_next.insert(a, 2);
+        assert!(kinds(&fs).contains(&"ids".to_string()));
+        fs.fs_next.insert(a, 100);
+        fs.tenancy.filesystems.remove(&a);
+        let k = kinds(&fs);
+        assert!(k.contains(&"tenancy".to_string()), "{k:?}");
+    }
+
+    fn fs_key(gen: u8, retired: bool) -> tenancy::FsKey {
+        tenancy::FsKey { gen, provider: "file".into(), kek: format!("master-{gen}"), wrapped: "c2VjcmV0LXdyYXBwZWQ=".into(), retired }
+    }
+
+    #[test]
+    fn filesystem_keys_are_replaced_conditionally() {
+        let mut fs = tenancy_fs();
+        let a = new_filesystem(&mut fs, tenancy::DEFAULT_TENANT, "enc", Quota::default()).unwrap();
+        let crypt = |keys| Some(FsCrypt { fmt: tenancy::FS_CRYPT_FMT, keys, encrypt_new: true });
+        let set = |expect_gens: Vec<u8>, crypt| Op::FsSetKeys { id: a, expect_gens, crypt };
+        // Needs its own level, above tenancy's.
+        assert_eq!(exec(&mut fs, set(vec![], crypt(vec![fs_key(1, false)]))), Err(FsError::NotSupported));
+        run(&mut fs, Op::SetLevel { level: LEVEL_FS_KEYS }).unwrap();
+        exec(&mut fs, set(vec![], crypt(vec![fs_key(1, false)]))).unwrap();
+        // Conditional: a second writer that didn't see gen 1 loses.
+        assert_eq!(exec(&mut fs, set(vec![], crypt(vec![fs_key(2, false)]))), Err(FsError::Stale));
+        exec(&mut fs, set(vec![1], crypt(vec![fs_key(1, true), fs_key(2, false)]))).unwrap();
+        assert_eq!(fs.tenancy().filesystem(a).unwrap().crypt.as_ref().unwrap().keys.len(), 2);
+        // Malformed key sets are refused.
+        for bad in [
+            crypt(vec![]),
+            crypt(vec![fs_key(1, true)]),
+            crypt(vec![fs_key(3, false), fs_key(3, false)]),
+            crypt(vec![tenancy::FsKey { wrapped: "not base64!".into(), ..fs_key(3, false) }]),
+            Some(FsCrypt { fmt: 9, keys: vec![fs_key(3, false)], encrypt_new: false }),
+        ] {
+            assert_eq!(exec(&mut fs, set(vec![1, 2], bad.clone())), Err(FsError::Invalid), "{bad:?}");
+        }
+        let back = Fs::restore(fs.snapshot());
+        assert_eq!(back.dump(), fs.dump(), "keys survive snapshots");
+        // Deleting the filesystem drops its keys (crypto-erase of all it wrapped).
+        exec(&mut fs, Op::FsDelete { id: a }).unwrap();
+        assert!(fs.tenancy().filesystem(a).is_err());
     }
 }

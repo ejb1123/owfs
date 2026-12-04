@@ -249,6 +249,8 @@ struct Limits {
     max_cqe: u32,
     rd_atom: u8,
     init_rd_atom: u8,
+    /// Work requests per shared receive queue (0: no SRQ support).
+    max_srq_wr: u32,
 }
 
 /// One per RDMA device: shared PD; in the spinning modes, also a completion
@@ -260,6 +262,29 @@ struct Device {
     pd: *mut sys::ibv_pd,
     limits: Limits,
     thread: OnceLock<PollThread>,
+    /// Shared payload pools (client, server) and the server's shared
+    /// receive queue, created on first use and kept for the process.
+    client_pool: Mutex<Option<Arc<Pool>>>,
+    server_pool: Mutex<Option<Arc<Pool>>>,
+    srq: Mutex<Option<Arc<Srq>>>,
+}
+
+/// A shared receive queue: one ring of control-message buffers for all of
+/// a device's server connections.
+struct Srq {
+    srq: *mut sys::ibv_srq,
+    bufs: Region,
+}
+unsafe impl Send for Srq {}
+unsafe impl Sync for Srq {}
+
+impl Srq {
+    fn post(&self, i: usize) -> io::Result<()> {
+        let mut sge = sys::ibv_sge { addr: self.bufs.ptr as u64 + (i * RECV_BUF) as u64, length: RECV_BUF as u32, lkey: self.bufs.lkey() };
+        let mut wr = sys::ibv_recv_wr { wr_id: RECV_BIT | i as u64, next: null_mut(), sg_list: &mut sge, num_sge: 1 };
+        let mut bad = null_mut();
+        check(unsafe { sys::ibv_post_srq_recv(self.srq, &mut wr, &mut bad) }, "ibv_post_srq_recv")
+    }
 }
 
 /// The polling thread of a device (spinning modes).
@@ -298,6 +323,7 @@ impl Device {
             max_cqe: attr.max_cqe.max(1) as u32,
             rd_atom: attr.max_qp_rd_atom.clamp(1, 16) as u8,
             init_rd_atom: attr.max_qp_init_rd_atom.clamp(1, 16) as u8,
+            max_srq_wr: if attr.max_srq > 0 { attr.max_srq_wr.max(0) as u32 } else { 0 },
         };
         let pd = unsafe { sys::ibv_alloc_pd(ctx) };
         if pd.is_null() {
@@ -305,9 +331,64 @@ impl Device {
         }
         let name = unsafe { std::ffi::CStr::from_ptr(sys::ibv_get_device_name((*ctx).device)).to_string_lossy().into_owned() };
         tracing::info!(device = %name, "RDMA device ready");
-        let dev = Arc::new(Device { ctx, name, pd, limits, thread: OnceLock::new() });
+        let dev = Arc::new(Device {
+            ctx,
+            name,
+            pd,
+            limits,
+            thread: OnceLock::new(),
+            client_pool: Mutex::new(None),
+            server_pool: Mutex::new(None),
+            srq: Mutex::new(None),
+        });
         devs.insert(ctx as usize, dev.clone());
         Ok(dev)
+    }
+
+    /// The shared payload pool for clients or servers on this device.
+    fn shared_pool(&self, server: bool, cfg: &RdmaConfig) -> io::Result<Arc<Pool>> {
+        let slot = if server { &self.server_pool } else { &self.client_pool };
+        let mut g = slot.lock().unwrap();
+        if let Some(p) = &*g {
+            return Ok(p.clone());
+        }
+        use sys::ibv_access_flags as A;
+        let (bytes, access) = if server {
+            (cfg.server_pool_bytes, A::IBV_ACCESS_LOCAL_WRITE)
+        } else {
+            (cfg.pool_bytes, A::IBV_ACCESS_LOCAL_WRITE | A::IBV_ACCESS_REMOTE_READ | A::IBV_ACCESS_REMOTE_WRITE)
+        };
+        let p = Arc::new(Pool::new(Region::new(self, bytes, access)?));
+        tracing::info!(device = %self.name, server, mib = bytes >> 20, "RDMA payload pool registered (shared)");
+        *g = Some(p.clone());
+        Ok(p)
+    }
+
+    /// The device's shared receive queue (servers), all buffers posted.
+    fn srq(&self, cfg: &RdmaConfig) -> io::Result<Arc<Srq>> {
+        let mut g = self.srq.lock().unwrap();
+        if let Some(s) = &*g {
+            return Ok(s.clone());
+        }
+        let n = cfg.srq_depth.min(self.limits.max_srq_wr);
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "device has no shared receive queues"));
+        }
+        let mut init: sys::ibv_srq_init_attr = unsafe { std::mem::zeroed() };
+        init.attr.max_wr = n;
+        init.attr.max_sge = 1;
+        let srq = unsafe { sys::ibv_create_srq(self.pd, &mut init) };
+        if srq.is_null() {
+            return Err(os_err("ibv_create_srq"));
+        }
+        let bufs = Region::new(self, n as usize * RECV_BUF, sys::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE)?;
+        let s = Arc::new(Srq { srq, bufs });
+        for i in 0..n as usize {
+            s.post(i)?;
+        }
+        tracing::info!(device = %self.name, buffers = n, "RDMA shared receive queue ready");
+        *g = Some(s.clone());
+        Ok(s)
     }
 
     /// The device's polling thread, started on first use.
@@ -382,7 +463,12 @@ fn poll_loop(comp: *mut sys::ibv_comp_channel, comp_fd: RawFd, wake: RawFd, rx: 
         while let Ok(m) = rx.try_recv() {
             match m {
                 PollMsg::Add(c) => conns.push(c),
-                PollMsg::Remove(cq) => conns.retain(|c| c.cq as usize != cq),
+                PollMsg::Remove(cq) => {
+                    for c in conns.iter().filter(|c| c.cq as usize == cq) {
+                        while c.poll(&mut wcs) > 0 {} // flushes (shared receive queue buffers)
+                    }
+                    conns.retain(|c| c.cq as usize != cq)
+                }
             }
         }
         let mut n = 0;
@@ -602,7 +688,10 @@ struct Conn {
     stop: tokio::sync::Notify,
     cq: *mut sys::ibv_cq,
     qp: *mut sys::ibv_qp,
-    recv: Region,
+    /// This connection's receive ring, or None when it receives through
+    /// the device's shared receive queue.
+    recv: Option<Region>,
+    srq: Option<Arc<Srq>>,
     depth: usize,
     pool: Arc<Pool>,
     sq: Arc<Semaphore>,
@@ -637,6 +726,18 @@ impl Conn {
     /// QP, CQ, receive ring and payload pool on `id`'s device; all receives posted.
     fn create(id: CmId, dev: Arc<Device>, cfg: &RdmaConfig, pool_access: sys::ibv_access_flags, role: Role) -> Result<Arc<Self>, (io::Error, Option<CmId>)> {
         let depth = (cfg.recv_depth as u32).min(dev.limits.max_qp_wr).max(4);
+        let server = matches!(role, Role::Server { .. });
+        let srq = if server && cfg.srq {
+            match dev.srq(cfg) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no shared receive queue; a ring per connection");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let sq = SQ_DEPTH.min(dev.limits.max_qp_wr);
         let cqe = (sq + depth).min(dev.limits.max_cqe);
         let ctx = unsafe { (*id.id).verbs };
@@ -669,7 +770,10 @@ impl Conn {
         attr.recv_cq = cq;
         attr.qp_type = sys::ibv_qp_type::IBV_QPT_RC;
         attr.cap.max_send_wr = sq;
-        attr.cap.max_recv_wr = depth;
+        attr.cap.max_recv_wr = if srq.is_some() { 0 } else { depth };
+        if let Some(s) = &srq {
+            attr.srq = s.srq;
+        }
         attr.cap.max_send_sge = 1;
         attr.cap.max_recv_sge = 1;
         attr.cap.max_inline_data = INLINE;
@@ -688,13 +792,25 @@ impl Conn {
             destroy_own(own);
             Err((e, Some(id)))
         };
-        let recv = match Region::new(&dev, depth as usize * RECV_BUF, sys::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE) {
-            Ok(r) => r,
-            Err(e) => return undo(e, id),
+        let recv = if srq.is_some() {
+            None
+        } else {
+            match Region::new(&dev, depth as usize * RECV_BUF, sys::ibv_access_flags::IBV_ACCESS_LOCAL_WRITE) {
+                Ok(r) => Some(r),
+                Err(e) => return undo(e, id),
+            }
         };
-        let pool = match Region::new(&dev, cfg.pool_bytes, pool_access) {
-            Ok(region) => Arc::new(Pool::new(region)),
-            Err(e) => return undo(e, id),
+        let pool = if cfg.shared_pools {
+            match dev.shared_pool(server, cfg) {
+                Ok(p) => p,
+                Err(e) => return undo(e, id),
+            }
+        } else {
+            let bytes = if server { cfg.server_pool_bytes.min(cfg.pool_bytes) } else { cfg.pool_bytes };
+            match Region::new(&dev, bytes, pool_access) {
+                Ok(region) => Arc::new(Pool::new(region)),
+                Err(e) => return undo(e, id),
+            }
         };
         let conn = Arc::new(Conn {
             dev,
@@ -704,6 +820,7 @@ impl Conn {
             cq,
             qp,
             recv,
+            srq,
             depth: depth as usize,
             pool,
             sq: Arc::new(Semaphore::new(sq as usize)),
@@ -716,7 +833,7 @@ impl Conn {
             counted: AtomicBool::new(false),
             id,
         });
-        for i in 0..conn.depth {
+        for i in 0..if conn.recv.is_some() { conn.depth } else { 0 } {
             if let Err(e) = conn.post_recv(i) {
                 // Dropping the connection destroys the QP, CQ and id; the
                 // peer sees its connect request rejected.
@@ -727,7 +844,11 @@ impl Conn {
     }
 
     fn post_recv(&self, i: usize) -> io::Result<()> {
-        let mut sge = sys::ibv_sge { addr: self.recv.ptr as u64 + (i * RECV_BUF) as u64, length: RECV_BUF as u32, lkey: self.recv.lkey() };
+        if let Some(s) = &self.srq {
+            return s.post(i); // shared: always give the buffer back
+        }
+        let r = self.recv.as_ref().expect("own ring");
+        let mut sge = sys::ibv_sge { addr: r.ptr as u64 + (i * RECV_BUF) as u64, length: RECV_BUF as u32, lkey: r.lkey() };
         let mut wr = sys::ibv_recv_wr { wr_id: RECV_BIT | i as u64, next: null_mut(), sg_list: &mut sge, num_sge: 1 };
         let mut bad = null_mut();
         check(unsafe { sys::ibv_post_recv(self.qp, &mut wr, &mut bad) }, "ibv_post_recv")
@@ -863,12 +984,20 @@ impl Conn {
         for wc in &wcs[..n as usize] {
             let ok = wc.status == sys::ibv_wc_status::IBV_WC_SUCCESS;
             if wc.wr_id & RECV_BIT != 0 {
+                let i = (wc.wr_id & !RECV_BIT) as usize;
                 if !ok {
+                    if let Some(s) = &self.srq {
+                        let _ = s.post(i); // flushed from a dying QP: back to the shared queue
+                    }
                     self.fail(&wc_error(wc));
                     continue;
                 }
-                let i = (wc.wr_id & !RECV_BIT) as usize;
-                let msg = unsafe { std::slice::from_raw_parts(self.recv.ptr.add(i * RECV_BUF), (wc.byte_len as usize).min(RECV_BUF)) };
+                let base = match (&self.srq, &self.recv) {
+                    (Some(s), _) => s.bufs.ptr,
+                    (None, Some(r)) => r.ptr,
+                    (None, None) => unreachable!("a connection always has receive buffers"),
+                };
+                let msg = unsafe { std::slice::from_raw_parts(base.add(i * RECV_BUF), (wc.byte_len as usize).min(RECV_BUF)) };
                 match &self.role {
                     Role::Client { pending } => {
                         if let Some((id, status, len)) = proto::decode_response(msg) {
@@ -883,7 +1012,7 @@ impl Conn {
                         }
                     }
                 }
-                if self.alive() {
+                if self.alive() || self.srq.is_some() {
                     if let Err(e) = self.post_recv(i) {
                         self.fail(&e.to_string());
                     }
@@ -1002,6 +1131,17 @@ async fn cq_task(conn: Arc<Conn>) {
             _ = conn.stop.notified() => break,
         }
     }
+    // The QP is in the error state: requests it had already taken from the
+    // shared receive queue come back as flush completions shortly; collect
+    // them so their buffers return to the queue.
+    if conn.srq.is_some() {
+        let until = Instant::now() + Duration::from_millis(50);
+        while Instant::now() < until {
+            if conn.poll(&mut wcs) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
     drop(afd); // deregister before the channel (owned by `conn`) can close
 }
 
@@ -1039,6 +1179,10 @@ pub struct ClientConn {
     version: u16,
     max_payload: usize,
     watcher: tokio::task::JoinHandle<()>,
+    /// Connected with a tenant capability: stop taking new requests at 3/4
+    /// of its life (like TCP connections), so a fresh connection takes over
+    /// before the server closes this one at expiry.
+    retire_at: Option<std::time::Instant>,
 }
 
 impl ClientConn {
@@ -1121,11 +1265,13 @@ impl ClientConn {
             version: accept.version,
             max_payload: accept.max_payload as usize,
             watcher,
+            retire_at: crate::limits::retire_at(token),
         })
     }
 
+    /// Usable for new requests (connected, and not retired).
     pub fn alive(&self) -> bool {
-        self.conn.alive()
+        self.conn.alive() && self.retire_at.is_none_or(|t| std::time::Instant::now() < t)
     }
     pub fn version(&self) -> u16 {
         self.version
@@ -1321,6 +1467,7 @@ impl Server {
                             continue;
                         }
                     };
+                    let expires_in = limit.as_ref().map(|l| l.remaining());
                     if let Role::Server { on_request, .. } = &conn.role {
                         let (backend, rt) = (backend.clone(), rt.clone());
                         let f: OnRequest = Box::new(move |conn: &Arc<Conn>, msg: Vec<u8>| {
@@ -1352,6 +1499,18 @@ impl Server {
                         continue;
                     }
                     conn.established();
+                    if let Some(left) = expires_in {
+                        // A capability connection ends when its capability
+                        // does: QP to error, handlers aborted, the client
+                        // reconnects (TCP handshake with a fresh one).
+                        let weak = Arc::downgrade(&conn);
+                        rt.spawn(async move {
+                            tokio::time::sleep(left).await;
+                            if let Some(c) = weak.upgrade() {
+                                c.close();
+                            }
+                        });
+                    }
                     tracing::debug!(version, "RDMA connection accepted");
                     conns.0.insert(conn.id.id as usize, conn);
                 }
@@ -1384,8 +1543,9 @@ async fn handle<B: Backend>(
             crate::limits::Verdict::Allow => {}
             crate::limits::Verdict::Deny => return conn.send_msg(&proto::encode_response(id, Status::Denied, 0)).await,
             crate::limits::Verdict::Expired => {
-                // The client reconnects (TCP handshake with a fresh capability).
-                conn.send_msg(&proto::encode_response(id, Status::Denied, 0)).await?;
+                // No reply: Denied would read as a real refusal. The pending
+                // request fails as an aborted connection, which the client
+                // retries (TCP, then a fresh RDMA connection).
                 conn.close();
                 return Ok(());
             }

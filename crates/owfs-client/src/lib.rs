@@ -22,8 +22,10 @@ mod degraded;
 pub mod layouts;
 pub mod load;
 pub mod meta;
+pub mod obs;
 pub mod reduce;
 pub mod seglog;
+pub mod tier;
 
 pub use layouts::FileClients;
 
@@ -144,6 +146,9 @@ pub struct Client {
     http: reqwest::Client,
     /// Shard bytes received from chunk servers (reads), for metrics/tests.
     shard_bytes: Arc<std::sync::atomic::AtomicU64>,
+    /// Reads tiered data back from object storage (installed by the first
+    /// volume opened with this client; shared by its clones).
+    tier: Arc<RwLock<Option<Arc<tier::TierReader>>>>,
     /// Keys of the encrypted volumes this client has open, by file inode
     /// (docs/design-security.md). Shared by clones of the client.
     ciphers: Arc<RwLock<HashMap<u64, Arc<owfs_crypt::VolumeCipher>>>>,
@@ -184,7 +189,27 @@ impl Client {
             shard_bytes: Arc::default(),
             ciphers: Arc::default(),
             wire_token: Arc::default(),
+            tier: Arc::default(),
         })
+    }
+
+    /// The tier reader, if one is installed.
+    pub fn tier(&self) -> Option<Arc<tier::TierReader>> {
+        self.tier.read().unwrap().clone()
+    }
+
+    /// Install a tier reader (replacing any).
+    pub fn set_tier(&self, t: Arc<tier::TierReader>) {
+        *self.tier.write().unwrap() = Some(t);
+    }
+
+    /// Install a tier reader backed by this metadata service, unless one is
+    /// already there.
+    pub fn ensure_tier(&self, meta: &meta::MetaClient) {
+        let mut t = self.tier.write().unwrap();
+        if t.is_none() {
+            *t = Some(Arc::new(tier::TierReader::new(meta.clone())));
+        }
     }
 
     // ------------------------------------------------ encryption at rest
@@ -496,7 +521,7 @@ impl Client {
     /// Read `len` bytes of a file given its stripe map.
     pub async fn read(&self, inode: u64, map: &[(u64, StripeLoc)], len: usize) -> Result<Vec<u8>, ClientError> {
         let locs: HashMap<u64, &StripeLoc> = map.iter().map(|(s, l)| (*s, l)).collect();
-        let hole = StripeLoc { ino: inode, version: 0, nodes: vec![] };
+        let hole = StripeLoc { ino: inode, version: 0, nodes: vec![], tier: None };
         let sb = self.layout.stripe_bytes();
         let mut out = Vec::with_capacity(len);
         let mut stripe = 0u64;
@@ -510,6 +535,12 @@ impl Client {
 
     /// Fetch shards of a stripe version, stopping once `want` have arrived.
     async fn fetch_shards(&self, sid: StripeId, loc: &StripeLoc, want: usize) -> Vec<Option<Vec<u8>>> {
+        // A placement of another width belongs to a file with another
+        // layout: this client can't decode it (callers see too few shards).
+        if loc.nodes.len() != self.layout.width() {
+            tracing::warn!(ino = sid.inode, stripe = sid.stripe, shards = loc.nodes.len(), layout_width = self.layout.width(), "stripe read with a client of another layout");
+            return vec![None; self.layout.width()];
+        }
         let mut gets: FuturesUnordered<_> = loc
             .nodes
             .iter()
@@ -544,21 +575,43 @@ impl Client {
         }
         let need = self.layout.data_shards();
         let _ = inode; // chunks live under the owner inode (differs for clones)
-        let shards = self.fetch_shards(StripeId { inode: loc.ino, stripe }, loc, need).await;
-        let got = shards.iter().filter(|s| s.is_some()).count();
-        if got < need {
-            return Err(ClientError::Unreadable { stripe, got, needed: need });
-        }
-        let Some(cipher) = self.cipher(inode) else { return Ok(decode_stripe(&self.layout, shards, len)?) };
-        // Encrypted: decode whole blocks, decrypt them in one pass, then cut.
-        let whole = len.next_multiple_of(owfs_crypt::UNIT).min(self.layout.stripe_bytes());
-        let mut out = decode_stripe(&self.layout, shards, whole)?;
+        // Encrypted: decode (or fetch) whole blocks, decrypt in one pass, cut.
+        let cipher = self.cipher(inode);
+        let whole = match &cipher {
+            Some(_) => len.next_multiple_of(owfs_crypt::UNIT).min(self.layout.stripe_bytes()),
+            None => len,
+        };
+        let mut out = if let (true, Some(r)) = (loc.nodes.is_empty(), &loc.tier) {
+            // Released to an object store: only the object has it (as stored:
+            // ciphertext for an encrypted volume).
+            self.read_tiered_stripe(stripe, r, whole).await?
+        } else {
+            let shards = self.fetch_shards(StripeId { inode: loc.ino, stripe }, loc, need).await;
+            let got = shards.iter().filter(|s| s.is_some()).count();
+            if got >= need {
+                decode_stripe(&self.layout, shards, whole)?
+            } else if let Some(r) = &loc.tier {
+                // Copied to an object store as well: read it from there.
+                self.read_tiered_stripe(stripe, r, whole).await?
+            } else {
+                return Err(ClientError::Unreadable { stripe, got, needed: need });
+            }
+        };
+        let Some(cipher) = cipher else { return Ok(out) };
         let fam = owfs_crypt::Family { ino: loc.ino, stripe, version: loc.version };
         cipher
             .decrypt_blocks(owfs_crypt::gen_of_version(loc.version), fam, 0, &mut out)
             .map_err(|e| ClientError::Crypt(e.to_string()))?;
         out.truncate(len);
         Ok(out)
+    }
+
+    async fn read_tiered_stripe(&self, stripe: u64, r: &owfs_meta::fs::TierRef, len: usize) -> Result<Vec<u8>, ClientError> {
+        let Some(t) = self.tier() else {
+            tracing::warn!(stripe, key = %r.key, "stripe is tiered but this client has no tier reader");
+            return Err(ClientError::Unreadable { stripe, got: 0, needed: self.layout.data_shards() });
+        };
+        t.read_stripe(r, len).await
     }
 
     /// All `width` shards of a stripe version, regenerating missing ones from

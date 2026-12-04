@@ -748,6 +748,7 @@ async fn election(s: &MetaService) {
                 // Commit everything from earlier terms by committing an
                 // entry from ours (Raft §5.4.2).
                 let _ = s.propose(Op::Noop).await;
+                s.on_elected(req.term).await;
                 return;
             }
         }
