@@ -2,6 +2,23 @@
 
 ## 2026-12-04
 
+**Small-I/O placement and polling modes measured (poll).** A ublk-free
+client (`crates/owfs-volume/examples/polldrive.rs`, `FRONT=direct` in
+`scripts/bench-poll.sh`) and polled null_blk RAM devices as chunk stores
+(`CS_DEV=nullb`) isolate owfs's own CPU per 4 KiB I/O. Findings
+(benchmarks.md "Small I/O: placement and polling"):
+- per-CCD CPU sets for chunk servers: −15% / −32% owfs CPU per read and
+  +21% / +51% IOPS at qd16 / qd64, −10–17% CPU per write (two alternating
+  runs agree). New `OWFS_CPUS=l3:<n>` / `l3:<a>-<b>` picks L3 domains from
+  sysfs, so a unit needs no hand-written cpulist.
+- spin budget (`--spin-us`): −4 µs at qd1, +12% IOPS at qd16, +10–20% CPU per
+  I/O. Only for a dedicated core. SQPOLL: slower everywhere (−30% qd64 read).
+  IOPOLL: neutral on null_blk; real NVMe is K1 (perf).
+- on ublk the client side costs 2× the chunk side per read (67 vs 35 µs at
+  qd1); placing 8 ublk servers on 3 CCDs costs write throughput.
+Fixed on the way: chunk store v3 `--format` replayed the old index
+(old chunks back, no free space) and IOPOLL rings failed flushes (EINVAL).
+
 **Kubernetes CSI driver done (csi, design-csi.md).** `owfs-csi` passes
 csi-sanity v5.3.1: 76 of 76 run specs. The 16 not run are optional
 features: group snapshots, ModifyVolume, the attach-limit test, and one

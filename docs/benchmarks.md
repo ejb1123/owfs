@@ -411,3 +411,42 @@ What the two pairs say together:
   firmware step or the netns plan, docs/hardware.md). Here the client kernel
   work for io_uring/ublk counts with the client because it runs on the
   client's CPUs, and the NIC still loops back.
+
+## Small I/O: placement and polling (poll, 2026-12-04)
+
+`scripts/bench-poll.sh 8`: 5 chunk servers each on a 16 GiB polled null_blk
+RAM device (`CS_DEV=nullb`; no drive in the way), 1 meta, 3+2, 64K chunks,
+8 segment volumes, RDMA, 4 KiB random I/O at qd per volume. `FRONT=direct`:
+8 polldrive clients (same Session and runtime as owfs-ublk, no ublk).
+CPU = utime+stime of every owfs thread, per I/O ("owfs"), plus the whole box.
+Writes ack from the client buffer (7–9 µs at qd1), so read numbers are the
+cleaner signal; write IOPS vary ±15% run to run.
+
+**Per-CCD chunk servers** (EPYC 73F3, CCD k = CPUs 2k,2k+1,2k+16,2k+17;
+chunk server k on CCD k, clients on CCDs 5–7), two alternating runs, mean:
+
+| randread 4k ×8 | default IOPS / owfs µs/IO | per-CCD | change |
+|---|---|---|---|
+| qd1 | 108k / 74.6 | 110k / 72.2 | −3% CPU |
+| qd16 | 312k / 54.5 | 376k / 46.5 | +21% IOPS, −15% CPU |
+| qd64 | 434k / 47.7 | 655k / 32.3 | +51% IOPS, −32% CPU |
+
+randwrite owfs µs/IO −15% / −17% / −10% (qd1/16/64). Use
+`OWFS_CPUS=l3:<k>` for chunk server k.
+
+**Polling modes** (default placement, one run, Run A):
+
+| randread 4k ×8 | default | spin 50 µs | SQPOLL |
+|---|---|---|---|
+| qd1 IOPS / µs / box CPU-µs/IO | 111.5k / 71 / 112 | 118.8k / 67 / 123 | 97.4k / 82 / 149 |
+| qd16 | 310k / 412 / 63 | 348k / 367 / 70 | 323k / 396 / 75 |
+| qd64 | 496k / 1029 / 47 | 489k / 1047 / 54 | 350k / 1458 / 69 |
+
+IOPOLL (`OWFS_IO_IOPOLL=1`) on null_blk: within noise of default.
+Pinning every thread (`OWFS_PIN=1`, 3 workers) on top of per-CCD: a few µs
+less CPU at low qd, −35% write IOPS at qd64.
+
+**ublk front end** (busy box), per-CCD chunk servers + 8 ublk servers on
+CCDs 5–7: randread qd64 331k → 347k, owfs 56 → 50 µs/IO; randwrite qd16
+581k → 410k (the ublk servers are short of CPU). Per read at qd1 the ublk
+server costs 67 µs of CPU and the chunk servers 35.
