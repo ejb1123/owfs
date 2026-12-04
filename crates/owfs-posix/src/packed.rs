@@ -382,6 +382,7 @@ impl PackedFile {
     }
 
     /// The buffered data, as a striped cache of the (still empty) file.
+    #[allow(clippy::wrong_self_convention)] // drains the buffer: needs &mut
     async fn to_stripes(&mut self) -> Result<StripeCache> {
         let mut sc = StripeCache::open(self.p.meta.clone(), self.p.data.clone(), self.ino, true, self.stripe_dirty).await?;
         for (b, v) in std::mem::take(&mut self.dirty) {
