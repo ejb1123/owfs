@@ -56,6 +56,16 @@ impl Cluster {
         let _ = (&mut self.servers[i].1).await;
     }
 
+    /// Restart chunk server `i` on its old address with its old drive.
+    async fn restart(&mut self, i: usize) {
+        let addr = self.servers[i].0.trim_start_matches("http://").to_string();
+        let img = self.dir.path().join(format!("cs{i}.img"));
+        let io = IoEngine::start(FileDevice::open_with_wait(&img, Duration::from_secs(5)).unwrap(), IoOptions::default()).unwrap();
+        let store = ChunkStore::open(io).await.unwrap();
+        let l = tokio::net::TcpListener::bind(&addr).await.unwrap();
+        self.servers[i].1 = tokio::spawn(async move { owfs_chunkserver::serve(l, store, None).await.unwrap() });
+    }
+
     /// Start a brand-new chunk server and register it.
     async fn add(&mut self) -> u32 {
         let i = self.servers.len();
@@ -70,7 +80,7 @@ impl Cluster {
     }
 
     async fn manager(&self) -> Manager {
-        let cfg = ManagerConfig { down_out: Duration::ZERO, orphan_grace: Duration::ZERO, max_moves: 1000 };
+        let cfg = ManagerConfig { down_out: Duration::ZERO, orphan_grace: Duration::ZERO, max_moves: 1000, ..Default::default() };
         Manager::connect(&self.meta_url, cfg).await.unwrap()
     }
 
@@ -491,4 +501,284 @@ async fn rebalances_segment_epochs_and_scrubs_stale_copies() {
         c.kill(i).await;
     }
     assert_eq!(open(false).await.read(0, 4 << 20).await.unwrap(), image);
+}
+
+/// Moving an epoch shard must never drop a segment it couldn't rebuild.
+/// The last segment of every sealed epoch has lost the two shards outside
+/// the crowded server, so it decodes only with all three left, including
+/// the one rebalance moves. Before: the move rebuilt up to the segment
+/// before, switched the placement and deleted the source copies up to the
+/// sealed end, leaving that segment with k-1 shards (data loss; the D1
+/// eject failure at "epoch 30 segment 256" is the same shape).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn epoch_moves_never_drop_a_segment_they_could_not_rebuild() {
+    use owfs_client::seglog::SegVolume;
+    let mut c = Cluster::start(6).await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "segvol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.seg_init(ino).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(4 << 20), ..Default::default() }).await.unwrap();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    for r in 0..3u64 {
+        let mut w = SegVolume::open(c.meta(), data_client(&meta.config().await.unwrap()).unwrap(), ino).await.unwrap();
+        w.reload(true).await.unwrap();
+        w.write(r << 20, &sample(1 << 20)).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    // Two servers of three nodes; then three more nodes as a third.
+    for _ in 0..3 {
+        c.add().await;
+    }
+    let server = |n: u32| format!("server-{}", n / 3);
+    for id in 0..9u32 {
+        meta.set_node_domain(id, &server(id)).await.unwrap();
+    }
+    let seg = meta.inode(ino).await.unwrap().seg.unwrap();
+    let newest = seg.epochs.last().unwrap().0;
+    let chunk = |e: u64, s: u64, i: usize| ChunkId { stripe: StripeId { inode: ino, stripe: owfs_meta::fs::SEG_STRIPE | e }, version: s, index: i as u8 };
+    let mut damaged = Vec::new();
+    for (e, nodes) in seg.epochs.iter().filter(|(e, _)| *e != newest) {
+        let Some(last) = seg.sealed(*e) else { continue };
+        let counts = nodes.iter().fold(std::collections::HashMap::new(), |mut m, &n| {
+            *m.entry(server(n)).or_insert(0) += 1;
+            m
+        });
+        // Crowded: more shards than m = 2 on one server (rebalance moves one
+        // of those). Drop exactly m = 2 shards elsewhere: k are left, so the
+        // segment decodes only with the one being moved.
+        let Some((crowded, _)) = counts.iter().max_by_key(|(_, &c)| c).filter(|(_, &c)| c > 2) else { continue };
+        let others: Vec<usize> = nodes.iter().enumerate().filter(|(_, &n)| &server(n) != crowded).map(|(i, _)| i).take(2).collect();
+        for &i in &others {
+            dc.delete_shard(nodes[i], &chunk(*e, last, i)).await;
+        }
+        damaged.push((*e, last));
+    }
+    assert!(!damaged.is_empty(), "some sealed epoch is crowded onto one server");
+
+    let k = meta.config().await.unwrap().layout.data as usize;
+    let mut m = c.manager().await;
+    m.rebalance_pass().await.unwrap();
+    let seg = meta.inode(ino).await.unwrap().seg.unwrap();
+    // A client that knows the nodes added since (moves land on them).
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    for (e, last) in damaged {
+        let nodes = seg.nodes(e).unwrap();
+        let mut present = 0;
+        for (i, &n) in nodes.iter().enumerate() {
+            if dc.get_raw(n, &chunk(e, last, i)).await.is_some() {
+                present += 1;
+            }
+        }
+        assert!(present >= k, "epoch {e} segment {last}: {present} shards left on {nodes:?} (needs {k})");
+    }
+}
+
+/// Shards a node missed while briefly down, and the empty position of the
+/// degraded epoch the writer opens while it still avoids that node, are
+/// rebuilt by repair (chaos durability 1d: before, repair only looked at
+/// out nodes, so after one short outage two more failures lost the
+/// volume: "map checkpoint segment unreadable").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_fills_holes_left_by_a_brief_outage() {
+    use owfs_client::seglog::SegVolume;
+    let mut c = Cluster::start(6).await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "segvol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.seg_init(ino).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(1 << 20), ..Default::default() }).await.unwrap();
+    let url = c.meta_url.clone();
+    let open = |writer: bool| {
+        let meta = MetaClient::new(&url).unwrap();
+        async move {
+            let dc = data_client(&meta.config().await.unwrap()).unwrap();
+            let mut v = SegVolume::open(meta, dc, ino).await.unwrap();
+            if writer {
+                v.reload(true).await.unwrap();
+            }
+            v
+        }
+    };
+    let block = |b: u8| vec![b; 4096];
+    let w = open(true).await;
+    w.write(0, &block(1)).await.unwrap();
+    w.flush().await.unwrap();
+    c.kill(5).await; // node 5 misses the next segment (acknowledged at k + 1)
+    w.write(4096, &block(2)).await.unwrap();
+    w.flush().await.unwrap();
+    c.restart(5).await; // back, but the writer still avoids it: degraded epoch
+    w.write(8192, &block(3)).await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+
+    // Idle volume: its newest epoch is repaired at once (under the write
+    // lease, once the dropped writer's lease is gone: up to its TTL).
+    let cfg = ManagerConfig { down_out: Duration::ZERO, orphan_grace: Duration::ZERO, newest_idle: Duration::ZERO, ..Default::default() };
+    let mut m = Manager::connect(&c.meta_url, cfg).await.unwrap();
+    m.health_pass().await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut fixed = 0u64;
+    loop {
+        let r = m.repair_pass().await.unwrap();
+        assert_eq!(r.stuck, 0, "{r:?}");
+        fixed += r.segment_holes + r.epochs_repaired as u64;
+        let seg = meta.inode(ino).await.unwrap().seg.unwrap();
+        if r.segment_holes == 0 && r.epochs_repaired == 0 && seg.epochs.iter().all(|(_, n)| !n.contains(&NO_NODE)) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "not repaired: {r:?} {:?}", seg.epochs);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(fixed > 0, "there were holes to fill");
+
+    // Two more failures (m = 2): everything still reads.
+    c.kill(0).await;
+    c.kill(1).await;
+    let v = open(false).await;
+    let got = v.read(0, 3 * 4096).await.expect("volume readable after two more failures");
+    assert_eq!(got, [block(1), block(2), block(3)].concat());
+}
+
+/// Groups (stripes and segment epochs) with exactly one / two or more
+/// shards on `dead` nodes.
+async fn exposure(c: &Cluster, dead: &[u32]) -> (usize, usize) {
+    let lost = |nodes: &[u32]| nodes.iter().filter(|n| dead.contains(n)).count();
+    let mut out = (0, 0);
+    let mut add = |l: usize| match l {
+        0 => {}
+        1 => out.0 += 1,
+        _ => out.1 += 1,
+    };
+    for (_, _, l) in c.meta().all_stripes().await.unwrap() {
+        add(lost(&l.nodes));
+    }
+    for (_, s) in c.meta().seglogs().await.unwrap() {
+        for (_, nodes) in &s.epochs {
+            add(lost(nodes));
+        }
+    }
+    out
+}
+
+/// Two nodes go out at once: stripes that lost two shards (one failure
+/// from data loss at m = 2) are all repaired before any that lost one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repairs_most_exposed_stripes_first() {
+    let mut c = Cluster::start(8).await;
+    let data = sample(6_000_000); // ~92 stripes of 64 KiB over 8 nodes
+    let ino = c.write_file("f", &data, WriteQuorum::All).await;
+    let (a, b) = (2u32, 5u32);
+    let (one0, two0) = exposure(&c, &[a, b]).await;
+    assert!(one0 > 0 && two0 > 0, "both kinds present: {one0} {two0}");
+    c.kill(a as usize).await;
+    c.kill(b as usize).await;
+    let meta = c.meta();
+    meta.set_node_state(a, NodeState::Out).await.unwrap();
+    meta.set_node_state(b, NodeState::Out).await.unwrap();
+
+    let cfg = ManagerConfig {
+        down_out: Duration::ZERO,
+        orphan_grace: Duration::ZERO,
+        repair_parallel: 1,
+        // Slow enough to watch: ~16 KiB shards at 2 MiB/s.
+        rebuild_rate: 2 << 20,
+        ..Default::default()
+    };
+    let mut m = Manager::connect(&c.meta_url, cfg).await.unwrap();
+    let pass = tokio::spawn(async move { m.repair_pass().await.unwrap() });
+    let mut checks = 0;
+    while !pass.is_finished() {
+        let (one, two) = exposure(&c, &[a, b]).await;
+        assert!(one == one0 || two == 0, "a 1-lost stripe was repaired while {two} 2-lost remained");
+        checks += 1;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let r = pass.await.unwrap();
+    assert!(checks > 3, "watched the pass");
+    assert_eq!(r.stripes_repaired, one0 + two0, "{r:?}");
+    assert_eq!(exposure(&c, &[a, b]).await, (0, 0));
+    // Fully protected again: two more failures are survivable.
+    c.kill(0).await;
+    c.kill(7).await;
+    assert_eq!(c.read_file(ino, data.len() as u64).await, data);
+}
+
+/// A segment epoch that lost two shards gets both rebuilt in one pass (one
+/// read of each segment), on two different nodes, and stays readable after
+/// two further failures.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebuilds_two_lost_shards_of_an_epoch_at_once() {
+    use owfs_client::seglog::SegVolume;
+    let mut c = Cluster::start(10).await;
+    let meta = c.meta();
+    let ino = meta.create(ROOT, "segvol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.seg_init(ino).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(8 << 20), ..Default::default() }).await.unwrap();
+    let meta_url = c.meta_url.clone();
+    let open = |writer: bool| {
+        let url = meta_url.clone();
+        async move {
+            let meta = MetaClient::new(&url).unwrap();
+            let dc = data_client(&meta.config().await.unwrap()).unwrap();
+            let mut v = SegVolume::open(meta, dc, ino).await.unwrap();
+            if writer {
+                v.reload(true).await.unwrap();
+            }
+            v
+        }
+    };
+    let a = sample(6 << 20);
+    let w = open(true).await;
+    w.write(0, &a).await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+    let w = open(true).await; // seals the first writer's epochs
+    w.write(7 << 20, &sample(4096)).await.unwrap();
+    w.flush().await.unwrap();
+    drop(w);
+
+    let seg = meta.seglogs().await.unwrap().into_iter().find(|(i, _)| *i == ino).unwrap().1;
+    let (e1, first) = seg.epochs[0].clone();
+    assert!(seg.sealed(e1).is_some_and(|n| n > 1), "{seg:?}");
+    let (x, y) = (first[0], first[4]);
+    c.kill(x as usize).await;
+    c.kill(y as usize).await;
+    meta.set_node_state(x, NodeState::Out).await.unwrap();
+    meta.set_node_state(y, NodeState::Out).await.unwrap();
+    let mut m = c.manager().await;
+    let r = m.repair_pass().await.unwrap();
+    assert!(r.epochs_repaired >= 1 && r.stuck == 0, "{r:?}");
+    let now = meta.inode(ino).await.unwrap().seg.unwrap();
+    let nodes = now.nodes(e1).unwrap().to_vec();
+    assert!(!nodes.contains(&x) && !nodes.contains(&y), "{nodes:?}");
+    assert_ne!(nodes[0], nodes[4], "two targets");
+    assert_eq!(m.repair_pass().await.unwrap().epochs_repaired, 0, "idempotent");
+
+    for &n in first.iter().filter(|&&n| n != x && n != y).take(2) {
+        c.kill(n as usize).await;
+    }
+    let len = a.len() as u64;
+    assert_eq!(open(false).await.read(0, len).await.unwrap(), a);
+}
+
+/// Dead hosts (connections that never answer, no RST) are probed in
+/// parallel: four of them go Down in about one probe timeout, not four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hung_nodes_go_down_together() {
+    let c = Cluster::start(6).await;
+    let mut hung = Vec::new();
+    for _ in 0..4 {
+        // Bound and listening (the kernel completes the handshake) but never
+        // accepted or answered.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = c.meta().add_node(&format!("http://{}", l.local_addr().unwrap())).await.unwrap().id;
+        hung.push((l, id));
+    }
+    let mut m = c.manager().await;
+    let t = std::time::Instant::now();
+    let changes = m.health_pass().await.unwrap();
+    let el = t.elapsed();
+    for (_, id) in &hung {
+        assert!(changes.contains(&(*id, NodeState::Down)), "{changes:?}");
+    }
+    assert!(el < Duration::from_millis(3500), "health pass took {el:?} for 4 hung nodes");
 }

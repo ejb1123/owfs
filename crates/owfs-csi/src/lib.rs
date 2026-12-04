@@ -6,6 +6,7 @@ pub mod common;
 pub mod controller;
 pub mod identity;
 pub mod names;
+pub mod nbd;
 pub mod node;
 pub mod server;
 pub mod store;

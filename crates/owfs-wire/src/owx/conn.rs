@@ -6,7 +6,13 @@
 //! Selective repeat (docs/design-afxdp.md): cumulative ack + 32-frame SACK
 //! bitmap; a hole with `dup_thresh` SACKed frames above it is retransmitted at
 //! once (fast retransmit), anything else on RTO (RFC 6298 estimator, Karn's
-//! rule, exponential backoff). Window in frames: AIMD (start `init_cwnd`,
+//! rule, exponential backoff). A timeout resends only the oldest frame and
+//! waits for the next ack to tell a real loss from a late one (F-RTO, RFC
+//! 5682, SACK variant): if frames sent before the timeout and never resent
+//! are acknowledged, the timeout was spurious (the peer or the path stalled)
+//! and the congestion window comes back, the RTO grows to cover the delay
+//! seen (Eifel response, RFC 4015) and nothing else is resent; otherwise
+//! every unacknowledged frame of before the timeout is resent. Window in frames: AIMD (start `init_cwnd`,
 //! +1 per round trip, halved once per loss episode), capped by the peer's
 //! advertised `win`. Acks ride on reverse DATA; otherwise a pure ACK goes
 //! after `ack_every` frames, after `ack_delay_us`, or at once on anything out
@@ -53,6 +59,8 @@ pub struct Stats {
     pub retransmits: u64,
     pub fast_retransmits: u64,
     pub timeouts: u64,
+    /// Timeouts found spurious (F-RTO) and undone.
+    pub spurious_timeouts: u64,
     pub acks_sent: u64,
     pub data_received: u64,
     pub duplicates: u64,
@@ -73,6 +81,18 @@ struct Sent {
     lost: bool,
 }
 
+/// A timeout waiting for the next ack to show whether it was spurious.
+struct Frto {
+    /// `next_seq` at the first timeout: frames before it were in flight.
+    mark: u32,
+    /// When the oldest frame was first sent (before resending it).
+    first_sent: u64,
+    /// Congestion state to restore if the timeout was spurious.
+    cwnd: u32,
+    cwnd_acc: u32,
+    recover: Option<u32>,
+}
+
 pub struct Conn {
     cfg: Config,
     conn: u32,
@@ -91,6 +111,7 @@ pub struct Conn {
     rto: u64,
     backoff: u32,
     rto_deadline: Option<u64>,
+    frto: Option<Frto>,
     retx: VecDeque<u32>,
     /// The persist timer fired while the peer's window was shut: one probe
     /// frame may go.
@@ -130,6 +151,7 @@ impl Conn {
             rto,
             backoff: 0,
             rto_deadline: None,
+            frto: None,
             retx: VecDeque::new(),
             probe: false,
             rcv_next: peer_isn,
@@ -213,17 +235,19 @@ impl Conn {
                 return;
             }
             self.stats.timeouts += 1;
-            // Everything not SACKed is presumed lost.
-            let una = self.una;
-            for (i, s) in self.inflight.iter_mut().enumerate() {
-                if !s.sacked && !s.lost {
-                    s.lost = true;
-                    self.retx.push_back(una.wrapping_add(i as u32));
-                }
+            // Resend only the oldest frame; the next ack decides about the
+            // rest (on_ack). A repeated timeout keeps the first one's state.
+            let head = &mut self.inflight[0];
+            if self.frto.is_none() {
+                self.frto = Some(Frto { mark: self.next_seq, first_sent: head.sent_at, cwnd: self.cwnd, cwnd_acc: self.cwnd_acc, recover: self.recover });
+                self.cwnd = (self.cwnd / 2).max(2);
+                self.cwnd_acc = 0;
+                self.recover = Some(self.next_seq);
             }
-            self.cwnd = (self.cwnd / 2).max(2);
-            self.cwnd_acc = 0;
-            self.recover = Some(self.next_seq);
+            if !head.lost {
+                head.lost = true;
+                self.retx.push_back(self.una);
+            }
             self.backoff = (self.backoff + 1).min(16);
             self.rto_deadline = Some(now + self.current_rto());
         }
@@ -343,20 +367,26 @@ impl Conn {
         bits
     }
 
-    fn current_rto(&self) -> u64 {
+    pub(crate) fn current_rto(&self) -> u64 {
         (self.rto << self.backoff).min(self.cfg.max_rto_us)
     }
 
     fn on_ack(&mut self, ack: u32, sack: u32, win: u16, now: u64) {
         self.peer_win = win as u32;
+        // F-RTO: frames sent before the timeout, never resent, newly acked.
+        let mut late_originals = false;
+        let progress = seq_lt(self.una, ack) && !seq_lt(self.next_seq, ack);
         // Cumulative part: only acks in (una, next_seq] move anything.
-        if seq_lt(self.una, ack) && !seq_lt(self.next_seq, ack) {
+        if progress {
             let n = ack.wrapping_sub(self.una);
             let mut sample = None;
-            for _ in 0..n {
+            for i in 0..n {
                 let s = self.inflight.pop_front().expect("in flight");
                 if !s.retransmitted {
                     sample = Some(now.saturating_sub(s.sent_at)); // Karn: never from retransmissions
+                    if !s.sacked && self.frto.as_ref().is_some_and(|f| seq_lt(self.una.wrapping_add(i), f.mark)) {
+                        late_originals = true;
+                    }
                 }
             }
             self.una = ack;
@@ -382,12 +412,34 @@ impl Conn {
         // Selective part: frame ack + 1 + i arrived.
         if sack != 0 && !seq_lt(ack, self.una) {
             let base = ack.wrapping_sub(self.una) as usize + 1;
+            let (una, mark) = (self.una, self.frto.as_ref().map(|f| f.mark));
             for i in 0..32usize {
                 if sack & (1 << i) != 0 {
                     if let Some(s) = self.inflight.get_mut(base + i) {
+                        if !s.sacked && !s.retransmitted && mark.is_some_and(|m| seq_lt(una.wrapping_add((base + i) as u32), m)) {
+                            late_originals = true;
+                        }
                         s.sacked = true;
                     }
                 }
+            }
+        }
+        if let Some(f) = self.frto.take() {
+            if late_originals {
+                self.undo_timeout(f, now);
+            } else if progress {
+                // Only the resent frame came back: the rest of what was in
+                // flight at the timeout is lost too.
+                let una = self.una;
+                for (i, s) in self.inflight.iter_mut().enumerate() {
+                    let seq = una.wrapping_add(i as u32);
+                    if seq_lt(seq, f.mark) && !s.sacked && !s.lost && !s.retransmitted {
+                        s.lost = true;
+                        self.retx.push_back(seq);
+                    }
+                }
+            } else {
+                self.frto = Some(f); // no news yet
             }
         }
         // A hole with dup_thresh SACKed frames above it is lost.
@@ -413,6 +465,24 @@ impl Conn {
         }
     }
 
+    /// The timeout was spurious: the frames were late, not lost.
+    fn undo_timeout(&mut self, f: Frto, now: u64) {
+        self.stats.spurious_timeouts += 1;
+        self.cwnd = f.cwnd;
+        self.cwnd_acc = f.cwnd_acc;
+        self.recover = f.recover;
+        self.backoff = 0;
+        // Eifel response: the estimator must cover the delay just seen.
+        let r = now.saturating_sub(f.first_sent);
+        let srtt = self.srtt.unwrap_or(r).max(r);
+        self.srtt = Some(srtt);
+        self.rttvar = self.rttvar.max(r / 2);
+        self.rto = (srtt + 4 * self.rttvar).clamp(self.cfg.min_rto_us, self.cfg.max_rto_us);
+        if !self.inflight.is_empty() {
+            self.rto_deadline = Some(now + self.current_rto());
+        }
+    }
+
     fn rtt_sample(&mut self, r: u64) {
         match self.srtt {
             None => {
@@ -427,6 +497,20 @@ impl Conn {
         self.rto = (self.srtt.unwrap() + 4 * self.rttvar).clamp(self.cfg.min_rto_us, self.cfg.max_rto_us);
     }
 
+    /// The next in-order frame: onto the message being reassembled.
+    fn append(&mut self, payload: &[u8], end: bool) {
+        self.rcv_next = self.rcv_next.wrapping_add(1);
+        self.cur.extend_from_slice(payload);
+        self.cur_frames += 1;
+        if end {
+            let m = std::mem::take(&mut self.cur);
+            self.delivered.push_back((m, self.cur_frames));
+            self.undelivered_frames += self.cur_frames;
+            self.cur_frames = 0;
+            self.stats.messages_received += 1;
+        }
+    }
+
     fn on_data(&mut self, seq: u32, end: bool, payload: &[u8], now: u64) {
         if seq_lt(seq, self.rcv_next) {
             self.stats.duplicates += 1;
@@ -439,36 +523,34 @@ impl Conn {
             self.ack_now = true;
             return;
         }
-        if self.ooo.len() <= off {
-            self.ooo.resize_with(off + 1, || None);
-        }
-        if self.ooo[off].is_some() {
-            self.stats.duplicates += 1;
-            self.ack_now = true;
-            return;
-        }
-        self.stats.data_received += 1;
-        self.ooo[off] = Some((payload.to_vec(), end));
-        if off != 0 {
-            self.ack_now = true; // out of order: SACK it right away
-        }
-        let mut advanced = 0;
-        while let Some(Some(_)) = self.ooo.front() {
-            let (p, end) = self.ooo.pop_front().unwrap().unwrap();
-            self.rcv_next = self.rcv_next.wrapping_add(1);
-            advanced += 1;
-            self.cur.extend_from_slice(&p);
-            self.cur_frames += 1;
-            if end {
-                let m = std::mem::take(&mut self.cur);
-                self.delivered.push_back((m, self.cur_frames));
-                self.undelivered_frames += self.cur_frames;
-                self.cur_frames = 0;
-                self.stats.messages_received += 1;
+        if off == 0 && self.ooo.is_empty() {
+            // In order with nothing buffered after it (the common case):
+            // straight into the message, no copy into `ooo`.
+            self.stats.data_received += 1;
+            self.append(payload, end);
+        } else {
+            if self.ooo.len() <= off {
+                self.ooo.resize_with(off + 1, || None);
             }
-        }
-        if advanced > 1 {
-            self.ack_now = true; // a hole was filled: let the sender leave recovery
+            if self.ooo[off].is_some() {
+                self.stats.duplicates += 1;
+                self.ack_now = true;
+                return;
+            }
+            self.stats.data_received += 1;
+            self.ooo[off] = Some((payload.to_vec(), end));
+            if off != 0 {
+                self.ack_now = true; // out of order: SACK it right away
+            }
+            let mut advanced = 0;
+            while let Some(Some(_)) = self.ooo.front() {
+                let (p, end) = self.ooo.pop_front().unwrap().unwrap();
+                self.append(&p, end);
+                advanced += 1;
+            }
+            if advanced > 1 {
+                self.ack_now = true; // a hole was filled: let the sender leave recovery
+            }
         }
         self.ack_pending += 1;
         if self.ack_deadline.is_none() {

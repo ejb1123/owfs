@@ -415,6 +415,115 @@ on every path, so the limit there is owfs itself: a 4 KiB read fetches whole
 64 KiB chunks, and random 4 KiB writes rewrite whole stripes. Fixes: partial
 chunk reads, then 4 KiB redirect-on-write placement (roadmap #7).
 
+## Failure detection and rerouting (W4, 2026-12-03, branch resil)
+
+`crates/owfs-manager/examples/failbench.rs`: in-process cluster (6 chunk
+servers on tmpfs, 3+2, one metadata server), every chunk server behind a
+TCP proxy; one segment volume, qd 16; after 2 s the node holding the most
+shards fails; manager health passes every 2 s (the daemon default).
+`refuse` = the process died (connection refused); `blackhole` = the host
+died or left the network (nothing answers, no RST). Shared server, so the
+throughput numbers are rough; the stall times are the point.
+
+| Fault | Job | Worst single op after the fault | Throughput before → after | Manager marks Down |
+|---|---|---|---|---|
+| refuse | random 4k read | 0.06 s | 216k → 103k IOPS (degraded) | 0.02 s |
+| refuse | synced 4k write | 0.55 s | 3.1k → 2.2k IOPS | 0.02 s |
+| blackhole | random 4k read | 20 s | 191k → 8 IOPS for the next 25 s | 2.0 s |
+| blackhole | synced 4k write | 80 s | 2.3k → 0 for ~80 s, then 1.8k | 2.0 s |
+
+A dead host costs a 10 s wire timeout per request; a degraded segment read
+pays it twice (range read, then a whole-segment read that asks the dead
+node again), and segment sessions never learn that the manager marked the
+node Down. Proposed fixes (wire circuit breaker, skip the failed shard,
+refresh node states in sessions) are on the coordination board; the
+manager's health probes now run in parallel (a dead 12-drive server took
+24 s to mark Down, now one probe timeout).
+
+**After perf's wire timeouts + circuit breaker** (phase2 31fbb1c, resil
+5cf6ab2, same bench, 4 GiB drives, exclusive, 2026-12-04):
+
+| Fault | Job | Worst op (W4 → now) | Errors | Throughput 25 s after |
+|---|---|---|---|---|
+| blackhole | random 4k read | 20 s → **3.0 s** | 0 | 443k of 768k IOPS (degraded) |
+| blackhole | synced 4k write | 80 s → **10.0 s** | 0 | 3.1k of 13.6k IOPS |
+| refuse | random 4k read | 0.06 s → 0.01 s | 0 | 191k of 683k (degraded) |
+| refuse | synced 4k write | 0.55 s → 0.19 s | 0 | 11.6k of 13.6k |
+
+Reads meet the 5 s target. Writes to a dead host still wait one request
+timeout (10 s): a segment write waits for every shard, not just the
+k + 1 quorum. And 25 s after the fault the writer runs at a quarter of
+its rate: every 15 s its avoid entry for the dead node expires and new
+epochs try it again, because sessions don't learn the manager's Down
+state. Both are on the seglog write path (proposals to @reduce).
+
+An earlier run with 1 GiB chunk-server drives showed synced writes
+hanging 60 s and failing (16 errors) even for `refuse`: synced 4k writes
+are whole segments, at 13k/s the drives live on the cleaner, and with a
+node gone the survivors ran out of space (4 GiB drives: 0.17–0.32 s, 0
+errors, three runs). The writer then retries for the full write patience
+instead of failing fast with ENOSPC.
+
+## Rebuild, degraded reads, metadata op rate (2026-12-03, branch resil)
+
+In-process cluster on the dev server, drives in /dev/shm, release build,
+exclusive lock, baseline (phase2 cce400c) and resil back to back.
+`examples/rebuildbench.rs`: 9 chunk servers, 3+2 segment volume of 2 GiB,
+64 KiB chunks; nodes killed by aborting their listener (connection refused).
+
+| Phase | phase2 cce400c | resil |
+|---|---|---|
+| healthy seq read 512k qd32 | 3653 MiB/s | 3600 MiB/s |
+| healthy rand read 4k qd64 | 156k IOPS, p99 1.1 ms | 149k IOPS, p99 1.2 ms |
+| 1 node down: seq read 512k qd32 | 757 MiB/s | 696 MiB/s |
+| 1 node down: rand read 4k qd64 | 18.9k IOPS, p99 19 ms | 18.0k IOPS, p99 20 ms |
+| 1 node down: rand write 4k qd64 | 158k IOPS | 165k IOPS |
+| rebuild of 1 node, idle (30 epochs, ~470 MiB) | 9.50 s, 51 MiB/s | 6.77 s, 69 MiB/s |
+| second node rebuilt under rand-read load | **aborts** (`NotFound`: epoch freed by the cleaner mid-pass) | 16.9 s, 58 MiB/s, readers 32.6k IOPS |
+
+- Rebuild is 1.4× faster with the defaults (4 groups, 8 segments in
+  flight, k-survivor reads, load-spread targets). The data here is small
+  (one 2 GiB volume, RAM drives), so per-epoch overhead dominates: the gain
+  on real drives with more data per node should be larger. Not yet
+  measured there.
+- The old repair pass aborted on the first epoch the cleaner had freed;
+  resil treats it like ESTALE (94ffe85).
+- **Degraded reads are the weak spot, not rebuild:** one node down cuts
+  4k random reads 8× (156k → 19k IOPS, p99 1 ms → 20 ms) and sequential
+  reads 5×, on both trees and still on phase2 a717a62 (17k). phase2 cce400c reads a whole segment to recover
+  a missing block; readpath e755ca2 (not yet on phase2) range-reads only
+  the needed rows of k other shards. Rerun against it once merged.
+- Two more nodes at once (4 of 9 down at 3+2, 50 groups 2-lost, rerun
+  on resil fa6e6bc): 92 epochs (~1.4 GiB) rebuilt in 21.4 s, 65 MiB/s.
+  The first try reported 88 groups stuck: the bench's drives were sized
+  for 9 nodes and the 5 survivors ran out of space (fixed in the bench).
+  One group was reported stuck once; a rerun with logging had none and no
+  warnings (not reproduced).
+- **Gap found: the newest epoch of a volume is never repaired** (the
+  writer may still append to it). Every phase leaves one group behind;
+  after the two-node failure it is 2-lost, and on an idle volume nothing
+  opens a newer epoch, so it stays one failure from loss indefinitely.
+  Proposal to @reduce on the board (fence the writer by starting a new
+  empty epoch, then repair the old newest like any sealed epoch).
+
+`examples/metabench.rs` (metadata service alone, journals in /dev/shm,
+64 concurrent clients, then 1; ops/s):
+
+| Op | 1 replica qd64 | 3 replicas qd64 | 1 replica qd1 (p50) | 3 replicas qd1 (p50) |
+|---|---|---|---|---|
+| create | 17.7k | 17.5k | 6.6k (140 µs) | 3.2k (301 µs) |
+| lookup | 45.7k | 46.0k | 16.8k (58 µs) | 16.4k (59 µs) |
+| getattr | 48.4k | 48.5k | 16.5k (59 µs) | 16.6k (59 µs) |
+| lease acquire | 52.5k | 54.0k | 13.6k (70 µs) | 13.4k (72 µs) |
+| epoch start | 10.3k | 7.8k | 1.3k (763 µs) | 1.1k (899 µs) |
+| commit (1 stripe) | 17.7k | 18.2k | 7.3k (136 µs) | 3.3k (305 µs) |
+
+The Raft commit (3 replicas, qd1) adds ~160 µs to a create. With 64
+clients, batching hides the replication cost (17.5k vs 17.7k). Epoch start
+is the slowest mutation (~0.8 ms alone, 7.8k/s with 3 replicas); at 256
+segments per epoch that is far above any write rate. Reads (lookup,
+getattr) don't go through the log.
+
 ## Data reduction codec (reduce branch, 2026-12-04)
 
 `ALGS=lz4,zstd1,zstd3 UNITS=4,8,16 MAX_MB=1024 reducebench vm.raw db.sqlite logs.txt`
