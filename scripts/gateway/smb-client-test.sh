@@ -16,6 +16,13 @@ SHARE_PATH=${SHARE_PATH:-/}  # must exist and be writable by $SMB_USER
 PORT=${PORT:-$((40000 + $(echo -n "$PWD" | cksum | cut -d' ' -f1) % 10000))}
 USER_=${SMB_USER:-${SUDO_USER:?set SMB_USER to an existing local account}}
 PASS=owfs-smb-test-$$
+# vfs_owfs links the libowfs_gw.so that build-samba.sh installed under
+# $PREFIX. Refresh it from this tree's release build so the module runs the
+# current client (its C ABI is stable; the module needn't be rebuilt). A
+# stale copy speaks an old metadata protocol and fails to connect (EIO).
+if [ -f target/release/libowfs_gw.so ] && [ -d "$PREFIX/owfs/lib" ]; then
+  install -m 0755 target/release/libowfs_gw.so "$PREFIX/owfs/lib/"
+fi
 WORK=$(mktemp -d /tmp/owfs-smb-test.XXXXXX)
 chmod 755 "$WORK"
 PID=
