@@ -325,6 +325,24 @@ impl MetaService {
         Ok(SessionResp { id, renew_ms: (LEASE_TTL / 3).as_millis() as u64, term, grace })
     }
 
+    /// Renew a session the root group handed out, creating it here if this
+    /// group hasn't seen it (sharded metadata: a session's opens and locks
+    /// live with each inode's group). Ids are random and bearer-like, so
+    /// adopting one grants nothing a renewal wouldn't.
+    pub async fn session_adopt(&self, req: &SessionReq) -> Result<SessionResp, MetaError> {
+        if req.id == 0 {
+            return Err(FsError::Invalid.into());
+        }
+        let r = {
+            let (term, grace) = self.lock_term_grace()?;
+            let mut s = self.locks.state(term);
+            s.sessions.insert(req.id, Instant::now() + LEASE_TTL);
+            SessionResp { id: req.id, renew_ms: (LEASE_TTL / 3).as_millis() as u64, term, grace }
+        };
+        self.reap_orphans().await;
+        Ok(r)
+    }
+
     /// Refuse (EACCES) a tenant using a session another tenant (or the
     /// cluster) opened. Unknown sessions pass: the request itself reports
     /// them (ESTALE).
@@ -573,6 +591,15 @@ pub(crate) fn routes() -> Router<Arc<MetaService>> {
             }),
         )
         .route(
+            "/session/adopt",
+            post(|State(s): Svc, c: Caller, Json(r): Json<SessionReq>| async move {
+                s.session_allowed(&c, r.id)?;
+                let resp = s.session_adopt(&r).await?;
+                s.tag_session(&c, resp.id)?;
+                Ok::<_, MetaError>(Json(resp))
+            }),
+        )
+        .route(
             "/session/close",
             post(|State(s): Svc, c: Caller, Json(r): Json<SessionReq>| async move {
                 s.session_allowed(&c, r.id)?;
@@ -698,6 +725,17 @@ mod tests {
         assert!(wa.await.unwrap().unwrap().granted);
         assert!(matches!(s.lock(&req(b.id, 2, LockType::Read, 0, 0, false)).await, Err(MetaError::Fs(FsError::Stale))));
         assert!(matches!(s.session_renew(&SessionReq { id: b.id }).await, Err(MetaError::Fs(FsError::Stale))), "expired session can't come back after grace");
+    }
+
+    #[tokio::test]
+    async fn adopted_sessions_renew() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = svc(&dir).await;
+        let id = 0x1234_5678_9abc;
+        assert!(matches!(s.session_renew(&SessionReq { id }).await, Err(MetaError::Fs(FsError::Stale))), "unknown here");
+        assert_eq!(s.session_adopt(&SessionReq { id }).await.unwrap().id, id);
+        assert_eq!(s.session_renew(&SessionReq { id }).await.unwrap().id, id, "known once adopted");
+        assert!(matches!(s.session_adopt(&SessionReq { id: 0 }).await, Err(MetaError::Fs(FsError::Invalid))));
     }
 
     #[tokio::test]

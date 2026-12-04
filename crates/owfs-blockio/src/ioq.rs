@@ -320,6 +320,188 @@ mod uring {
     }
 }
 
+// ------------------------------------------------------------ direct reads
+
+/// Reads in flight on the direct ring.
+#[cfg(target_os = "linux")]
+const DIRECT_DEPTH: u32 = 256;
+
+#[cfg(target_os = "linux")]
+mod direct {
+    //! Reads submitted by the task that wants them, on a ring of their own,
+    //! instead of handed to the driver thread and back (two thread
+    //! switches per read). Tokio watches the ring's own fd (readable while
+    //! completions are waiting; no extra eventfd); a reaper task completes
+    //! the waiting reads. The
+    //! submitter also takes completions already posted (reads the kernel
+    //! finished during submission complete with no hand-off at all).
+    //! Writes and flushes stay with the driver (group commit).
+    use super::*;
+    use io_uring::{opcode, types, IoUring};
+    use std::os::fd::AsRawFd;
+    use tokio::io::unix::AsyncFd;
+
+    type Waiter = oneshot::Sender<io::Result<AlignedBuf>>;
+
+    struct Ring {
+        ring: IoUring,
+        /// Buffer (owned until the kernel is done with it) and waiter per slot.
+        slots: Vec<Option<(AlignedBuf, usize, Waiter, Instant)>>,
+        free: Vec<usize>,
+    }
+
+    impl Drop for Ring {
+        fn drop(&mut self) {
+            // Reads still in the kernel (their requester gave up) write into
+            // buffers we own: wait for them before anything is freed.
+            while self.slots.iter().any(|s| s.is_some()) {
+                if self.ring.submit_and_wait(1).is_err() {
+                    break;
+                }
+                let done: Vec<u64> = self.ring.completion().map(|c| c.user_data()).collect();
+                for idx in done {
+                    if let Some(s) = self.slots.get_mut(idx as usize) {
+                        s.take();
+                    }
+                }
+            }
+        }
+    }
+
+    pub struct DirectReads {
+        /// None once shut down (taken and torn down synchronously).
+        ring: std::sync::Mutex<Option<Ring>>,
+        fd: i32,
+        /// Released at shutdown, so the device closes when the engine drops.
+        dev: std::sync::Mutex<Option<Arc<FileDevice>>>,
+        /// The ring's fd, watched for completions (valid while `ring` is).
+        ring_fd: i32,
+        /// Wakes the reaper at shutdown.
+        stop: tokio::sync::Notify,
+        stats: Arc<IoStats>,
+        limit: tokio::sync::Semaphore,
+        reaper: std::sync::OnceLock<()>,
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl DirectReads {
+        pub fn new(dev: Arc<FileDevice>, depth: u32, stats: Arc<IoStats>) -> io::Result<Arc<Self>> {
+            let ring = IoUring::new(depth)?;
+            let ring_fd = ring.as_raw_fd();
+            let n = depth as usize;
+            Ok(Arc::new(Self {
+                ring: std::sync::Mutex::new(Some(Ring { ring, slots: (0..n).map(|_| None).collect(), free: (0..n).rev().collect() })),
+                fd: dev.as_raw_fd(),
+                dev: std::sync::Mutex::new(Some(dev)),
+                ring_fd,
+                stop: tokio::sync::Notify::new(),
+                stats,
+                limit: tokio::sync::Semaphore::new(n),
+                reaper: std::sync::OnceLock::new(),
+                closed: Default::default(),
+            }))
+        }
+
+        pub async fn read(self: &Arc<Self>, off: u64, mut buf: AlignedBuf) -> io::Result<AlignedBuf> {
+            self.reaper.get_or_init(|| {
+                tokio::spawn(self.clone().reap());
+            });
+            self.limit.acquire().await.map_err(|_| stopped())?.forget();
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut guard = self.ring.lock().unwrap();
+                let Some(r) = guard.as_mut() else { return Err(stopped()) };
+                let idx = r.free.pop().expect("a free slot per permit");
+                let sqe = opcode::Read::new(types::Fd(self.fd), buf.as_mut_ptr(), buf.len() as u32).offset(off).build().user_data(idx as u64);
+                let len = buf.len();
+                // The buffer's heap memory doesn't move with the struct, so
+                // the pointer stays valid while the slot owns it.
+                r.slots[idx] = Some((buf, len, tx, Instant::now()));
+                // SAFETY: the buffer is owned by slots[idx] until its
+                // completion is reaped (or the ring is torn down).
+                unsafe {
+                    while r.ring.submission().push(&sqe).is_err() {
+                        r.ring.submit()?;
+                    }
+                }
+                r.ring.submit()?;
+                let done = self.reap_locked(r);
+                drop(guard);
+                self.limit.add_permits(done);
+            }
+            match rx.await {
+                Ok(res) => res,
+                Err(_) => Err(stopped()),
+            }
+        }
+
+        /// Complete every posted read. Returns how many.
+        fn reap_locked(&self, r: &mut Ring) -> usize {
+            let mut n = 0;
+            let cqes: Vec<(u64, i32)> = r.ring.completion().map(|c| (c.user_data(), c.result())).collect();
+            for (idx, res) in cqes {
+                let idx = idx as usize;
+                let Some((buf, len, tx, t0)) = r.slots[idx].take() else { continue };
+                r.free.push(idx);
+                n += 1;
+                self.stats.read_latency.record(t0.elapsed());
+                if res < 0 || res as usize != len {
+                    self.stats.read_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                let out = if res < 0 {
+                    Err(io::Error::from_raw_os_error(-res))
+                } else if res as usize != len {
+                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("short read: {res} of {len}")))
+                } else {
+                    Ok(buf)
+                };
+                let _ = tx.send(out);
+            }
+            n
+        }
+
+        async fn reap(self: Arc<Self>) {
+            // SAFETY: the ring fd stays open until `shut_down`, which takes
+            // the ring only after waking us; we deregister (drop `afd`) on
+            // the way out before touching anything else.
+            let Ok(afd) = (unsafe { AsyncFd::register_with_interest(self.ring_fd, tokio::io::Interest::READABLE) }) else {
+                tracing::error!("direct reads: cannot watch the ring");
+                return;
+            };
+            loop {
+                let mut ready = tokio::select! {
+                    r = afd.readable() => match r { Ok(r) => r, Err(_) => return },
+                    _ = self.stop.notified() => return,
+                };
+                // Clear readiness first, then drain: a completion posted
+                // after the drain makes the fd readable again.
+                ready.clear_ready();
+                if self.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let done = {
+                    let mut guard = self.ring.lock().unwrap();
+                    let Some(r) = guard.as_mut() else { return };
+                    self.reap_locked(r)
+                };
+                self.limit.add_permits(done);
+            }
+        }
+
+        /// The engine is going away: tear the ring down now (waiting for
+        /// reads still in the kernel), let go of the device so it closes
+        /// before the engine's drop returns, and wake the reaper to exit.
+        pub fn shut_down(&self) {
+            self.closed.store(true, Ordering::SeqCst);
+            self.stop.notify_one();
+            let ring = self.ring.lock().unwrap().take();
+            drop(ring);
+            self.dev.lock().unwrap().take();
+            self.limit.close();
+        }
+    }
+}
+
 // --------------------------------------------------------------- the engine
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +539,60 @@ impl Default for IoOptions {
 pub struct IoStats {
     pub flush_requests: AtomicU64,
     pub device_flushes: AtomicU64,
+    /// Device latency, handed to the device -> completed (not queueing in
+    /// owfs): per op kind. For spotting a slow drive against its peers.
+    pub read_latency: LatencyHist,
+    pub write_latency: LatencyHist,
+    pub flush_latency: LatencyHist,
+    /// Failed I/Os by kind, and reads/writes that moved fewer bytes than asked.
+    pub read_errors: AtomicU64,
+    pub write_errors: AtomicU64,
+    pub flush_errors: AtomicU64,
+}
+
+/// Buckets of a `LatencyHist`: bucket `i` counts latencies below 2^i us
+/// (bucket 0: under 1 us), the last one everything from ~16 s up.
+pub const LAT_BUCKETS: usize = 26;
+
+/// A latency histogram with log2 microsecond buckets: lock-free, no
+/// allocation, cheap enough for every I/O. Counters are cumulative; diff
+/// two snapshots for a window.
+#[derive(Debug, Default)]
+pub struct LatencyHist {
+    buckets: [AtomicU64; LAT_BUCKETS],
+    /// Sum of all recorded latencies, in microseconds.
+    sum_us: AtomicU64,
+}
+
+impl LatencyHist {
+    pub fn record(&self, d: Duration) {
+        let us = d.as_micros().min(u64::MAX as u128) as u64;
+        let i = ((u64::BITS - us.leading_zeros()) as usize).min(LAT_BUCKETS - 1);
+        self.buckets[i].fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+    }
+
+    /// (bucket counts, sum of latencies in us).
+    pub fn snapshot(&self) -> ([u64; LAT_BUCKETS], u64) {
+        (std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)), self.sum_us.load(Ordering::Relaxed))
+    }
+
+    /// Upper bound (us) of the bucket holding quantile `q` of `counts`.
+    pub fn quantile_us(counts: &[u64; LAT_BUCKETS], q: f64) -> Option<u64> {
+        let total: u64 = counts.iter().sum();
+        if total == 0 {
+            return None;
+        }
+        let want = ((total as f64) * q).ceil().max(1.0) as u64;
+        let mut seen = 0;
+        for (i, &c) in counts.iter().enumerate() {
+            seen += c;
+            if seen >= want {
+                return Some(1u64 << i);
+            }
+        }
+        None
+    }
 }
 
 enum Req {
@@ -366,8 +602,8 @@ enum Req {
 }
 
 enum Waiter {
-    Buf(oneshot::Sender<(io::Result<()>, AlignedBuf)>),
-    Flush(Vec<oneshot::Sender<io::Result<()>>>),
+    Buf(oneshot::Sender<(io::Result<()>, AlignedBuf)>, bool /* write */, Instant),
+    Flush(Vec<oneshot::Sender<io::Result<()>>>, Instant),
 }
 
 /// Async handle to a device driven by a dedicated I/O thread. Cheap to clone.
@@ -413,6 +649,9 @@ impl Drop for Bell {
 struct EngineInner {
     tx: Option<mpsc::Sender<Req>>,
     bell: Option<Arc<Bell>>,
+    /// Reads submitted by the caller itself (io_uring, adaptive mode).
+    #[cfg(target_os = "linux")]
+    direct: Option<Arc<direct::DirectReads>>,
     driver: Option<JoinHandle<()>>,
     len: u64,
     backend: &'static str,
@@ -421,6 +660,10 @@ struct EngineInner {
 
 impl Drop for EngineInner {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(d) = self.direct.take() {
+            d.shut_down(); // its reaper exits and lets go of the ring and the device
+        }
         self.tx.take(); // driver sees the channel close once in-flight I/O is done
         if let Some(h) = self.driver.take() {
             let _ = h.join();
@@ -436,6 +679,8 @@ impl IoEngine {
     pub fn start(dev: FileDevice, opts: IoOptions) -> io::Result<Self> {
         let len = dev.len();
         let dev = Arc::new(dev);
+        #[cfg(target_os = "linux")]
+        let read_dev = dev.clone();
         let queue: Box<dyn IoQueue> = match opts.backend {
             Backend::Threads => Box::new(ThreadPoolQueue::new(dev, 8)),
             #[cfg(target_os = "linux")]
@@ -476,14 +721,40 @@ impl IoEngine {
                     tracing::error!(%e, "io driver failed");
                 }
             })?;
+        // Reads skip the driver thread when they can: the caller submits
+        // to a second ring and a reaper task on its runtime completes them.
+        #[cfg(target_os = "linux")]
+        let direct = if opts.poll == PollMode::Adaptive && backend == "io_uring" && std::env::var_os("OWFS_DIRECT_READS").is_none_or(|v| v != "0") {
+            match direct::DirectReads::new(read_dev, DIRECT_DEPTH, stats.clone()) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    tracing::warn!(%e, "direct reads unavailable; reads go through the driver");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         tracing::info!(backend, poll = ?opts.poll, "io engine started");
         Ok(Self {
-            inner: Arc::new(EngineInner { tx: Some(tx), bell, driver: Some(driver), len, backend, stats }),
+            inner: Arc::new(EngineInner {
+                tx: Some(tx),
+                bell,
+                #[cfg(target_os = "linux")]
+                direct,
+                driver: Some(driver),
+                len,
+                backend,
+                stats,
+            }),
         })
     }
 
     pub fn len(&self) -> u64 {
         self.inner.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.inner.len == 0
     }
     pub fn backend(&self) -> &'static str {
         self.inner.backend
@@ -508,6 +779,12 @@ impl IoEngine {
     pub async fn read(&self, off: u64, len: usize) -> io::Result<AlignedBuf> {
         let buf = AlignedBuf::zeroed(len);
         check_aligned(buf.as_ptr(), buf.len(), off)?;
+        #[cfg(target_os = "linux")]
+        if let Some(d) = &self.inner.direct {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return d.read(off, buf).await;
+            }
+        }
         let (tx, rx) = oneshot::channel();
         let t = lat::start();
         self.send(Req::Read { off, buf, tx, t })?;
@@ -578,13 +855,13 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
                     next_tag += 1;
                     lat::record(Stage::IoQueued, t);
                     q.submit(next_tag, Op::Read { off, buf })?;
-                    waiters.insert(next_tag, (Waiter::Buf(tx), t.map(|_| Instant::now()), Stage::IoDevRead));
+                    waiters.insert(next_tag, (Waiter::Buf(tx, false, Instant::now()), t.map(|_| Instant::now()), Stage::IoDevRead));
                 }
                 Req::Write { off, buf, tx, t } => {
                     next_tag += 1;
                     lat::record(Stage::IoQueued, t);
                     q.submit(next_tag, Op::Write { off, buf })?;
-                    waiters.insert(next_tag, (Waiter::Buf(tx), t.map(|_| Instant::now()), Stage::IoDevWrite));
+                    waiters.insert(next_tag, (Waiter::Buf(tx, true, Instant::now()), t.map(|_| Instant::now()), Stage::IoDevWrite));
                 }
                 // Group commit: collect flush requests; one device flush
                 // answers all of them.
@@ -601,7 +878,7 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
             lat::record(Stage::IoQueued, flush_queued.take());
             q.submit(next_tag, Op::Flush)?;
             stats.device_flushes.fetch_add(1, Ordering::Relaxed);
-            waiters.insert(next_tag, (Waiter::Flush(std::mem::take(&mut flush_next)), lat::start(), Stage::IoDevFlush));
+            waiters.insert(next_tag, (Waiter::Flush(std::mem::take(&mut flush_next), Instant::now()), lat::start(), Stage::IoDevFlush));
             flush_inflight = true;
         }
 
@@ -666,10 +943,19 @@ fn drive(mut q: Box<dyn IoQueue>, rx: mpsc::Receiver<Req>, mode: PollMode, stats
                 w
             });
             match w {
-                Some(Waiter::Buf(tx)) => {
+                Some(Waiter::Buf(tx, write, t0)) => {
+                    let (hist, errs) = if write { (&stats.write_latency, &stats.write_errors) } else { (&stats.read_latency, &stats.read_errors) };
+                    hist.record(t0.elapsed());
+                    if c.result.is_err() {
+                        errs.fetch_add(1, Ordering::Relaxed);
+                    }
                     let _ = tx.send((c.result, c.buf.expect("read/write returns its buffer")));
                 }
-                Some(Waiter::Flush(txs)) => {
+                Some(Waiter::Flush(txs, t0)) => {
+                    stats.flush_latency.record(t0.elapsed());
+                    if c.result.is_err() {
+                        stats.flush_errors.fetch_add(1, Ordering::Relaxed);
+                    }
                     flush_inflight = false;
                     for tx in txs {
                         let r = match &c.result {
@@ -716,6 +1002,79 @@ mod tests {
                 assert!(io.read(100, 4096).await.is_err(), "unaligned must fail");
                 assert!(io.write(1 << 20, AlignedBuf::zeroed(4096)).await.is_err(), "past end must fail");
             }
+        }
+    }
+
+    /// Reads on the direct ring (io_uring): more at once than the ring
+    /// holds, some abandoned by their requester, then the engine dropped
+    /// with nothing left waiting. Every finished read returns its block.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn direct_reads_under_load_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev = FileDevice::create_image(dir.path().join("img"), 8 << 20).unwrap();
+        let io = IoEngine::start(dev, IoOptions { backend: Backend::IoUring, poll: PollMode::Adaptive }).unwrap();
+        for i in 0..1024u64 {
+            let mut b = AlignedBuf::zeroed(4096);
+            b[..8].copy_from_slice(&i.to_le_bytes());
+            io.write(i * 4096, b).await.unwrap();
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for round in 0..4u64 {
+            for i in 0..1024u64 {
+                let io = io.clone();
+                set.spawn(async move {
+                    let r = io.read(i * 4096, 4096);
+                    if (i + round) % 7 == 0 {
+                        // Give up almost at once: the read may still be in the ring.
+                        let _ = tokio::time::timeout(std::time::Duration::from_micros(1), r).await;
+                    } else {
+                        let b = r.await.unwrap();
+                        assert_eq!(u64::from_le_bytes(b[..8].try_into().unwrap()), i);
+                    }
+                });
+            }
+        }
+        while let Some(r) = set.join_next().await {
+            r.unwrap();
+        }
+        drop(io); // waits for anything still in flight before freeing buffers
+    }
+
+    #[test]
+    fn latency_histogram_buckets_and_quantiles() {
+        let h = LatencyHist::default();
+        for _ in 0..98 {
+            h.record(Duration::from_micros(100)); // bucket 7 (64..128 us)
+        }
+        h.record(Duration::from_millis(30)); // bucket 15 (16..32 ms)
+        h.record(Duration::from_secs(100)); // the last bucket
+        let (b, sum) = h.snapshot();
+        assert_eq!(b.iter().sum::<u64>(), 100);
+        assert_eq!((b[7], b[15], b[LAT_BUCKETS - 1]), (98, 1, 1));
+        assert_eq!(sum, 98 * 100 + 30_000 + 100_000_000);
+        assert_eq!(LatencyHist::quantile_us(&b, 0.5), Some(128));
+        assert_eq!(LatencyHist::quantile_us(&b, 0.99), Some(1 << 15), "the slow outlier");
+        assert_eq!(LatencyHist::quantile_us(&[0; LAT_BUCKETS], 0.5), None);
+        h.record(Duration::ZERO);
+        assert_eq!(h.snapshot().0[0], 1, "under 1 us");
+    }
+
+    /// Every device op is timed, by kind, on every backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn engine_times_reads_writes_and_flushes() {
+        for b in backends() {
+            let dir = tempfile::tempdir().unwrap();
+            let io = IoEngine::start(FileDevice::create_image(dir.path().join("img"), 1 << 20).unwrap(), IoOptions { backend: b, poll: PollMode::Adaptive }).unwrap();
+            for i in 0..10u64 {
+                io.write(i * 4096, AlignedBuf::zeroed(4096)).await.unwrap();
+                io.read(i * 4096, 4096).await.unwrap();
+            }
+            io.flush().await.unwrap();
+            let st = io.stats();
+            let n = |h: &LatencyHist| h.snapshot().0.iter().sum::<u64>();
+            assert_eq!((n(&st.write_latency), n(&st.read_latency), n(&st.flush_latency)), (10, 10, 1), "{b:?}");
+            assert_eq!(st.read_errors.load(Ordering::Relaxed) + st.write_errors.load(Ordering::Relaxed), 0, "{b:?}");
         }
     }
 

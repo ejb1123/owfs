@@ -89,7 +89,52 @@ pub fn block_crcs(data: &[u8]) -> Vec<u32> {
 
 /// Thread-safe handle to a formatted device. Cheap to clone.
 #[derive(Clone)]
-pub struct ChunkStore(Kind);
+pub struct ChunkStore(Kind, std::sync::Arc<Counters>);
+
+/// What this drive's store has seen go wrong (for drive health, D1).
+#[derive(Default)]
+struct Counters {
+    /// Reads that failed a checksum (header or block).
+    checksum_mismatches: std::sync::atomic::AtomicU64,
+    /// Corrupt chunks scrub found and dropped.
+    scrub_dropped: std::sync::atomic::AtomicU64,
+}
+
+/// Latency of one kind of device op: cumulative log2-us buckets (see
+/// `owfs_blockio::ioq::LatencyHist`) and their p50/p99 so far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OpLatency {
+    pub count: u64,
+    pub sum_us: u64,
+    /// Upper bounds (us) of the buckets holding the 50th / 99th percentile.
+    pub p50_us: Option<u64>,
+    pub p99_us: Option<u64>,
+    /// Bucket i counts ops under 2^i us (the last: everything above).
+    pub buckets: Vec<u64>,
+}
+
+impl OpLatency {
+    fn of(h: &owfs_blockio::ioq::LatencyHist) -> Self {
+        use owfs_blockio::ioq::LatencyHist;
+        let (b, sum_us) = h.snapshot();
+        Self { count: b.iter().sum(), sum_us, p50_us: LatencyHist::quantile_us(&b, 0.5), p99_us: LatencyHist::quantile_us(&b, 0.99), buckets: b.to_vec() }
+    }
+}
+
+/// A drive's health as the store sees it: device latency per op kind,
+/// failed I/Os, checksum mismatches. Counters are cumulative since the
+/// chunk server started; diff two snapshots for a window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceStats {
+    pub read: OpLatency,
+    pub write: OpLatency,
+    pub flush: OpLatency,
+    pub read_errors: u64,
+    pub write_errors: u64,
+    pub flush_errors: u64,
+    pub checksum_mismatches: u64,
+    pub scrub_dropped: u64,
+}
 
 #[derive(Clone)]
 enum Kind {
@@ -110,12 +155,12 @@ impl ChunkStore {
     /// Write a fresh (v3) owfs layout to the device. Destroys whatever was
     /// there. `max_chunk`: largest chunk accepted, a multiple of 4 KiB.
     pub async fn format(io: IoEngine, max_chunk: usize) -> Result<Self, StoreError> {
-        Ok(Self(Kind::V3(v3::ExtentStore::format(io, max_chunk).await?)))
+        Ok(Self(Kind::V3(v3::ExtentStore::format(io, max_chunk).await?), Default::default()))
     }
 
     /// Format with the older fixed-slot layout (tests, compatibility).
     pub async fn format_v2(io: IoEngine, slot_size: usize) -> Result<Self, StoreError> {
-        Ok(Self(Kind::V2(v2::SlotStore::format(io, slot_size).await?)))
+        Ok(Self(Kind::V2(v2::SlotStore::format(io, slot_size).await?), Default::default()))
     }
 
     /// Open a formatted device of either version (this is also crash recovery).
@@ -125,8 +170,8 @@ impl ChunkStore {
             return Err(StoreError::BadDevice("no owfs superblock (format the device first)".into()));
         }
         match u32::from_le_bytes(sb[8..12].try_into().unwrap()) {
-            2 => Ok(Self(Kind::V2(v2::SlotStore::open(io).await?))),
-            3 => Ok(Self(Kind::V3(v3::ExtentStore::open(io).await?))),
+            2 => Ok(Self(Kind::V2(v2::SlotStore::open(io).await?), Default::default())),
+            3 => Ok(Self(Kind::V3(v3::ExtentStore::open(io).await?), Default::default())),
             v => {
                 let e = SUPPORT.check(v, Features::decode(&sb[44..68])).err();
                 Err(StoreError::BadDevice(e.map_or_else(|| format!("unsupported on-disk version {v}"), |e| e.to_string())))
@@ -180,13 +225,42 @@ impl ChunkStore {
 
     /// Read a whole chunk, verifying its checksums.
     pub async fn get(&self, id: &ChunkId) -> Result<Vec<u8>, StoreError> {
-        each!(self, s => s.get(id).await)
+        self.counted(each!(self, s => s.get(id).await))
+    }
+
+    /// Count a checksum failure (drive health) and pass the result on.
+    fn counted<T>(&self, r: Result<T, StoreError>) -> Result<T, StoreError> {
+        if matches!(r, Err(StoreError::Corrupt(_))) {
+            self.1.checksum_mismatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
+
+    /// Device latency, failed I/Os and checksum mismatches seen so far.
+    pub fn health(&self) -> DeviceStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        let st = self.io().stats();
+        DeviceStats {
+            read: OpLatency::of(&st.read_latency),
+            write: OpLatency::of(&st.write_latency),
+            flush: OpLatency::of(&st.flush_latency),
+            read_errors: st.read_errors.load(Relaxed),
+            write_errors: st.write_errors.load(Relaxed),
+            flush_errors: st.flush_errors.load(Relaxed),
+            checksum_mismatches: self.1.checksum_mismatches.load(Relaxed),
+            scrub_dropped: self.1.scrub_dropped.load(Relaxed),
+        }
     }
 
     /// Read `count` 4 KiB blocks of a chunk starting at block `first`,
     /// verifying just those blocks (v3; v2 reads and verifies the whole
     /// chunk, then slices).
     pub async fn get_range(&self, id: &ChunkId, first: u32, count: u32) -> Result<Range, StoreError> {
+        let r = self.get_range_inner(id, first, count).await;
+        self.counted(r)
+    }
+
+    async fn get_range_inner(&self, id: &ChunkId, first: u32, count: u32) -> Result<Range, StoreError> {
         match &self.0 {
             Kind::V3(s) => s.get_range(id, first, count).await,
             Kind::V2(s) => {
@@ -202,6 +276,16 @@ impl ChunkStore {
         }
     }
 
+    /// `get_range` without copying the data out of the read buffer (v3;
+    /// v2 copies as before). Returns the data and each block's CRC.
+    pub async fn get_range_body(&self, id: &ChunkId, first: u32, count: u32) -> Result<(Box<dyn AsRef<[u8]> + Send + Sync>, Vec<u32>), StoreError> {
+        let r = match &self.0 {
+            Kind::V3(s) => s.get_range_buf(id, first, count).await.map(|(d, c)| (Box::new(d) as Box<dyn AsRef<[u8]> + Send + Sync>, c)),
+            Kind::V2(_) => self.get_range_inner(id, first, count).await.map(|r| (Box::new(r.data) as Box<dyn AsRef<[u8]> + Send + Sync>, r.crcs)),
+        };
+        self.counted(r)
+    }
+
     pub async fn delete(&self, id: &ChunkId) -> Result<(), StoreError> {
         each!(self, s => s.delete(id).await)
     }
@@ -214,12 +298,52 @@ impl ChunkStore {
     /// Read back every chunk and verify it. Corrupt chunks are deleted (so
     /// they read as missing and repair rebuilds them) and returned.
     pub async fn verify_all(&self) -> Vec<ChunkId> {
-        each!(self, s => s.verify_all().await)
+        let bad = each!(self, s => s.verify_all().await);
+        self.1.scrub_dropped.fetch_add(bad.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        bad
     }
 
     /// Every chunk on this device (for scrub / orphan collection).
     pub fn inventory(&self) -> Vec<ChunkId> {
         each!(self, s => s.inventory())
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    /// Drive health counts device ops by kind and the checksum failures the
+    /// store catches (a block rotted on the media).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_counts_ops_and_checksum_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("dev.img");
+        let id = ChunkId { stripe: StripeId { inode: 1, stripe: 2 }, version: 3, index: 0 };
+        let data: Vec<u8> = (0..4 * BLOCK).map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[1]).collect();
+        {
+            let s = ChunkStore::create_image(&p, 4 << 20, 64 * 1024).await.unwrap();
+            s.put(&id, &data).await.unwrap();
+            assert_eq!(s.get(&id).await.unwrap(), data);
+            let h = s.health();
+            assert!(h.write.count >= 2 && h.flush.count >= 1 && h.read.count >= 1, "{h:?}");
+            assert!(h.write.p50_us.is_some() && h.read.p99_us.is_some());
+            assert_eq!((h.checksum_mismatches, h.read_errors), (0, 0));
+        }
+        // Rot one byte of block 2 on the media (store closed).
+        let mut img = std::fs::read(&p).unwrap();
+        let at = img.windows(64).position(|w| w == &data[2 * BLOCK..2 * BLOCK + 64]).expect("payload on disk");
+        img[at + 10] ^= 0xff;
+        std::fs::write(&p, &img).unwrap();
+        let io = IoEngine::start(FileDevice::open(&p).unwrap(), IoOptions::default()).unwrap();
+        let s = ChunkStore::open(io).await.unwrap();
+        assert_eq!(s.get_range(&id, 0, 2).await.unwrap().data, &data[..2 * BLOCK]);
+        assert!(matches!(s.get_range(&id, 2, 1).await, Err(StoreError::Corrupt(_))));
+        assert!(matches!(s.get_range_body(&id, 1, 2).await, Err(StoreError::Corrupt(_))));
+        assert!(matches!(s.get(&id).await, Err(StoreError::Corrupt(_))));
+        assert_eq!(s.health().checksum_mismatches, 3);
+        assert_eq!(s.verify_all().await, vec![id]);
+        assert_eq!(s.health().scrub_dropped, 1);
     }
 }
 
