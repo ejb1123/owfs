@@ -279,12 +279,64 @@ volumes.
 | segment summary | v2 (PACKED, REF, integrity tags) | old readers refuse v2; written at `LEVEL_BLOCK_CRC` (tags) or with reduction on |
 | map checkpoint | v2 (48-byte records), written only when a `Packed` target exists | old readers refuse v2 |
 
-## Measurements (to fill in)
+## Measurements
 
-CPU per GiB and ratio for lz4 and zstd (levels 1, 3) at unit sizes 4, 8,
-16 blocks on: a VM image (Ubuntu cloud image), a database (PostgreSQL
-pgbench data), logs (syslog/journal export). Then a volume-level benchmark
-(volbench) with and without reduction.
+### Codec: ratio and CPU on real data (2026-12-04)
+
+`reducebench` (crates/owfs-client/examples/reducebench.rs) on the dev server,
+one core, data in tmpfs, first 1 GiB of each file (`MAX_MB=1024`). Data sets
+from `scripts/reduce-datasets.sh`: **vm** = the Ubuntu 24.04 cloud image
+converted to raw (3.5 GiB, first 1 GiB used); **db** = a pgbench-shaped
+SQLite database plus an orders table with text and indexes, after some
+churn (661 MiB); **logs** = the server's journal + syslog/kern as text
+(22 MiB, small sample). "Stored" is what the writer would lay out: zero
+blocks as holes, aligned units, a unit kept compressed only when it saves
+at least 1/8, byte-packed. "ratio" = logical non-zero / stored;
+"total" adds zero blocks and dedup within the file. Throughput is MiB/s of
+logical data per core.
+
+| data | zero blocks | dup (non-zero) | alg | unit | ratio | total | compress | decompress |
+|---|---|---|---|---|---|---|---|---|
+| vm | 91.4 % | 5.7 % | lz4 | 8 | 1.49 | 18.2 | 1544 | 1833 |
+| | | | lz4 | 16 | 1.51 | 18.5 | 1795 | 2151 |
+| | | | zstd1 | 8 | 1.60 | 19.3 | 899 | 1530 |
+| | | | zstd3 | 16 | 1.62 | 19.6 | 772 | 1803 |
+| db | 0 | 0 | lz4 | 4 | 4.02 | 4.02 | 1173 | 6409 |
+| | | | lz4 | 8 | 4.18 | 4.18 | 1170 | 3811 |
+| | | | lz4 | 16 | 4.42 | 4.42 | 1120 | 4029 |
+| | | | zstd1 | 8 | 6.18 | 6.18 | 688 | 1927 |
+| | | | zstd3 | 16 | 6.68 | 6.68 | 587 | 2192 |
+| logs | 0 | 0 | lz4 | 8 | 8.40 | 8.40 | 2021 | 4716 |
+| | | | zstd1 | 8 | 13.7 | 13.7 | 1338 | 3405 |
+| | | | zstd1 | 16 | 14.8 | 14.8 | 1480 | 3800 |
+
+Full output (lz4/zstd1/zstd3 × units 4/8/16) is in docs/benchmarks.md.
+BLAKE3-128 hashing for dedup runs at ~2.6 GB/s per core.
+
+What it says:
+- **Zero blocks dominate VM images.** 91 % of the image's first GiB is
+  zero, so `zeros` alone gives ~11×. Compression of the remaining data
+  adds only 1.5-1.6×.
+- **Databases and logs compress well**: 4-4.4× with lz4, 6-6.7× with zstd.
+  zstd:3 adds 0-4 % over zstd:1 at 20-35 % more CPU, so zstd:1 is the
+  sensible "dense" setting.
+- **Unit size.** Going from 4 to 16 blocks gains 1 % (vm) to 10 % (db)
+  in ratio, 18-25 % on logs. Small random reads of a 16-block unit decompress 64
+  KiB, but decompression runs at 2-4 GB/s, so that's ~15-35 µs per read.
+  The default of 8 stays as a middle ground.
+- **CPU cost.** lz4 compresses at ~1.1-2 GB/s per core, about 0.5-0.9
+  core-seconds per GiB written. zstd:1 runs at 0.7-1.3 GB/s, about 0.8-1.5
+  core-seconds per GiB. At the server's NVMe write rates, a volume writing
+  2 GB/s with lz4 needs one to two cores in the log writer's
+  spawn_blocking pool.
+- **Dedup within a file** finds little in these sets (5.7 % of the VM's
+  non-zero blocks, none in db/logs). Its value is across clones and VM
+  images of the same OS, which this benchmark doesn't measure.
+
+### Volume level (volbench)
+
+To do: volbench `LAYOUT=segments DATA=db.sqlite` with REDUCE off, lz4,
+zstd:1, lz4+zeros+dedup (throughput, latency and CPU per GiB).
 
 ## Plan
 

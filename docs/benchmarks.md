@@ -298,3 +298,45 @@ Reading: the transport matters for large I/O. Small random I/O is the same
 on every path, so the limit there is owfs itself: a 4 KiB read fetches whole
 64 KiB chunks, and random 4 KiB writes rewrite whole stripes. Fixes: partial
 chunk reads, then 4 KiB redirect-on-write placement (roadmap #7).
+
+## Data reduction codec (reduce branch, 2026-12-04)
+
+`ALGS=lz4,zstd1,zstd3 UNITS=4,8,16 MAX_MB=1024 reducebench vm.raw db.sqlite logs.txt`
+on the dev server (one core, tmpfs; data sets from `scripts/reduce-datasets.sh`).
+Ratio = non-zero logical / stored; the next column adds zero blocks and in-file dedup;
+throughput in MiB/s of logical data. Discussion in docs/design-reduce.md, "Measurements".
+
+```text
+file	logical_MiB	zero%	dup%(nonzero)	hash_MiB/s
+	alg	unit	stored_MiB	ratio	ratio+zero+dedup	compress_MiB/s	decompress_MiB/s
+/dev/shm/reduce/vm.raw	1024	91.4	5.7	2558
+	lz4	4	59.7	1.48	18.12	1491	1823
+	lz4	8	59.4	1.49	18.19	1544	1833
+	lz4	16	58.7	1.51	18.46	1795	2151
+	zstd1	4	55.5	1.59	19.31	748	1342
+	zstd1	8	55.4	1.60	19.34	899	1530
+	zstd1	16	54.8	1.61	19.54	1047	1800
+	zstd3	4	54.9	1.61	19.42	574	1257
+	zstd3	8	55.2	1.60	19.40	667	1510
+	zstd3	16	54.5	1.62	19.62	772	1803
+/dev/shm/reduce/db.sqlite	661	0.0	0.0	2576
+	lz4	4	164.6	4.02	4.02	1173	6409
+	lz4	8	158.3	4.18	4.18	1170	3811
+	lz4	16	149.4	4.42	4.42	1120	4029
+	zstd1	4	112.9	5.86	5.86	576	4115
+	zstd1	8	107.0	6.18	6.18	688	1927
+	zstd1	16	102.8	6.43	6.43	742	2108
+	zstd3	4	109.2	6.05	6.05	491	3902
+	zstd3	8	103.5	6.39	6.39	549	1978
+	zstd3	16	99.0	6.68	6.68	587	2192
+/dev/shm/reduce/logs.txt	22	0.0	0.0	2656
+	lz4	4	3.0	7.56	7.56	1924	4705
+	lz4	8	2.7	8.40	8.40	2021	4716
+	lz4	16	2.5	8.91	8.91	2089	4938
+	zstd1	4	1.9	11.87	11.87	1049	2762
+	zstd1	8	1.6	13.66	13.66	1338	3405
+	zstd1	16	1.5	14.83	14.83	1480	3800
+	zstd3	4	1.9	11.85	11.85	863	2613
+	zstd3	8	1.6	13.63	13.63	997	3288
+	zstd3	16	1.5	14.67	14.67	1094	3684
+```

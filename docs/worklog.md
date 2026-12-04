@@ -1,5 +1,15 @@
 # Worklog
 
+## 2026-12-04
+
+**reduce, codec measurements:** `reducebench` on the dev server, first GiB
+of a VM image / a pgbench-shaped SQLite DB / logs. The VM image is 91 %
+zero blocks (zeros alone ~11×, compression of the rest 1.5-1.6×). The DB
+compresses 4.0-4.4× with lz4 and 6.2-6.7× with zstd, logs 8-9× and 12-15×.
+lz4 compresses at 1.1-2 GB/s per core, zstd:1 at 0.7-1.5 GB/s; zstd:3
+gains 0-4 % for 20-35 % more CPU. Numbers in design-reduce.md
+"Measurements" and benchmarks.md; volbench with reduction still to do.
+
 ## 2026-12-03
 
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
