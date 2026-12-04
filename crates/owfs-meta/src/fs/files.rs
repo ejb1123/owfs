@@ -381,7 +381,7 @@ mod tests {
         }
         let log = fs.next_ino();
         run(&mut fs, Op::FlogCreate { ino: ALLOCATE, layout: L, fs: 0 }).unwrap();
-        run(&mut fs, Op::EpochStart { ino: log, nodes: (0..6).collect(), seal: None, fence: None }).unwrap();
+        run(&mut fs, Op::EpochStart { ino: log, nodes: (0..6).collect(), seal: None, fence: None, key_gen: None }).unwrap();
         let f = fs.next_ino();
         run(&mut fs, Op::Create { parent: ROOT, name: "f".into(), ino: f, mode: 0o644, now: 1, layout: L }).unwrap();
         (fs, log, f)
@@ -432,7 +432,7 @@ mod tests {
     fn cleaner_relocates_and_frees_epochs() {
         let (mut fs, log, f) = setup();
         run(&mut fs, Op::FileWrite { ino: f, log, exts: vec![(0, ext(log, 1, 1, 1, 4))], size: Some(16384), now: 1 }).unwrap();
-        run(&mut fs, Op::EpochStart { ino: log, nodes: (0..6).collect(), seal: Some((1, 1)), fence: None }).unwrap();
+        run(&mut fs, Op::EpochStart { ino: log, nodes: (0..6).collect(), seal: Some((1, 1)), fence: None, key_gen: None }).unwrap();
         assert_eq!(fs.flog_live(log, 1), vec![LiveRun { ino: f, blk: 0, ext: ext(log, 1, 1, 1, 4) }]);
         assert_eq!(run(&mut fs, Op::EpochFree { ino: log, epoch: 1 }), Err(FsError::Busy), "still live");
         // Meanwhile the file rewrote block 0: that part of the move is skipped.
