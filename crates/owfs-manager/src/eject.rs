@@ -269,6 +269,8 @@ pub fn decide(cfg: &EjectConfig, now: u64, last_eject: Option<u64>, verdicts: &H
             Verdict::Slow(why) if f.policy.slow => Some((*id, why.clone())),
             _ => None,
         })
+        // Already being ejected: that is the action, nothing is held back.
+        .filter(|(id, _)| !f.nodes.iter().any(|n| n.id == *id && n.eject.is_some()))
         .collect();
     if candidates.is_empty() {
         return Ok(None);
@@ -645,6 +647,11 @@ mod tests {
         let mut f = facts(7);
         f.nodes[5].eject = Some(owfs_meta::fs::EjectInfo { reason: "x".into(), since: 0 });
         assert!(decide(&c, 10_000, None, &v, &f).unwrap_err().contains("one at a time"));
+        // The faulty drive's own eject in progress isn't a reason to report a block.
+        let mut f = facts(7);
+        f.nodes[2].eject = Some(owfs_meta::fs::EjectInfo { reason: "media errors +3".into(), since: 0 });
+        let only2: HashMap<u32, Verdict> = [(2, Verdict::Faulty("media errors +3".into()))].into();
+        assert_eq!(decide(&c, 10_000, None, &only2, &f).unwrap(), None);
 
         let mut f = facts(7);
         f.nodes[6].state = NodeState::Down;

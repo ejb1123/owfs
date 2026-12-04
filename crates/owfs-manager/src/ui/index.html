@@ -101,7 +101,7 @@ td.num, th.num { text-align: right; }
   <section>
     <h2>Chunk servers <span class="n" id="nodes-n"></span></h2>
     <div class="scroll"><table>
-      <thead><tr><th>Node</th><th>State</th><th>Domain</th><th>Capacity</th><th class="num">Read</th><th class="num">Write</th><th class="num">IOPS r/w</th><th class="num">Errors</th><th>Transport</th></tr></thead>
+      <thead><tr><th>Node</th><th>State</th><th>Domain</th><th>Capacity</th><th class="num">Read</th><th class="num">Write</th><th class="num">IOPS r/w</th><th class="num">Errors</th><th>Transport</th><th>Drive</th><th>Drive health</th></tr></thead>
       <tbody id="nodes"></tbody>
     </table></div>
   </section>
@@ -182,6 +182,11 @@ function render(s) {
   $("t-meta-s").textContent = s.meta.filter(m => m.reachable).length + " of " + s.meta.length + " reachable";
   $("meta").innerHTML = s.meta.map(m => `<tr><td class="mono">${esc(m.url)}</td><td><span class="dot ${m.reachable ? (m.role === "leader" ? "d-up" : "d-x") : "d-out"}"></span>${esc(m.reachable ? m.role : "unreachable")}</td><td class="num">${m.term}</td><td class="num">${m.applied}</td></tr>`).join("");
   $("nodes-n").textContent = s.nodes.length;
+  const drive = d => d ? `${esc([d.model, d.serial].filter(Boolean).join(" ") || "–")}${d.slot ? ` <span class="mono">slot ${esc(d.slot)}</span>` : ""}` : "–";
+  const VB = { healthy: "ok", suspect: "warning", slow: "warning", faulty: "critical" };
+  const verdict = n => `<span class="badge b-${VB[n.verdict] || "unknown"}" title="${esc(n.verdict_reason || "")}">${esc(n.verdict || "–")}</span>`
+    + (n.eject ? ` <span class="badge b-warning" title="${esc(n.eject)}">ejecting</span>` : "")
+    + (n.hold ? ` <span class="badge b-info" title="never auto-ejected">hold</span>` : "");
   $("nodes").innerHTML = s.nodes.map(n => {
     const p = n.total_bytes ? 100 * n.used_bytes / n.total_bytes : 0;
     const cls = p > 90 ? "meter full" : p > 80 ? "meter hi" : "meter";
@@ -192,8 +197,10 @@ function render(s) {
       <td><span class="${cls}"><i style="width:${p.toFixed(1)}%"></i></span>${bytes(n.used_bytes)} / ${bytes(n.total_bytes)}</td>
       <td class="num">${rate(n.read_bps)}</td><td class="num">${rate(n.write_bps)}</td>
       <td class="num">${num(n.read_iops)} / ${num(n.write_iops)}</td><td class="num">${n.errors_total}</td>
-      <td>${n.reachable ? (n.rdma ? "RDMA" : "TCP") : "–"}</td></tr>`;
-  }).join("") || `<tr><td colspan="9" class="empty">No chunk servers registered.</td></tr>`;
+      <td>${n.reachable ? (n.rdma ? "RDMA" : "TCP") : "–"}</td>
+      <td>${drive(n.drive)}</td>
+      <td>${verdict(n)}</td></tr>`;
+  }).join("") || `<tr><td colspan="11" class="empty">No chunk servers registered.</td></tr>`;
   hist.push({ r: s.read_bps, w: s.write_bps }); while (hist.length > 120) hist.shift();
   draw();
 }

@@ -12,16 +12,17 @@
 
 pub mod caching;
 pub mod locking;
+mod packed;
 pub mod perm;
 
 pub use caching::{Grant, Invalidator};
 pub use locking::{Lock, LockKind, LockOutcome, LockType, EOF};
 
-use owfs_client::cache::StripeCache;
+use packed::{FileData, Packer};
 use owfs_client::meta::{data_client, MetaClient};
 use owfs_client::{Client, ClientError};
 use owfs_meta::acl::{ACL_ACCESS, ACL_DEFAULT};
-use owfs_meta::fs::{FsError, Inode, Kind, Xattr, XattrMode, LEVEL_POSIX, RENAME_EXCHANGE, RENAME_NOREPLACE};
+use owfs_meta::fs::{FsError, Inode, Kind, Xattr, XattrMode, LEVEL_FILE_SEGS, LEVEL_POSIX, RENAME_EXCHANGE, RENAME_NOREPLACE};
 use owfs_meta::posix_api::PosixReq;
 pub use owfs_meta::posix_api::SetTime;
 use perm::{R, W, X};
@@ -231,19 +232,22 @@ pub struct Options {
     /// The front end checks permissions itself (FUSE `default_permissions`):
     /// skip our checks, saving a metadata round trip per call.
     pub kernel_checks: bool,
-    /// Dirty stripes buffered per open file before write-back.
+    /// Dirty stripes buffered per open (striped) file before write-back.
     pub max_dirty: usize,
+    /// New files go into shared file logs (packed, design §3) when the
+    /// cluster supports it; false keeps every file striped.
+    pub packed: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { kernel_checks: false, max_dirty: 64 }
+        Self { kernel_checks: false, max_dirty: 64, packed: true }
     }
 }
 
 struct OpenFile {
     opens: u32,
-    cache: Arc<Mutex<StripeCache>>,
+    cache: Arc<Mutex<FileData>>,
     /// The inode's change counter as of the last open/commit (buffered
     /// writes don't move it until they commit).
     change: Arc<AtomicU64>,
@@ -271,6 +275,8 @@ pub struct PosixFs {
     /// Cache grants in use (`start_caching`).
     caching: std::sync::atomic::AtomicBool,
     invalidator: StdMutex<Option<Invalidator>>,
+    /// File logs for packed files (cluster at `LEVEL_FILE_SEGS`).
+    packer: Option<Arc<Packer>>,
 }
 
 impl PosixFs {
@@ -282,9 +288,15 @@ impl PosixFs {
     }
 
     pub async fn new(meta: MetaClient, data: Client, opts: Options) -> Result<Self> {
-        let posix = meta.level().await?.level >= LEVEL_POSIX;
+        let level = meta.level().await?.level;
+        let posix = level >= LEVEL_POSIX;
         let session = if posix { Some(locking::Session::open(meta.clone()).await?) } else { None };
+        let packer = match &session {
+            Some(s) if opts.packed && level >= LEVEL_FILE_SEGS => Some(Packer::new(meta.clone(), data.clone(), format!("posix-session-{}", s.id()))),
+            _ => None,
+        };
         Ok(Self {
+            packer,
             session,
             caching: Default::default(),
             invalidator: StdMutex::new(None),
@@ -702,13 +714,30 @@ impl PosixFs {
 
     /// The stripe cache of an open file; `true` if it was opened just for
     /// this call (drop it with `drop_if_unused`).
-    async fn file_cache(&self, ino: u64) -> Result<(Arc<Mutex<StripeCache>>, bool)> {
+    /// Open the data of file `ino` (packed or striped).
+    pub(crate) async fn open_data(&self, ino: u64) -> Result<FileData> {
+        FileData::open(&self.meta, &self.data, self.packer.as_ref(), ino, self.opts.max_dirty).await
+    }
+
+    /// Whether `ino` is open (or cached) packed; None if not open here.
+    pub async fn is_packed(&self, ino: u64) -> Option<bool> {
+        let c = self.files.lock().await.get(&ino).map(|f| f.cache.clone())?;
+        let packed = c.lock().await.is_packed();
+        Some(packed)
+    }
+
+    /// Grants are in use and this file has none: nobody tells us about
+    /// other clients' writes.
+    pub(crate) fn ungranted(&self, granted: bool) -> bool {
+        self.caching.load(Ordering::Relaxed) && !granted
+    }
+
+    async fn file_cache(&self, ino: u64) -> Result<(Arc<Mutex<FileData>>, bool)> {
         let mut files = self.files.lock().await;
         if let Some(f) = files.get(&ino) {
             return Ok((f.cache.clone(), false));
         }
-        let cache = StripeCache::open(self.meta.clone(), self.data.clone(), ino, true, self.opts.max_dirty).await?;
-        let cache = Arc::new(Mutex::new(cache));
+        let cache = Arc::new(Mutex::new(self.open_data(ino).await?));
         files.insert(ino, OpenFile { opens: 0, cache: cache.clone(), change: Default::default(), grant: None });
         Ok((cache, true))
     }
@@ -717,7 +746,7 @@ impl PosixFs {
         let mut files = self.files.lock().await;
         if let Some(f) = files.get(&ino) {
             // Idle files holding a cache grant stay cached (see release).
-            if f.opens == 0 && f.grant.is_none() && f.cache.lock().await.dirty_stripes() == 0 {
+            if f.opens == 0 && f.grant.is_none() && f.cache.lock().await.dirty() == 0 {
                 files.remove(&ino);
             }
         }
@@ -749,7 +778,8 @@ impl PosixFs {
                 drop(files);
                 // Grant first, so what we load is covered by it.
                 let grant = self.acquire_read_grant(ino).await;
-                let cache = StripeCache::open(self.meta.clone(), self.data.clone(), ino, true, self.opts.max_dirty).await?;
+                let mut cache = self.open_data(ino).await?;
+                cache.set_refetch(self.ungranted(grant.is_some()));
                 let change = Arc::new(AtomicU64::new(self.inode(ino).await?.posix.change));
                 let mut files = self.files.lock().await;
                 match files.get_mut(&ino) {
@@ -772,8 +802,12 @@ impl PosixFs {
         match self.acquire_read_grant(ino).await {
             Some(g) => {
                 self.revalidate(ino).await;
-                if let Some(f) = self.files.lock().await.get_mut(&ino) {
+                let cache = self.files.lock().await.get_mut(&ino).map(|f| {
                     f.grant.get_or_insert(g);
+                    f.cache.clone()
+                });
+                if let Some(c) = cache {
+                    c.lock().await.set_refetch(false);
                 }
             }
             None => self.revalidate(ino).await,
@@ -818,23 +852,24 @@ impl PosixFs {
         self.handles.lock().unwrap().get(&h.0).map(|s| (s.ino, s.flags)).ok_or(Errno::EBADF)
     }
 
-    async fn cache_of(&self, ino: u64) -> Result<Arc<Mutex<StripeCache>>> {
+    async fn cache_of(&self, ino: u64) -> Result<Arc<Mutex<FileData>>> {
         self.files.lock().await.get(&ino).map(|f| f.cache.clone()).ok_or(Errno::EBADF)
     }
 
     /// After taking a lock: drop cached data if another client changed the
     /// file since we loaded it (and we have nothing buffered).
     pub(crate) async fn revalidate(&self, ino: u64) {
-        let Some((cache, change)) = self.files.lock().await.get(&ino).map(|f| (f.cache.clone(), f.change.clone())) else { return };
+        let Some((cache, change, granted)) = self.files.lock().await.get(&ino).map(|f| (f.cache.clone(), f.change.clone(), f.grant.is_some())) else { return };
         let Ok(i) = self.meta.inode(ino).await else { return };
         if i.posix.change == change.load(Ordering::Relaxed) {
             return;
         }
         let mut c = cache.lock().await;
-        if c.dirty_stripes() != 0 {
+        if c.dirty() != 0 {
             return;
         }
-        if let Ok(fresh) = StripeCache::open(self.meta.clone(), self.data.clone(), ino, true, self.opts.max_dirty).await {
+        if let Ok(mut fresh) = self.open_data(ino).await {
+            fresh.set_refetch(self.ungranted(granted));
             *c = fresh;
             change.store(i.posix.change, Ordering::Relaxed);
         }
@@ -853,7 +888,7 @@ impl PosixFs {
             return Err(Errno::EBADF);
         }
         let cache = self.cache_of(ino).await?;
-        let c = cache.lock().await;
+        let mut c = cache.lock().await;
         let size = c.size();
         if off >= size {
             return Ok(vec![]);
@@ -919,7 +954,7 @@ impl PosixFs {
                 // otherwise give the grant back and forget the data.
                 if last && (f.grant.is_none() || idle_cached >= MAX_IDLE_CACHED) {
                     give_back = f.grant.take();
-                    if f.cache.lock().await.dirty_stripes() == 0 {
+                    if f.cache.lock().await.dirty() == 0 {
                         files.remove(&ino);
                     }
                 }

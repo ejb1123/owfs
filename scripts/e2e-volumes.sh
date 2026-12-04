@@ -132,6 +132,25 @@ sudo umount $W/mnt
 UBLK unmap $UBS; UBS=
 pass "$(echo "ublk: map/unmap/remap, ext4, discard, snapshot device")"
 
+# Write-through: no volatile cache, and a write is in the cluster when it
+# completes. Write without any flush, then read it back through a second
+# mapping opened afterwards (its own session: it sees only what is durable),
+# while the writer is still mapped and holds its buffer.
+for lay in segments stripes; do
+  ctl volume create wt-$lay --size 256M --layout $lay >/dev/null
+  UB=$(UBLK map wt-$lay --write-through) || fail "map --write-through ($lay)"
+  eq "write-through device: no volatile cache ($lay)" \
+     "$(cat /sys/block/$(basename $UB)/queue/write_cache)" "write through"
+  sudo dd if=/dev/urandom of=$W/wt.bin bs=64k count=64 status=none
+  sudo dd if=$W/wt.bin of=$UB bs=64k oflag=direct status=none   # no fsync, no FLUSH
+  UBS=$(UBLK map wt-$lay) || fail "second mapping ($lay)"
+  eq "write-through data durable before any flush ($lay)" \
+     "$(sudo dd if=$UBS bs=64k count=64 iflag=direct status=none | md5sum)" "$(md5sum < $W/wt.bin)"
+  UBLK unmap $UBS; UBS=
+  UBLK unmap $UB; UB=
+done
+pass "ublk write-through: sysfs write_cache, durable without flush (segments, stripes)"
+
 say "crash: kill -9 owfs-nbd and the metadata service, restart"
 kill -9 $NBD_PID $META_PID; wait $NBD_PID $META_PID 2>/dev/null || true
 start_meta ""

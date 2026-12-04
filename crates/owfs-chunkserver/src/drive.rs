@@ -37,6 +37,9 @@ impl System {
     /// Identify the drive behind `device` (a /dev node, a by-id link, or
     /// an image file).
     pub fn inventory(&self, device: &Path) -> DriveInfo {
+        if let Some(d) = self.spdk_inventory(&device.to_string_lossy()) {
+            return d;
+        }
         let resolved = self.resolve(device);
         let name = resolved.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let block = self.p(&format!("sys/block/{name}"));
@@ -69,6 +72,27 @@ impl System {
             d.locate_led = self.led(addr).exists();
         }
         d
+    }
+
+    /// A drive owned by SPDK (`spdk:trtype=PCIe,traddr=0000:5e:00.0,...`):
+    /// bound to vfio-pci, so no /dev/nvme* and no SMART through the kernel,
+    /// but its PCI function still names the bay (slot, locate LED, NUMA
+    /// node). NVMe-oF specs (`trtype=TCP`/`RDMA`) are remote: kind `spdk`,
+    /// nothing local to find. None: not an spdk: spec.
+    fn spdk_inventory(&self, spec: &str) -> Option<DriveInfo> {
+        let params = spec.strip_prefix("spdk:")?;
+        let mut d = DriveInfo { kind: "spdk".into(), dev: spec.to_string(), ..Default::default() };
+        let get = |k: &str| params.split(',').find_map(|kv| kv.split_once('=').filter(|(key, _)| key.eq_ignore_ascii_case(k)).map(|(_, v)| v.to_string()));
+        if get("trtype").is_some_and(|t| t.eq_ignore_ascii_case("pcie")) {
+            if let Some(addr) = get("traddr") {
+                let dev = self.p(&format!("sys/bus/pci/devices/{addr}"));
+                d.numa_node = read_trim(&dev.join("numa_node")).and_then(|s| s.parse().ok()).filter(|n: &i32| *n >= 0);
+                d.slot = self.slot_of(&addr);
+                d.locate_led = self.led(&addr).exists();
+                d.pci_addr = Some(addr);
+            }
+        }
+        Some(d)
     }
 
     fn resolve(&self, device: &Path) -> PathBuf {
@@ -390,6 +414,19 @@ mod tests {
     }
 
     #[test]
+    fn spdk_drives_keep_their_bay() {
+        let t = fake_root();
+        let sys = System { root: t.path().to_path_buf() };
+        // nvme0's PCI function, bound to vfio-pci for SPDK.
+        let d = sys.inventory(Path::new("spdk:trtype=PCIe,traddr=0000:42:00.0,ns=1"));
+        assert_eq!((d.kind.as_str(), d.pci_addr.as_deref(), d.slot.as_deref(), d.locate_led), ("spdk", Some("0000:42:00.0"), Some("167"), true), "{d:?}");
+        assert_eq!(d.serial, None, "no kernel driver: no sysfs identity, none invented");
+        // NVMe-oF: remote, nothing local.
+        let d = sys.inventory(Path::new("spdk:trtype=TCP,adrfam=IPv4,traddr=10.0.0.5,trsvcid=4420,subnqn=nqn.x"));
+        assert_eq!((d.kind.as_str(), d.pci_addr.as_deref(), d.slot.as_deref(), d.locate_led), ("spdk", None, None, false), "{d:?}");
+    }
+
+    #[test]
     fn image_files_are_files() {
         let t = tempfile::tempdir().unwrap();
         let img = t.path().join("cs0.img");
@@ -549,7 +586,12 @@ impl DriveState {
     /// model and slot) from the last poll: a scrape never issues an ioctl.
     /// SMART series appear only when SMART was read (no invented zeros).
     pub fn collect(&self, o: &mut owfs_metrics::Out) {
-        let h = self.health.lock().unwrap().clone();
+        // SMART as of the last poll (no ioctl at scrape time); store
+        // counters and LED read fresh, as `health()` does.
+        let mut h = self.health.lock().unwrap().clone();
+        if h.at != 0 {
+            self.refresh(&mut h);
+        }
         let i = &self.info;
         let (serial, model, slot) =
             (i.serial.as_deref().unwrap_or(""), i.model.as_deref().unwrap_or(""), i.slot.as_deref().unwrap_or(""));
@@ -570,6 +612,10 @@ impl DriveState {
         o.gauge("owfs_drive_smart_ok", "1 if the last SMART read succeeded, 0 if it failed", l, if h.smart.is_some() { 1.0 } else { 0.0 });
         if let Some(sm) = &h.smart {
             o.gauge("owfs_drive_critical_warning", "NVMe critical warning bits (0 = none)", l, sm.critical_warning as f64);
+            let failing = sm.critical_warning & owfs_core::drive::CRIT_FAILING != 0;
+            o.gauge("owfs_drive_failing", "1 if a critical-warning bit says the drive is failing (spare, reliability, read-only, backup)", l, failing as u8 as f64);
+            let hot = sm.critical_warning & owfs_core::drive::CRIT_TEMPERATURE != 0;
+            o.gauge("owfs_drive_temperature_warning", "1 if the drive reports a temperature warning", l, hot as u8 as f64);
             o.gauge("owfs_drive_temperature_celsius", "Composite temperature", l, sm.temperature_k as f64 - 273.0);
             o.gauge("owfs_drive_available_spare_ratio", "Available spare capacity (0-1)", l, sm.available_spare as f64 / 100.0);
             o.gauge("owfs_drive_spare_threshold_ratio", "Spare threshold below which the drive reports a failure (0-1)", l, sm.spare_threshold as f64 / 100.0);
@@ -580,6 +626,17 @@ impl DriveState {
             o.counter("owfs_drive_error_log_entries_total", "Error log entries, any kind (mostly harmless; see owfs_drive_errors_total)", l, sm.error_log_entries);
         }
         o.counter("owfs_drive_errors_total", "Error-log entries classified as drive errors since the chunk server started", l, h.drive_errors);
+        if let Some(io) = &h.io {
+            o.counter("owfs_drive_io_errors_total", "I/O errors the device returned to the store since start", l, io.io_errors);
+            o.counter("owfs_drive_checksum_errors_total", "Chunks that failed their checksum on read or scrub since start", l, io.checksum_errors);
+            o.gauge("owfs_drive_window_seconds", "Length of the store's latency window", l, io.window_secs as f64);
+            for (op, ops, p50, p99) in [("read", io.read_ops, io.read_p50_us, io.read_p99_us), ("write", io.write_ops, io.write_p50_us, io.write_p99_us)] {
+                let lo: &[(&str, &str)] = &[("serial", serial), ("model", model), ("slot", slot), ("op", op)];
+                o.gauge("owfs_drive_window_ops", "Device ops in the store's latency window", lo, ops as f64);
+                o.gauge("owfs_drive_window_p50_seconds", "Device latency p50 over the window (4 KiB-normalised)", lo, p50 as f64 / 1e6);
+                o.gauge("owfs_drive_window_p99_seconds", "Device latency p99 over the window (4 KiB-normalised)", lo, p99 as f64 / 1e6);
+            }
+        }
         if let Some(on) = h.locate {
             o.gauge("owfs_drive_locate_led", "Bay locate LED on (1) or off (0)", l, if on { 1.0 } else { 0.0 });
         }
@@ -691,11 +748,131 @@ mod metric_tests {
         assert_eq!(value("owfs_drive_spare_threshold_ratio"), 0.36);
         assert_eq!(value("owfs_drive_error_log_entries_total"), 2386.0);
         assert_eq!(value("owfs_drive_errors_total"), 2.0);
+        assert_eq!(value("owfs_drive_failing"), 0.0);
+        assert!(!text.contains("owfs_drive_io_errors_total"), "no store counters without a source: {text}");
+        // A failing drive, and the store's counters (read fresh at scrape time).
+        d.inject(|h| h.smart = Some(Smart { critical_warning: 0b0000_0100, ..Default::default() }));
+        d.poll();
+        d.set_io_source(|| IoStats { io_errors: 3, checksum_errors: 1, window_secs: 60, read_ops: 10, read_p99_us: 2500, ..Default::default() });
+        let text = owfs_metrics::render(&[&reg]);
+        let ids = r#"serial="31C0A0FYT7C8",model="KCD61LUL7T68",slot="167""#;
+        for want in [
+            format!("owfs_drive_failing{{{ids}}} 1\n"),
+            format!("owfs_drive_temperature_warning{{{ids}}} 0\n"),
+            format!("owfs_drive_io_errors_total{{{ids}}} 3\n"),
+            format!("owfs_drive_checksum_errors_total{{{ids}}} 1\n"),
+            format!("owfs_drive_window_ops{{{ids},op=\"read\"}} 10\n"),
+            format!("owfs_drive_window_p99_seconds{{{ids},op=\"read\"}} 2.5e-3\n"),
+        ] {
+            assert!(text.contains(&want), "missing {want}{text}");
+        }
         // No SMART (image files, no ioctl): the SMART series are absent, not zero.
         d.inject(|h| h.smart = None);
         d.poll();
         let text = owfs_metrics::render(&[&reg]);
         assert!(text.contains("owfs_drive_smart_ok{serial=\"31C0A0FYT7C8\",model=\"KCD61LUL7T68\",slot=\"167\"} 0"), "{text}");
         assert!(!text.contains("owfs_drive_temperature_celsius"), "{text}");
+    }
+}
+
+/// Turns the store's cumulative device counters (`ChunkStore::health`,
+/// perf's `DeviceStats`) into the `IoStats` the manager judges: error
+/// counts stay cumulative (the manager diffs its own window), latency is
+/// over the last `window` (bucket differences, so an idle window shows few
+/// ops and gets no verdict).
+pub struct StoreWindow {
+    window: std::time::Duration,
+    hist: std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, crate::store::DeviceStats)>>,
+}
+
+impl StoreWindow {
+    pub fn new(window: std::time::Duration) -> Self {
+        Self { window, hist: Default::default() }
+    }
+
+    /// Feed a fresh snapshot taken at `now`; get the window ending there.
+    pub fn sample(&self, now: std::time::Instant, cur: crate::store::DeviceStats) -> IoStats {
+        use owfs_blockio::ioq::{LatencyHist, LAT_BUCKETS};
+        let mut hist = self.hist.lock().unwrap();
+        // Base: the newest snapshot at least `window` old (else the oldest).
+        while hist.len() > 1 && hist[1].0 + self.window <= now {
+            hist.pop_front();
+        }
+        let (base_at, base) = hist.front().cloned().unwrap_or_else(|| (now, cur.clone()));
+        hist.push_back((now, cur.clone()));
+        let diff = |new: &crate::store::OpLatency, old: &crate::store::OpLatency| {
+            let mut b = [0u64; LAT_BUCKETS];
+            for (i, v) in b.iter_mut().enumerate() {
+                *v = new.buckets.get(i).copied().unwrap_or(0).saturating_sub(old.buckets.get(i).copied().unwrap_or(0));
+            }
+            let ops: u64 = b.iter().sum();
+            let q = |q| LatencyHist::quantile_us(&b, q).map_or(0, |us| us.min(u32::MAX as u64) as u32);
+            (ops, q(0.5), q(0.99))
+        };
+        let (read_ops, read_p50_us, read_p99_us) = diff(&cur.read, &base.read);
+        let (write_ops, write_p50_us, write_p99_us) = diff(&cur.write, &base.write);
+        IoStats {
+            io_errors: cur.read_errors + cur.write_errors + cur.flush_errors,
+            checksum_errors: cur.checksum_mismatches + cur.scrub_dropped,
+            window_secs: now.saturating_duration_since(base_at).as_secs() as u32,
+            read_ops,
+            read_p50_us,
+            read_p99_us,
+            write_ops,
+            write_p50_us,
+            write_p99_us,
+        }
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::store::{DeviceStats, OpLatency};
+    use std::time::{Duration, Instant};
+
+    /// `n` ops all in bucket `b` (under 2^b us), added to `l`.
+    fn add(l: &mut OpLatency, b: usize, n: u64) {
+        l.buckets[b] += n;
+        l.count += n;
+    }
+
+    fn empty() -> DeviceStats {
+        let z = || OpLatency { count: 0, sum_us: 0, p50_us: None, p99_us: None, buckets: vec![0; owfs_blockio::ioq::LAT_BUCKETS] };
+        DeviceStats { read: z(), write: z(), flush: z(), read_errors: 0, write_errors: 0, flush_errors: 0, checksum_mismatches: 0, scrub_dropped: 0 }
+    }
+
+    #[test]
+    fn latency_is_over_the_window_and_errors_are_cumulative() {
+        let w = StoreWindow::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let mut s = empty();
+        add(&mut s.read, 7, 10_000); // a fast past: ~128 us
+        s.read_errors = 3;
+        let first = w.sample(t0, s.clone());
+        assert_eq!((first.read_ops, first.window_secs, first.io_errors), (0, 0, 3), "{first:?}");
+
+        // 60 s later the drive turned slow (~16 ms): only the new ops count.
+        add(&mut s.read, 14, 2000);
+        s.write_errors = 2;
+        s.checksum_mismatches = 1;
+        let io = w.sample(t0 + Duration::from_secs(60), s.clone());
+        assert_eq!((io.read_ops, io.window_secs, io.io_errors, io.checksum_errors), (2000, 60, 5, 1), "{io:?}");
+        assert_eq!(io.read_p99_us, 1 << 14, "{io:?}");
+
+        // Idle minute after: no ops in the window, so no latency verdict.
+        let idle = w.sample(t0 + Duration::from_secs(120), s.clone());
+        assert_eq!((idle.read_ops, idle.read_p99_us, idle.window_secs), (0, 0, 60), "{idle:?}");
+
+        // Frequent samples (manager every 10 s) keep a full window.
+        add(&mut s.read, 7, 5000);
+        let io = w.sample(t0 + Duration::from_secs(130), s.clone());
+        assert_eq!((io.read_ops, io.window_secs), (5000, 70), "{io:?}");
+        // Still based on t=60 (the newest snapshot at least 60 s old): a
+        // window is never shorter than asked, at most one sample gap longer.
+        let io = w.sample(t0 + Duration::from_secs(140), s.clone());
+        assert_eq!((io.read_ops, io.window_secs), (5000, 80), "{io:?}");
+        let io = w.sample(t0 + Duration::from_secs(190), s);
+        assert_eq!((io.read_ops, io.window_secs), (0, 60), "t=130 is the base now (the 5000 ops were before it): {io:?}");
     }
 }
