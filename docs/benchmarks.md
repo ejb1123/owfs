@@ -1201,9 +1201,19 @@ queue depth under the exclusive lock, in both orders; ranges are over
   verification switched off (diagnostic build, not committed) seq read was
   +5% and 64k +4%; that is about half of the multi-block gap and is the
   price of the check (CRC32C of every byte read, ~0.2 CPU-s/GiB). The rest
-  (~5% seq, ~3% 64k, and a worse seq p99) is not explained yet: not
-  hedging (off: no change), not the tag lookups' locking (moved to their
-  own lock: no change), not run order (reversed: same).
+  was per-shard-read overhead in the client, which these workloads are
+  bound by (4 workers ~94–98% busy): `FuturesUnordered` tasks freed under
+  glibc's arena locks, a mutex plus a sorted Vec per shard read for the
+  slow-node signal, and a new tokio timer per completed shard for the hedge
+  deadline (found by sampling stacks with gdb). Fixed in the commit after
+  readpath c33b361 (table below); what's left of the gap is the CRC.
+
+  | workload (in-process; ranges over 2–6 runs, both orders) | base f55270a | readpath c33b361 | with the fix |
+  |---|---|---|---|
+  | seq read 512k qd32 | 2976–3089 MiB/s | 2614–2719 | 2756–2897 (+6%) |
+  | rand read 64k qd32 | 1698–1744 MiB/s | 1540–1593 | 1646–1651 (+5%) |
+  | rand read 4k qd64 | 113k | 122–124k | 124k |
+  | rand read 4k qd1 / qd16 | — | 15.8–15.9k / 82–84k | 15.7–15.8k / 82–84k |
 - Fixed on the way, both W1: (1) the writer didn't know the tags of the
   segments it wrote and loaded each summary on first read (seq −32%,
   8ce7ebf); (2) the tag cache cleared itself at 16384 segments, so on an
