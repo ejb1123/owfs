@@ -56,6 +56,13 @@ enum Cmd {
     Unmap { device: String },
     /// List ublk devices served by owfs.
     List,
+    /// Serve every volume mapped on this host from one process and one
+    /// runtime (`OWFS_THREADS` workers, `OWFS_CPUS`): while it runs, `map`
+    /// hands volumes to it over its socket (`OWFS_UBLK_HOST_SOCK`, default
+    /// /run/owfs/ublk-host.sock; `OWFS_UBLK_HOST=off` keeps a process per
+    /// volume). SIGTERM unmaps every device cleanly (write-back, lease
+    /// release) and exits. Stays in the foreground (logs to stderr).
+    Host,
     /// Internal: stop device N (STOP_DEV) from a separate process. A mapped
     /// device's server runs this on SIGTERM so that it never blocks in a stop
     /// itself while it still holds the device.
@@ -73,6 +80,12 @@ pub fn main() {
                 std::env::set_var("OWFS_WRITE_THROUGH", "1");
             }
             let opts = MapOpts { meta: cli.meta, export, queues, depth, max_io, max_dirty };
+            if !foreground {
+                // A running host daemon serves it; otherwise a process of its own.
+                if let Some(code) = crate::ublk_host::try_map(&opts, write_through || write_through_env()) {
+                    std::process::exit(code);
+                }
+            }
             if foreground {
                 init_logging();
                 serve(opts)
@@ -82,6 +95,10 @@ pub fn main() {
         }
         Cmd::Unmap { device } => unmap(&device),
         Cmd::List => list(),
+        Cmd::Host => {
+            init_logging();
+            crate::ublk_host::run(cli.meta)
+        }
         Cmd::StopDev { id } => stop_dev(id),
     };
     std::process::exit(code);
@@ -89,24 +106,24 @@ pub fn main() {
 
 /// One queue (thread + io_uring) per core up to 4: the kernel spreads
 /// submitters over them; more than that only adds idle threads per volume.
-fn default_queues() -> u16 {
+pub(crate) fn default_queues() -> u16 {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(4)) as u16
 }
 
-fn init_logging() {
+pub(crate) fn init_logging() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 }
 
-struct MapOpts {
-    meta: String,
-    export: String,
-    queues: u16,
-    depth: u16,
-    max_io: u32,
-    max_dirty: usize,
+pub(crate) struct MapOpts {
+    pub(crate) meta: String,
+    pub(crate) export: String,
+    pub(crate) queues: u16,
+    pub(crate) depth: u16,
+    pub(crate) max_io: u32,
+    pub(crate) max_dirty: usize,
 }
 
 /// Re-run ourselves in the foreground as a detached child, wait until it
@@ -229,7 +246,11 @@ impl Drop for Wake {
     }
 }
 
-/// Run one request on the tokio side and wake the tag's task.
+/// Run one request on the tokio side and wake the tag's task. The session's
+/// request future is large (the whole segment read/write state machine);
+/// it is boxed where it starts, on the worker, so that spawning this one
+/// from the queue thread copies only a few words instead of all of it
+/// (that copy was 14% of a host daemon's CPU at qd64).
 async fn run_req(session: Arc<Session>, req: Req) {
     let _wake = Wake(req.efd); // dropped last: after `reply` is sent
     lat::record(Stage::UblkToTokio, req.t);
@@ -243,7 +264,7 @@ async fn run_req(session: Arc<Session>, req: Req) {
             } else {
                 &[]
             };
-            handle(&session, req.op, req.off, req.len, req.fua, data).await
+            Box::pin(handle(&session, req.op, req.off, req.len, req.fua, data)).await
         }
         Data::User { cdev, pos } => {
             if req.op == libublk::sys::UBLK_IO_OP_WRITE {
@@ -254,12 +275,12 @@ async fn run_req(session: Arc<Session>, req: Req) {
                 match copied {
                     Ok(()) => {
                         unsafe { v.set_len(req.len as usize) }; // fully read above
-                        handle(&session, req.op, req.off, req.len, req.fua, &v).await
+                        Box::pin(handle(&session, req.op, req.off, req.len, req.fua, &v)).await
                     }
                     Err(e) => (-e.raw_os_error().unwrap_or(libc::EIO), Vec::new()),
                 }
             } else {
-                let (res, mut out) = handle(&session, req.op, req.off, req.len, req.fua, &[]).await;
+                let (res, mut out) = Box::pin(handle(&session, req.op, req.off, req.len, req.fua, &[])).await;
                 if res > 0 && !out.is_empty() {
                     let tc = lat::start();
                     let copied = rw_all(cdev, out.as_mut_ptr(), out.len(), pos, true);
@@ -289,34 +310,129 @@ fn serve(o: MapOpts) -> i32 {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let opened = rt.block_on(async {
-        let vols = Volumes::connect(&o.meta).await.map_err(|e| e.to_string())?;
-        let s = Session::open(&vols, &o.export, o.max_dirty).await.map_err(|e| e.to_string())?;
-        Ok::<_, String>(Arc::new(s))
-    });
-    // `OWFS_METRICS_ADDR` / `OWFS_METRICS_TEXTFILE_DIR` (see `metrics::export_from_env`).
-    let _metrics = crate::metrics::export_from_env(&format!("ublk-{}", o.export), None);
-    let session = match opened {
-        Ok(s) => s,
+    let vols = match rt.block_on(Volumes::connect(&o.meta)) {
+        Ok(v) => v,
         Err(e) => {
             tracing::error!(export = %o.export, "{e}");
             return 1;
         }
     };
+    // `OWFS_METRICS_ADDR` / `OWFS_METRICS_TEXTFILE_DIR` (see `metrics::export_from_env`).
+    let _metrics = crate::metrics::export_from_env(&format!("ublk-{}", o.export), None);
+
+    // Unmap stops the device from its own process; SIGTERM makes us start a
+    // helper process that does. Either way run_target then returns.
+    let stopper: Arc<std::sync::Mutex<Option<std::process::Child>>> = Arc::default();
+    let (stopper_slot, handle) = (stopper.clone(), rt.handle().clone());
+    let hooks = DeviceHooks {
+        ready: Box::new(|r| match r {
+            Ok(path) => {
+                if std::env::var_os("OWFS_UBLK_READY_FD").is_some() {
+                    let mut out = std::io::stdout();
+                    let _ = writeln!(out, "{path}");
+                    let _ = out.flush();
+                } else {
+                    println!("{path}");
+                }
+            }
+            Err(e) => tracing::error!("{e}"),
+        }),
+        created: Box::new(move |id| {
+            handle.spawn(async move {
+                let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+                tracing::info!("stopping device");
+                if let Some(child) = spawn_stop_helper(id) {
+                    *stopper_slot.lock().unwrap() = Some(child);
+                }
+            });
+        }),
+        // Let the stop helper (if a signal started one) finish before the
+        // device is deleted.
+        before_delete: Box::new(move || {
+            if let Some(mut child) = stopper.lock().unwrap().take() {
+                let _ = child.wait();
+            }
+        }),
+    };
+    run_device(rt.handle(), &vols, &o, write_through_env(), hooks)
+}
+
+/// The stop of device `id` runs in a helper process, never in the process
+/// serving it: STOP_DEV waits for every in-flight request to be answered,
+/// and only the serving process's queue threads and runtime answer them.
+/// Had that process issued the stop and then exited (or been killed) while
+/// it waited, its open /dev/ublkcN would keep the kernel from aborting those
+/// requests: a circular wait that wedges the device in the kernel.
+/// Meanwhile it keeps serving until the queues see ABORT and run_target
+/// returns.
+pub(crate) fn spawn_stop_helper(id: i32) -> Option<std::process::Child> {
+    match std::process::Command::new(std::env::current_exe().expect("own path"))
+        .args(["stop-dev", &id.to_string()])
+        .stdin(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => Some(child),
+        Err(e) => {
+            tracing::error!("can't start the stop helper: {e} (stop with owfs-ublk unmap)");
+            None
+        }
+    }
+}
+
+/// What the caller of `run_device` hears about and adds, per device.
+pub(crate) struct DeviceHooks {
+    /// The block device's path once it serves, or why it couldn't start.
+    pub(crate) ready: Box<dyn FnOnce(Result<String, String>) + Send>,
+    /// The device id, as soon as the device exists (before it serves).
+    pub(crate) created: Box<dyn FnOnce(i32) + Send>,
+    /// After every queue has unwound, before the device is deleted.
+    pub(crate) before_delete: Box<dyn FnOnce() + Send>,
+}
+
+/// Open `o.export`, create its ublk device and serve it on `rt` until the
+/// device is stopped (unmap, or a stop helper); then delete the device,
+/// write back and release the lease. Blocks the calling thread, which must
+/// not be one of `rt`'s workers. Everything here is this device's own:
+/// session, lease ticker, resize watch, write-through, queue threads.
+/// `write_through`: make the device write-through regardless of the
+/// volume's flag (`map --write-through`, `OWFS_WRITE_THROUGH`).
+pub(crate) fn run_device(rt: &tokio::runtime::Handle, vols: &Volumes, o: &MapOpts, write_through: bool, hooks: DeviceHooks) -> i32 {
+    let DeviceHooks { ready, created, before_delete } = hooks;
+    let ready = Arc::new(std::sync::Mutex::new(Some(ready)));
+    let tell = {
+        let ready = ready.clone();
+        move |r: Result<String, String>| {
+            if let Some(f) = ready.lock().unwrap().take() {
+                f(r)
+            }
+        }
+    };
+    let session = match rt.block_on(Session::open(vols, &o.export, o.max_dirty)) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            tell(Err(format!("{}: {e}", o.export)));
+            return 1;
+        }
+    };
     let size = rt.block_on(session.size());
     let read_only = session.read_only();
-    // The volume's own flag (W11), or OWFS_WRITE_THROUGH for this process.
-    let write_through = !read_only && (write_through_env() || session.write_through());
+    // The volume's own flag (W11), or the caller's (--write-through / OWFS_WRITE_THROUGH).
+    let write_through = !read_only && (write_through || session.write_through());
     if write_through {
         tracing::info!(export = %o.export, "write-through: no volatile cache, every write is FUA");
     }
 
     // Queue threads spawn each request straight onto the runtime.
-    let spawner = Spawner { rt: rt.handle().clone(), session: session.clone(), write_through };
+    let spawner = Spawner { rt: rt.clone(), session: session.clone(), write_through };
     // Device id, once the device exists (for online resize).
     let dev_id = Arc::new(std::sync::atomic::AtomicI32::new(-1));
     let ticker = {
         let (session, dev_id) = (session.clone(), dev_id.clone());
+        let export = o.export.clone();
         rt.spawn(async move {
             let mut t = tokio::time::interval(RENEW_EVERY);
             let mut last_log = std::time::Instant::now();
@@ -352,8 +468,8 @@ fn serve(o: MapOpts) -> i32 {
                     if id >= 0 {
                         let r = tokio::task::spawn_blocking(move || UblkCtrl::new_simple(id).and_then(|c| c.update_size(size))).await;
                         match r {
-                            Ok(Ok(_)) => tracing::info!(size, "volume grew: device resized"),
-                            Ok(Err(e)) => tracing::warn!(size, "volume grew but the device can't be resized: {e} (remap to see the new size)"),
+                            Ok(Ok(_)) => tracing::info!(%export, size, "volume grew: device resized"),
+                            Ok(Err(e)) => tracing::warn!(%export, size, "volume grew but the device can't be resized: {e} (remap to see the new size)"),
                             Err(e) => tracing::warn!("resize task: {e}"),
                         }
                     }
@@ -394,7 +510,9 @@ fn serve(o: MapOpts) -> i32 {
     let ctrl = match built {
         Ok(c) => c,
         Err(e) => {
-            tracing::error!("creating ublk device failed: {e} (is ublk_drv loaded, and are we root?)");
+            tell(Err(format!("creating ublk device failed: {e} (is ublk_drv loaded, and are we root?)")));
+            ticker.abort();
+            rt.block_on(session.close());
             return 1;
         }
     };
@@ -424,57 +542,28 @@ fn serve(o: MapOpts) -> i32 {
         Ok(())
     };
     let export = o.export.clone();
+    let tell_ready = tell.clone();
     let on_ready = move |c: &UblkCtrl| {
         let path = c.get_bdev_path();
         tracing::info!(device = %path, export = %export, size, read_only, "ublk device ready");
-        if std::env::var_os("OWFS_UBLK_READY_FD").is_some() {
-            let mut out = std::io::stdout();
-            let _ = writeln!(out, "{path}");
-            let _ = out.flush();
-        } else {
-            println!("{path}");
-        }
+        tell_ready(Ok(path));
     };
     let user_copy = ctrl.dev_info().flags & libublk::sys::UBLK_F_USER_COPY as u64 != 0;
-    tracing::info!(queues = o.queues, depth = o.depth, user_copy, "ublk device created");
+    tracing::info!(export = %o.export, queues = o.queues, depth = o.depth, user_copy, "ublk device created");
     let q_fn = move |qid: u16, dev: &UblkDev| queue(qid, dev, spawner.clone(), user_copy);
 
-    // Unmap stops the device from its own process; SIGTERM makes us start a
-    // helper process that does. Either way run_target then returns.
     let id = ctrl.dev_info().dev_id as i32;
-    let stopper: Arc<std::sync::Mutex<Option<std::process::Child>>> = Arc::default();
-    let stopper_slot = stopper.clone();
     dev_id.store(id, std::sync::atomic::Ordering::Relaxed);
-    rt.spawn(async move {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = tokio::signal::ctrl_c() => {}
-        }
-        tracing::info!("stopping device");
-        // The stop runs in a helper process, never here: STOP_DEV waits for
-        // every in-flight request to be answered, and only this process's
-        // queue threads and runtime answer them. Had this process issued the
-        // stop and then exited (or been killed) while it waited, its open
-        // /dev/ublkcN would keep the kernel from aborting those requests: a
-        // circular wait that wedges the device in the kernel. Meanwhile we
-        // keep serving until the queues see ABORT and run_target returns.
-        match std::process::Command::new(std::env::current_exe().expect("own path"))
-            .args(["stop-dev", &id.to_string()])
-            .stdin(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(child) => *stopper_slot.lock().unwrap() = Some(child),
-            Err(e) => tracing::error!("can't start the stop helper: {e} (stop with owfs-ublk unmap)"),
-        }
-    });
+    created(id);
     let result = ctrl.run_target(tgt_init, q_fn, on_ready);
+    // Never ready (no-op if it was): whoever waits for the path hears why.
+    tell(Err(match &result {
+        Err(e) => format!("{}: ublk: {e}", o.export),
+        Ok(_) => format!("{}: the device stopped before it was ready", o.export),
+    }));
     // Every queue has unwound (each tag answered its request before it saw
-    // ABORT) and the device's char file is closed. Let the stop helper (if
-    // a signal started one) finish before deleting the device.
-    if let Some(mut child) = stopper.lock().unwrap().take() {
-        let _ = child.wait();
-    }
+    // ABORT) and the device's char file is closed.
+    before_delete();
     drop(ctrl); // deletes the device
 
     ticker.abort();
@@ -483,7 +572,7 @@ fn serve(o: MapOpts) -> i32 {
     match result {
         Ok(_) => 0,
         Err(e) => {
-            tracing::error!("ublk: {e}");
+            tracing::error!(export = %o.export, "ublk: {e}");
             1
         }
     }
@@ -516,7 +605,7 @@ async fn handle(s: &Session, op: u32, off: u64, len: u32, fua: bool, data: &[u8]
 }
 
 /// `OWFS_WRITE_THROUGH=1` (set by `map --write-through`, or by hand).
-fn write_through_env() -> bool {
+pub(crate) fn write_through_env() -> bool {
     std::env::var("OWFS_WRITE_THROUGH").is_ok_and(|v| v == "1" || v == "true")
 }
 
@@ -639,7 +728,7 @@ async fn tag_task(q: &UblkQueue<'_>, qid: u16, tag: u16, tx: Spawner, user_copy:
     }
 }
 
-fn parse_dev(d: &str) -> Option<i32> {
+pub(crate) fn parse_dev(d: &str) -> Option<i32> {
     d.trim_start_matches("/dev/ublkb").trim_start_matches("/dev/ublkc").parse().ok()
 }
 
@@ -659,6 +748,10 @@ fn unmap(device: &str) -> i32 {
             // a stop that dies leaves the device wedged in the kernel.
             if let Err(e) = UblkCtrl::new_simple(id).and_then(|c| c.kill_dev()) {
                 eprintln!("owfs-ublk: stopping {device}: {e}");
+            }
+            if crate::ublk_host::is_host_pid(pid) {
+                // A host daemon serves other devices too: wait for this one.
+                return crate::ublk_host::wait_unmapped(id, device);
             }
             for _ in 0..1200 {
                 if !alive(pid) {
@@ -707,12 +800,17 @@ fn list() -> i32 {
         .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_prefix("ublkc")).and_then(|n| n.parse().ok()))
         .collect();
     ids.sort();
+    let hosted = crate::ublk_host::list_devices();
     for id in ids {
         if let Ok(c) = UblkCtrl::new_simple(id) {
             let info = c.dev_info();
             let log = format!("/proc/{}/cmdline", info.ublksrv_pid);
             let cmd = std::fs::read(&log).unwrap_or_default();
             let args: Vec<String> = cmd.split(|&b| b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+            if let Some(export) = hosted.get(&id) {
+                println!("/dev/ublkb{id}  {export}  pid {} (host)", info.ublksrv_pid);
+                continue;
+            }
             // Only ours: the export follows "map".
             if let Some(pos) = args.iter().position(|a| a == "map") {
                 if args.first().is_some_and(|a| a.contains("owfs-ublk")) {
@@ -726,7 +824,19 @@ fn list() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::effective_fua;
+    use super::{effective_fua, run_req, Req, Session};
+    use std::sync::Arc;
+
+    /// The future a queue thread spawns per request stays small (see
+    /// `run_req`): its size from the function's type, no session needed.
+    #[test]
+    fn spawned_request_future_is_small() {
+        fn ret_size<A, B, F>(_: fn(A, B) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        let n = ret_size::<Arc<Session>, Req, _>(run_req);
+        assert!(n <= 512, "run_req future is {n} bytes");
+    }
     use libublk::sys::{UBLK_IO_OP_DISCARD, UBLK_IO_OP_FLUSH, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE, UBLK_IO_OP_WRITE_ZEROES};
 
     #[test]

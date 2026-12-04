@@ -20,11 +20,14 @@
 # volume, prefilled, default 2G), JOBS (default "randread randwrite"), BS
 # (default 4k; e.g. BS=1M JOBS="read write" for large-I/O checks),
 # PERF=1 (top symbols by thread name at qd PERF_QD, default 64; PERF_TARGET=ublk
-# records only owfs-ublk; perf.data kept in /tmp/owfs-bench-poll-logs), THREADS=1 (per-thread
+# records only owfs-ublk; PERF_CG=dwarf for full user stacks; perf.data kept
+# in /tmp/owfs-bench-poll-logs), THREADS=1 (per-thread
 # breakdown, not only per process type), BIN, IP; per config also CS_ARGS
 # (chunk server flags, e.g. --spin), UBLK_ARGS (owfs-ublk map flags, e.g.
 # --queues=1), UBLK_THREADS (tokio workers per owfs-ublk only) and UBLK_ENV
 # (comma-separated env for owfs-ublk only, e.g. UBLK_ENV=OWFS_RDMA_SPIN=20).
+# UBLK_HOST=1: one `owfs-ublk host` daemon serves every volume (UBLK_THREADS,
+# UBLK_ENV and the first UBLK_CPUS entry apply to it) instead of a process each.
 set -euo pipefail
 N=${1:-8}
 IP=${IP:-172.16.1.12}
@@ -50,6 +53,8 @@ META=http://127.0.0.1:7500
 HERE=$(cd "$(dirname "$0")" && pwd)
 export LC_ALL=C.UTF-8
 export OWFS_TOKEN=$(head -c 24 /dev/urandom | base64)
+# Never hand our volumes to a host daemon this harness didn't start.
+export OWFS_UBLK_HOST=off
 modprobe ublk_drv
 CS_PIDS=()
 DEVS=()
@@ -68,6 +73,12 @@ unmap_all() {
     timeout 180 $BIN/owfs-ublk --meta $META unmap "$d" >/dev/null 2>>$LOGS/unmap.log || echo "   unmap $d failed or slow (rc $?)" >&2
   done
   DEVS=()
+  if [ -n "${HOST_PID:-}" ]; then  # SIGTERM only: it unmaps what's left and exits
+    kill -TERM "$HOST_PID" 2>/dev/null || true
+    for _ in $(seq 180); do kill -0 "$HOST_PID" 2>/dev/null || break; sleep 1; done
+    kill -0 "$HOST_PID" 2>/dev/null && echo "   ublk host $HOST_PID still running after 180 s (not killing it)" >&2
+    HOST_PID=
+  fi
 }
 stop_cluster() {
   unmap_all
@@ -102,6 +113,13 @@ start_cluster() {  # env for the daemons is already exported
   sleep 1
   for i in $(seq "$N"); do ctl volume create "poll$i" --size 8G --layout segments >/dev/null; done
   [ "$FRONT" = direct ] && return 0  # poll-direct.py opens the volumes itself
+  if [ -n "${UBLK_HOST:-}" ]; then  # one owfs-ublk host daemon serves every volume
+    export OWFS_UBLK_HOST=on OWFS_UBLK_HOST_SOCK=$W/ublk-host.sock
+    env ${UBLK_THREADS:+OWFS_THREADS=$UBLK_THREADS} ${UBLK_ENV:+${UBLK_ENV//,/ }} OWFS_CPUS=$(pick "${UBLK_CPUS:-}" 1) OWFS_RDMA=on \
+      $BIN/owfs-ublk --meta $META host >$W/ublk-host.out 2>$W/ublk-host.log &
+    HOST_PID=$!
+    for _ in $(seq 100); do [ -S "$OWFS_UBLK_HOST_SOCK" ] && break; sleep 0.1; done
+  fi
   for i in $(seq "$N"); do DEVS+=("$(env ${UBLK_THREADS:+OWFS_THREADS=$UBLK_THREADS} ${UBLK_ENV:+${UBLK_ENV//,/ }} OWFS_CPUS=$(pick "${UBLK_CPUS:-}" $i) OWFS_RDMA=on $BIN/owfs-ublk --meta $META map "poll$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
 }
 
@@ -115,7 +133,7 @@ measure() {  # $1 label, rest: fio args
   if [ -n "${PERF:-}" ] && [[ "$label" == *"qd${PERF_QD:-64}" ]]; then
     # PERF_TARGET=ublk records only the owfs-ublk processes (default: whole box).
     local tgt=(-a); [ "${PERF_TARGET:-}" = ublk ] && tgt=(-p "$(pgrep -d, -f "owfs-ublk --meta $META")")
-    perf record -q -F ${PERF_FREQ:-999} -g "${tgt[@]}" -o $W/perf.data >/dev/null 2>&1 &
+    perf record -q -F ${PERF_FREQ:-999} --call-graph ${PERF_CG:-fp} "${tgt[@]}" -o $W/perf.data >/dev/null 2>&1 &
     pf=$!
   fi
   local rc=0
