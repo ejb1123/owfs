@@ -11,4 +11,7 @@ pub mod session;
 /// `owfs-ublk`: volumes as /dev/ublkbN (Linux ublk driver).
 #[cfg(target_os = "linux")]
 pub mod ublk;
+/// `owfs-ublk host`: one process serving every volume mapped on a host.
+#[cfg(target_os = "linux")]
+pub mod ublk_host;
 pub mod volume;

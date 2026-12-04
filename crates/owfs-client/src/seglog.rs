@@ -101,6 +101,10 @@ const RETRY_AFTER: Duration = Duration::from_secs(2);
 const AVOID: Duration = Duration::from_secs(15);
 /// Block runs read concurrently.
 const READ_PARALLELISM: usize = 32;
+/// How long a read keeps retrying while too few shards are readable
+/// (longer than the wire client's request timeout plus its circuit
+/// breaker's longest back-off).
+const READ_PATIENCE: Duration = Duration::from_secs(15);
 /// A shard read slower than max(this, 4 × the recent mean) is hedged:
 /// the same rows are reconstructed from the other shards and whichever
 /// answers first wins (WEKA does this routinely for tail latency).
@@ -120,6 +124,8 @@ const SLOW_NODE_FACTOR: u64 = 4;
 const SLOW_NODE_MIN: Duration = Duration::from_millis(1);
 /// One read in this many still goes to a slow node, so it can recover.
 const SLOW_PROBE_EVERY: u64 = 16;
+// A late read is hedged only if its node's mean latency is above 1.5x its
+// peers' median (`should_hedge`).
 
 fn hedge_min() -> Option<Duration> {
     static V: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
@@ -2119,7 +2125,22 @@ impl SegVolume {
         }
         let first = off / BLOCK as u64;
         let last = (off + len - 1) / BLOCK as u64;
-        let mut blocks = self.read_blocks(first, last - first + 1).await?;
+        // Too few shards readable is usually transient (a node restarting,
+        // a request timeout or open circuit breaker on a loaded host):
+        // retry with a backoff before failing the read (CI's 4-vCPU runner
+        // failed reads with got 0 while every shard existed).
+        let deadline = Instant::now() + READ_PATIENCE;
+        let mut wait = Duration::from_millis(100);
+        let mut blocks = loop {
+            match self.read_blocks(first, last - first + 1).await {
+                Err(e @ ClientError::Unreadable { .. }) if Instant::now() + wait < deadline => {
+                    tracing::warn!(ino = self.sh.ino, off, len, error = %e, ?wait, "read: too few shards readable; retrying");
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(2));
+                }
+                r => break r?,
+            }
+        };
         let a = (off - first * BLOCK as u64) as usize;
         if a == 0 && blocks.len() == len as usize {
             return Ok(blocks);
@@ -3222,9 +3243,18 @@ impl Shared {
         let mut shard_fixed: HashMap<usize, bool> = HashMap::new();
         for i in bad {
             let (bt, want) = (t.advance(i), tag(i).unwrap());
-            let Some((good, without)) = self.rebuild_block(bt, nodes, want).await else {
-                tracing::error!(ino = self.ino, lba = lba + i, ?bt, "block fails its integrity tag and no k shards rebuild it");
-                return Err(ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k });
+            let (good, without) = match self.rebuild_block(bt, nodes, want).await {
+                Ok(r) => r,
+                // Shards couldn't be read: transient, the read is retried.
+                Err(true) => return Err(ClientError::Unreadable { stripe: SEG_STRIPE | epoch, got: 0, needed: self.k }),
+                Err(false) => {
+                    tracing::error!(ino = self.ino, lba = lba + i, ?bt, "block fails its integrity tag and no k shards rebuild it");
+                    return Err(ClientError::Meta(format!(
+                        "volume {}: block {} fails its integrity tag and no k shards rebuild it (data lost)",
+                        self.ino,
+                        lba + i
+                    )));
+                }
             };
             tracing::warn!(ino = self.ino, lba = lba + i, ?bt, ?without, "block failed its integrity tag (lost or misdirected write); rebuilt from the other shards");
             self.repaired_blocks.fetch_add(1, Relaxed);
@@ -3266,8 +3296,13 @@ impl Shared {
     /// For a compressed unit the bad shard isn't known: each one holding the
     /// unit's slots is tried.
     /// Returns the block and the shards left out to get it.
-    async fn rebuild_block(&self, t: Target, nodes: &[u32], want: u32) -> Option<(Vec<u8>, Vec<usize>)> {
+    ///
+    /// `Err(true)`: some way to rebuild it couldn't be read (shards
+    /// unreachable or timing out: worth trying again); `Err(false)`: every
+    /// way was read and none matches the tag (the data is lost).
+    async fn rebuild_block(&self, t: Target, nodes: &[u32], want: u32) -> Result<(Vec<u8>, Vec<usize>), bool> {
         let (k, m) = (self.k, self.m);
+        let mut unread = false;
         let tries = |suspects: &[usize]| -> Vec<Vec<usize>> {
             let mut v = Vec::new();
             for &d in suspects {
@@ -3283,14 +3318,15 @@ impl Shared {
                 let s0 = slot as usize;
                 for avoid in tries(&[s0 % k]) {
                     let mut out = vec![0u8; BLOCK];
-                    if self.read_degraded(epoch, seg, s0, 1, nodes, &avoid, &mut out).await.is_ok()
-                        && self.open_slots(epoch, seg, slot, &mut out).is_ok()
-                        && crc32c::crc32c(&out) == want
-                    {
-                        return Some((out, avoid));
+                    if self.read_degraded(epoch, seg, s0, 1, nodes, &avoid, &mut out).await.is_err() {
+                        unread = true;
+                        continue;
+                    }
+                    if self.open_slots(epoch, seg, slot, &mut out).is_ok() && crc32c::crc32c(&out) == want {
+                        return Ok((out, avoid));
                     }
                 }
-                None
+                Err(unread)
             }
             Target::Packed { epoch, seg, pos, clen, alg, ulen, idx } => {
                 let (pos, clen) = (pos as usize, clen as usize);
@@ -3301,9 +3337,11 @@ impl Shared {
                 suspects.dedup();
                 for avoid in tries(&suspects) {
                     let mut buf = vec![0u8; nslots * BLOCK];
-                    if self.read_degraded(epoch, seg, first, nslots, nodes, &avoid, &mut buf).await.is_err()
-                        || self.open_slots(epoch, seg, first as u32, &mut buf).is_err()
-                    {
+                    if self.read_degraded(epoch, seg, first, nslots, nodes, &avoid, &mut buf).await.is_err() {
+                        unread = true;
+                        continue;
+                    }
+                    if self.open_slots(epoch, seg, first as u32, &mut buf).is_err() {
                         continue;
                     }
                     let mut unit = vec![0u8; ulen as usize * BLOCK];
@@ -3311,14 +3349,14 @@ impl Shared {
                     if reduce::decompress(alg, &buf[off..off + clen], &mut unit).is_err() {
                         continue;
                     }
-                    let b = unit.get(idx as usize * BLOCK..(idx as usize + 1) * BLOCK)?;
+                    let Some(b) = unit.get(idx as usize * BLOCK..(idx as usize + 1) * BLOCK) else { return Err(false) };
                     if crc32c::crc32c(b) == want {
-                        return Some((b.to_vec(), avoid));
+                        return Ok((b.to_vec(), avoid));
                     }
                 }
-                None
+                Err(unread)
             }
-            Target::Hole => None,
+            Target::Hole => Err(false),
         }
     }
 
@@ -3370,19 +3408,35 @@ impl Shared {
         *e = *e - *e / 8 + new / 8;
     }
 
+    /// `node`'s mean shard-read latency against the median of its peers'
+    /// (None: not enough samples to compare).
+    fn node_vs_peers(&self, node: u32) -> Option<(u64, u64)> {
+        let m = self.node_lat.lock().unwrap();
+        let &mine = m.get(&node)?;
+        let mut others: Vec<u64> = m.iter().filter(|(&n, _)| n != node).map(|(_, &v)| v).collect();
+        if others.len() < 2 {
+            return None;
+        }
+        others.sort_unstable();
+        Some((mine, others[others.len() / 2]))
+    }
+
     /// Whether `node` is slow compared with its peers (`SLOW_NODE_FACTOR`).
     /// Load that slows every node keeps them all near the median: no node
     /// is slow then, and nothing is rebuilt around.
     fn node_is_slow(&self, node: u32) -> bool {
-        let m = self.node_lat.lock().unwrap();
-        let Some(&mine) = m.get(&node) else { return false };
-        let mut others: Vec<u64> = m.iter().filter(|(&n, _)| n != node).map(|(_, &v)| v).collect();
-        if others.len() < 2 {
-            return false;
-        }
-        others.sort_unstable();
-        let median = others[others.len() / 2];
-        mine > median.saturating_mul(SLOW_NODE_FACTOR) && mine >= SLOW_NODE_MIN.as_nanos() as u64
+        self.node_vs_peers(node)
+            .is_some_and(|(mine, median)| mine > median.saturating_mul(SLOW_NODE_FACTOR) && mine >= SLOW_NODE_MIN.as_nanos() as u64)
+    }
+
+    /// Whether a read that has outlived the hedge delay on `node` is worth
+    /// hedging: the node is slower than its peers (`HEDGE_PEER_FACTOR` of
+    /// their median; unknown counts as yes), and the budget has a hedge.
+    /// Under load that slows every node, a late read is queueing, and a
+    /// rebuild from k other shards would only add to the queue.
+    fn should_hedge(&self, nodes: &[u32]) -> bool {
+        let above = nodes.iter().any(|&n| self.node_vs_peers(n).is_none_or(|(mine, median)| mine * 2 > median * 3));
+        above && self.take_hedge()
     }
 
     /// Read around `node` up front (it's slow), except every
@@ -3458,7 +3512,7 @@ impl Shared {
                     Some(Some(d)) => return Ok(Some(d.into_vec())),
                     Some(None) => true,
                     // Slow, but the hedge budget is spent: wait for it.
-                    None if !self.take_hedge() => match primary.as_mut().await {
+                    None if !self.should_hedge(&[nodes[i]]) => match primary.as_mut().await {
                         Some(d) => return Ok(Some(d.into_vec())),
                         None => true,
                     },
@@ -3767,7 +3821,7 @@ impl Shared {
                     Ok(x) => x,
                     // Slow shard(s): hedge below, if the budget allows;
                     // else keep waiting for them.
-                    Err(_) if self.take_hedge() => break,
+                    Err(_) if self.should_hedge(&(0..shards).filter(|&j| got[j].is_none()).map(|j| nodes[(s0 + j) % k]).collect::<Vec<_>>()) => break,
                     Err(_) => {
                         deadline = None;
                         continue;

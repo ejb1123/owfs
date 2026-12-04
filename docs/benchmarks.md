@@ -493,6 +493,37 @@ exclusive lock, baseline (phase2 cce400c) and resil back to back.
   reads 5×, on both trees and still on phase2 a717a62 (17k). phase2 cce400c reads a whole segment to recover
   a missing block; readpath e755ca2 (not yet on phase2) range-reads only
   the needed rows of k other shards. Rerun against it once merged.
+- **Rerun on phase2 d9527ba (2026-12-04)**, with readpath's row-wise
+  degraded reads and hedge budget, same bench and settings (healthy and
+  degraded phases only):
+
+  | Phase | phase2 cce400c | phase2 d9527ba |
+  |---|---|---|
+  | healthy seq read 512k qd32 | 3653 MiB/s | 3623 MiB/s |
+  | healthy rand read 4k qd64 | 156k IOPS, p99 1.1 ms | 151k IOPS, p99 1.3 ms |
+  | 1 node down: seq read 512k qd32 | 757 MiB/s | 1920 MiB/s, p99 34 ms |
+  | 1 node down: rand read 4k qd64 | 18.9k IOPS, p99 19 ms | **115k IOPS, p99 1.6 ms** |
+  | 1 node down: rand write 4k qd64 | 158k IOPS | 173k IOPS |
+
+  One node down now costs 24% of 4k random reads instead of 88%, and
+  sequential reads 47% instead of 79%: a degraded 4k read touches k rows
+  instead of a whole segment.
+- **Rebuild vs readers (W3), phase2 aee91b7:** one node rebuilt, then a
+  second under 4k random reads (qd64):
+
+  | | rebuild | readers before | readers during |
+  |---|---|---|---|
+  | unthrottled | 31 epochs in 7.4 s, 64 MiB/s | 96.0k IOPS | 96.3k IOPS |
+  | `--rebuild-mib-s 15` | 30 epochs in 31.6 s, 15 MiB/s | 103.9k IOPS | 100.5k IOPS |
+
+  Rebuild costs readers nothing measurable here (RAM drives, rebuild bound
+  by per-epoch round trips, not bandwidth), so an adaptive throttle isn't
+  worth adding yet; the fixed cap holds its rate exactly. Real drives may
+  differ. **Bench caveat:** before WRITE_SPAN_MB (default 64), the degraded
+  phase's random writes covered the whole volume, so every epoch fell under
+  half live and the cleaner relocated and freed the degraded epochs while
+  "rebuild alone" ran (0–13 of 31 epochs repaired, the rest gone, nothing
+  lost). Rebuild times measured that way timed the race, not the rebuild.
 - Two more nodes at once (4 of 9 down at 3+2, 50 groups 2-lost, rerun
   on resil fa6e6bc): 92 epochs (~1.4 GiB) rebuilt in 21.4 s, 65 MiB/s.
   The first try reported 88 groups stuck: the bench's drives were sized
@@ -888,6 +919,69 @@ CCDs 5–7: randread qd64 331k → 347k, owfs 56 → 50 µs/IO; randwrite qd16
 581k → 410k (the ublk servers are short of CPU). Per read at qd1 the ublk
 server costs 67 µs of CPU and the chunk servers 35.
 
+**Client (ublk) threads, round 2** (null_blk chunk stores, no CPU sets,
+fresh cluster per config, alternating repeats; `UBLK_THREADS` = tokio
+workers per owfs-ublk process, default 4; `UBLK_ENV=OWFS_RDMA_CONNS=1`
+= one RDMA connection per chunk server instead of 2). Profile at qd1 read:
+63% of owfs-ublk CPU is in the kernel (`schedule` 29%, `io_uring_enter`
+20%, `epoll_wait` 16%, futex 8%, eventfd `write` 7%); each read sleeps and
+wakes about three times in the client.
+
+8 volumes (box saturated), client CPU µs per 4k read (IOPS):
+
+| randread 4k ×8 | 4 workers (default) | 2 workers | 1 worker | 1 worker + 1 conn |
+|---|---|---|---|---|
+| qd1 | 68.7 (78k) | 66.4 (80k) | 52.1 (84k) | 51.9 (84k) |
+| qd16 | 40.0 (293k) | 37.1 (306k) | 34.6 (298k) | 33.5 (310k) |
+| qd64 | 37.3 (325k) | 34.9 (329k) | 30.4 (321k) | 28.7 (335k) |
+
+1 MiB, qd32 ×8: read 5.6 → 6.4–6.6 GiB/s and write 3.1–3.6 → 3.4–3.9
+GiB/s with 1 worker, client CPU per I/O −37–40% (all from the worker
+count; one connection changes nothing at 1 MiB). Client RDMA completion
+spinning (`OWFS_RDMA_SPIN=20`: 86 µs per qd1 read) and a polling thread
+(`OWFS_RDMA_SPIN=1`: 65 µs) are worse than completions on the worker.
+
+1 volume alone, the opposite: 1 worker caps it (1 MiB read 4.6 → 2.0
+GiB/s, 4k randread qd128 133k → 85k IOPS) though each read costs 23 µs of
+client CPU instead of 40. Busy threads are cheap per I/O, idle ones are
+not: the default stays 4 workers; a host that maps many volumes should set
+`OWFS_THREADS=1` (or 2) for owfs-ublk.
+
+**One owfs-ublk process for the host, round 3** (`owfs-ublk host`, opt-in;
+bench-poll `UBLK_HOST=1`; null_blk stores; hedged reads off
+(`OWFS_READ_HEDGE_MS=0`) in every config, see below). A shared multi-thread
+runtime is slower than a process per volume (8 volumes, 4k randread qd16:
+136k with 4 workers, 217k with 8, vs 278k; writes 198k / 296k vs 526k),
+because every volume's tasks now steal from one another. The first profile
+also showed 14% of the daemon's CPU in `memmove`: tokio copying the whole
+request future on every spawn from a queue thread; `run_req` now boxes it
+on the worker (applies to volume processes too). Per-core runtimes
+(`OWFS_UBLK_HOST_CORES=16`, a device's requests stay on its queue's core
+unless that core has 8 more in flight than the next), per-device clients:
+
+| | process per volume | per-core daemon |
+|---|---|---|
+| 8 volumes, 4k randread qd1: IOPS / client µs per I/O | 70k / 69 | 68k / 60 |
+| qd16 | 286k / 42 | 221–265k / 44–46 |
+| qd64 (reads-only run) | 339k / 35 | 335k / 39 |
+| 8 volumes, 4k randwrite qd16 | 521k / 26 | 484k / 27 |
+| 1 volume, 4k randread qd128 | 153k / 36 | 174k / 30 |
+| 1 volume, 1 MiB read qd32 | 4.0 GiB/s / 1017 | 4.5 GiB/s / 720 |
+| 1 volume, 1 MiB write qd32 | 2.2 GiB/s | 1.3 GiB/s |
+
+Sharing the data clients across devices (`OWFS_UBLK_HOST_SHARE=1`) cost
+another 9–10% of 4k read IOPS; more RDMA connections per chunk server
+(8) cost 20%. A lone volume's 1 MiB writes lose because its segment writer
+(`log_writer`) builds segments inline on one core. Default stays a process
+per volume.
+
+**Read IOPS at qd64 right after random writes.** With randwrite jobs just
+before, 4k randread qd64 (process per volume) gave 171–223k at 83–114 µs of
+owfs CPU instead of 339k at 55 µs in a reads-only run. Hedged reads
+(`OWFS_READ_HEDGE_MS`, default on) account for about half of the gap at
+qd64 (177k → 223k when off): queueing pushes most shard reads past the
+hedge threshold, and each hedge adds k shard reads.
+
 ## FUSE mount, with and without the kernel writeback cache (posixfs, 2026-12-04)
 
 `scripts/bench-fuse.sh`: private cluster as above (tmpfs chunk stores,
@@ -1123,3 +1217,54 @@ queue depth under the exclusive lock, in both orders; ranges are over
   when cached.
 - The ublk numbers (8 volumes, RDMA, `scripts/bench-readpath.sh`) are not
   measured yet.
+
+### Reconciling with poll's qd64 −45% (8 volumes, ublk, RDMA; 2026-12-04)
+
+poll measured 4k random reads at qd64 on 8 volumes (512 outstanding)
+falling from 320k to 177k IOPS on phase2 9d4cd6b/262c4bd, which carries
+readpath 7b39071 but neither W1 cache fix. That loss has two causes, and
+both are fixed:
+
+| cause | where it shows | in-process evidence | fix |
+|---|---|---|---|
+| W1 tag cache cleared itself at 16k segments: every miss a *serial* summary read | volumes with more segments than that (poll's) | 8 GiB volume, qd64: 58k vs base 109k, CPU/IO 167 vs 92 µs (poll: 106 vs 57 µs) | 78b1097: byte budget with eviction, misses load alongside the data |
+| hedge storm under load: late reads hedged, each adding k shard reads | many reads outstanding | qd512: hedging costs 14% on 7b39071 (120k vs 137k off) | 3135a4a budget (≤5% of shard reads), then hedge only a node above 1.5x its peers' median |
+
+In-process now (2 GiB volume, 3+2, base phase2 f55270a):
+
+| | base | readpath | readpath, hedging off |
+|---|---|---|---|
+| rand 4k qd64 | 108.9k | 114.9k (+6%) | 116.5k |
+| rand 4k qd512 | 113.6k | 125.7k (+11%) | 129.4k |
+| rand 4k qd64, 8 GiB volume | 108.9k | 118.4k (+9%) | — |
+
+Hedging now costs 1–3% under uniform load (was 6–14%); it still pays off
+against a genuinely slow node (test `slow_node_reads_are_hedged`). poll's
+8-volume ublk rerun on the fixed tree is pending.
+
+## Metadata groups: one vs. three on the same servers (metashard, W6, 2026-12-04)
+
+`scripts/remote.sh bench 'cargo test --release -p owfs-client --test metashard bench_groups -- --ignored --nocapture'`
+on dev-server (phase2 d9527ba + metashard 0401100), exclusive. 3 metadata
+servers in one test process on 127.0.0.1, journals on sparse 1 GiB image
+files in a tempdir. 64 clients in parallel, each doing 200 × (create +
+setattr to 4 KiB) in its own directory of filesystem 0 = 25 600 metadata
+ops per round. Round 1: everything in the root group. Round 2: buckets
+spread over the root and two more groups (1/3 each; the 64 directories
+hash across them), same servers.
+
+| run | 1 group (ops/s) | 3 groups (ops/s) | gain |
+|---|---|---|---|
+| 1 | 17 926 | 23 050 | 1.29× |
+| 2 | 18 517 | 25 220 | 1.36× |
+| 3 | 18 984 | 23 509 | 1.24× |
+| 4 | 18 599 | 25 541 | 1.37× |
+
+Three groups give 1.24–1.37×: three journals and three apply loops in
+parallel instead of one. The servers, clients and all groups share one
+process and one 16-worker runtime, so this is a floor: on real servers
+each group's leader can sit on a different machine. Each round is under
+a second (run-to-run spread is about ±5 %). Decision W6 (keep a Raft log
+per group, docs/design-metashard.md) stands; the gain from sharding comes
+from adding groups and servers, not from a cheaper log.
+
