@@ -1170,6 +1170,9 @@ struct State {
     /// Zeroed but not yet cut (always disjoint from `pend`).
     pend_holes: ExtentMap,
     avoid: HashMap<u32, Instant>,
+    /// When avoided nodes were last probed to end a degraded epoch early
+    /// (`readmit_avoided`).
+    readmit_at: Option<Instant>,
     /// Opened as a read-only view of this snapshot.
     snapshot: Option<String>,
     /// Sealed epochs (epoch, last segment), from metadata.
@@ -1391,6 +1394,7 @@ impl SegVolume {
             pend: BTreeMap::new(),
             pend_holes: ExtentMap::default(),
             avoid: HashMap::new(),
+            readmit_at: None,
             snapshot: None,
             sealed: vec![],
             to_seal: None,
@@ -4059,6 +4063,51 @@ impl Shared {
         (acked, failed)
     }
 
+    /// While the current epoch is degraded (a position without a node),
+    /// probe the nodes avoided after a failed write, at most once per
+    /// `RETRY_AFTER` and only ones avoided at least that long: one that
+    /// takes a write again leaves `avoid` at once instead of after `AVOID`,
+    /// so `needs_epoch` moves the log back to a full node set at the next
+    /// segment. Degraded epochs are what repair must fix later, and what a
+    /// second failure turns into loss (chaos 1d); a restarted node used to
+    /// sit out 15 s more of them. The probe writes and deletes a chunk of
+    /// epoch 0 (epochs start at 1), so a node that still reads but can't
+    /// write (a failing drive) stays out.
+    async fn readmit_avoided(&self) {
+        let probe: Vec<u32> = {
+            let mut st = self.st.lock().unwrap();
+            let degraded = st.writer.as_ref().is_some_and(|w| w.nodes.contains(&NO_NODE));
+            if !degraded || st.avoid.is_empty() || st.readmit_at.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+                return;
+            }
+            st.readmit_at = Some(Instant::now());
+            st.avoid.iter().filter(|(_, t)| t.elapsed() >= RETRY_AFTER && t.elapsed() < AVOID).map(|(&n, _)| n).collect()
+        };
+        if probe.is_empty() {
+            return;
+        }
+        let c = ChunkId { stripe: StripeId { inode: self.ino, stripe: SEG_STRIPE }, version: 0, index: 0 };
+        let back: Vec<u32> = futures::future::join_all(probe.into_iter().map(|n| async move {
+            let ok = self.data.put_shard(n, &c, vec![0u8; BLOCK]).await;
+            if ok {
+                self.data.delete_shard(n, &c).await;
+            }
+            ok.then_some(n)
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+        if back.is_empty() {
+            return;
+        }
+        tracing::info!(ino = self.ino, nodes = ?back, "nodes take writes again: leaving the degraded epoch at the next segment");
+        let mut st = self.st.lock().unwrap();
+        for n in back {
+            st.avoid.remove(&n);
+        }
+    }
+
     fn avoid_nodes(&self, failed: &[u32]) {
         let mut st = self.st.lock().unwrap();
         let now = Instant::now();
@@ -4079,6 +4128,7 @@ impl Shared {
                 tokio::time::sleep(backoff(attempt)).await;
             }
             attempt += 1;
+            self.readmit_avoided().await; // the log writer is idle here
             let (epoch, seg, nodes) = match self.next_position().await {
                 Ok(p) => p,
                 Err(e @ ClientError::WriteQuorum { .. }) if Instant::now() < deadline => {
@@ -4189,6 +4239,9 @@ async fn log_writer(sh: Arc<Shared>) {
                 st.cuts.get((ni - st.applied) as usize).cloned()
             };
             let Some(cut) = cut else { break };
+            // Before the check below, never between it and next_position:
+            // readmitting a node can make the next segment need an epoch.
+            sh.readmit_avoided().await;
             // An epoch is sealed at its last durable segment: let the ones
             // in flight land before leaving it.
             if !inflight.is_empty() && sh.needs_epoch() {

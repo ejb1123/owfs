@@ -961,3 +961,49 @@ async fn concurrent_cleaner_model(covered: bool) {
         assert!(epochs <= 8, "{epochs} epochs left: the cleaner keeps up");
     }
 }
+
+/// chaos 1d, writer side: once a node that failed a write takes writes
+/// again, the log leaves its degraded epoch within a couple of seconds,
+/// not after the writer's 15 s avoid window. Degraded epochs are what a
+/// second failure turns into loss before repair gets to them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn degraded_epochs_end_soon_after_the_node_returns() {
+    use owfs_meta::fs::NO_NODE;
+    let mut c = Cluster::start(6).await; // 4+2 on 6 nodes: no spare
+    let ino = c.volume("dg", 1 << 20).await;
+    let w = c.open(ino, true).await;
+    w.write(0, &pattern(8192, 1)).await.unwrap();
+    w.flush().await.unwrap();
+    let newest = |c: &Cluster| {
+        let meta = c.meta();
+        async move { meta.inode(ino).await.unwrap().seg.unwrap().epochs.last().cloned().unwrap() }
+    };
+    let (_, nodes) = newest(&c).await;
+    let victim = nodes[2];
+    c.kill(victim as usize).await;
+    for i in 1..4u64 {
+        w.write(i * 8192, &pattern(8192, i + 1)).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    assert!(newest(&c).await.1.contains(&NO_NODE), "a degraded epoch while the node is down");
+
+    c.restart(victim as usize).await;
+    let back = std::time::Instant::now();
+    let mut i = 4u64;
+    loop {
+        w.write(i * 8192, &pattern(8192, i + 1)).await.unwrap();
+        w.flush().await.unwrap();
+        i += 1;
+        if !newest(&c).await.1.contains(&NO_NODE) {
+            break;
+        }
+        assert!(back.elapsed() < std::time::Duration::from_secs(8), "still degraded {:?} after the node returned", back.elapsed());
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    eprintln!("full epoch again {:?} after the node returned", back.elapsed());
+    let mut want = Vec::new();
+    for j in 0..i {
+        want.extend_from_slice(&pattern(8192, j + 1));
+    }
+    assert_eq!(c.open(ino, false).await.read(0, want.len() as u64).await.unwrap(), want);
+}

@@ -110,6 +110,20 @@ volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
 
+**readpath: chaos 1d, writer side (degraded epochs end when the node is back):**
+a node that failed a shard write stayed in the writer's `avoid` set for
+15 s, so the log kept opening degraded epochs (a position without a node)
+long after the node was back. Degraded epochs are what repair must fix
+and what a second failure turns into loss. Now, while the epoch is
+degraded, the writer probes avoided nodes (avoided at least 2 s, at most
+one probe round per 2 s per volume) with a write+delete of an epoch-0
+chunk. A node that takes it leaves `avoid`, and the next segment opens a
+full epoch. A node that still fails writes (a failing drive) stays out.
+The probe runs before the log writer's in-flight check, so an epoch is
+still only left with nothing in flight. Test
+`degraded_epochs_end_soon_after_the_node_returns`: full epoch 2.3 s after
+the restart (was ≥ 15 s).
+
 **readpath: reader staleness bound counts from the refresh's start:**
 Jepsen `segments_under_nemesis` under full-suite load (mine and security's
 runs) showed live readers serving views 6.6 s old right after the writer
