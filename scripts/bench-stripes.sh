@@ -21,6 +21,8 @@
 #   MAX_DIRTY  write-back buffer per ublk volume in stripes (owfs-ublk --max-dirty)
 #   OWFS_WRITEBACK_BATCHES / OWFS_WRITEBACK_PARALLEL  pass through to the client
 #   PERF=1   top symbols per job (perf record on this cluster's processes)
+#   PERF_SYM=name  with PERF=1: also the call chains into that symbol
+#            (DWARF unwinding; use PERF_FREQ=99 to keep perf.data small)
 set -euo pipefail
 # The shared RDMA client pool (default since rdma 87e7215) starves one NBD
 # server carrying several volumes (BOARD 2026-12-04): per-connection pools
@@ -110,7 +112,10 @@ measure() {  # $1 label, rest: fio args
   stdbuf -oL pidstat -u -h 1 > $W/pidstat &
   local ps=$! pf=
   if [ -n "${PERF:-}" ]; then
-    perf record -q -F ${PERF_FREQ:-499} -g -p "$pids" -o $W/perf.data >/dev/null 2>&1 &
+    local cg=-g
+    # Callers of one symbol need DWARF unwinding (no frame pointers in release builds).
+    [ -n "${PERF_SYM:-}" ] && cg="--call-graph dwarf,16384"
+    perf record -q -F ${PERF_FREQ:-499} $cg -p "$pids" -o $W/perf.data >/dev/null 2>&1 &
     pf=$!
   fi
   fio --direct=1 --ioengine=io_uring --group_reporting "$@" "${spec[@]}" --output-format=json --output=$W/fio.json >/dev/null 2>&1 \
@@ -119,6 +124,11 @@ measure() {  # $1 label, rest: fio args
   if [ -n "$pf" ]; then
     kill -INT "$pf"; wait "$pf" 2>/dev/null || true
     perf report -q -i $W/perf.data --no-children -g none --sort comm,dso,sym --percent-limit 1 2>/dev/null | grep -v "^$" | head -${PERF_LINES:-30} | sed "s/^/    /" || true
+    if [ -n "${PERF_SYM:-}" ]; then
+      echo "    -- callers of $PERF_SYM (by process):"
+      perf report -q -i $W/perf.data --no-children --sort comm --symbols="$PERF_SYM" -g caller,2,callee,function,percent --stdio 2>/dev/null \
+        | grep -v "^$" | head -${PERF_SYM_LINES:-80} | sed "s/^/    /" || true
+    fi
   fi
   python3 - "$label" $W "$pids" <<'EOF'
 import collections, json, sys
