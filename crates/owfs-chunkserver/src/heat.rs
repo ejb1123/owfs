@@ -1,7 +1,6 @@
-//! Read heat for the tier mover (docs/design-tiering.md): which tiering
-//! units were read recently. A unit is a segment epoch (`stripe` =
-//! `SEG_STRIPE | epoch`) or a group of 256 stripes (`stripe / 256`) of an
-//! inode. `GET /heat?drain=1` returns and clears what was read since the
+//! Read heat for the tier mover (docs/design-tiering.md): what was read
+//! recently. A key is a segment epoch (`stripe` = `SEG_STRIPE | epoch`) or
+//! a stripe of an inode; the mover maps stripes to its 1 MiB units. `GET /heat?drain=1` returns and clears what was read since the
 //! last drain; the mover drains every pass, so the map only holds units
 //! read in the last few minutes.
 //!
@@ -21,7 +20,6 @@ const MAX_KEYS: usize = 1 << 20;
 /// Same values as `owfs_meta::fs::{SEG_STRIPE, WAL_STRIPE}`.
 const SEG_STRIPE: u64 = 1 << 62;
 const WAL_STRIPE: u64 = 1 << 63;
-const GROUP: u64 = 256;
 
 struct Heat {
     on: bool,
@@ -43,7 +41,7 @@ pub fn unit(id: &ChunkId) -> Option<(u64, u64)> {
     } else if s & SEG_STRIPE != 0 {
         Some((id.stripe.inode, s))
     } else {
-        Some((id.stripe.inode, s / GROUP))
+        Some((id.stripe.inode, s))
     }
 }
 
@@ -97,14 +95,14 @@ mod tests {
 
     #[test]
     fn units_and_drain() {
-        assert_eq!(unit(&id(5, 700)), Some((5, 2)));
+        assert_eq!(unit(&id(5, 700)), Some((5, 700)));
         assert_eq!(unit(&id(5, SEG_STRIPE | 9)), Some((5, SEG_STRIPE | 9)));
         assert_eq!(unit(&id(5, WAL_STRIPE | 9)), None);
         touch(&id(77_001, 3));
-        touch(&id(77_001, 4)); // same group
+        touch(&id(77_001, 3)); // again
         touch(&id(77_001, SEG_STRIPE | 2));
         let (_, keys) = peek();
-        assert!(keys.iter().any(|k| k.0 == 77_001 && k.1 == 0));
+        assert!(keys.iter().any(|k| k.0 == 77_001 && k.1 == 3));
         let (_, keys) = drain();
         let mine: Vec<_> = keys.iter().filter(|k| k.0 == 77_001).collect();
         assert_eq!(mine.len(), 2);
