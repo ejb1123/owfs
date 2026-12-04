@@ -197,6 +197,10 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::SetNodeDomain { .. }
         | Op::SetNodeDrain { .. }
         | Op::RemoveNode { .. }
+        | Op::SetNodeDrive { .. }
+        | Op::EjectNode { .. }
+        | Op::SetNodeHold { .. }
+        | Op::SetEjectPolicy { .. }
         | Op::Noop
         | Op::SetLevel { .. }
         | Op::Event { .. }
@@ -627,6 +631,35 @@ impl MetaService {
             fs.widest_layout().max(self.layout.data as u32 + self.layout.parity as u32)
         };
         self.mutate(|_| Op::SetNodeDrain { id, drain, keep }).await.map(|_| ())
+    }
+
+    /// Record the drive behind a node (`LEVEL_DRIVE`).
+    pub async fn set_node_drive(&self, id: u32, drive: Option<fs::DriveIdent>) -> Result<(), MetaError> {
+        self.mutate(|_| Op::SetNodeDrive { id, drive }).await.map(|_| ())
+    }
+
+    /// Start (`Some(reason)`) or stop ejecting a node (`LEVEL_DRIVE`).
+    /// Starting drains it, with the same protection rule as `set_node_drain`.
+    pub async fn eject_node(&self, id: u32, reason: Option<String>) -> Result<(), MetaError> {
+        let keep = {
+            let fs = self.fs.lock().await;
+            fs.widest_layout().max(self.layout.data as u32 + self.layout.parity as u32)
+        };
+        self.mutate(|now| Op::EjectNode { id, reason, keep, now }).await.map(|_| ())
+    }
+
+    pub async fn set_node_hold(&self, id: u32, hold: bool) -> Result<(), MetaError> {
+        self.mutate(|_| Op::SetNodeHold { id, hold }).await.map(|_| ())
+    }
+
+    pub async fn eject_policy(&self) -> Result<fs::EjectPolicy, MetaError> {
+        self.check_read()?;
+        Ok(self.fs.lock().await.eject_policy())
+    }
+
+    pub async fn set_eject_policy(&self, policy: fs::EjectPolicy) -> Result<fs::EjectPolicy, MetaError> {
+        self.mutate(|_| Op::SetEjectPolicy { policy }).await?;
+        Ok(policy)
     }
 
     /// Unregister a drained (or Out) node that metadata no longer
@@ -1096,6 +1129,25 @@ pub struct NodeDomainReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeDriveReq {
+    pub id: u32,
+    pub drive: Option<fs::DriveIdent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeEjectReq {
+    pub id: u32,
+    /// None: stop ejecting (undrain).
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeHoldReq {
+    pub id: u32,
+    pub hold: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeDrainReq {
     pub id: u32,
     pub drain: bool,
@@ -1241,6 +1293,32 @@ pub fn router(svc: Arc<MetaService>) -> Router {
                 s.set_node_state(r.id, r.state).await?;
                 R::Ok(Json(()))
             }),
+        )
+        .route(
+            "/nodes/drive",
+            post(|State(s): Svc, Json(r): Json<NodeDriveReq>| async move {
+                s.set_node_drive(r.id, r.drive).await?;
+                R::Ok(Json(()))
+            }),
+        )
+        .route(
+            "/nodes/eject",
+            post(|State(s): Svc, Json(r): Json<NodeEjectReq>| async move {
+                s.eject_node(r.id, r.reason).await?;
+                R::Ok(Json(()))
+            }),
+        )
+        .route(
+            "/nodes/hold",
+            post(|State(s): Svc, Json(r): Json<NodeHoldReq>| async move {
+                s.set_node_hold(r.id, r.hold).await?;
+                R::Ok(Json(()))
+            }),
+        )
+        .route(
+            "/cluster/eject-policy",
+            get(|State(s): Svc| async move { R::Ok(Json(s.eject_policy().await?)) })
+                .post(|State(s): Svc, Json(p): Json<fs::EjectPolicy>| async move { R::Ok(Json(s.set_eject_policy(p).await?)) }),
         )
         .route(
             "/nodes/drain",
