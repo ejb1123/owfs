@@ -995,7 +995,7 @@ fn decode_hs(b: &[u8]) -> Option<(u64, u8, u64)> {
 mod tests {
     use super::*;
     use owfs_blockio::blockdev::FileDevice;
-    use owfs_blockio::ioq::{Backend, IoOptions, PollMode};
+    use owfs_blockio::ioq::Backend;
     use std::path::PathBuf;
 
     const MAX: usize = 64 * 1024;
@@ -1005,15 +1005,11 @@ mod tests {
     }
 
     fn backends() -> Vec<Backend> {
-        let mut v = vec![Backend::Threads];
-        if cfg!(target_os = "linux") {
-            v.push(Backend::IoUring);
-        }
-        v
+        super::super::testdev::backends()
     }
 
     fn engine(p: &PathBuf, b: Backend) -> IoEngine {
-        IoEngine::start(FileDevice::open(p).unwrap(), IoOptions { backend: b, poll: PollMode::Adaptive }).unwrap()
+        super::super::testdev::engine(p, b)
     }
 
     async fn fresh(dir: &tempfile::TempDir, size: u64, b: Backend) -> (ExtentStore, PathBuf) {
