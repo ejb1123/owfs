@@ -57,6 +57,8 @@ fn pattern(n: usize, seed: u64) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipelined_writeback_keeps_order_and_loses_nothing_on_failure() {
+    // Failpoints are process-wide: tests in this file run one at a time.
+    let _g = owfs_fault::serial();
     let c = Cluster::start().await;
     let meta = MetaClient::new(&c.meta_url).unwrap();
     let ino = meta.create(ROOT, "f", 0o644).await.unwrap().inode.unwrap().ino;
@@ -98,4 +100,135 @@ async fn pipelined_writeback_keeps_order_and_loses_nothing_on_failure() {
     // Nothing after the flush was committed: a fresh reader sees the
     // flushed state exactly (no batch committed out of order or half).
     assert_eq!(c.cache(ino, 3).await.read(0, size as u64).await.unwrap(), flushed);
+}
+
+/// Session-style partial writes: the stripes a write patches are prefetched
+/// concurrently (shared access) before the write itself, while write-back
+/// batches are in flight and stripes get rewritten. Prefetched copies must
+/// never be stale: every read and a fresh reader see exactly what was written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prefetched_read_modify_write_stays_exact() {
+    // Failpoints are process-wide: tests in this file run one at a time.
+    let _g = owfs_fault::serial();
+    let c = Cluster::start().await;
+    let meta = MetaClient::new(&c.meta_url).unwrap();
+    let ino = meta.create(ROOT, "g", 0o644).await.unwrap().inode.unwrap().ino;
+    let size = 32 * STRIPE;
+    let mut image = pattern(size, 99);
+    {
+        let mut w = c.cache(ino, 4).await;
+        w.write(0, &image).await.unwrap();
+        w.destage().await.unwrap(); // every stripe stored: partial writes need RMW
+    }
+    let mut w = c.cache(ino, 4).await;
+    for round in 0..6u64 {
+        // Several small unaligned writes: prefetch them all at once, as
+        // concurrent requests would, then apply them in order.
+        let writes: Vec<(usize, Vec<u8>)> = (0..12u64)
+            .map(|i| {
+                let k = round * 12 + i;
+                let off = ((k as usize).wrapping_mul(104_729) + 4_093) % (size - 9_000);
+                (off, pattern(1 + (k as usize * 613) % 9_000, k + 7))
+            })
+            .collect();
+        futures::future::join_all(writes.iter().map(|(off, d)| w.prefetch_for_write(*off as u64, d.len() as u64))).await;
+        for (off, d) in &writes {
+            w.write(*off as u64, d).await.unwrap();
+            image[*off..off + d.len()].copy_from_slice(d);
+        }
+        // A prefetch of stripes now dirty or in flight must not resurrect old data.
+        w.prefetch_for_write(0, size as u64).await;
+        assert_eq!(w.read(0, size as u64).await.unwrap(), image, "round {round}");
+        if round % 2 == 1 {
+            w.flush().await.unwrap();
+        }
+    }
+    w.destage().await.unwrap();
+    assert_eq!(c.cache(ino, 4).await.read(0, size as u64).await.unwrap(), image, "fresh reader");
+}
+
+/// W1: shard CRCs are kept in metadata, apart from the data. A chunk server
+/// that returns other bytes under a valid chunk id (a misdirected write or
+/// read: another stripe's shard; or garbage from a lost write) passes its
+/// own block checksums, but the client catches it, decodes the stripe from
+/// the remaining shards and counts the mismatch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shard_crcs_in_metadata_catch_misdirected_and_lost_writes() {
+    // Failpoints are process-wide: tests in this file run one at a time.
+    let _g = owfs_fault::serial();
+    use owfs_core::{ChunkId, StripeId};
+    let c = Cluster::start().await;
+    let meta = MetaClient::new(&c.meta_url).unwrap();
+    let ino = meta.create(ROOT, "w1", 0o644).await.unwrap().inode.unwrap().ino;
+    // `pattern` repeats every 32 KiB, which would make every shard identical
+    // and a misdirected one undetectable; seed each shard-sized piece apart.
+    let data: Vec<u8> = (0..4 * STRIPE / CS).flat_map(|i| pattern(CS, 100 + i as u64)).collect();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    {
+        let mut w = StripeCache::open(MetaClient::new(&c.meta_url).unwrap(), dc.clone(), ino, true, 16).await.unwrap();
+        w.write(0, &data).await.unwrap();
+        w.destage().await.unwrap();
+    }
+    let map: std::collections::HashMap<u64, _> = meta.stripes(ino).await.unwrap().into_iter().collect();
+    for (s, loc) in &map {
+        assert_eq!(loc.crcs.len(), 6, "stripe {s}: per-shard CRCs recorded at commit");
+    }
+    let chunk = |s: u64, i: usize| ChunkId { stripe: StripeId { inode: ino, stripe: s }, version: map[&s].version, index: i as u8 };
+
+    let original = dc.get_shard(map[&1].nodes[0], &chunk(1, 0)).await.unwrap();
+    // Misdirected: stripe 3's shard 2 stored under stripe 1's shard 0.
+    let other = dc.get_shard(map[&3].nodes[2], &chunk(3, 2)).await.unwrap();
+    dc.delete_shard(map[&1].nodes[0], &chunk(1, 0)).await;
+    assert!(dc.put_shard(map[&1].nodes[0], &chunk(1, 0), other).await);
+    // Lost / garbled: stripe 2's shard 1 replaced by zeros.
+    dc.delete_shard(map[&2].nodes[1], &chunk(2, 1)).await;
+    assert!(dc.put_shard(map[&2].nodes[1], &chunk(2, 1), vec![0; CS]).await);
+    // The store now serves the wrong bytes under those ids, with valid block CRCs.
+    assert!(dc.get_shard(map[&1].nodes[0], &chunk(1, 0)).await.unwrap() != original, "misdirection took effect");
+
+    // Readers stop at the first k intact shards, so whether they meet a bad
+    // one varies; what they return must always be right.
+    let r = StripeCache::open(MetaClient::new(&c.meta_url).unwrap(), dc.clone(), ino, true, 16).await.unwrap();
+    assert!(r.read(0, data.len() as u64).await.unwrap() == data, "wrong bytes reached the reader");
+
+    // Repair reads every shard: the bad ones count as missing, are counted,
+    // and come back rebuilt from parity with their original bytes.
+    let before = dc.integrity_mismatches();
+    let (shards, present) = dc.reconstruct(ino, 1, &map[&1]).await.unwrap();
+    assert!(!present[0] && present[1..].iter().all(|&p| p), "misdirected shard flagged: {present:?}");
+    assert!(shards[0] == original, "rebuilt shard matches what was written");
+    let (_, present) = dc.reconstruct(ino, 2, &map[&2]).await.unwrap();
+    assert!(!present[1], "garbled shard flagged: {present:?}");
+    assert_eq!(dc.integrity_mismatches() - before, 2);
+}
+
+/// A write-back commit that the metadata service applied but whose reply
+/// the client never saw (durability.md 6a): the client must not delete the
+/// versions it wrote, since the inode now points at them. Before the fix,
+/// a fresh reader found the stripes' shards gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn applied_commit_with_lost_reply_keeps_its_versions() {
+    use owfs_fault::{Action, Rule};
+    let _g = owfs_fault::serial();
+    let c = Cluster::start().await;
+    let meta = MetaClient::new(&c.meta_url).unwrap();
+    let ino = meta.create(ROOT, "lost-reply", 0o644).await.unwrap().inode.unwrap().ino;
+    let data: Vec<u8> = (0..2 * STRIPE / CS).flat_map(|i| pattern(CS, 300 + i as u64)).collect();
+
+    let mut w = c.cache(ino, 16).await;
+    w.write(0, &data).await.unwrap();
+    owfs_fault::cfg("meta.commit.reply", Rule::new(Action::Error).times(1));
+    assert!(w.destage().await.is_err(), "the lost reply surfaces as an error");
+    assert_eq!(owfs_fault::fired("meta.commit.reply"), 1);
+    let applied = meta.stripes(ino).await.unwrap();
+    assert_eq!(applied.len(), 2, "the commit was applied: {applied:?}");
+
+    // What metadata points at must still be readable by someone else.
+    let r = c.cache(ino, 16).await;
+    assert!(r.read(0, data.len() as u64).await.unwrap() == data, "applied versions were deleted");
+
+    // The writer still holds the batch and writes it back again.
+    w.destage().await.unwrap();
+    let r = c.cache(ino, 16).await;
+    assert!(r.read(0, data.len() as u64).await.unwrap() == data);
 }

@@ -445,6 +445,14 @@ from the design above, and why:
   store the lost shard elsewhere, then the conditional
   `UpdateEpochPlacement`). The newest epoch is skipped: its writer may still
   append, and a writer abandons an epoch on its first failed shard write.
+- **Replay end (2026-12-03):** an open epoch ends at the first segment
+  that can't have reached the write quorum (more than k+m-quorum positions
+  answer "no such chunk"); an unreadable one that may have been
+  acknowledged blocks replay (reads fail and retry, no takeover) until it
+  can be read. Writes that land below the quorum delete their shards.
+- **Reads (2026-12-03):** one durable run returns the range read's buffer;
+  degraded and hedged reads rebuild just the rows needed from range reads
+  of the other shards (as the design above says), no whole-segment fetch.
 - **Tests:** map vs a naive model (3000 random ops), summary/segment layout,
   writes/holes/replay/checkpoints, node failures mid-write (new epoch,
   degraded reads), a randomized crash/replay test checking every block
