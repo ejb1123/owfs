@@ -368,7 +368,11 @@ impl Client {
     }
 
     pub async fn put_shard(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> bool {
-        matches!(self.put_shard_status(node, c, data).await, Ok(owfs_wire::Status::Ok))
+        // Not via put_shard_status: one more async layer here deepens every
+        // write path's future type past the compiler's recursion limit.
+        let Some(w) = self.wire(node) else { return false };
+        let _busy = self.load.start_write(node);
+        matches!(w.put(c, data).await, Ok(owfs_wire::Status::Ok))
     }
 
     /// `put_shard` with the reason when it fails (an unknown node is an
@@ -405,7 +409,10 @@ impl Client {
 
     /// A chunk's bytes regardless of size (write-ahead-log records).
     pub async fn get_raw(&self, node: u32, c: &ChunkId) -> Option<Vec<u8>> {
-        self.get_raw_status(node, c).await.ok()?.ok()
+        match self.wire(node)?.get(c).await {
+            Ok(Ok(body)) => Some(body),
+            _ => None,
+        }
     }
 
     /// `get_raw` telling "the node answered: not there / corrupt / I/O
