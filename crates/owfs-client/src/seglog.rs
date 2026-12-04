@@ -120,6 +120,24 @@ fn hedge_min() -> Option<Duration> {
 /// read of the slots they span, up to this many slots (1 MiB).
 const MAX_GROUP_SLOTS: usize = 256;
 
+/// Segments whose summary (integrity tags) is kept in memory for read
+/// verification, per volume (about 1 KiB each for full 4 KiB segments).
+const SEG_TAGS_CACHED: usize = 16384;
+
+/// Remember segment `k`'s tags (None: untagged). Bounded: past
+/// `SEG_TAGS_CACHED`, segments of freed epochs go first, then everything
+/// (summaries are read again on demand).
+fn cache_seg_tags(st: &mut State, k: (u64, u64), v: Option<Arc<Summary>>) {
+    if st.seg_tags.len() >= SEG_TAGS_CACHED && !st.seg_tags.contains_key(&k) {
+        let live: HashSet<u64> = st.epochs.iter().map(|e| e.0).collect();
+        st.seg_tags.retain(|k, _| live.contains(&k.0));
+        if st.seg_tags.len() >= SEG_TAGS_CACHED {
+            st.seg_tags.clear();
+        }
+    }
+    st.seg_tags.insert(k, v);
+}
+
 pub(crate) fn seg_chunk(ino: u64, epoch: u64, seg: u64, shard: usize) -> ChunkId {
     ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: seg, index: shard as u8 }
 }
@@ -1075,6 +1093,8 @@ struct Landed {
     seg: u64,
     sum_blocks: u32,
     entries: Vec<Entry>,
+    /// Its integrity tags (None: untagged), cached for read verification.
+    tags: Option<Vec<u32>>,
     hashes: Vec<(Hash, u64, Option<(u64, u64)>)>,
 }
 
@@ -1767,7 +1787,9 @@ impl SegVolume {
         }
         st.cursor = cur;
         st.replay_blocked = blocked;
-        st.seg_tags.extend(tagged);
+        for (k, v) in tagged {
+            cache_seg_tags(&mut st, k, v);
+        }
         st.replay_retry_at = blocked.then(|| Instant::now() + Duration::from_secs(1));
         result.map(|()| suspects)
     }
@@ -2929,13 +2951,7 @@ impl Shared {
             None => self.fetch_segment_counted(epoch, seg, nodes).await.0?.summary,
         };
         let v = sum.tags.is_some().then(|| Arc::new(sum));
-        let mut st = self.st.lock().unwrap();
-        if st.seg_tags.len() >= 1 << 16 {
-            // Forget segments of epochs the cleaner freed.
-            let live: HashSet<u64> = st.epochs.iter().map(|e| e.0).collect();
-            st.seg_tags.retain(|k, _| live.contains(&k.0));
-        }
-        st.seg_tags.insert((epoch, seg), v.clone());
+        cache_seg_tags(&mut self.st.lock().unwrap(), (epoch, seg), v.clone());
         v
     }
 
@@ -4172,9 +4188,14 @@ impl Shared {
                 sum_blocks: l.sum_blocks,
                 map_bytes: 0,
                 entries: l.entries,
-                tags: None,
+                tags: l.tags,
             };
             apply_summary(&mut st.map, &summary);
+            // Reads verify against these tags: what the writer just wrote
+            // needs no summary read (sequential reads would pay one per
+            // segment). Untagged segments are cached as such too.
+            let tagged = summary.tags.is_some().then(|| Arc::new(summary));
+            cache_seg_tags(&mut st, (epoch, seg), tagged);
             for (h, lba, at) in l.hashes {
                 let (e, s) = at.unwrap_or((epoch, seg));
                 st.dedup.insert(h, Seen { lba, epoch: e, seg: s });
@@ -4274,7 +4295,7 @@ async fn log_writer(sh: Arc<Shared>) {
                         }
                         let (acked, failed) =
                             sh.put_segment(&nodes, epoch, seg, KIND_DATA, &built.entries, built.tags.clone(), &parts, 0).await;
-                        let landed = Landed { epoch, seg, sum_blocks: built.sum_blocks, entries: built.entries, hashes: built.hashes };
+                        let landed = Landed { epoch, seg, sum_blocks: built.sum_blocks, entries: built.entries, tags: built.tags, hashes: built.hashes };
                         (cut.seq, epoch, seg, acked, failed, landed)
                     });
                 }
