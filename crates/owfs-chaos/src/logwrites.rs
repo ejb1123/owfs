@@ -61,9 +61,25 @@ impl Log {
         let mut entries = Vec::with_capacity(nr as usize);
         let mut pos = sectorsize;
         let mut hdr = vec![0u8; sectorsize as usize];
-        for _ in 0..nr {
-            file.read_exact_at(&mut hdr, pos)?;
+        let len = file.metadata()?.len().max(if path.starts_with("/dev/") { u64::MAX } else { 0 });
+        // The kernel rewrites the super block (and its entry count) only on
+        // a flush and at teardown; past the count, keep going while entries
+        // look valid (the log device starts zeroed: an all-zero header ends
+        // it).
+        loop {
+            if pos + sectorsize > len || file.read_exact_at(&mut hdr, pos).is_err() {
+                break;
+            }
             let (sector, nr_sectors, flags, data_len) = (le64(&hdr, 0), le64(&hdr, 8), le64(&hdr, 16), le64(&hdr, 24));
+            if entries.len() as u64 >= nr {
+                let known = FLUSH | FUA | DISCARD | MARK | METADATA;
+                if (flags == 0 && nr_sectors == 0) || flags & !known != 0 || data_len > sectorsize {
+                    break;
+                }
+                if entries.len() as u64 == nr {
+                    eprintln!("{path}: super block says {nr} entries; reading on (log not finalized)");
+                }
+            }
             let mark = (flags & MARK != 0).then(|| {
                 let end = (32 + data_len as usize).min(hdr.len());
                 String::from_utf8_lossy(&hdr[32..end]).trim_end_matches('\0').to_string()

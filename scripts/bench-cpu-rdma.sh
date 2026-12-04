@@ -6,6 +6,8 @@
 # or on. Prints throughput and CPU-seconds per GiB by process type, sampled
 # with pidstat for this cluster's processes only (method of bench-cpu.sh).
 # IMG_SIZE: per chunk server image (tmpfs, default 24G).
+# LAYOUT=stripes for stripe volumes (default segments); UBLK_ARGS for map
+# (e.g. --write-through).
 # QD1=1 adds queue-depth-1 4k random read/write latency on one volume.
 # VERIFY=1 first writes and CRC-verifies 512 MiB through each device.
 # PERF=1 adds the top symbols (perf record) of each run.
@@ -40,7 +42,7 @@ start_cluster() {
   META_PID=$!
   curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null $META/config
   sleep 1
-  for i in $(seq "$N"); do ctl volume create "rb$i" --size 8G --layout segments >/dev/null; done
+  for i in $(seq "$N"); do ctl volume create "rb$i" --size 8G --layout ${LAYOUT:-segments} >/dev/null; done
 }
 stop_cluster() {
   unmap_all
@@ -98,7 +100,7 @@ for transport in ${TRANSPORTS:-tcp rdma}; do
   rdma=on; [ $transport = tcp ] && rdma=off
   start_cluster  # fresh for each transport: same free space, no leftovers
   for i in $(seq "$N"); do DEVS+=("$(OWFS_RDMA=$rdma RUST_LOG=info,owfs_wire=debug $BIN/owfs-ublk --meta $META map "rb$i" ${UBLK_ARGS:-} 2>>$W/ublk.log)"); done
-  echo "== $transport: $N segment volumes, chunk servers on $IP"
+  echo "== $transport: $N ${LAYOUT:-segments} volumes ${UBLK_ARGS:-}, chunk servers on $IP"
   pinned() {  # registered (pinned) memory, MiB, per process type
     local u=0 c=0 p
     for p in $(pgrep -f "owfs-ublk --meta $META"); do u=$((u + $(awk '/VmPin/{print $2}' /proc/$p/status 2>/dev/null || echo 0))); done

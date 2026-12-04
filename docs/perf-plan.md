@@ -56,7 +56,7 @@ limited by serialization. That puts one port (~11 GiB/s) within reach of
 | 1 | CPU per byte in client, segment writer, chunk server: fewer copies and allocations, SIMD EC, hardware CRC, batching (group append, pipelined segments) | `perf` agent | the biggest step; most of the 3–5× |
 | 2 | RDMA transport: no kernel TCP copies/syscalls on the data path | `rdma` agent | lower CPU on both sides; required for line rate off-box |
 | 3 | Clients off the storage server (as in production) | `offbox` agent; a real second machine still needed | measured on split CPUs (two pairs): storage side 1.9–2.1 CPU-s/GiB for large I/O, 2.8 for 4k writes, about the same as on shared CPUs; clients are the other half (two thirds for 4k). Throughput +5–9% for large I/O, flat for 4k writes, −21% for 4k random reads (storage ≈41 µs CPU per 4k read, 4× a write; benchmarks.md) |
-| 4 | Dedicated polling cores (io_uring SQPOLL / spin) and core pinning | later | lower latency, steadier throughput |
+| 4 | Dedicated polling cores (io_uring SQPOLL / spin) and core pinning | `poll` agent | measured (benchmarks.md "Small I/O"): per-CCD chunk servers (`OWFS_CPUS=l3:<k>`) −15–32% CPU per 4k read, +21–51% IOPS at qd16–64; spin budget trades +10–20% CPU for −4 µs (dedicated core only); SQPOLL slower; IOPOLL neutral on null_blk (NVMe: K1). Next: client (ublk) side, which costs 2× the chunk side per read |
 | 5 | Registered/zero-copy buffers end to end (ublk → segment → RDMA) | later | removes the remaining copies |
 | 6 | SPDK userspace NVMe | later | the last stretch on the drive side |
 
