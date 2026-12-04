@@ -22,7 +22,9 @@ use crate::meta::MetaClient;
 use crate::seglog::{encode_segment_parts, fetch_segment_on, seg_chunk, summary_blocks, BLOCK, ENTRY, FEAT_FILE_ENTRIES, KIND_DATA, SUM_HDR, SUM_MAGIC};
 use crate::{Client, ClientError};
 use owfs_core::StripeId;
-use owfs_meta::fs::{FExt, FsError, NO_NODE, SEG_STRIPE};
+use owfs_meta::files_api::FileRelocateReq;
+use owfs_meta::fs::{FExt, FMove, FsError, LiveRun, NO_NODE, SEG_STRIPE};
+use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -70,6 +72,9 @@ pub struct FileLog {
     rows: usize,
     state: Mutex<Option<Epoch>>,
     avoid: StdMutex<HashMap<u32, Instant>>,
+    /// Epochs the cleaner freed: (when, epoch, last segment, nodes); their
+    /// chunks go after the readers' grace period.
+    doomed: StdMutex<Vec<(Instant, u64, u64, Vec<u32>)>>,
     renew: tokio::task::JoinHandle<()>,
 }
 
@@ -158,6 +163,7 @@ impl FileLog {
             rows: rows(&l),
             state: Mutex::new(state),
             avoid: StdMutex::new(HashMap::new()),
+            doomed: StdMutex::new(Vec::new()),
             renew,
         })
     }
@@ -174,6 +180,120 @@ impl FileLog {
     /// Data blocks one segment holds alongside the summary of `runs` runs.
     pub fn capacity(&self, runs: usize) -> usize {
         (self.k * self.rows).saturating_sub(summary_blocks(runs * 2, 0))
+    }
+
+    /// Cleaner (design §3.4): for up to `max_victims` sealed epochs (not
+    /// the one being written, not the newest) whose live fraction is below
+    /// `below`, emptiest first: copy their live runs into new segments,
+    /// sorted by (file, block) so files get contiguous again, move each
+    /// file's runs with a conditional `FileRelocate`, and free the epoch
+    /// once nothing points into it. Chunks of freed epochs are deleted by a
+    /// later call after `grace` (readers that still hold the old extents
+    /// get ESTALE and re-fetch the file's map). Returns (epochs freed,
+    /// blocks moved). Runs rewritten meanwhile just leave a dead copy; an
+    /// epoch still live afterwards waits for the next pass.
+    pub async fn clean(&self, max_victims: usize, below: f64, grace: Duration) -> Result<(usize, u64), ClientError> {
+        self.purge(grace).await;
+        let seg = self.meta.inode(self.ino).await?.seg.unwrap_or_default();
+        let current = self.state.lock().await.as_ref().map(|e| e.epoch);
+        let newest = seg.epochs.last().map(|e| e.0);
+        let usage: HashMap<u64, u64> = self.meta.flog_usage(self.ino).await?.into_iter().collect();
+        let per_seg = (self.k * self.rows) as u64;
+        let mut victims: Vec<(f64, u64, u64, Vec<u32>)> = seg
+            .epochs
+            .iter()
+            .filter(|(e, _)| Some(*e) != current && Some(*e) != newest)
+            .filter_map(|(e, nodes)| {
+                let last = seg.sealed(*e)?;
+                let cap = last * per_seg;
+                let live = usage.get(e).copied().unwrap_or(0);
+                let frac = if cap == 0 { 0.0 } else { live as f64 / cap as f64 };
+                (frac < below).then(|| (frac, *e, last, nodes.clone()))
+            })
+            .collect();
+        victims.sort_by(|a, b| a.0.total_cmp(&b.0));
+        victims.truncate(max_victims);
+        let (mut freed, mut moved) = (0, 0u64);
+        for (_, e, last, nodes) in victims {
+            let mut live = self.meta.flog_live(self.ino, e).await?;
+            live.sort_by_key(|l| (l.ino, l.blk));
+            moved += self.relocate(&live).await?;
+            match self.meta.epoch_free(self.ino, e).await {
+                Ok(()) => {
+                    self.doomed.lock().unwrap().push((Instant::now(), e, last, nodes));
+                    freed += 1;
+                }
+                // Still referenced (a run split by a concurrent write): later.
+                Err(ClientError::Fs(FsError::Busy)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if freed > 0 || moved > 0 {
+            tracing::info!(log = self.ino, freed, moved, "file log cleaner pass");
+        }
+        Ok((freed, moved))
+    }
+
+    /// Copy `live` runs into new segments and point their files there.
+    async fn relocate(&self, live: &[LiveRun]) -> Result<u64, ClientError> {
+        let epochs = EpochCache::new();
+        let mut moved = 0;
+        let mut i = 0;
+        while i < live.len() {
+            // As many runs as one segment holds.
+            let (mut j, mut blocks) = (i, 0usize);
+            while j < live.len() && blocks + live[j].ext.len as usize <= self.capacity(j - i + 1) {
+                blocks += live[j].ext.len as usize;
+                j += 1;
+            }
+            if j == i {
+                j = i + 1; // can't happen (a run came from one segment); append reports it
+            }
+            let batch = &live[i..j];
+            let datas = futures::future::try_join_all(batch.iter().map(|l| read_run(&self.meta, &self.data, &epochs, l.ext))).await?;
+            let runs: Vec<Run> = batch.iter().zip(&datas).map(|(l, d)| Run { ino: l.ino, blk: l.blk, blocks: d }).collect();
+            let exts = self.append(&runs).await?;
+            let mut by_file: HashMap<u64, Vec<FMove>> = HashMap::new();
+            for (l, new) in batch.iter().zip(exts) {
+                by_file.entry(l.ino).or_default().push(FMove { blk: l.blk, old: l.ext, new });
+            }
+            for (ino, moves) in by_file {
+                match self.meta.file_relocate(&FileRelocateReq { ino, log: self.ino, moves }).await {
+                    Ok(_) | Err(ClientError::Fs(FsError::NotFound)) => {} // deleted meanwhile
+                    Err(e) => return Err(e),
+                }
+            }
+            moved += blocks as u64;
+            i = j;
+        }
+        Ok(moved)
+    }
+
+    /// Delete the chunks of freed epochs whose grace period is over (best
+    /// effort; scrub collects anything left as orphans).
+    async fn purge(&self, grace: Duration) {
+        let due: Vec<_> = {
+            let mut d = self.doomed.lock().unwrap();
+            let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *d).into_iter().partition(|x| x.0.elapsed() >= grace);
+            *d = keep;
+            due
+        };
+        for (_, e, last, nodes) in due {
+            let mut dels = FuturesUnordered::new();
+            for seg in 1..=last {
+                for (i, &n) in nodes.iter().enumerate() {
+                    if n != NO_NODE {
+                        let c = seg_chunk(self.ino, e, seg, i);
+                        let data = &self.data;
+                        dels.push(async move { data.delete_shard(n, &c).await });
+                    }
+                    while dels.len() >= 64 {
+                        dels.next().await;
+                    }
+                }
+            }
+            while dels.next().await.is_some() {}
+        }
     }
 
     /// Give the log up (it stays for another client to adopt).

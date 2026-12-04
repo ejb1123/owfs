@@ -30,6 +30,13 @@ const BU: usize = 4096;
 
 /// Dirty blocks buffered per packed file before it writes back (8 MiB).
 pub const PACKED_MAX_DIRTY: usize = 2048;
+/// How often the cleaner looks at this client's file logs.
+const CLEAN_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+/// Epochs below this live fraction get cleaned.
+const CLEAN_BELOW: f64 = 0.5;
+/// Freed epochs' chunks are deleted after this (readers holding old
+/// extents re-fetch the map on ESTALE well within it).
+const CLEAN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Runs of a file to store: (file block, whole blocks).
 type Runs = Vec<(u64, Vec<u8>)>;
@@ -55,7 +62,7 @@ pub(crate) struct Packer {
 
 impl Packer {
     pub(crate) fn new(meta: MetaClient, data: Client, holder: String) -> Arc<Self> {
-        Arc::new(Self {
+        let p = Arc::new(Self {
             meta,
             data,
             epochs: EpochCache::new(),
@@ -63,7 +70,27 @@ impl Packer {
             logs: Mutex::new(HashMap::new()),
             queue: StdMutex::new(Vec::new()),
             turn: Mutex::new(()),
-        })
+        });
+        // The cleaner: weak, so it ends when the filesystem is dropped.
+        let w = Arc::downgrade(&p);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(CLEAN_EVERY).await;
+                let Some(p) = w.upgrade() else { return };
+                p.clean_once().await;
+            }
+        });
+        p
+    }
+
+    /// One cleaner pass over the file logs this client writes.
+    pub(crate) async fn clean_once(&self) {
+        let logs: Vec<Arc<FileLog>> = self.logs.lock().await.values().cloned().collect();
+        for l in logs {
+            if let Err(e) = l.clean(2, CLEAN_BELOW, CLEAN_GRACE).await {
+                tracing::warn!(log = l.ino(), error = %e, "file log cleaner pass failed");
+            }
+        }
     }
 
     async fn log(&self, fs: u32) -> Result<Arc<FileLog>> {

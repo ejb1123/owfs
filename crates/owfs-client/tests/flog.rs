@@ -97,4 +97,30 @@ async fn pack_commit_read_repair_adopt() {
     assert!(e4[0].epoch > e3[0].epoch);
     let seg = meta.inode(log2.ino()).await.unwrap().seg.unwrap();
     assert_eq!(seg.sealed(e3[0].epoch), Some(2), "the previous writer's epoch is sealed at its last segment");
+
+    // Cleaner: f2's run is overwritten in the new epoch, so the old one
+    // holds only f1 (43 blocks) of 2 segments' capacity: it's a victim. Its
+    // live runs move to the current epoch and it's freed.
+    let old = e3[0].epoch;
+    let fresh = blocks(9, 4);
+    let e5 = log2.append(&[Run { ino: f2, blk: 5, blocks: &fresh }]).await.unwrap();
+    meta.file_write(&FileWriteReq { ino: f2, log: log2.ino(), exts: vec![(5, e5[0])], size: None }).await.unwrap();
+    assert_eq!(meta.flog_usage(log2.ino()).await.unwrap().iter().find(|u| u.0 == old).map(|u| u.1), Some(43));
+    let (freed, moved) = log2.clean(4, 0.5, std::time::Duration::ZERO).await.unwrap();
+    // (>= 1: an epoch a failed first append abandoned, empty, goes too.)
+    assert!(freed >= 1 && moved == 43, "freed {freed}, moved {moved}");
+    let seg = meta.inode(log2.ino()).await.unwrap().seg.unwrap();
+    assert!(seg.nodes(old).is_none(), "the old epoch is gone from metadata");
+    let map1 = meta.file_map(f1).await.unwrap();
+    assert!(map1.iter().all(|(_, e)| e.epoch == e4[0].epoch), "f1 now lives in the current epoch: {map1:?}");
+    let mut got = Vec::new();
+    for (_, e) in &map1 {
+        got.extend(read_run(&meta, &data, &EpochCache::new(), *e).await.unwrap());
+    }
+    let mut want = a.clone();
+    want.extend_from_slice(&more);
+    assert_eq!(got, want, "f1 reads the same after the move");
+    assert_eq!(read_run(&meta, &data, &EpochCache::new(), meta.file_map(f2).await.unwrap()[0].1).await.unwrap(), fresh);
+    // Nothing left to clean; this pass also deletes the freed chunks.
+    assert_eq!(log2.clean(4, 0.5, std::time::Duration::ZERO).await.unwrap(), (0, 0));
 }
