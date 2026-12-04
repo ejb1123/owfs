@@ -461,3 +461,40 @@ async fn expand_validate_capacity() {
     };
     assert_eq!(t.c.get_capacity(Request::new(other)).await.unwrap().into_inner().available_capacity, 0);
 }
+
+/// The node plugin's own NBD handshake (`owfs-csi nbd-connect`) against
+/// owfs-nbd: export size and flags, and a clear error for a missing export.
+#[tokio::test(flavor = "multi_thread")]
+async fn nbd_handshake_with_owfs_nbd() {
+    let t = setup().await;
+    let vols = Volumes::connect(&t.meta).await.unwrap();
+    vols.create("nbdvol", 8 << 20).await.unwrap();
+    let sock = t._dir.path().join("nbd.sock");
+    let server = Arc::new(owfs_volume::nbd::NbdServer::new(vols));
+    tokio::spawn(server.serve_unix_owned(sock.clone()));
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let s2 = sock.clone();
+    let (size, flags) = tokio::task::spawn_blocking(move || {
+        let mut s = std::os::unix::net::UnixStream::connect(&s2).unwrap();
+        owfs_csi::nbd::handshake(&mut s, "nbdvol")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(size, 8 << 20);
+    assert_eq!(flags & 1, 1, "HAS_FLAGS");
+    assert_eq!(flags & 2, 0, "writable");
+    let err = tokio::task::spawn_blocking(move || {
+        let mut s = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        owfs_csi::nbd::handshake(&mut s, "missing")
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err.contains("missing"), "{err}");
+}

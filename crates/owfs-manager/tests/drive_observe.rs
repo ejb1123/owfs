@@ -68,7 +68,7 @@ async fn failing_drive_shows_up_in_metrics_events_and_ui() {
     f.write(0, &vec![7u8; 500_000]).await.unwrap();
     f.flush().await.unwrap();
 
-    let cfg = ManagerConfig { down_out: Duration::from_secs(600), orphan_grace: Duration::ZERO, max_moves: 1000 };
+    let cfg = ManagerConfig { down_out: Duration::from_secs(600), orphan_grace: Duration::ZERO, max_moves: 1000, ..Default::default() };
     let mut m = Manager::connect(&meta_url, cfg).await.unwrap();
     m.set_eject_config(EjectConfig { enabled: true, min_gap: Duration::from_secs(60), ..Default::default() });
     let obs = Observer::new(&meta_url).unwrap();

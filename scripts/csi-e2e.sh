@@ -88,15 +88,9 @@ eq "data written on $N2 is read on $N1" "$(ex r1 'cat /data/f')" hello-from-k2
 eq "64 MiB file intact" "$(ex r1 'md5sum -c /data/big.md5 >/dev/null && echo ok')" ok
 
 say "online expansion"
-if [ "${ATTACH:-ublk}" = nbd ]; then
-  # A connected NBD device doesn't grow (design-csi.md): NodeExpand refuses
-  # while staged instead of growing a filesystem past the device's end.
-  echo "  skip online expansion on NBD (grows when restaged)"
-else
 $K -n $NS patch pvc fs1 -p '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}' >/dev/null
 wait_until "PVC capacity is 2Gi" 120 sh -c "[ \"\$($K -n $NS get pvc fs1 -o jsonpath='{.status.capacity.storage}')\" = 2Gi ]"
 wait_until "filesystem grew in the running pod" 120 sh -c "$K -n $NS exec r1 -- sh -c \"df -k /data | awk 'NR==2 {exit !(\\\$2 > 1900000)}'\""
-fi
 
 say "snapshot and restore"
 $K -n $NS apply -f - >/dev/null <<EOF

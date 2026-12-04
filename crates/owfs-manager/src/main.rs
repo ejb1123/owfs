@@ -29,6 +29,15 @@ struct Args {
     /// Seconds an unreferenced chunk must stay unreferenced before deletion.
     #[arg(long, default_value_t = 3600)]
     orphan_grace_secs: u64,
+    /// Stripes / segment epochs rebuilt at once.
+    #[arg(long, default_value_t = 4)]
+    repair_parallel: usize,
+    /// Segments in flight per epoch being rebuilt.
+    #[arg(long, default_value_t = 8)]
+    segment_window: usize,
+    /// Cap on rebuild writes in MiB/s, all repairs together (0 = unlimited).
+    #[arg(long, default_value_t = 0)]
+    rebuild_mib_s: u64,
     /// Run every pass once and exit (cron / testing).
     #[arg(long)]
     once: bool,
@@ -70,6 +79,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = ManagerConfig {
         down_out: Duration::from_secs(args.down_out_secs),
         orphan_grace: Duration::from_secs(args.orphan_grace_secs),
+        repair_parallel: args.repair_parallel,
+        segment_window: args.segment_window,
+        rebuild_rate: args.rebuild_mib_s << 20,
         ..Default::default()
     };
     let mut m = loop {

@@ -33,6 +33,9 @@ struct Link {
     dup: f64,
     /// Drop everything sent in [start, end).
     blackout: Option<(u64, u64)>,
+    /// Hold everything sent in [start, end) until end (a stalled peer or
+    /// path: late, not lost).
+    hold: Option<(u64, u64)>,
 }
 
 type Filter = Box<dyn FnMut(usize, &Header, u64) -> bool>;
@@ -78,7 +81,10 @@ impl Sim {
                 }
                 let copies = if self.rng.chance(self.link.dup) { 2 } else { 1 };
                 for _ in 0..copies {
-                    let at = self.now + self.link.latency_us + self.rng.below(self.link.jitter_us + 1);
+                    let mut at = self.now + self.link.latency_us + self.rng.below(self.link.jitter_us + 1);
+                    if let Some((_, e)) = self.link.hold.filter(|&(s, e)| self.now >= s && self.now < e) {
+                        at = at.max(e); // `order` keeps them in sending order
+                    }
                     self.order += 1;
                     self.wire.push(Reverse((at, self.order, 1 - from, buf[..n].to_vec())));
                 }
@@ -243,4 +249,47 @@ fn slow_receiver_pushes_back_and_resumes() {
     sim.take[1] = true;
     sim.run([0, 200], 60_000_000);
     assert!(sim.got[1] == msgs);
+}
+
+#[test]
+fn a_stall_is_a_spurious_timeout_and_undone() {
+    // Both directions stall for 3 ms in the middle of a 4 MB message:
+    // RTOs fire, but every frame was only late. Only the oldest frame is
+    // resent (once per timeout), the window comes back, and the RTO grows
+    // to cover the stall.
+    let mut sim = Sim::new(Config::default(), [0, 0], Link { latency_us: 10, hold: Some((40, 3040)), ..Default::default() }, 1);
+    let m: Vec<u8> = (0..4_000_000u32).map(|i| (i * 7) as u8).collect();
+    sim.conns[0].send(m.clone());
+    while sim.now < 40 {
+        sim.step();
+    }
+    let cwnd = sim.conns[0].cwnd();
+    while sim.conns[0].stats().spurious_timeouts == 0 && sim.now < 1_000_000 {
+        sim.step();
+    }
+    assert!(sim.conns[0].current_rto() >= 3000, "rto {} after the stall", sim.conns[0].current_rto());
+    assert!(sim.conns[0].cwnd() >= cwnd, "window restored: {} < {cwnd}", sim.conns[0].cwnd());
+    sim.run([0, 1], 10_000_000);
+    assert!(sim.got[1][0] == m);
+    let s = sim.conns[0].stats();
+    assert!(s.timeouts >= 1, "{s:?}");
+    assert_eq!(s.spurious_timeouts, 1, "{s:?}");
+    assert_eq!(s.retransmits, s.timeouts, "only the oldest frame, once per timeout: {s:?}");
+    assert!(sim.conns[1].stats().duplicates <= s.timeouts, "{:?}", sim.conns[1].stats());
+}
+
+#[test]
+fn a_real_loss_after_a_timeout_resends_the_rest() {
+    // a's data sent in [40, 3040) is lost (acks still flow): after the
+    // timeout only the resent oldest frame comes back, so the rest of what
+    // was in flight is resent too.
+    let mut sim = Sim::new(Config::default(), [0, 0], Link { latency_us: 10, ..Default::default() }, 1);
+    sim.filter = Some(Box::new(|from, h: &Header, now| from == 0 && h.kind == Kind::Data && (40..3040).contains(&now)));
+    let m: Vec<u8> = (0..4_000_000u32).map(|i| (i * 13) as u8).collect();
+    sim.conns[0].send(m.clone());
+    sim.run([0, 1], 10_000_000);
+    assert!(sim.got[1][0] == m);
+    let s = sim.conns[0].stats();
+    assert_eq!(s.spurious_timeouts, 0, "{s:?}");
+    assert!(s.retransmits > s.timeouts, "{s:?}");
 }
