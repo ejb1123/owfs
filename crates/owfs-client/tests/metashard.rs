@@ -407,7 +407,17 @@ async fn features_work_on_a_sharded_cluster() {
         wal: None,
         fence,
     };
-    let ga = m.lease_acquire(vol, "a", false).await.unwrap().gen.unwrap();
+    // The bucket just moved in: new leases wait out one TTL (holders from
+    // the old group re-claim theirs first), like after a failover.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let ga = loop {
+        match m.lease_acquire(vol, "a", false).await {
+            Err(ClientError::Fs(FsError::Busy)) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(500)).await
+            }
+            r => break r.unwrap().gen.unwrap(),
+        }
+    };
     m.commit(commit(Some(ga), 2)).await.unwrap();
     m.lease_release(vol, "a").await.unwrap();
     let gb = m.lease_acquire(vol, "b", false).await.unwrap().gen.unwrap();

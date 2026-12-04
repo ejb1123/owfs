@@ -405,7 +405,7 @@ impl MetaClient {
     /// session's opens and locks live with each inode's group.
     pub async fn session(&self, id: u64) -> Result<owfs_meta::lock_api::SessionResp, ClientError> {
         let r: owfs_meta::lock_api::SessionResp = self.post("/session", &owfs_meta::lock_api::SessionReq { id }).await?;
-        self.to_other_groups("/session", &owfs_meta::lock_api::SessionReq { id: r.id }).await;
+        self.to_other_groups("/session/adopt", &owfs_meta::lock_api::SessionReq { id: r.id }).await;
         Ok(r)
     }
     pub async fn session_close(&self, id: u64) -> Result<(), ClientError> {
