@@ -110,6 +110,106 @@ volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
 
+**readpath: reader staleness bound counts from the refresh's start:**
+Jepsen `segments_under_nemesis` under full-suite load (mine and security's
+runs) showed live readers serving views 6.6 s old right after the writer
+crash. The cause was that the bound was stamped when a refresh *finished*.
+A refresh that started just before an acknowledged write and took
+seconds under load let the reader serve that view for READER_STALE_MAX
+past its end. Now the bound counts from when the last successful refresh
+(or the open) *started*. Test `a_slow_refresh_does_not_extend_the_bound`
+(both layouts). Also hardened segment replay: summaries are applied to
+the map in one go at the end, under the state lock, instead of the map
+being taken out while replay runs, and all replays serialize on one
+mutex (the blocked-replay retry runs on the read path).
+
+**readpath: D1 eject data loss, repair/rebalance side:** the drain side
+is phase2's 2124366 (copy `1..=last`, abort on a transient failure; it
+replaced readpath's own drain change in the merge). The same flaw was in
+seglog's `rebuild_shard` (repair, rebalance): it stopped at the first
+segment that wouldn't decode, after which repair switched a sealed epoch
+to a shard missing its tail and rebalance deleted the source's copies
+past it. New `seglog::rebuild_segment_shard`: an epoch ends only at a
+segment that certainly wasn't written (more than k+m−quorum "no such
+chunk"); otherwise rebuild from the other shards, or fail and keep the old
+placement. Test `rebuild_shard_never_stops_short`.
+
+**readpath: merging phase2 (encryption, grouped packed reads) and stack size:**
+- Encrypted segment volumes (security dd2379b): readpath's single-shard
+  fast path now decrypts (`read_slots_owned` raw, then `open_slots`), the
+  summary load reads raw (summaries are plaintext), verification skips
+  encrypted volumes (no tags there yet), and rebuilds decrypt before
+  checking a tag. Fix to the grouped packed read (reduce 543f599): the
+  one ranged read is decrypted before decompressing. It decompressed
+  ciphertext, which usually failed over to the per-unit path but could
+  in principle return wrong data. Grouped runs are verified like the rest.
+- observe's reader-staleness counters are now driven by the session
+  (refresh ok / failed, stale reads refused).
+- Debug builds overflowed the 2 MiB tokio stack (nbd, wide,
+  reader_staleness, csi controller) once perf's bigger wire futures met
+  readpath's read future, which embedded the whole replay and degraded
+  read machinery. Cold paths are boxed now (replay, segment fetch,
+  degraded read, summary load on a miss, rebuild and repair).
+
+**readpath: W1 read-side verification:**
+- **W1 (checksums apart from the data):** every block a segment read
+  returns (decompressed for packed units) is checked against its integrity
+  tag in the segment summary (reduce's v2 tags: CRC32C of the logical
+  4 KiB, erasure-coded across the other shards' drives). Tags come from
+  replay, else from the summary on a segment's first read (cached per
+  segment). A mismatch is rebuilt from the other shards (without the
+  suspect shard, then without it and each other shard: two bad shards are
+  still corrected at m = 2), counted (`integrity_counts`), logged, and
+  repaired by the writer (one bad shard: reduce's `repair_shard` rewrites
+  it in place; else the block is rewritten if nothing newer for it is
+  pending); if
+  nothing matches, the read fails. Test: shards replaced through normal
+  puts (valid server CRCs): 1 and 2 bad shards read back right, the writer's
+  rewrite leaves nothing to find, 3 bad shards fail. A bad shard that
+  holds the segment summary no longer blocks replay or switches
+  verification off: segment decode retries without up to `present - k`
+  shards until the summary (it has its own CRC) checks out.
+
+**readpath: reader staleness bound:**
+- **Reader staleness bound** (main's decision on chaos's jepsen reader
+  violations): a passive reader serves its view at most
+  `READER_STALE_MAX` (5 s) past its last successful refresh, then reads fail
+  with EIO until a refresh succeeds; refresh failures are counted and
+  logged (they were silently dropped). Writer and snapshot sessions exempt.
+
+**readpath round 1 (segment read path, W2 hedged reads, replay data-loss fix):**
+- Replay **data loss** (found by chaos, durability.md 1a/1c): in an open
+  epoch, replay took "segment won't decode" as the end of the log. With
+  segments acknowledged at k+1, an acknowledged segment whose holders are
+  unreachable looked the same: a fresh reader served the older version (or
+  zeros), and a new writer sealed the epoch before it, losing it for good.
+  Now the end of the log is a segment that *can't* have reached the write
+  quorum (more than k+m-quorum positions answer "no such chunk"); anything
+  else blocks the replay: the volume opens, reads fail and retry (≤ 1/s),
+  a takeover is refused, and it recovers by itself when the nodes return.
+  A segment write that lands below the quorum now deletes the shards that
+  did land, so readers can tell it from an acknowledged one (otherwise the
+  "no epoch storm" case, a writer retrying dead nodes, blocked readers).
+  chaos's kplus1 reproducers pass.
+- Single-run fast path: a read that is one durable run (every random 4 KiB
+  read) returns the range read's own buffer: no zero-filled output, no
+  futures set/HashMap, no copy; unwritten ranges return calloc'd zeros; a
+  clone range that is all base goes straight to the base.
+- Degraded reads rebuild just the rows needed (range reads of those rows
+  from the first k other shards; a trimmed data shard of a short segment
+  answers BadRequest and counts as zeros), instead of fetching every shard
+  of the whole segment (up to k+m MiB for one 4 KiB block).
+- **Hedged reads (W2)**: a shard read slower than max(2 ms, 4 × the moving
+  mean) races a row rebuild without that shard; first answer wins
+  (`OWFS_READ_HEDGE_MS`, 0 = off). One node made 3 s slow: every block still
+  reads back, the test suite takes 9 s.
+- seglog tests lift the open-files soft limit: with every test running a
+  whole in-process cluster in one process, 1024 fds made them fail at
+  random (EMFILE).
+- No numbers yet: ublk benchmarks are banned until rdma's unmap fix; the
+  in-process A/B (`scripts/bench-readpath-vol.sh`) waits for exclusive runs
+  to resume. `scripts/bench-readpath.sh` is the ublk version.
+
 **Segment cleaner v2 + steady-state benchmark (cleaner agent):** new
 `examples/steadybench` (fill a segment volume to 50/70/85% of raw, overwrite
 at random, report throughput, write amplification, cleaner rate, space and

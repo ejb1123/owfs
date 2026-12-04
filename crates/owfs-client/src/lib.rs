@@ -66,6 +66,10 @@ pub enum ClientError {
     TooNew(String),
     #[error("encryption: {0}")]
     Crypt(String),
+    /// A passive reader's view is older than it may serve (its refreshes
+    /// keep failing): `owfs_volume::session::READER_STALE_MAX`.
+    #[error("reader view is {age_ms} ms old (refreshes failing)")]
+    Stale { age_ms: u64 },
 }
 
 /// How many shards of a stripe must be durably stored before a write is
@@ -404,6 +408,21 @@ impl Client {
                 Some(body)
             }
             _ => None,
+        }
+    }
+
+    /// `get_shard_range` that tells why it failed: `Err(Some(status))` is
+    /// the server's answer (`BadRequest`: the range runs past the chunk's
+    /// end, e.g. a short segment's trimmed data shard), `Err(None)` means
+    /// unknown/unreachable node or a broken connection.
+    pub async fn get_shard_range_status(&self, node: u32, c: &ChunkId, first: u32, count: u32) -> Result<owfs_wire::RangeData, Option<owfs_wire::Status>> {
+        match self.wire(node).ok_or(None)?.get_range(c, first, count).await {
+            Ok(Ok(body)) => {
+                self.count(body.len());
+                Ok(body)
+            }
+            Ok(Err(s)) => Err(Some(s)),
+            Err(_) => Err(None),
         }
     }
 

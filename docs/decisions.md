@@ -366,6 +366,54 @@ Reads go through the volume session, so backups work for both layouts and
 need no cluster level. Rejected: shipping raw chunk-server shards (ties
 the backup to the layout and node set: useless for DR into another cluster).
 
+### 2026-12-03 — Segment replay ends only where a segment can't have been acknowledged
+Segments are acknowledged at k+1 shards, so "fewer than k shards readable"
+doesn't mean "never written". Replay of an open epoch stops at a segment
+only when more than k+m-quorum of its positions answer "no such chunk"
+(it can't have reached the quorum); an unreadable segment that may have
+been acknowledged blocks replay instead: the volume opens, reads fail and
+retry, takeovers are refused, and it recovers when the holders return. To
+keep that from blocking readers after ordinary failed writes, a segment
+write below the quorum deletes the shards that did land. Rejected: a
+metadata op per acknowledgement (one Raft op per flush, against the
+design); serving the older version (silent corruption); refusing to open
+(nobody would retry). Remaining ambiguity: a writer that dies mid-segment
+with holders down before cleanup blocks readers until those nodes return
+(or are repaired), which is the honest answer.
+
+### 2026-12-03 — Hedged and row-wise degraded reads
+A slow shard is dodged the way a dead one is: rebuild the same rows from
+the other shards, decode only those rows, first answer wins. Hedging starts
+after max(2 ms, 4 × the moving mean shard-read latency), so a uniformly
+busy cluster doesn't hedge. Degraded reads use range reads of the needed
+rows only, not whole shards. Next (W2): a hard bound on hedge volume and a
+per-node slow signal.
+
+### 2026-12-03 — W1: verify every read against tags kept apart from the data
+Tags live in the segment summary (reduce's format), so a block and its tag
+sit on different drives. The client checks every block it returns; a
+mismatch is treated as a bad shard: rebuild without it (then with each
+other shard excluded too), and only return data that matches. Repair
+(writer only): one identified bad shard is rewritten in place with
+reduce's `repair_shard`, which fixes every reference (snapshots, clones,
+dedup) and refuses unless every tag of the re-encoded segment checks out.
+Not for epochs being cleaned or gone (an orphan shard would come back).
+With two bad shards, or when the shard repair refuses, the block is
+rewritten through the normal write path, conditional on nothing newer
+being pending for it. Readers count and log only. Tags load lazily per
+segment (no checkpoint change); old v1 segments without tags are served
+unverified.
+
+### 2026-12-03 — Passive readers: at most 5 s past their last successful refresh
+A non-writer session refreshes about once a second; if refreshes fail it
+used to keep serving its old view forever, silently. Now it serves it for
+at most READER_STALE_MAX = 5 s after its last successful refresh (counted
+from when that refresh *started*: its view holds what was acknowledged
+before then; a refresh slowed by load must not stretch the window), then
+fails reads (EIO) until a refresh works. Writers are exempt (they are the
+source of truth), as are snapshots (immutable). Rejected: blocking reads
+until a refresh succeeds (hangs VMs on a metadata outage).
+
 ### 2026-12-03 — Segment cleaner: concurrent relocation, frees behind checkpoints, space-driven pacing
 The v1 cleaner ran inside the lease tick with the cache locked
 exclusively, one epoch per 3.3 s tick (~15 MiB/s of log at 3+2 / 64 KiB),
@@ -510,3 +558,16 @@ SQPOLL's kernel threads compete with the workers on a 32-CPU box (−30%).
 On an IOPOLL ring a flush runs synchronously (fdatasync on the driver
 thread): such rings reject non-polled ops, and a second ring only for
 flushes would add a wait path for one op per group commit.
+
+### 2026-12-04 — Unreadable is never "the end of the epoch"
+Anything that walks an epoch's segments stops only where it certainly
+ends: replay and repair/rebalance's `rebuild_shard` at a segment that
+certainly wasn't written (drain copies `1..=last` from the seal, 2124366):
+more than k+m−quorum holders answer "no such chunk". A segment that
+merely can't be read right now (errors, timeouts, a failing drive,
+holders down) is an error: replay blocks; repair and drain keep the old
+placement and report the epoch stuck. Taking the first unreadable
+segment as the end, then switching placements and deleting sources, is
+how the D1 eject under load lost an epoch's last segment. Rejected: an
+explicit per-epoch segment count in metadata (open epochs grow without a
+metadata op per segment, by design).
