@@ -151,7 +151,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let r = timed(&obs, Pass::Repair, m.repair_pass()).await?;
             obs.repair_done(&r).await;
-            if r.stripes_repaired > 0 || r.stuck > 0 {
+            if r.stripes_repaired > 0 || r.epochs_repaired > 0 || r.epochs_stale > 0 || r.stuck > 0 {
                 tracing::info!(?r, "repair");
             }
             timed(&obs, Pass::Drain, m.drain_pass()).await?;
