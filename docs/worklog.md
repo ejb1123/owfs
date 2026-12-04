@@ -516,6 +516,11 @@ the other 8 give the same storage CPU-s/GiB as shared CPUs (about 2.0 for
 large I/O, 2.8 for 4 KiB writes), and throughput rises 1–8%. The client
 side is half the CPU for large I/O and two thirds for 4 KiB writes
 (docs/benchmarks.md, "Clients on their own CPUs").
+A second pair on 2026-12-04 (phase2 ebc931a, with 4 KiB random reads)
+repeats it for large I/O (+8–9%) and finds the costly path: a 4 KiB random
+read costs about 41 µs of storage CPU (4× a write), and on 8 storage cores
+it loses 21% of its IOPS. The bench scripts now delete leftover volumes of
+their own names first (a run cut off by the reboot left 8 behind).
 
 
 **Wire client timeouts and circuit breaker (perf; W4 / chaos 4a).** A chunk
