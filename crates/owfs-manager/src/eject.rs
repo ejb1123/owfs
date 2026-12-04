@@ -345,6 +345,9 @@ impl Manager {
     pub async fn eject_pass_at(&mut self, now: u64) -> Result<EjectReport, ClientError> {
         let cfg = self.refresh().await?;
         let mut report = EjectReport::default();
+        // Below LEVEL_DRIVE metadata refuses the drive ops: judge only.
+        let level = self.meta.level().await.map(|l| l.level).unwrap_or(0);
+        let drive_ops = level >= owfs_meta::fs::LEVEL_DRIVE;
         let ids: Vec<u32> = cfg.nodes.iter().map(|n| n.id).collect();
         self.eject.retain(|id| ids.contains(&id));
 
@@ -364,7 +367,9 @@ impl Manager {
                             tracing::error!(node = n.id, was = ?was, now = ?id.as_ref().and_then(|d| d.serial.clone()), "drive swapped behind a registered node: its old shards are gone, repair rebuilds them");
                             report.swapped.push(n.id);
                         }
-                        let _ = self.meta.set_node_drive(n.id, id).await; // older metadata: ignore
+                        if drive_ops {
+                            let _ = self.meta.set_node_drive(n.id, id).await;
+                        }
                     }
                 }
             }
@@ -375,9 +380,12 @@ impl Manager {
         self.eject.observe(&self.eject_cfg, now, &readings);
         let verdicts = self.eject.assess(&self.eject_cfg);
         for (id, v) in &verdicts {
-            if self.eject.verdicts.get(id) != Some(v) {
+            let prev = self.eject.verdicts.get(id);
+            if prev != Some(v) {
                 match v {
-                    Verdict::Healthy => tracing::info!(node = id, "drive healthy again"),
+                    // Only after a real non-healthy verdict, not on first sight.
+                    Verdict::Healthy if prev.is_some() => tracing::info!(node = id, "drive healthy again"),
+                    Verdict::Healthy => {}
                     v => tracing::warn!(node = id, verdict = ?v, "drive health"),
                 }
             }
@@ -418,6 +426,11 @@ impl Manager {
         if !wanted {
             return Ok(report);
         }
+        if !drive_ops {
+            let why = format!("cluster level {level} is below LEVEL_DRIVE ({}): judging only", owfs_meta::fs::LEVEL_DRIVE);
+            self.defer(&mut report, why);
+            return Ok(report);
+        }
         let policy = self.meta.eject_policy().await.unwrap_or_default();
         let facts = self.eject_facts(&cfg.nodes, policy).await?;
         match decide(&self.eject_cfg, now, self.eject.last_eject, &verdicts, &facts) {
@@ -428,20 +441,24 @@ impl Manager {
                     report.ejected = Some((id, why));
                 }
                 Err(ClientError::Fs(owfs_meta::fs::FsError::Busy)) => {
-                    report.deferred = Some(format!("node {id}: too few other nodes would take new data"));
+                    self.defer(&mut report, format!("node {id}: too few other nodes would take new data"));
                 }
-                Err(e) => return Err(e),
+                // A refused eject must not stop the manager's other passes.
+                Err(e) => self.defer(&mut report, format!("node {id}: metadata refused the eject: {e}")),
             },
             Ok(None) => {}
-            Err(why) => {
-                if self.eject.last_deferred.as_ref() != Some(&why) {
-                    tracing::warn!(reason = %why, "auto-eject deferred");
-                    self.eject.last_deferred = Some(why.clone());
-                }
-                report.deferred = Some(why);
-            }
+            Err(why) => self.defer(&mut report, why),
         }
         Ok(report)
+    }
+
+    /// Record why no eject started (logged once per distinct reason).
+    fn defer(&mut self, report: &mut EjectReport, why: String) {
+        if self.eject.last_deferred.as_ref() != Some(&why) {
+            tracing::warn!(reason = %why, "auto-eject deferred");
+            self.eject.last_deferred = Some(why.clone());
+        }
+        report.deferred = Some(why);
     }
 
     async fn eject_facts(&self, nodes: &[NodeInfo], policy: owfs_meta::fs::EjectPolicy) -> Result<Facts, ClientError> {
