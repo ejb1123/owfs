@@ -11,6 +11,7 @@
 //! directory, so they need nothing special here.
 
 pub mod acl;
+pub mod files_api;
 pub mod fs;
 pub mod posix_api;
 pub mod journal;
@@ -181,6 +182,7 @@ pub(crate) fn apply_op(fs: &mut Fs, op: Op) -> Result<Mutated, FsError> {
         | Op::RemoveXattr { ino, .. }
         | Op::SetVolumeKeys { ino, .. } => Some(*ino),
         Op::Reap { .. } | Op::Orphan { .. } => None,
+        Op::FlogCreate { ino, .. } | Op::FileWrite { ino, .. } | Op::FilePunch { ino, .. } | Op::FileRelocate { ino, .. } => Some(*ino),
         Op::Rename { new_parent, new_name, .. } | Op::Rename2 { new_parent, new_name, .. } => {
             fs.lookup(*new_parent, new_name).ok().map(|i| i.ino)
         }
@@ -1352,6 +1354,7 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         )
         .merge(posix_api::routes())
         .merge(lock_api::routes())
+        .merge(files_api::routes())
         .merge(access::routes())
         // Last, so it covers every route above (docs/design-security.md).
         .layer(axum::middleware::from_fn_with_state(svc.clone(), require_features))

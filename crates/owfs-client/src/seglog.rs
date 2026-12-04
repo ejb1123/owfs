@@ -53,11 +53,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 pub const BLOCK: usize = 4096;
-const SUM_MAGIC: &[u8; 4] = b"OWSG";
+pub(crate) const SUM_MAGIC: &[u8; 4] = b"OWSG";
 const MAP_MAGIC: &[u8; 4] = b"OWMC";
-const SUM_HDR: usize = 64;
-const ENTRY: usize = 16;
-const KIND_DATA: u8 = 0;
+pub(crate) const SUM_HDR: usize = 64;
+pub(crate) const ENTRY: usize = 16;
+pub(crate) const KIND_DATA: u8 = 0;
 const KIND_MAP: u8 = 1;
 const FLAG_HOLE: u32 = 1;
 /// v2: a compressed unit (and, with `FLAG_REF`, a reference into one).
@@ -66,6 +66,11 @@ const FLAG_PACKED: u32 = 2;
 const FLAG_REF: u32 = 4;
 /// v2 summary features (`u16 @6`): per-block integrity tags follow the entries.
 const FEAT_TAGS: u16 = 1;
+/// v2 summary feature (file logs, owfs-client::flog): every entry is two
+/// words, `(file block u64, count u32, flags 0)` then `(file inode u64, 0)`;
+/// data entries only. Decoded here so repair and offline tools understand
+/// file-log segments; the file mapping itself lives in metadata.
+pub(crate) const FEAT_FILE_ENTRIES: u16 = 2;
 /// Segments per epoch before a new one (and a new node set) starts.
 pub const SEGS_PER_EPOCH: u64 = 256;
 /// Background write-back checkpoints the map after this many segments.
@@ -85,7 +90,7 @@ const AVOID: Duration = Duration::from_secs(15);
 /// Block runs read concurrently.
 const READ_PARALLELISM: usize = 32;
 
-fn seg_chunk(ino: u64, epoch: u64, seg: u64, shard: usize) -> ChunkId {
+pub(crate) fn seg_chunk(ino: u64, epoch: u64, seg: u64, shard: usize) -> ChunkId {
     ChunkId { stripe: StripeId { inode: ino, stripe: SEG_STRIPE | epoch }, version: seg, index: shard as u8 }
 }
 
@@ -424,7 +429,7 @@ impl Summary {
 }
 
 /// Summary blocks for `words` entry words and `tags` integrity tags.
-fn summary_blocks(words: usize, tags: usize) -> usize {
+pub(crate) fn summary_blocks(words: usize, tags: usize) -> usize {
     (SUM_HDR + words * ENTRY + tags * 4).div_ceil(BLOCK)
 }
 
@@ -515,9 +520,10 @@ fn decode_summary(ino: u64, epoch: u64, seg: u64, blocks: &[u8]) -> Option<Summa
         return None;
     }
     let features = if version >= 2 { u16_at(6) } else { 0 };
-    if features & !FEAT_TAGS != 0 {
+    if features & !(FEAT_TAGS | FEAT_FILE_ENTRIES) != 0 {
         return None;
     }
+    let file_entries = features & FEAT_FILE_ENTRIES != 0;
     let sum_blocks = u32_at(36) as usize;
     let nwords = u32_at(40) as usize;
     let ntags = if version >= 2 { u32_at(52) as usize } else { 0 };
@@ -539,7 +545,14 @@ fn decode_summary(ino: u64, epoch: u64, seg: u64, blocks: &[u8]) -> Option<Summa
         let o = SUM_HDR + w * ENTRY;
         let (lba, count, flags) = (u64_at(o), u32_at(o + 8), u32_at(o + 12));
         w += 1;
-        let kind = if version == 1 {
+        let kind = if file_entries {
+            // (file block, count, 0) + (file inode, 0): plain data.
+            if flags != 0 || count == 0 || w >= nwords {
+                return None;
+            }
+            w += 1;
+            Kind::Data
+        } else if version == 1 {
             if flags & FLAG_HOLE != 0 {
                 Kind::Hole
             } else {
@@ -609,7 +622,7 @@ fn decode_summary(ino: u64, epoch: u64, seg: u64, blocks: &[u8]) -> Option<Summa
 }
 
 /// A whole segment, decoded: its summary and every slot.
-struct Decoded {
+pub(crate) struct Decoded {
     summary: Summary,
     /// Shards that were readable.
     present: usize,
@@ -620,7 +633,7 @@ struct Decoded {
 }
 
 impl Decoded {
-    fn slot(&self, s: usize) -> &[u8] {
+    pub(crate) fn slot(&self, s: usize) -> &[u8] {
         let o = ((s % self.k) * self.rows + s / self.k) * BLOCK;
         &self.data[o..o + BLOCK]
     }
@@ -634,7 +647,7 @@ fn encode_segment(k: usize, m: usize, slots: &[u8]) -> Result<Vec<Vec<u8>>, Clie
 
 /// `encode_segment` of the concatenation of `parts` (each whole blocks),
 /// written straight into the shards: no concatenated copy, no staging.
-fn encode_segment_parts(k: usize, m: usize, parts: &[&[u8]]) -> Result<Vec<Vec<u8>>, ClientError> {
+pub(crate) fn encode_segment_parts(k: usize, m: usize, parts: &[&[u8]]) -> Result<Vec<Vec<u8>>, ClientError> {
     let n: usize = parts.iter().map(|p| p.len() / BLOCK).sum();
     let rows = n.div_ceil(k).max(1);
     let mut shards: Vec<Vec<u8>> = (0..k + m).map(|_| Vec::with_capacity(rows * BLOCK)).collect();
@@ -658,7 +671,7 @@ fn encode_segment_parts(k: usize, m: usize, parts: &[&[u8]]) -> Result<Vec<Vec<u
 /// per shard), from any `k` shards. `skip`: a shard index not to read (a
 /// node known to be gone).
 #[allow(clippy::too_many_arguments)]
-async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: Option<usize>) -> Option<Decoded> {
+pub(crate) async fn fetch_segment_on(data: &Client, ino: u64, k: usize, m: usize, epoch: u64, seg: u64, nodes: &[u32], skip: Option<usize>) -> Option<Decoded> {
     if nodes.len() != k + m {
         return None;
     }

@@ -143,6 +143,7 @@ leader, and reports why.
 | 5* | `LEVEL_TENANCY` (placeholder number): `TenantCreate/Update/Delete`, `FsCreate/Update/Delete`, `CredCreate/Delete`; new inodes numbered in their parent's filesystem (`ino = fs << 40 \| local`); `EDQUOT` from ops that add inodes or grow files, `EXDEV` from `Rename`/`Clone` across filesystems |
 | 5 (placeholder `LEVEL_FILE_LAYOUT`) | `Create` with a layout other than the metadata server's default (`NameReq.layout`; per-volume EC such as 16+2), and `Create.layout` validated (3..=16 data, 2..=4 parity, chunk 4 KiB..=1 MiB in 4 KiB steps). Same op, new meaning: gated in `check` and by the leader, not `min_level`. Older clients decode every file with the cluster layout, so upgrade every binary first |
 | 5* | `SetReduce` (`LEVEL_REDUCE`, *placeholder number): per-volume data reduction (`SegLog.reduce`); from this level writers emit segment summary v2 (integrity tags) and, with reduction, packed units, references and map checkpoint v2 |
+| `LEVEL_FILE_SEGS` (placeholder 16, see LEVELS.md) | `FlogCreate`, `FileWrite`, `FilePunch`, `FileRelocate` (packed files in shared file logs, P3); `FsSnapshot.files = {flogs, maps}` (absent = none); `EpochFree` of a file-log epoch refused while it holds live blocks; `CommitStripes`/`SegInit` refused on a packed file |
 | 10 (`LEVEL_ENCRYPTION`) | `SetVolumeKeys`; `Inode.crypt` (encrypted volumes); `CommitStripes` on an encrypted inode requires each version's low byte to be a live key generation. At this level the metadata service refuses requests without `x-owfs-features: crypt1` (412 `EUPGRADE`), except `/health`, `/config`, `/raft/*`, `/cluster/*` |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
@@ -236,6 +237,17 @@ the v1 fields plus `aux u64`; kind 2 = packed, `slot` field = byte position,
 `aux = clen | alg << 16 | ulen << 24 | idx << 32`. After the records,
 `ntags u64 | ntags × u32` (integrity tags of live blocks; currently 0),
 then the CRC.
+
+**File-log segments** (`LEVEL_FILE_SEGS`, `owfs-client::flog`, see
+[design-posixfs.md](design-posixfs.md) §3): the chunk ids, slots and
+summary header of a segment volume, with `ino` = the file log's inode,
+version 2 and `features` bit 1 (`FEAT_FILE_ENTRIES`). Each entry is two
+words: `file block u64 | count u32 | flags u32 (0)`, then `file ino u64 |
+0 u64`. Entries take consecutive data slots in order, as plain data entries
+do; no holes, no packing, no tags yet. A file log has no checkpoints and is
+never replayed: the mapping is in metadata (`FsSnapshot.files.maps`: per
+file, `[(file block, {len, log, epoch, seg, slot})]`), and the summary only
+lets repair, scrub and fsck decode the segment and name its owners.
 
 Replay: checkpoint (if any), then every later segment in (epoch, segment)
 order, moving to the next epoch at the first segment with fewer than k

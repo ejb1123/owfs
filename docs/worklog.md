@@ -2,6 +2,16 @@
 
 ## 2026-12-03
 
+**posixfs P3, first slice (files on segment logs):** level placeholder
+`LEVEL_FILE_SEGS` (16). Metadata keeps packed files' extents (`FlogCreate`,
+`FileWrite`, `FilePunch`, `FileRelocate`, live counts per file-log epoch, a
+reverse index for the cleaner, EpochFree refused while live). Client
+`FileLog`: one segment holds blocks of many files, summary v2 with
+`FEAT_FILE_ENTRIES`, lease-fenced appends, adoption of an idle log seals
+the previous writer's epoch. Range and degraded reads, shard rebuild of a
+file-log epoch tested on a 7-node cluster. owfs-posix doesn't write through
+it yet (next).
+
 **posixfs W7 (reader caching, revoke on first write):** cache grants in
 the leader (read shared, write exclusive), revokes delivered by long poll,
 FUSE keep_cache while granted + inval_inode on revoke, cached after close

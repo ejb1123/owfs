@@ -196,6 +196,36 @@ impl MetaClient {
     pub async fn session_events(&self, id: u64) -> Result<owfs_meta::lock_api::EventsResp, ClientError> {
         self.post("/session/events", &owfs_meta::lock_api::SessionReq { id }).await
     }
+    // ------------------------------------------------ file logs (P3)
+
+    /// A new file log in filesystem `fs`.
+    pub async fn flog_create(&self, fs: u32) -> Result<Mutated, ClientError> {
+        self.post("/flog/create", &owfs_meta::files_api::FlogCreateReq { fs }).await
+    }
+    pub async fn flogs(&self, fs: u32) -> Result<Vec<u64>, ClientError> {
+        self.get(&format!("/flogs/{fs}")).await
+    }
+    /// A packed file's extents (file block, run).
+    pub async fn file_map(&self, ino: u64) -> Result<Vec<(u64, owfs_meta::fs::FExt)>, ClientError> {
+        self.get(&format!("/fmap/{ino}")).await
+    }
+    pub async fn file_write(&self, req: &owfs_meta::files_api::FileWriteReq) -> Result<Mutated, ClientError> {
+        self.post("/file/write", req).await
+    }
+    pub async fn file_punch(&self, req: &owfs_meta::files_api::FilePunchReq) -> Result<Mutated, ClientError> {
+        self.post("/file/punch", req).await
+    }
+    pub async fn file_relocate(&self, req: &owfs_meta::files_api::FileRelocateReq) -> Result<Mutated, ClientError> {
+        self.post("/file/relocate", req).await
+    }
+    /// Live blocks per epoch of a file log.
+    pub async fn flog_usage(&self, log: u64) -> Result<Vec<(u64, u64)>, ClientError> {
+        self.get(&format!("/flog/{log}/usage")).await
+    }
+    pub async fn flog_live(&self, log: u64, epoch: u64) -> Result<Vec<owfs_meta::fs::LiveRun>, ClientError> {
+        self.get(&format!("/flog/{log}/live/{epoch}")).await
+    }
+
     /// This client has `ino` open (keeps it alive as an orphan if unlinked).
     pub async fn open_ref(&self, session: u64, ino: u64) -> Result<(), ClientError> {
         self.post("/open", &owfs_meta::lock_api::OpenReq { session, ino }).await
