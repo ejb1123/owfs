@@ -43,6 +43,14 @@ injected-fault drive: suspect → faulty → eject → drained → removed.
 Also fixed: the manager's node-latency gauges were hidden until the first
 cluster status sample.
 
+**posixfs P3: owfs-posix writes new files packed:** small files flushed
+together share segments of the client's file log (group commit), partial
+blocks read-modify-written, truncate zeroes the tail, striped and
+encrypted files unchanged. First runs caught two bugs: segments sized at
+256 rows regardless of chunk size (shards bigger than a chunk failed on
+16 KiB-chunk clusters), and a revoked reader kept a stale extent map.
+`LEVEL_FILE_SEGS` = 18. Workspace 409 passed (1 timing flake elsewhere).
+
 **Kubernetes CSI driver done (csi, design-csi.md).** `owfs-csi` passes
 csi-sanity v5.3.1: 76 of 76 run specs. The 16 not run are optional
 features: group snapshots, ModifyVolume, the attach-limit test, and one
@@ -87,6 +95,16 @@ rollback with the device attached, NBD lease/write-back across chunk-server
 restarts. All fixed on phase2; round 4 (3ea2680) was 52/52 green, stripes/NBD
 again 27/27 on 5ef899e. Lab VMs stop within 60 s at host shutdown
 (`pvelab-stop.service`). Details: docs/proxmox-validation.md.
+
+**posixfs P3, first slice (files on segment logs):** level placeholder
+`LEVEL_FILE_SEGS` (level 18). Metadata keeps packed files' extents (`FlogCreate`,
+`FileWrite`, `FilePunch`, `FileRelocate`, live counts per file-log epoch, a
+reverse index for the cleaner, EpochFree refused while live). Client
+`FileLog`: one segment holds blocks of many files, summary v2 with
+`FEAT_FILE_ENTRIES`, lease-fenced appends, adoption of an idle log seals
+the previous writer's epoch. Range and degraded reads, shard rebuild of a
+file-log epoch tested on a 7-node cluster. owfs-posix doesn't write through
+it yet (next).
 
 **SPDK backend (K2, spdk agent, round 1):** new crate `owfs-spdk`: a
 polled user-space NVMe `IoQueue` (one qpair per engine driver thread, DMA

@@ -184,6 +184,8 @@ impl Fs {
             | Op::SetXattr { ino, .. }
             | Op::RemoveXattr { ino, .. }
             | Op::CommitStripes { ino, .. }
+            | Op::FileWrite { ino, .. }
+            | Op::FilePunch { ino, .. }
             | Op::Rollback { ino, .. } => vec![*ino],
             _ => vec![],
         };
@@ -228,7 +230,8 @@ impl Fs {
 
     /// Inodes without a name that are kept because they're open.
     pub fn orphans(&self) -> Vec<u64> {
-        let mut v: Vec<u64> = self.inodes.values().filter(|i| i.nlink == 0 && i.kind != Kind::Dir).map(|i| i.ino).collect();
+        let mut v: Vec<u64> =
+            self.inodes.values().filter(|i| i.nlink == 0 && i.kind != Kind::Dir && !self.is_flog(i.ino)).map(|i| i.ino).collect();
         v.sort();
         v
     }
