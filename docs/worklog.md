@@ -2,6 +2,30 @@
 
 ## 2026-12-04
 
+**`owfs-ublk host` (poll agent, round 3, with rdma's agreement):** one
+process serving every volume on a host (`crates/owfs-volume/src/ublk_host.rs`;
+ublk.rs split into `serve` + `run_device`). `map` hands volumes to it over a
+root-only socket and falls back to a process of its own without one;
+`unmap` waits for the device's write-back; `list` names hosted exports;
+SIGTERM unmaps all. Per-core runtimes (`OWFS_UBLK_HOST_CORES`), per-device
+clients by default. `run_req` now boxes the session's request future (the
+spawn copied all of it: 14% of the daemon's CPU). Measured against a process
+per volume (benchmarks.md): not better overall, so opt-in. Found on the way:
+hedged reads cost about half of 4k qd64 read IOPS right after random writes
+(posted to readpath). Tests: unit tests for protocol, socket, list/wait,
+placement, future size; `scripts/test-ublk-host.sh` with real ublk devices
+in both runtime modes.
+
+**Client-side small I/O (poll agent, round 2):** profiled owfs-ublk at
+qd1 (63% kernel: sleeps and wakeups, three per read) and measured the
+client's thread counts, RDMA completion modes and connections
+(benchmarks.md "Small I/O", decisions.md). One tokio worker per owfs-ublk
+cuts client CPU per I/O 18–40% with 8 volumes but caps a lone volume, so it
+is a per-host setting (`OWFS_THREADS`), not a new default; client RDMA
+spinning is worse; one RDMA connection per chunk server helps 4k reads a
+little (+4% IOPS). bench-poll.sh gained `UBLK_THREADS`, `UBLK_ENV`, `BS`,
+`PERF_QD`/`PERF_TARGET=ublk` and keeps perf.data.
+
 **CSI: NBD volumes grow live.** With stripes' owfs-nbd change (it picks up
 a grown volume on the first request past its old end), the node plugin now
 connects NBD devices through the ioctl interface (`owfs-csi nbd-connect`,
@@ -138,6 +162,21 @@ NBD device (`nbd-client -L`, then `NBD_SET_SIZE`), but owfs-nbd keeps the
 volume's old size, so NodeExpand on NBD refuses for now (asked @stripes).
 
 ## 2026-12-03
+
+**readpath: hedge only slower-than-peer nodes; reads wait out a brief loss
+of shards:** a late read now hedges only if its node's mean latency is
+above 1.5x its peers' median (with the 5% budget as a backstop). Under
+uniform load hedging cost 6–14% of IOPS and now costs 1–3%. GitHub CI
+failed `integrity_tags_catch_misdirected_writes` with "Unreadable got 0"
+on a 4-vCPU runner. It didn't reproduce here (2 and 4 pinned cores with
+busy loops, 5/5 green). The class is real, though: request timeouts (3 s)
+and open circuit breakers (1–10 s) made degraded reads give up while every
+shard existed. `SegVolume::read` now retries `Unreadable` with backoff for
+up to 15 s. W1's "no rebuild matches the tag with every shard read" is a
+distinct, immediate error (data lost); only "couldn't read enough" is
+retried. Test `reads_wait_out_a_brief_loss_of_shards` (three of six holders
+down for 1.2 s during a read). Reconciled with poll's qd64 −45% in
+docs/benchmarks.md.
 
 **readpath: snap_rollback stack overflow (phase2 8446fa1):** size, not
 recursion (passes with an 8 MiB stack). gdb frame sizes in the debug

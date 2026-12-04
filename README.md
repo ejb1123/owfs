@@ -132,6 +132,8 @@ sudo owfs-ublk map vm-100-disk-0@s1   # read-only snapshot
 sudo owfs-ublk map db-0 --write-through  # every write durable when it completes
 sudo owfs-ublk list
 sudo owfs-ublk unmap /dev/ublkb0      # writes back, releases the lease
+sudo owfs-ublk host                    # optional: one process serves every volume mapped
+                                       # while it runs (map uses it; SIGTERM unmaps all)
 ```
 
 Faster than the kernel NBD client (see docs/benchmarks.md). By default a
