@@ -347,6 +347,7 @@ impl Session {
         {
             tracing::warn!(volume = %self.name, age_ms, "reader view too old (refreshes failing): refusing reads");
         }
+        self.stats.reader_stale_refused();
         Err(ClientError::Stale { age_ms })
     }
 
@@ -582,6 +583,8 @@ struct WriteLease {
     refresh_failures: u64,
     refresh_logged: Option<Instant>,
     fail_refresh_for_test: bool,
+    /// The volume's metrics (observe's reader-staleness counters).
+    stats: Arc<crate::metrics::VolumeStats>,
 }
 
 impl WriteLease {
@@ -602,6 +605,7 @@ impl WriteLease {
             refresh_failures: 0,
             refresh_logged: None,
             fail_refresh_for_test: false,
+            stats: crate::metrics::volume(export),
         }
     }
 
@@ -712,6 +716,7 @@ impl WriteLease {
             match r {
                 Ok(()) => {
                     self.fresh_ms.store(now_ms(), Ordering::Release);
+                    self.stats.reader_refresh_ok();
                     if self.refresh_failures > 0 {
                         tracing::info!(ino = self.ino, failed = self.refresh_failures, "reader refresh works again");
                     }
@@ -721,6 +726,7 @@ impl WriteLease {
                     // Reads keep being served from the old view only up to
                     // READER_STALE_MAX (Session::check_fresh).
                     self.refresh_failures += 1;
+                    self.stats.reader_refresh_failed();
                     if self.refresh_logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
                         self.refresh_logged = Some(Instant::now());
                         tracing::warn!(ino = self.ino, failed = self.refresh_failures, error = %e, "reader refresh failed");

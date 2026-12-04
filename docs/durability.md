@@ -13,9 +13,11 @@ Run them on the dev server: `scripts/remote.sh test -p owfs-chaos`
 
 | Assumption | Test | Status |
 |---|---|---|
-| A segment acknowledged at k+1 of k+m shards, then m more nodes lost before repair (including the node that never got its shard): reads fail, never return wrong or zeroed data; with the nodes back the data reads correctly | `kplus1::segments_ack_at_k_plus_1_then_lose_m` | untested |
-| Ack at k+1, the writer crashes, one more node is lost: k shards are left and the new writer replays the acknowledged write | `kplus1::segments_ack_at_k_plus_1_kill_writer_lose_one` | untested |
-| Stripe volumes: a synced write acknowledged with 2 of 3 WAL copies, writer crashes before write-back, one of the 2 copies lost: unavailable or correct, never the old data served as current; with the copy back, the write is recovered | `kplus1::stripes_wal_ack_at_2_of_3_then_lose_one` | untested |
+| 1a. A segment acknowledged at k+1 of k+m shards, then m more nodes lost before repair (including the node that never got its shard): reads fail, never return wrong or zeroed data; with the nodes back the data reads correctly | `kplus1::segments_ack_at_k_plus_1_then_lose_m` (ignored until fixed) | **fixed on readpath f193d9e** (passes on chaos + readpath 4d8b592, 2026-12-04; un-ignore once both are on phase2); was **violated**: a fresh reader gets **zeros** for the acknowledged block instead of an error. Replay (`replay_forward`) treats a segment of an unsealed epoch that it can't fetch from k shards as the end of the log, whether the shards are absent or their nodes just unreachable. The module docs still say a write returns once all k+m shards are durable; it returns at k+1 now. → readpath (replay), cc reduce |
+| The k+1 ack doesn't wait for the slowest shard: `put_segment` joins *all* k+m puts, so every segment waits for the slowest node (up to the 10 s request timeout) | | open question → reduce/readpath (seglog write side): acknowledge at k+1 and let the rest finish in the background? |
+| 1b. Ack at k+1, the writer crashes, one more node is lost: k shards are left and the acknowledged write reads back | `kplus1::segments_ack_at_k_plus_1_kill_writer_lose_one` | holds |
+| 1c. Same, but two shard holders down while a new writer takes over (a spare node lets it open an epoch): the takeover must not seal the old epoch before the acknowledged segment | `kplus1::segments_takeover_with_unreadable_acked_segment` (ignored until fixed) | **fixed on readpath f193d9e** (as 1a); was **violated, permanent loss**: the new writer replays up to the unreadable segment, seals the old epoch there and writes on; once the nodes return, the acknowledged write reads back as the older version for good. Same cause as 1a. → readpath |
+| Stripe volumes: a synced write acknowledged with 2 of 3 WAL copies, writer crashes before write-back, one of the 2 copies lost: unavailable or correct, never the old data served as current; with the copy back, the write is recovered | `kplus1::stripes_wal_ack_at_2_of_3_then_lose_one` | holds |
 
 ## 2. Time-based write leases
 
@@ -37,19 +39,22 @@ older lease generation (design-fencing.md); chunk servers need no check.
 
 | Assumption | Test | Status |
 |---|---|---|
-| Chunk store (v3 index, chunk data), Raft journal, segment data and WAL records survive power loss at any point after their ack, on drives that drop unflushed writes | `scripts/chaos/powerloss.sh` (dm-log-writes, every prefix) | untested |
+| 3a. Chunk store (v3 index, chunk data), Raft journal, segment data and WAL records survive power loss at any point after their ack, on drives that drop unflushed writes | `sudo scripts/chaos/powerloss.sh <stripes\|segments> <secs> <cuts> <seed>` (3 metadata + 6 chunk servers on dm-log-writes; each cut: every device replayed to a random point between two acknowledged flushes, half the cuts also drop writes a volatile cache could lose; the cluster is reopened and every block checked). `CONTROL=1` is the negative control (must fail) | **holds**: 2026-12-03, 20 cuts each for stripes (493 flushes) and segments (1203 flushes), seed 7: nothing acknowledged lost; control reports the planted loss. Replayer validated against the kernel (`scripts/chaos/replay-selftest.sh`) |
+| 3b. A drive that starts failing is ejected and drained under load (fsck's D1 policy), while another chunk server dies mid-drain and the writer crashes; after removal, losing the ejected node and two more loses nothing acknowledged | `eject::{stripes,segments}_eject_failing_drive_under_load` (drive faults as reported health: I/O error counters; data-path faults wait for perf's `chunk.io.*` failpoints) | **holds**: 2026-12-04, both layouts |
 
 ## 4. Write patience
 
 | Assumption | Test | Status |
 |---|---|---|
-| Nodes down just under / just over the write patience; slow-but-up nodes (delayed acks, half-open TCP); flapping nodes | | untested |
+| 4a. A chunk server that accepts connections but never answers (SIGSTOPped or hung process; the kernel still completes TCP handshakes) costs at most the request timeout, then writes route around it | `wire::silent_server_fails_requests_in_time`, `kplus1` (blackholed nodes) | **fixed** (perf a94d63a: the handshake runs inside the 2 s connect timeout, plus a per-node circuit breaker); verified 2026-12-04: a request to a silent server fails in 2 s, kplus1 passes with Blackhole. Was **violated**: `owfs-wire` `Conn::connect` runs only the TCP connect (and TLS) under its 2 s timeout; the OWD1 handshake reads wait forever, holding the client's per-node dial lock, so every later request to that node waits too. A segment write needing k+1 of k+m shards never acknowledges. → perf |
+| Nodes down just under / just over the write patience; slow-but-up nodes (delayed acks); flapping nodes | | untested |
 
 ## 5. Unflushed guest writes
 
 | Assumption | Test | Status |
 |---|---|---|
-| On a client crash only unflushed writes may be lost; nothing flushed; no acknowledged 4 KiB block torn into old and new | Jepsen harness (writer crash nemesis) | untested |
+| On a client crash only unflushed writes may be lost; nothing flushed; no acknowledged 4 KiB block torn into old and new | Jepsen harness (writer crash nemesis), `tests/jepsen.rs` | **holds**: 2026-12-04, chaos + readpath 4d8b592, seeds 1–4 × stripes/segments and two_servers_and_witness × both layouts, no violations |
+| 5b. A passive reader that can't refresh serves its old view at most READER_STALE_MAX (5 s) past its last successful refresh, then EIO | Jepsen reader staleness rule (lag ≤ 6.5 s); readpath's `reader_staleness.rs` | **fixed on readpath 8d3c14a**: without it, readers cut from the metadata leader served a view tens of seconds old (stripes seed 3, 2026-12-03) |
 
 ## 6. Others
 
@@ -61,4 +66,5 @@ older lease generation (design-fencing.md); chunk servers need no check.
 | The cleaner never frees an epoch a reader still uses (grace period) | | untested |
 | Snapshot and clone pins hold against the cleaner | | untested |
 | Rolling restart of metadata servers during a map checkpoint | | untested |
+| 6a. A metadata commit that is applied but whose reply is lost (leader crash after apply, half partition, timeout): the client can't tell it from a refusal; whatever it does next must not destroy what metadata now points at | `commit::stripes_commit_applied_but_reply_lost` (ignored until fixed) | **violated, permanent loss** (stripes): `cache.rs` `commit_oldest` deletes every stripe version of the batch on *any* commit error. The commit was applied, so the inode now points at those (deleted) versions, and its `wal` mark already released the log copy: the FUA-acknowledged block becomes unreadable. A deletion is only an optimization (scrub collects orphans); on an ambiguous error (timeout, transport) the client must keep the versions, or first re-read the inode to learn whether the commit applied. → stripes |
 | Media lies (from WEKA's notes): a chunk server returning an older version of a chunk, or another chunk's data, with a valid CRC, is detected, not served | lost/misdirected-read failpoints | untested |

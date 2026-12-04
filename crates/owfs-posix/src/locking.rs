@@ -247,6 +247,9 @@ impl PosixFs {
 
     /// Close the session: every lock this client holds is released.
     pub async fn shutdown(&self) {
+        if let Some(p) = &self.packer {
+            p.close().await;
+        }
         if let Some(s) = &self.session {
             s.close().await;
         }

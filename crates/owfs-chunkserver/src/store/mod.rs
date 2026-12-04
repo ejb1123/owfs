@@ -136,6 +136,61 @@ pub struct DeviceStats {
     pub scrub_dropped: u64,
 }
 
+/// Device I/O over a sliding window, in the shape the drive health policy
+/// reads (`owfs_core::drive::IoStats`): the store's counters are cumulative,
+/// so this keeps a snapshot every `window / 6` and diffs the newest reading
+/// against the oldest one that still covers the window. Feed it to
+/// `DriveState::set_io_source`.
+pub struct IoWindow {
+    store: ChunkStore,
+    window: std::time::Duration,
+    snaps: std::sync::Mutex<std::collections::VecDeque<(std::time::Instant, DeviceStats)>>,
+}
+
+impl IoWindow {
+    pub fn new(store: ChunkStore, window: std::time::Duration) -> Self {
+        Self { store, window, snaps: Default::default() }
+    }
+
+    pub fn sample(&self) -> owfs_core::drive::IoStats {
+        self.sample_at(std::time::Instant::now(), self.store.health())
+    }
+
+    fn sample_at(&self, t: std::time::Instant, now: DeviceStats) -> owfs_core::drive::IoStats {
+        let mut snaps = self.snaps.lock().unwrap();
+        if snaps.back().is_none_or(|(at, _)| t.duration_since(*at) >= self.window / 6) {
+            snaps.push_back((t, now.clone()));
+        }
+        // Drop snapshots once the next one alone covers the window.
+        while snaps.len() > 1 && t.duration_since(snaps[1].0) >= self.window {
+            snaps.pop_front();
+        }
+        let (since, base) = snaps.front().expect("pushed above");
+        let window_secs = t.duration_since(*since).as_secs().min(u32::MAX as u64) as u32;
+        let delta = |a: &OpLatency, b: &OpLatency| {
+            let mut d = [0u64; owfs_blockio::ioq::LAT_BUCKETS];
+            for (i, x) in d.iter_mut().enumerate() {
+                *x = a.buckets.get(i).copied().unwrap_or(0).saturating_sub(b.buckets.get(i).copied().unwrap_or(0));
+            }
+            let q = |q| owfs_blockio::ioq::LatencyHist::quantile_us(&d, q).map_or(0, |v| v.min(u32::MAX as u64) as u32);
+            (d.iter().sum::<u64>(), q(0.5), q(0.99))
+        };
+        let (read_ops, read_p50_us, read_p99_us) = delta(&now.read, &base.read);
+        let (write_ops, write_p50_us, write_p99_us) = delta(&now.write, &base.write);
+        owfs_core::drive::IoStats {
+            io_errors: now.read_errors + now.write_errors + now.flush_errors,
+            checksum_errors: now.checksum_mismatches,
+            window_secs,
+            read_ops,
+            read_p50_us,
+            read_p99_us,
+            write_ops,
+            write_p50_us,
+            write_p99_us,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Kind {
     V2(v2::SlotStore),
@@ -344,6 +399,33 @@ mod health_tests {
         assert_eq!(s.health().checksum_mismatches, 3);
         assert_eq!(s.verify_all().await, vec![id]);
         assert_eq!(s.health().scrub_dropped, 1);
+    }
+
+    #[tokio::test]
+    async fn io_window_reports_only_the_last_window() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let s = ChunkStore::create_image(dir.path().join("dev.img"), 4 << 20, 64 * 1024).await.unwrap();
+        let w = IoWindow::new(s.clone(), Duration::from_secs(60));
+        let id = |i| ChunkId { stripe: StripeId { inode: 1, stripe: i }, version: 1, index: 0 };
+        for i in 0..4 {
+            s.put(&id(i), &vec![i as u8; BLOCK]).await.unwrap();
+        }
+        let t0 = Instant::now();
+        let first = w.sample_at(t0, s.health());
+        assert_eq!((first.window_secs, first.read_ops, first.write_ops), (0, 0, 0), "nothing before the first sample");
+        for i in 0..4 {
+            s.get(&id(i)).await.unwrap();
+        }
+        let a = w.sample_at(t0 + Duration::from_secs(20), s.health());
+        assert_eq!(a.window_secs, 20);
+        assert!(a.read_ops >= 4 && a.read_p50_us > 0 && a.read_p99_us >= a.read_p50_us, "{a:?}");
+        assert_eq!(a.write_ops, 0);
+        // Long after, with no I/O: the old reads have left the window.
+        let b = w.sample_at(t0 + Duration::from_secs(200), s.health());
+        assert_eq!((b.read_ops, b.read_p99_us), (0, 0), "{b:?}");
+        assert!(b.window_secs >= 60, "{b:?}");
+        assert_eq!((b.io_errors, b.checksum_errors), (0, 0));
     }
 }
 
