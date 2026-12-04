@@ -61,6 +61,13 @@ stages! {
     SessRead = "session.read",
     SessWrite = "session.write",
     SessFlush = "session.flush",
+    /// Session tick (lease renewal, every RENEW_EVERY): how long it holds
+    /// the cache write lock, during which no read or write can run.
+    SessTickLocked = "session.tick_locked",
+    /// The segment cleaner step inside the tick (part of tick_locked).
+    SessMaintain = "session.maintain",
+    /// The idle write-back inside the tick (part of tick_locked).
+    SessIdleWriteback = "session.idle_writeback",
     /// Segment-log volume, below the session.
     SegRead = "seglog.read",
     SegWrite = "seglog.write",

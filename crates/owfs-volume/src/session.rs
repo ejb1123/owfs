@@ -461,7 +461,10 @@ impl Session {
         let renewal = l.renew().await;
         self.stats.lease_held.set(self.holding.load(Ordering::Acquire) as i64);
         let Some(renewal) = renewal else { return };
-        l.after_renewal(renewal, &mut *self.cache.write().await).await;
+        let mut cache = self.cache.write().await;
+        let t = lat::start();
+        l.after_renewal(renewal, &mut cache).await;
+        lat::record(Stage::SessTickLocked, t);
     }
 
     /// Write everything back and give up the lease. Buffered writes are only
@@ -602,7 +605,7 @@ impl WriteLease {
             Ok(_) => {
                 // Idle-ish: fold logged writes into stripes so logs stay short.
                 if cache.dirty() {
-                    match cache.idle_writeback().await {
+                    match lat::timed(Stage::SessIdleWriteback, cache.idle_writeback()).await {
                         Ok(()) => {}
                         Err(e @ ClientError::Fs(FsError::Stale)) => {
                             tracing::error!(holder = %self.holder, error = %e, "write-back fenced off: lease lost");
@@ -611,7 +614,7 @@ impl WriteLease {
                         Err(e) => tracing::warn!(error = %e, "background write-back failed; will retry"),
                     }
                 }
-                if let Err(e) = cache.maintain().await {
+                if let Err(e) = lat::timed(Stage::SessMaintain, cache.maintain()).await {
                     tracing::warn!(error = %e, "segment cleaner failed; will retry");
                 }
             }
