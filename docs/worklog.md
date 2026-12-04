@@ -73,6 +73,19 @@ EACCES), volumes in a filesystem (`fs/vol`, `$OWFS_FS`), `owfsctl
 fs|tenant|token|whoami`. One new level (LEVEL_TENANCY). Design agreed with
 metashard ([design-tenancy.md](design-tenancy.md)).
 
+**RDMA, round 4:** one shared receive queue per device on the server and
+one registered payload pool per device and role (was a ring and a 32 MiB
+pool per connection on each side): pinned memory at 32 volumes 10.3 GiB →
+2.1 GiB (clients) and 10.3 GiB → 1.3 GiB (chunk servers), same throughput.
+ublk zero-copy into RDMA memory checked against the kernel 7.0 UAPI and
+ruled out (the server never gets the request pages; see design-rdma.md).
+Mistake: my benchmark script took the deploy lock inside `remote.sh bench`;
+stopping it left its `flock` child holding the dev lock while waiting for
+the deploy lock, deadlocking the server with the Proxmox lab. The MTU
+script now runs on its own and takes deploy lock, then dev lock, with
+bounded waits (remote.sh itself no longer leaks the lock fd: phase2
+5568c27).
+
 **RDMA, round 3 (ublk + metrics):** `owfs-ublk` uses ublk user copy
 (pread/pwrite on the char device into the session's own buffers; tag-buffer
 mode stays as fallback / `OWFS_UBLK_COPY=kernel`), min(4, cores) queues by

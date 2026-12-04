@@ -141,6 +141,22 @@ On a throwaway cluster (`bench-cpu-rdma.sh 4`, fio CRC verification in every
 mode) user copy is what moves reads (5.1 → 6.3 GiB/s); 4 queues instead of 1
 changes little with 4+ volumes (it's for one busy volume).
 
+**Shared receive queue + shared pools, many volumes** (2026-12-03,
+throwaway cluster `bench-cpu-rdma.sh N`, tmpfs images, RDMA; baseline
+phase2 `8bfa36b` and rdma `9bbe442` back to back in one locked session):
+
+| | 16 volumes: base → SRQ + shared | 32 volumes: base → SRQ + shared |
+|---|---|---|
+| Pinned memory, ublk clients | 5148 → **1052 MiB** | 10296 → **2104 MiB** |
+| Pinned memory, chunk servers | 5148 → **1315 MiB** | 10296 → **1340 MiB** |
+| Seq write 1M | 1.63 → 1.70 GiB/s (6.34 → 5.93 CPU-s/GiB) | 1.77 → 1.85 (6.69 → 6.68) |
+| Seq read 1M | 5.67 → 5.76 GiB/s (4.21 → 4.36) | 5.66 → 5.44 (4.57 → 4.64) |
+| Rand read 4k qd64 | 449k → 436k IOPS | 396k → 396k |
+| Rand write 4k qd64 | 572k → 569k IOPS | 548k → 520k |
+
+Pinned memory drops 5–8× and no longer grows with connections on the
+servers; throughput and CPU are unchanged within run-to-run noise.
+
 **qd-1 latency, one 4k random read, split** (throwaway cluster, RDMA):
 ublk + session alone (reading never-written blocks) ~26 µs; RDMA GET_RANGE
 round trip ~28 µs; the chunk store behind it ~20 µs more; whole stack

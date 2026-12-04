@@ -12,6 +12,7 @@ Project notes, kept in the repo so they change with the code.
 | [design-spdk.md](design-spdk.md) | Proposed: SPDK userspace NVMe backend behind the I/O engine, expected gains, testing without the cluster's drives |
 | [design-rdma.md](design-rdma.md) | RDMA (RoCE v2) transport for the data protocol: design and as built |
 | [design-drain-fsck.md](design-drain-fsck.md) | Adding, draining and removing chunk servers online; the offline `owfs-fsck` |
+| [design-afxdp.md](design-afxdp.md) | Proposed: AF_XDP transport (then DPDK) for links without RDMA |
 | [architecture.md](architecture.md) | How owfs works: components, write/read paths, metadata, healing |
 | [on-disk-formats.md](on-disk-formats.md) | Every persisted and wire format, versions, and the compatibility rules |
 | [decisions.md](decisions.md) | Why things are the way they are (dated decision log) |
