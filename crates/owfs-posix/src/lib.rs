@@ -672,7 +672,7 @@ impl PosixFs {
         if temp {
             self.drop_if_unused(ino).await;
         }
-        Ok(r?)
+        r
     }
 
     // ----------------------------------------------------------- xattrs
@@ -908,7 +908,7 @@ impl PosixFs {
         if off >= size {
             return Ok(vec![]);
         }
-        Ok(c.read(off, (len as u64).min(size - off)).await?)
+        c.read(off, (len as u64).min(size - off)).await
     }
 
     /// Write at `off` (with O_APPEND: at the end). Buffered until `commit`,

@@ -34,6 +34,9 @@ static HEAT: LazyLock<Heat> = LazyLock::new(|| Heat {
 });
 
 /// The tiering unit a chunk belongs to (None: not tierable, e.g. WAL records).
+// Segment and stripe chunks map the same way today; the branches stay
+// separate on purpose (one place to change when segments tier differently).
+#[allow(clippy::if_same_then_else)]
 pub fn unit(id: &ChunkId) -> Option<(u64, u64)> {
     let s = id.stripe.stripe;
     if s & WAL_STRIPE != 0 {

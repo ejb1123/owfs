@@ -130,6 +130,29 @@ NIC.
    for longer than the 200 µs minimum RTO).
 3. owfs-wire integration: advert (wire handshake extension: announced on
    the board first, it's a hot spot), client selection and fallback,
-   chunk server `--xdp-listen`.
+   chunk server `--xdp-listen`. **Built:**
+   - Wire v4 carries an extension list after the RDMA advert; kind 1 is the
+     owx endpoint (docs/on-disk-formats.md).
+   - `xdp::endpoint`: one AF_XDP socket and every owx connection on it,
+     driven by an I/O thread that sleeps in ppoll on the XSK and an eventfd,
+     with timeouts down to the microsecond. CONNECT carries the RDMA connect
+     private data, so a token digest or tenant capability works as on RDMA.
+     A pure ACK goes out after 5 s of quiet as a keepalive. A connection ends
+     after 2 s silent with frames in flight, or 30 s silent in all.
+   - `xdp::server` runs the TCP server's `dispatch` on the same `Backend`.
+   - `xdp::client` takes the next hop from `/proc/thread-self/net` and opens
+     one endpoint per interface, alive while any connection uses it.
+   - `WireClient` tries RDMA, then owx, then TCP, falling back as for RDMA
+     and retrying after 30 s. owx is on by default in `xdp` builds unless
+     `OWFS_XDP=off`; with data TLS on it needs `OWFS_TLS_RDMA=allow`.
+   - The chunk server takes `--xdp-listen IFACE[:PORT]` (default port: the
+     TCP port + 2000). Server and client both refuse loopback and any
+     interface carrying the default route unless `--xdp-force` or
+     `OWFS_XDP=force` is set; scripts never set either.
+   - Known limits: one RX queue per endpoint (veth/VF; a multi-queue NIC
+     needs one XSK per queue, step 4); IPv4 only; one XDP program per
+     interface, so a client and a chunk server can't both use owx on the same
+     interface (the client falls back to TCP); a response is copied into one
+     buffer before it is fragmented.
 4. Benchmarks on veth, then a VF with main's OK.
 5. DPDK behind the feature.

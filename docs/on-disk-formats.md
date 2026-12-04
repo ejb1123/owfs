@@ -331,6 +331,9 @@ acknowledged writes.
 handshake  C->S  "OWD1" | token_len u16 | token | min_ver u16 | max_ver u16
            S->C  status u8 | version u16 (chosen, or the server's max if no overlap)
                  [v3+, status ok: rdma_port u16 (0 = none) | host_len u8 | host]
+                 [v4+, status ok: ext_len u16 | ext[ext_len]]
+                   ext = { kind u8 | len u8 | body[len] }*
+                   kind 1 (owx endpoint): port u16 | ipv4 [4] (0.0.0.0 = the TCP host)
 request    C->S  op u8 | index u8 | 0u16 | len u32 | id u64 | inode u64 | stripe u64 | version u64 | payload
 response   S->C  id u64 | status u8 | 0u8 x3 | len u32 | payload
 ```
@@ -343,7 +346,13 @@ Against a v1 server the client falls back to GET and slices.
 Version 3 adds the RDMA endpoint to a successful handshake reply (empty host
 = the host the client reached over TCP). Nothing else changes over TCP.
 
-Both sides speak a range (`PROTO_MIN..=PROTO_MAX`, currently 1..=3) and use
+Version 4 appends an extension list after the RDMA endpoint. A client skips
+kinds it doesn't know and stops at a truncated entry, so a new transport adds
+a kind without another version bump. A server with nothing more to advertise
+sends `ext_len` 0. Kind 1 is the owx (AF_XDP over UDP) endpoint; port 0
+means none.
+
+Both sides speak a range (`PROTO_MIN..=PROTO_MAX`, currently 1..=4) and use
 the highest version in common, so mixed releases interoperate during a
 rolling upgrade. No overlap → status 9 `Unsupported` with a message naming
 both ranges.
@@ -372,6 +381,27 @@ RDMA-WRITEs them, then SENDs the response; RC ordering makes the data
 visible first). Bodies are the TCP ones (GET_RANGE: `n | crcs | data`). A
 GET whose chunk exceeds the offered capacity gets status 3 with `len` = the
 size needed. The same version range and status codes as TCP apply.
+
+### Over owx (`owfs-wire::xdp`, UDP/IPv4 frames via AF_XDP)
+
+```
+frame       eth | ipv4 (no options, DF) | udp (checksum 0) | owx header [24] | payload
+owx header  magic u16 (0x584f) | flags u8 (1 = END) | kind u8 | conn u32 | seq u32 | ack u32 | sack u32 | len u16 | win u16
+CONNECT  (kind 1)  C->S  RDMA connect private data [42, as above] | client isn u32
+ACCEPT   (kind 2)  S->C  version u16 | server isn u32
+REJECT   (kind 3)  S->C  status u8 | server max version u16
+DATA     (kind 4)  a message fragment; END marks a message's last frame
+ACK      (kind 5)  no payload;   CLOSE (kind 6)  no payload
+```
+
+`conn` is the id the client picked; a connection is (client address, conn).
+The handshake frames sit outside the reliable stream: the client repeats
+CONNECT until it gets an answer, and the server answers a repeated CONNECT
+with the same ACCEPT. `seq` counts DATA frames per direction, starting at
+each side's isn. `ack` is the next frame expected, `sack` bit i = frame
+`ack + 1 + i` received, and `win` is the receiver's free frames. A message is
+a TCP request (header [40] + payload) or response (header [16] + body), so
+the same version range and status codes apply.
 
 ## Metadata group journals (sharded metadata)
 

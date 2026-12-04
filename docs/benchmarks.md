@@ -501,6 +501,22 @@ segments  rand write 4k fua qd1             14 MiB/s      3575 IOPS   p50     24
 segments  rand write 4k fua qd32            79 MiB/s     20267 IOPS   p50    1374 us  p99    2880 us   cpu 127.81 s/GiB  487.6 us/IO (client 19.4 server 18.7 io 6.1 other 5.2 s)
 ```
 
+After grouped unit reads (reduce 543f599), read jobs only (`JOBS=seqwrite,seqread,randread,randread64k`):
+
+```text
+=== REDUCE=none
+segments  seq write 512k qd32             1196 MiB/s      2392 IOPS   p50    8767 us  p99   53519 us   cpu   8.69 s/GiB 4243.2 us/IO (client 14.3 server 11.3 io 2.3 other 6.8 s)
+segments  seq read 512k qd32              3921 MiB/s      7842 IOPS   p50    3968 us  p99    6824 us   cpu   4.63 s/GiB 2260.7 us/IO (client 8.0 server 8.9 io 0.0 other 1.7 s)
+segments  rand read 4k qd128               730 MiB/s    186955 IOPS   p50     571 us  p99    2109 us   cpu  26.58 s/GiB  101.4 us/IO (client 41.2 server 45.8 io 0.0 other 7.8 s)
+segments  rand read 64k qd32              2140 MiB/s     34247 IOPS   p50     854 us  p99    2223 us   cpu   7.57 s/GiB  461.8 us/IO (client 32.7 server 38.8 io 0.0 other 7.6 s)
+=== REDUCE=lz4
+segments  data reduction Reduce { compress: Lz4, unit: 8, zeros: false, dedup: false }, data from /dev/shm/reduce/db.sqlite
+segments  seq write 512k qd32             1714 MiB/s      3428 IOPS   p50    5688 us  p99   38136 us   cpu   6.39 s/GiB 3122.6 us/IO (client 13.7 server 6.6 io 2.1 other 3.2 s)
+segments  seq read 512k qd32              5030 MiB/s     10060 IOPS   p50    2976 us  p99    6886 us   cpu   3.22 s/GiB 1573.5 us/IO (client 7.0 server 5.1 io 0.0 other 0.8 s)
+segments  rand read 4k qd128               319 MiB/s     81563 IOPS   p50    1398 us  p99    3295 us   cpu  56.52 s/GiB  215.6 us/IO (client 40.5 server 40.4 io 0.1 other 6.9 s)
+segments  rand read 64k qd32              2750 MiB/s     43997 IOPS   p50     624 us  p99    1752 us   cpu   5.61 s/GiB  342.3 us/IO (client 36.6 server 32.8 io 0.0 other 5.8 s)
+```
+
 ## ublk write-back vs write-through (W11, 2026-12-04)
 
 `owfs-ublk map --write-through` vs the default (volatile write cache, the
@@ -603,6 +619,27 @@ What the two pairs say together:
   work for io_uring/ublk counts with the client because it runs on the
   client's CPUs, and the NIC still loops back.
 
+## Node failure as seen by a client (W4, failbench, 2026-12-04)
+
+`cargo run --release -p owfs-volume --example failbench` (in-process: 6
+chunk servers on tmpfs behind fault proxies, 3+2, manager health loop every
+2 s, one session at qd 1; node 2 fails 3 s in; each case in its own
+process). `kill` = process gone, `blackhole` = host silent. Branch latency
+on phase2 d5173ff (perf's wire timeouts + circuit breaker); before = phase2
+2df2436. 0 errors in every case now.
+
+| case | longest request, before | now | the remaining wait |
+|---|---|---|---|
+| segments read, blackhole | 20 s | 3.0 s | 3 s read timeout, then parity |
+| segments write (FUA), blackhole | hung (5 of 6 runs) | 10.1 s | `put_segment` waits for the 5th shard's 10 s put timeout after quorum |
+| stripes read, blackhole | 10 s | 3.0 s | 3 s read timeout |
+| stripes write (FUA), blackhole | 20 s | 10.1 s | idle write-back in the session tick, under the cache write lock |
+| all `kill` cases | ≤ 0.11 s | ≤ 0.12 s | reconnects |
+
+A request pending 20 s can dump every task's async backtrace: build with
+`RUSTFLAGS="--cfg tokio_unstable"` and `--features taskdump` (Linux; use a
+`CARGO_TARGET_DIR` outside the tree, remote.sh's rsync deletes others).
+
 ## Small files: packed vs striped (posixfs P3, 2026-12-04)
 
 `scripts/bench-smallfiles.sh` (owfs-posix, no FUSE): a private cluster of
@@ -636,6 +673,55 @@ per small file): 4 KiB create 3686 striped / 4183 packed files/s, read
 7649 / 8758; 64 KiB create 3963 / 3473, read 7858 / 5284. About +8% on
 creates for both layouts; the rest of the ~4 ms per file is the commit
 (Raft) and the data puts.
+
+## Segment volumes in steady state: the cleaner (2026-12-04)
+
+`crates/owfs-volume/examples/steadybench.rs`: in-process cluster, 5 v3 chunk
+servers on 4 GiB /dev/shm images (19.7 GiB raw), 3+2, 64 KiB chunks. The
+volume is sized so a sequential fill takes the given share of the drives
+(everything counted: parity, summaries, chunk headers), then random
+overwrites at qd 64 for 30 s. "Steady" = mean of the second half. Write amp
+= bytes to the drives / guest bytes (3+2 alone is 1.81). Space× = sealed
+capacity / live data. `OWFS_CLEAN_GRACE_MS=1000` (v1 ignores it: fixed
+30 s). Exclusive, back to back: v1 = cleaner as of 0129be9, v2 = branch
+cleaner 7c7ff87, same bench code.
+
+| Fill | Overwrites | v1 | v2 guest MiB/s | v2 write amp | v2 cleaner moved MiB/s | v2 space× | v2 CPU-s per guest GiB |
+|---|---|---|---|---|---|---|---|
+| 50% | 4k | wedged at 6 s (drives 94%, writes hang) | **107.5** (27.5k IOPS) | 4.1 | 78 | 1.88 | 34 |
+| 70% | 4k | wedged at 3 s (94%) | **51.1** (13.1k IOPS) | 6.8 | 118 | 1.36 | 60 |
+| 85% | 4k | wedged at 3 s (100%) | **17.8** (4.6k IOPS) | 24.0 | 210 | 1.12 | 203 |
+| 50% | 64k | not run | **440** | 2.6 | 188 | 1.80 | 16 |
+| 70% | 64k | not run | **204** | 4.7 | 317 | 1.35 | 32 |
+| 85% | 64k | wedged at 3 s (100%) | **60** | 15.1 | 440 | 1.11 | 108 |
+
+Over time (MiB/s guest / raw used %, 3 s intervals):
+- v2 50% 4k: 707/71 614/90 179/94 116/93 127/98 80/94 69/97 128/97 131/93
+- v2 85% 4k: 351/98, then 0 for ~15 s while the cleaner digs out of the
+  post-fill overshoot, then 12/96 26/95 17/95 33/94
+- v2 85% 64k: 366/97, 0 for ~9 s, then 18/95 83/95 77/95 82/95 32/95 25/95
+- v1 (4k at 50/70/85%, 64k at 85%): full speed until the drives fill
+  (3–6 s), then nothing until the 110 s timeout.
+
+Reading:
+- v1 can't sustain random overwrites at any fill: it reclaims one 48 MiB
+  epoch per lease tick inside the tick, so the drives fill and writes hang.
+- v2's steady state follows the LFS curve: cleaning cost grows as
+  u/(1−u) of the victims (≈ 0.4 at 50% fill, ≈ 0.87 at 85%), so the
+  cleaner moves 0.7× to 12× the guest data. At 85% the cluster is near its
+  limit with a 5% reserve; real deployments over-provision more.
+- Space came from two non-obvious costs: (1) a map checkpoint per freed
+  batch cost as much as cleaning won back at 85% (a randomly overwritten
+  map is ~40 B per 4k block: 500k–1.3M extents, 20–50 MB per dump) — victims
+  older than the latest checkpoint are now freed without one; (2) passes
+  sized by count either starved writes (seven 87%-live victims = ~500 MB
+  moved before anything is freed) or cleaned too slowly at 50% — they're now
+  sized by what they move (a quarter of the room).
+- Max latency stays high at 85% (seconds, while a pass's relocations hold
+  the write budget at zero); the catch-up stall after a sequential fill is
+  inherent to starting with no garbage.
+- Hot/cold separation: relocated blocks already go to cleaner-only
+  segments; a skewed workload (HOT=0.9/0.1) is the next measurement.
 
 ## Small I/O: placement and polling (poll, 2026-12-04)
 
@@ -698,3 +784,88 @@ new file to stripes).
   ignores the server's size for cached files), so it stays opt-in.
 - Reads are the same either way: qd-1 4 KiB reads at ~95 µs each are the
   daemon plus one range read.
+
+## qd-1 latency breakdown: where the time goes (live cluster, phase2 ebc931a, RDMA, 2026-12-04)
+
+`sudo LAT=1 TRANSPORTS=rdma scripts/bench-latency.sh` (6 s per job, one
+exclusive session) against the shared cluster (5 chunk servers on the
+KIOXIA drives, 3+2, ublk client /usr/bin/owfs-ublk). Every owfs process
+recorded `owfs_core::lat` stages while the run lasted. Instrumentation
+overhead, LAT off vs on in the same session: read4k 179.7 vs 180.9 µs mean
+(+0.7 %), dsync4k 186.8 vs 178.3 µs: within run-to-run noise.
+
+### Segments, random 4k read: 180.9 µs mean (p99 235)
+
+| layer | µs | share | stage arithmetic |
+|---|---|---|---|
+| fio + kernel (io_uring, ublk driver) | 11.4 | 6 % | fio − ublk.total |
+| ublk: ublk thread → tokio handoff | 9.5 | 5 % | ublk.queue_to_tokio |
+| ublk: user copy + rest | 7.4 | 4 % | ublk.total − handoff − task |
+| session + seglog lookup | 7.0 | 4 % | ublk.task − wire.get_range |
+| wire client + RDMA network | 18.7 | 10 % | wire.get_range − srv.rdma.total |
+| chunk server request handling | 17.4 | 10 % | srv.rdma.total − store.get_range (dispatch 2.0) |
+| store + io engine (queue 5.8, reap) | 15.8 | 9 % | store.get_range − io.dev.read |
+| **drive read** | **93.7** | **52 %** | io.dev.read |
+
+### Segments, random 4k O_DSYNC write (FUA): 178.3 µs mean (p99 257, p99.9 963)
+
+| layer | µs | share | stage arithmetic |
+|---|---|---|---|
+| fio + kernel | 10.9 | 6 % | fio − ublk.total |
+| ublk (handoff 9.4, copy 1.8, rest) | 20.2 | 11 % | ublk.total − session.write |
+| session + seglog append | 6.0 | 3 % | session.write − seglog.flush |
+| **waiting for the slowest of 5 shard puts + log-writer handoff** | **31.6** | **18 %** | seglog.flush − mean wire.put |
+| wire client + RDMA network (put) | 34.1 | 19 % | wire.put − srv.rdma.total |
+| chunk server request handling | 15.5 | 9 % | srv.rdma.total − store.put |
+| store.put: data ‖ index write, *then* flush | 60.0 | 34 % | io.write 32.4 (dev 22.2) + io.flush 22.5 (dev 10.9) |
+
+Drive time is 52 % of a read but only ~19 % of a synced write (dev.write
+22 + dev.flush 11 µs); the rest of the write is software and waiting.
+
+### Tails and stripes
+
+- **Segments: the session tick stalls all I/O for up to 0.4 s, healthy.**
+  `session.tick_locked` under write4k/fsync4k: mean 200 ms, max 403 ms;
+  `session.maintain` (the cleaner) is 92 % of it. It runs with the cache
+  *write* lock held, so every read/write waits (fsync4k session.read
+  p99.9 = 218 ms). Once per tick (3.3 s) while the cleaner has work.
+- **Stripes 4k write: 332 µs mean, p99 2.5 ms.** Per 4k write: 5 puts,
+  2.8 gets, 4.9 deletes. store.put 553 µs mean (segments: 60), deletes
+  263 µs mean / p99 1.3 ms on the critical path. dsync4k p99 5.3 ms and
+  the fsync p99 5.1 ms both come from `stripes.flush` p99 4.7 ms.
+- Stripes 4k read: 173 µs, same shape as segments (drive 94 µs).
+- ublk + session floor (unwritten blocks): 25.8 µs mean; 7.8 µs of it is
+  the ublk → tokio handoff.
+
+### Proposed fixes, by owner (estimated saving per request)
+
+1. **@reduce: ack a segment at write quorum.** `put_segment` waits for all
+   5 shards; k+1 = 4 make it durable. The wait for the slowest is 31.6 µs
+   mean (and the p99.9 of 963 µs); also W4 (10 s → ms with a silent node).
+   Estimate −10 to −20 µs mean, most of the p99.9.
+2. **@perf: one device op per store put.** store.put writes data ‖ index,
+   then issues a flush (22.5 µs, dev 10.9). Write with FUA (RWF_DSYNC /
+   NVMe FUA on the io_uring write) and drop the separate flush, or let
+   group commit cover it. Estimate −15 to −20 µs on every synced write.
+3. **@rdma / @perf: wire round trip.** 18.7 µs (read) and 34.1 µs (4k
+   put) between client and server stages, beyond server time; an RDMA
+   round trip is ~5 µs. Check client completion handling (event wake vs
+   busy poll), payload copies on put. Estimate −10 to −25 µs.
+4. **@perf: server overhead.** 15–17 µs between srv.rdma dispatch and
+   store, and the io engine adds 13 µs over the drive (queue 5.8 µs,
+   reap). Polled NVMe queues are on; poll completions in the driver
+   thread. Estimate −5 to −10 µs.
+5. **@rdma: ublk → tokio handoff 9.5 µs** per I/O (5 % of a read, 30 % of
+   the unwritten-block floor). Serve on the ublk queue thread (per-queue
+   current-thread runtime) or spin briefly before parking. Estimate −5 to −8 µs.
+6. **@cleaner: no cleaning under the cache write lock.** Up to 403 ms
+   stalls of all I/O on a healthy cluster. Move blocks through the `&self`
+   write path with a conditional map update; take exclusivity only for
+   the final swap.
+7. **@stripes: deletes off the write path; stripes.flush tail.** 4.9
+   deletes per 4k write at 263 µs mean / 1.3 ms p99; flush p99 4.7 ms.
+   Batch superseded-chunk deletes in the background; find the flush tail
+   (idle write-back under the cache write lock, 2–6 ms, is part of it).
+
+Together 1–5 are roughly 45–80 µs of a 178 µs synced write, and 20–40 µs
+of a 181 µs read (whose floor is the drive's ~94 µs).
