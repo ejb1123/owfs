@@ -123,10 +123,14 @@ const MAX_GROUP_SLOTS: usize = 256;
 /// quorum is durable (see `straggler_grace`).
 const GRACE_FLOOR: Duration = Duration::from_millis(5);
 
+/// A shard put still out this long after its segment write started gets
+/// its node avoided and the epoch closed (see `put_segment`).
+const STRAGGLER_SUSPECT: Duration = Duration::from_millis(500);
+
 /// How long a segment write waits for the rest of its shards after the
 /// quorum landed `to_quorum` after the start: twice that, at least
-/// `GRACE_FLOOR`. A healthy but busy node finishes within it; a silent one
-/// no longer holds the write for the whole put timeout.
+/// `GRACE_FLOOR`. A busy node usually finishes within it; a silent one no
+/// longer holds the write for the whole put timeout.
 fn straggler_grace(to_quorum: Duration) -> Duration {
     (to_quorum * 2).max(GRACE_FLOOR)
 }
@@ -4086,17 +4090,36 @@ impl Shared {
         }
         if !puts.is_empty() {
             // Only reached at or above the quorum (below it every put was
-            // waited for). Stragglers count as failed (the caller avoids them
-            // and closes the epoch, as for any failed shard) but keep
-            // running: one that lands leaves the segment whole and its node
-            // usable again.
-            tracing::warn!(ino = self.ino, epoch, seg, stragglers = ?waiting, acked, "segment at quorum; not waiting for the stragglers");
-            failed.extend(waiting);
+            // waited for). The segment is acknowledged now; the stragglers
+            // keep running. One that lands leaves the segment whole. One
+            // that fails, or is still out after `STRAGGLER_SUSPECT`, gets
+            // its node avoided and the epoch closed, as for any failed
+            // shard (so a silent node stops getting new segments, and the
+            // shards queued for it stay bounded); if it lands after all, the
+            // node is usable again.
+            tracing::debug!(ino = self.ino, epoch, seg, stragglers = ?waiting, acked, "segment at quorum; not waiting for the stragglers");
             let pending = std::mem::take(&mut puts);
             let sh = self.clone();
+            let suspect_at = tokio::time::Instant::from_std(start) + STRAGGLER_SUSPECT;
             tokio::spawn(async move {
                 let mut pending = pending;
-                while let Some((_, node, ok)) = pending.next().await {
+                let mut suspected = false;
+                loop {
+                    let next = if suspected {
+                        pending.next().await
+                    } else {
+                        match tokio::time::timeout_at(suspect_at, pending.next()).await {
+                            Ok(n) => n,
+                            Err(_) => {
+                                suspected = true;
+                                tracing::warn!(ino = sh.ino, epoch, seg, stragglers = ?waiting, "shard puts still out; avoiding the nodes, closing the epoch");
+                                sh.avoid_nodes(&waiting);
+                                sh.request_close(epoch);
+                                continue;
+                            }
+                        }
+                    };
+                    let Some((_, node, ok)) = next else { break };
                     if ok {
                         let c = &sh.counters;
                         c.shard_bytes.fetch_add(shard_len, Relaxed);
@@ -4104,9 +4127,13 @@ impl Shared {
                         if kind == KIND_MAP {
                             c.ckpt_shard_bytes.fetch_add(shard_len, Relaxed);
                         }
-                        sh.st.lock().unwrap().avoid.remove(&node);
+                        if suspected {
+                            sh.st.lock().unwrap().avoid.remove(&node);
+                        }
                     } else {
-                        tracing::warn!(ino = sh.ino, epoch, seg, node, "straggling shard put failed; repair fills it in");
+                        tracing::warn!(ino = sh.ino, epoch, seg, node, "straggling shard put failed; closing the epoch, repair fills it in");
+                        sh.avoid_nodes(&[node]);
+                        sh.request_close(epoch);
                     }
                 }
             });
@@ -4126,6 +4153,15 @@ impl Shared {
             .await;
         }
         (acked, failed)
+    }
+
+    /// Leave `epoch` if it's still the one being written (a shard of one of
+    /// its segments failed after the segment was acknowledged).
+    fn request_close(&self, epoch: u64) {
+        let mut st = self.st.lock().unwrap();
+        if st.writer.as_ref().is_some_and(|w| w.epoch == epoch) {
+            st.close_requested = true;
+        }
     }
 
     fn avoid_nodes(&self, failed: &[u32]) {

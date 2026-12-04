@@ -564,15 +564,19 @@ failbench showed a 4k FUA write on a segment volume waiting 10.1 s when one
 chunk server went silent: `put_segment` joined all `k + m` shard puts, so
 with the write quorum (`k + 1`) already durable it still sat out the
 straggler's put timeout. Now, once the quorum is in, the rest get
-`max(2 × time to quorum, 5 ms)`. A shard still outstanding counts as failed
-(the node is avoided and the epoch closed, exactly as for a failed put), but
-its put is not cancelled: if it lands, the segment is whole and the node
-leaves the avoid list. The durability promise doesn't change; a segment was
-already acknowledged at `k + 1` when the other puts failed. Floor 5 ms rather
-than the proposed 1 ms, as a margin: each false straggler closes an epoch
-(a metadata op), and a busy node's put can trail the quorum by a few ms
-(1 ms was not measured). With 5 ms, four volbench write runs saw one burst
-of 7 (one stall across the segments in flight) and three with none. Result: longest request 10.1 s → 0.06 s.
+`max(2 × time to quorum, 5 ms)`, then the write returns and the remaining
+puts keep running in the background. Only a put that fails, or is still out
+500 ms after the write started, gets its node avoided and the epoch closed
+(as a failed put always did); one that lands later takes its node off the
+avoid list. Returning early and blaming the node are separate on purpose: a
+first version treated every put missing the grace as failed, and under the
+full test suite's load (debug build) that closed epochs for healthy nodes
+(`rebuild_shard_never_stops_short` found its segments split over two
+epochs). The 500 ms bound keeps what queues up for a silent node to half a
+second of writes. The durability promise doesn't change; a segment was
+already acknowledged at `k + 1` when the other puts failed. Grace floor 5 ms
+rather than the proposed 1 ms, as a margin (1 ms was not measured); a late
+put now costs nothing more than running in the background. Result: longest request 10.1 s → 0.06 s.
 
 ### 2026-12-04 — Unreadable is never "the end of the epoch"
 Anything that walks an epoch's segments stops only where it certainly

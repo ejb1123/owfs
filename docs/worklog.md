@@ -4,9 +4,11 @@
 
 **reduce, segment writes stop waiting for a silent node (failbench
 proposal):** `put_segment` returns once the write quorum is durable plus a
-grace period (`max(2 × time to quorum, 5 ms)`); stragglers count as failed
-(avoid + close the epoch) but their puts keep running and un-avoid the node
-if they land. failbench `LAYOUTS=segments OPS=write FAULTS=blackhole`:
+grace period (`max(2 × time to quorum, 5 ms)`); the remaining puts keep
+running, and only one that fails or is still out after 500 ms gets its node
+avoided and the epoch closed (first version: every put missing the grace
+counted as failed, which closed epochs for healthy nodes under test-suite
+load). failbench `LAYOUTS=segments OPS=write FAULTS=blackhole`:
 longest request **10.1 s → 0.06 s**, 0 errors (the remaining slow requests,
 ≤ 55 ms, are `session.tick_locked`/`maintain`). volbench writes, same
 session, 2 runs each without/with: seq write 1468-1469 / 1463-1511 MiB/s,

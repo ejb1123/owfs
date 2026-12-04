@@ -333,9 +333,10 @@ from the design above, and why:
 - **Writers always open a new epoch.** A segment counts as written once
   `k + 1` shards are durable (all `k + m` when every node is up). Once the
   quorum is in, the remaining shards get a grace period (twice the time to
-  quorum, at least 5 ms) instead of the 10 s put timeout; a shard still
-  outstanding then counts as failed but its put keeps running, and if it
-  lands the node is usable again at once. A shard
+  quorum, at least 5 ms) instead of the 10 s put timeout, then the write
+  returns and they keep running in the background. One that fails, or is
+  still out after 500 ms, counts as a failed shard (node avoided, epoch
+  closed); if it lands later, the node is usable again at once. A shard
   failure above that quorum closes the epoch; below it, the segment is
   retried in a new epoch that avoids the failed nodes (backoff, ≤ 4
   attempts). With fewer than `k + m` usable nodes the writer opens a
