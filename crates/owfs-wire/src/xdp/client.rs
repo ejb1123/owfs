@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -86,18 +86,19 @@ pub async fn next_hop(dst: Ipv4Addr) -> io::Result<(String, [u8; 6])> {
     Err(io::Error::new(io::ErrorKind::NotFound, format!("no neighbour entry for {hop} on {ifname}")))
 }
 
-/// The process's client endpoint on `ifname`, opened on first use.
+/// The process's client endpoint on `ifname`, opened on first use and
+/// kept while any connection uses it (the last one closing detaches XDP).
 pub fn endpoint(ifname: &str) -> io::Result<Arc<Endpoint>> {
-    static EPS: OnceLock<Mutex<HashMap<String, Arc<Endpoint>>>> = OnceLock::new();
+    static EPS: OnceLock<Mutex<HashMap<String, Weak<Endpoint>>>> = OnceLock::new();
     let mut m = EPS.get_or_init(Default::default).lock().unwrap();
-    if let Some(e) = m.get(ifname) {
-        return Ok(e.clone());
+    if let Some(e) = m.get(ifname).and_then(Weak::upgrade) {
+        return Ok(e);
     }
     // Like the server's --xdp-force: OWFS_XDP=force allows the uplink.
     check_interface(ifname, std::env::var("OWFS_XDP").is_ok_and(|v| v == "force"))?;
     let cfg = EndpointConfig::new(ifname, if_ipv4(ifname)?, 0);
     let e = Arc::new(Endpoint::start(cfg, None)?);
-    m.insert(ifname.to_string(), e.clone());
+    m.insert(ifname.to_string(), Arc::downgrade(&e));
     Ok(e)
 }
 
@@ -107,6 +108,8 @@ type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Reply>>>>>;
 /// One owx connection to a chunk server.
 pub struct ClientConn {
     tx: Sender,
+    /// Keeps the endpoint (and its XDP program) while this connection lives.
+    _ep: Arc<Endpoint>,
     pending: Pending,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
@@ -152,7 +155,7 @@ impl ClientConn {
                 let _ = w.send(Err(io::Error::new(why.kind(), why.to_string())));
             }
         });
-        Ok(ClientConn { tx, pending, next_id: AtomicU64::new(1), alive, version })
+        Ok(ClientConn { tx, _ep: ep, pending, next_id: AtomicU64::new(1), alive, version })
     }
 
     pub fn alive(&self) -> bool {
