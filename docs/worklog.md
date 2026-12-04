@@ -532,3 +532,14 @@ that timed out give up instead of dialing in turn. Refused connections
 (breaker_trips, breaker_rejects). Tests in owfs-wire: silent host fails the
 handshake in time, breaker fails fast/probes/closes, refused connections
 don't trip it.
+
+**Drive health gets the store's counters (perf, D1).** The chunk server
+now feeds `DriveState::set_io_source` from `store::IoWindow`: device read
+and write op counts and p50/p99 over the last minute (diffed from the
+store's cumulative log2-µs histograms, a snapshot every 10 s), plus device
+I/O errors and checksum mismatches since start. So `owfs_drive_io_errors_total`,
+`owfs_drive_checksum_errors_total` and the `owfs_drive_window_*` series, and
+the eject policy's store triggers, now have data outside tests. Test:
+`io_window_reports_only_the_last_window`. Also: `v3::replay_scales` checks
+its 5 s bound only in optimized builds (a debug build on the loaded server
+took 7-8 s).
