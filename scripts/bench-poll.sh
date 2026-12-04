@@ -26,6 +26,7 @@ IP=${IP:-172.16.1.12}
 SIZE=${SIZE:-2G}
 QDS=${QDS:-1 16 64}
 RUNTIME=${RUNTIME:-8}
+WRUNTIME=${WRUNTIME:-$RUNTIME}  # FRONT=direct write jobs (client-buffered, fill stores fast)
 JOBS=${JOBS:-randread randwrite}
 BIN=${BIN:-$PWD/target/release}
 # FRONT=ublk (default) maps every volume with owfs-ublk and drives it with
@@ -134,7 +135,7 @@ for cfg in ${CONFIGS:-base}; do
     start_cluster
     echo "== $name (${envs:-defaults}): $N segment volumes via $FRONT, chunk stores on $CS_DEV, RDMA, chunk servers on $IP, $(nproc) CPUs"
     if [ "$FRONT" = direct ]; then
-      W=$W python3 "$HERE/poll-direct.py" "$POLLDRIVE" $META "$N" $(numfmt --from=iec "$SIZE") "$RUNTIME" "$QDS" "$JOBS" "$name" \
+      W=$W WRUNTIME=$WRUNTIME python3 "$HERE/poll-direct.py" "$POLLDRIVE" $META "$N" $(numfmt --from=iec "$SIZE") "$RUNTIME" "$QDS" "$JOBS" "$name" \
         "${CS_PIDS[@]}" $META_PID || { cp $W/*.log $LOGS/ 2>/dev/null; exit 1; }
       stop_cluster
       exit 0

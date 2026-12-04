@@ -71,30 +71,46 @@ async fn run(s: &Arc<Session>, write: bool, qd: usize, secs: f64, bytes: u64) ->
                 // A task per request, as ublk spawns one per tag request.
                 let s2 = s.clone();
                 let b2 = buf.clone();
-                tokio::spawn(async move {
+                let res = tokio::spawn(async move {
                     if write {
-                        s2.write(off, &b2, false).await.expect("write");
+                        s2.write(off, &b2, false).await.map(|_| ()).map_err(|e| format!("write: {e:?}"))
                     } else {
-                        s2.read(off, 4096).await.expect("read");
+                        s2.read(off, 4096).await.map(|_| ()).map_err(|e| format!("read: {e:?}"))
                     }
                 })
                 .await
                 .unwrap();
+                if let Err(e) = res {
+                    // Stop this worker on the first error (e.g. NoSpace) and report it
+                    // instead of panicking: the harness then fails the job cleanly.
+                    return (lat, Some(e));
+                }
                 lat.push(t.elapsed().as_micros() as u32);
             }
-            lat
+            (lat, None)
         });
     }
-    let mut lat = Vec::new();
+    let (mut lat, mut errors, mut first) = (Vec::new(), 0u64, String::new());
     while let Some(r) = set.join_next().await {
-        lat.extend(r.unwrap());
+        let (l, e) = r.unwrap();
+        lat.extend(l);
+        if let Some(e) = e {
+            errors += 1;
+            if first.is_empty() {
+                first = e;
+            }
+        }
     }
     let secs = t0.elapsed().as_secs_f64();
     lat.sort_unstable();
     let n = lat.len().max(1);
     let mean = lat.iter().map(|&x| x as f64).sum::<f64>() / n as f64;
     let p99 = lat.get(n * 99 / 100).copied().unwrap_or(0);
-    format!(r#"{{"ops": {}, "secs": {secs:.3}, "lat_mean_us": {mean:.1}, "lat_p99_us": {p99}}}"#, lat.len())
+    let first = first.replace('\\', "\\\\").replace('"', "\\\"");
+    format!(
+        r#"{{"ops": {}, "secs": {secs:.3}, "lat_mean_us": {mean:.1}, "lat_p99_us": {p99}, "errors": {errors}, "first_error": "{first}"}}"#,
+        lat.len()
+    )
 }
 
 fn main() {
