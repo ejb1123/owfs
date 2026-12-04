@@ -267,7 +267,7 @@ pub struct StripeCache {
 
 /// Make `data` encrypt/decrypt file `inode` with its current keys (or not,
 /// for a plain file). Keys are unwrapped only when the generations changed.
-async fn install_keys(meta: &MetaClient, data: &Client, inode: &owfs_meta::fs::Inode) -> Result<(), ClientError> {
+pub(crate) async fn install_keys(meta: &MetaClient, data: &Client, inode: &owfs_meta::fs::Inode) -> Result<(), ClientError> {
     match &inode.crypt {
         None => data.set_cipher(inode.ino, None),
         Some(c) => {

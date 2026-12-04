@@ -17,6 +17,7 @@
 
 pub mod cache;
 pub mod crypt;
+pub mod flog;
 mod degraded;
 pub mod health;
 pub mod layouts;

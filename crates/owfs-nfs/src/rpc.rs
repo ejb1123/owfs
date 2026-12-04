@@ -33,6 +33,8 @@ pub struct Call {
     pub proc_: u32,
     pub cred: Cred,
     pub peer: SocketAddr,
+    /// Our end of the connection.
+    pub local: Option<SocketAddr>,
     body: Vec<u8>,
     args_at: usize,
 }
@@ -109,7 +111,7 @@ pub fn parse_call(body: Vec<u8>, peer: SocketAddr) -> XResult<Result<Call, (u32,
     let _verf_flavor = r.u32()?;
     let _verf = r.opaque_max(400)?;
     let args_at = r.pos();
-    Ok(Ok(Call { xid, prog, vers, proc_, cred, peer, body, args_at }))
+    Ok(Ok(Call { xid, prog, vers, proc_, cred, peer, local: None, body, args_at }))
 }
 
 pub fn encode_reply(xid: u32, reply: &Reply) -> Vec<u8> {
@@ -184,6 +186,7 @@ pub async fn read_record(s: &mut (impl AsyncReadExt + Unpin)) -> std::io::Result
 /// Serve one connection until it closes.
 pub async fn serve_conn<S: Service>(svc: Arc<S>, stream: TcpStream, peer: SocketAddr) {
     let _ = stream.set_nodelay(true);
+    let local = stream.local_addr().ok();
     let (mut rd, mut wr) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(MAX_INFLIGHT);
     let writer = tokio::spawn(async move {
@@ -204,7 +207,10 @@ pub async fn serve_conn<S: Service>(svc: Arc<S>, stream: TcpStream, peer: Socket
             }
         };
         let call = match parse_call(rec, peer) {
-            Ok(Ok(c)) => c,
+            Ok(Ok(mut c)) => {
+                c.local = local;
+                c
+            }
             Ok(Err((xid, reply))) => {
                 let _ = tx.send(encode_reply(xid, &reply)).await;
                 continue;

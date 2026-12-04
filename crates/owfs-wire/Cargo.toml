@@ -10,6 +10,9 @@ default = ["rdma"]
 # run time, so binaries still start (and use TCP) on hosts without it.
 # Building needs cmake and libclang.
 rdma = ["dep:rdma-mummy-sys", "dep:libc"]
+# AF_XDP transport (docs/design-afxdp.md). Linux only; building needs clang
+# with the BPF target (the XDP program is compiled by build.rs). Off by default.
+xdp = ["dep:aya", "dep:libc"]
 
 [dependencies]
 owfs-core.workspace = true
@@ -23,6 +26,7 @@ tracing = "0.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 rdma-mummy-sys = { version = "0.2.4", optional = true }
 libc = { version = "0.2", optional = true }
+aya = { version = "0.13", optional = true, default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

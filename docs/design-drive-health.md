@@ -190,6 +190,9 @@ Other hardware later (same API): ledctl/NPEM via ledmon, SES
   state machine, metadata ops, owfsctl, LED, tests, docs/hardware.md.
 - perf: per-op latency histograms + I/O error / checksum counters in the
   store (`ChunkStore::health_counters()`), or OK for me to add them.
-- observe: metric names and events (`drive.*`), alert rules.
+- observe: metric names and events (`drive_*`), alert rules. Done: chunk
+  server `owfs_drive_*`, manager verdict gauges + events + UI columns, rules
+  in `packaging/prometheus/owfs-alerts.yml` (group owfs-drives); see
+  [monitoring.md](monitoring.md).
 - resil: drain/eject moves through the repair work queue (`move_work`).
 - readpath: per-node mismatch reports to the event log (W1).

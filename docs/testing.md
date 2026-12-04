@@ -76,6 +76,16 @@ never-written blocks = ublk + session overhead), `UBLK_ARGS`,
 build in `BIN=` for call stacks). Last run (2026-12-03): all RDMA tests pass on rxe and on
 mlx5; whole workspace passes.
 
+## Chaos and durability (owfs-chaos)
+
+`scripts/remote.sh test -p owfs-chaos` runs the fault-injection suites
+(lease fencing, k+1 acknowledgement, wire timeouts, Jepsen-style runs;
+`OWFS_SEED`, `OWFS_CHAOS_SECS`). Tests marked ignored are reproducers of
+open bugs (docs/durability.md has the list and status). Power loss:
+`scripts/remote.sh run 'cargo build --release -p owfs-chaos && sudo scripts/chaos/powerloss.sh segments 15 20 7'`
+(dm-log-writes; logs on brd RAM disks; loop devices under /var/lib/owfs-chaos;
+never touches /dev/nvme*). Design: design-chaos.md.
+
 ## Tiering and backups
 
 ```sh
@@ -156,6 +166,9 @@ still works for offline use.
 | `scripts/remote.sh run 'cargo build --release -q && scripts/e2e-drain-fsck.sh'` | `e2e-drain-fsck.sh` | drain + remove a live node (`owfsctl node drain --wait --remove`), lose 3 nodes, data verifies; stop the cluster, `owfs-fsck` clean, damage a device, fsck finds it, `--repair` fixes it, restart and verify. Own ports (27400+) and temp dir, NBD only: fine under the shared lock |
 | `remote.sh run 'sudo scripts/gateway/nfs-client-test.sh'` | | Linux kernel NFS client (v3, v4.1, v4.2) against `owfs-nfsd` on 127.0.0.1 (build `owfs-nfs --release` first) |
 | `remote.sh run scripts/gateway/s3-client-test.sh` | | boto3 against `owfs-s3d` on 127.0.0.1 (build `owfs-s3gw --release` first) |
+| `remote.sh run 'sudo scripts/gateway/smb-client-test.sh'` | | smbclient + kernel CIFS against Samba/`vfs_owfs` (after `build-samba.sh`) |
+| `remote.sh run 'cargo build --release && sudo scripts/gateway/cluster-e2e.sh'` | | all three client suites on a private 4+2 cluster (`--backend owfs:`) |
+| `remote.sh run 'cargo build --release && scripts/gateway/packaging-check.sh'` | | gateway units (`systemd-analyze verify`), clean SIGTERM stop, `--exports-file`, and the owfs deb's gateway contents (no GPLv3 module) |
 
 Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
 
@@ -167,6 +180,18 @@ Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
   Use `$!` PIDs or `pkill -x`.
 - io_uring teardown can hold a device lock briefly after `kill -9`; the chunk
   server waits up to 5 s for the lock.
+
+`scripts/e2e-volumes.sh` also maps a segment and a stripe volume with
+`--write-through`, checks sysfs `write_cache` is "write through", writes with
+O_DIRECT and no flush, and reads the data back through a second mapping opened
+afterwards (its own session, so it sees only what reached the cluster) while
+the writer is still mapped.
+
+AF_XDP (owfs-wire feature `xdp`): `scripts/test-xdp.sh` builds the tests,
+creates a veth pair between two network namespaces (owx-a/owx-b,
+10.234.0.0/30), runs the ignored `xdp::` tests as root and deletes the
+namespaces. It touches no host interface. The owx reliability layer itself is
+tested without root or a network (`cargo test -p owfs-wire owx`).
 
 ## Rules for ublk devices on shared hosts
 

@@ -2,6 +2,55 @@
 
 ## 2026-12-04
 
+**reduce, codec measurements:** `reducebench` on the dev server, first GiB
+of a VM image / a pgbench-shaped SQLite DB / logs. The VM image is 91 %
+zero blocks (zeros alone ~11×, compression of the rest 1.5-1.6×). The DB
+compresses 4.0-4.4× with lz4 and 6.2-6.7× with zstd, logs 8-9× and 12-15×.
+lz4 compresses at 1.1-2 GB/s per core, zstd:1 at 0.7-1.5 GB/s; zstd:3
+gains 0-4 % for 20-35 % more CPU. Volume level (volbench,
+DB data): sequential writes +22-32 % with 23-35 % less CPU per GiB; reads of
+compressed data pay: sequential read about half, random 4k reads 89-99k vs
+201k IOPS (each fetches and decompresses its whole 32 KiB unit), FUA qd1
++40 µs. Next: coalesced unit reads, a decompressed-unit cache. Numbers in
+design-reduce.md "Measurements" and benchmarks.md.
+
+**Small-I/O placement and polling modes measured (poll).** A ublk-free
+client (`crates/owfs-volume/examples/polldrive.rs`, `FRONT=direct` in
+`scripts/bench-poll.sh`) and polled null_blk RAM devices as chunk stores
+(`CS_DEV=nullb`) isolate owfs's own CPU per 4 KiB I/O. Findings
+(benchmarks.md "Small I/O: placement and polling"):
+- per-CCD CPU sets for chunk servers: −15% / −32% owfs CPU per read and
+  +21% / +51% IOPS at qd16 / qd64, −10–17% CPU per write (two alternating
+  runs agree). New `OWFS_CPUS=l3:<n>` / `l3:<a>-<b>` picks L3 domains from
+  sysfs, so a unit needs no hand-written cpulist.
+- spin budget (`--spin-us`): −4 µs at qd1, +12% IOPS at qd16, +10–20% CPU per
+  I/O. Only for a dedicated core. SQPOLL: slower everywhere (−30% qd64 read).
+  IOPOLL: neutral on null_blk; real NVMe is K1 (perf).
+- on ublk the client side costs 2× the chunk side per read (67 vs 35 µs at
+  qd1); placing 8 ublk servers on 3 CCDs costs write throughput.
+Fixed on the way: chunk store v3 `--format` replayed the old index
+(old chunks back, no free space) and IOPOLL rings failed flushes (EINVAL).
+
+**observe, D1 part (drive health visible):** fsck's `owfs_drive_*`
+collector gains failing/temperature-warning flags, store I/O/checksum
+counters and the latency window (store counters read at scrape time);
+the manager turns each eject pass into events on changes only
+(suspect/slow/faulty/healthy, eject start/blocked, "replace drive in slot
+… (model serial)" on removal, swapped drive), verdict/ejecting/hold
+gauges, Drain and Eject pass timings, health reasons and two UI columns.
+11 alert rules (group owfs-drives). Tested end to end with fsck's
+injected-fault drive: suspect → faulty → eject → drained → removed.
+Also fixed: the manager's node-latency gauges were hidden until the first
+cluster status sample.
+
+**posixfs P3: owfs-posix writes new files packed:** small files flushed
+together share segments of the client's file log (group commit), partial
+blocks read-modify-written, truncate zeroes the tail, striped and
+encrypted files unchanged. First runs caught two bugs: segments sized at
+256 rows regardless of chunk size (shards bigger than a chunk failed on
+16 KiB-chunk clusters), and a revoked reader kept a stale extent map.
+`LEVEL_FILE_SEGS` = 18. Workspace 409 passed (1 timing flake elsewhere).
+
 **Kubernetes CSI driver done (csi, design-csi.md).** `owfs-csi` passes
 csi-sanity v5.3.1: 76 of 76 run specs. The 16 not run are optional
 features: group snapshots, ModifyVolume, the attach-limit test, and one
@@ -49,6 +98,31 @@ W4: `examples/failbench` (dead host vs crashed process behind a proxy):
 a dead host stalls segment reads 20 s and synced writes 80 s (10 s wire
 timeouts; sessions don't learn Down nodes); fixes proposed to the owners.
 Manager health probes now run in parallel.
+
+**Proxmox VE lab + plugin validation on real PVE 9 (pvelab):** two nested
+PVE 9.3 nodes on the dev server (`scripts/pvelab/`: unattended install from
+the official ISO, libvirt NAT network, 2-node cluster, owfs packages, two
+storage entries `owfs` stripes/NBD and `owfs-seg` segments/ublk) and a
+52-check matrix (`validate.sh`: create/import, boot + guest fsync I/O,
+snapshots with/without RAM, rollbacks, live migration under fsync load,
+offline migration, resize, move-disk, vzdump/restore, clones, templates,
+containers, storage add/remove, leak checks). Real Proxmox found what the
+stand-in modules couldn't: `PVE::Tools::mkdir_p` doesn't exist, `pct` runs
+under `perl -T`, `qm resize` maps a stopped volume at the old size, NBD
+rollback with the device attached, NBD lease/write-back across chunk-server
+restarts. All fixed on phase2; round 4 (3ea2680) was 52/52 green, stripes/NBD
+again 27/27 on 5ef899e. Lab VMs stop within 60 s at host shutdown
+(`pvelab-stop.service`). Details: docs/proxmox-validation.md.
+
+**posixfs P3, first slice (files on segment logs):** level placeholder
+`LEVEL_FILE_SEGS` (level 18). Metadata keeps packed files' extents (`FlogCreate`,
+`FileWrite`, `FilePunch`, `FileRelocate`, live counts per file-log epoch, a
+reverse index for the cleaner, EpochFree refused while live). Client
+`FileLog`: one segment holds blocks of many files, summary v2 with
+`FEAT_FILE_ENTRIES`, lease-fenced appends, adoption of an idle log seals
+the previous writer's epoch. Range and degraded reads, shard rebuild of a
+file-log epoch tested on a 7-node cluster. owfs-posix doesn't write through
+it yet (next).
 
 **SPDK backend (K2, spdk agent, round 1):** new crate `owfs-spdk`: a
 polled user-space NVMe `IoQueue` (one qpair per engine driver thread, DMA
@@ -518,6 +592,12 @@ a write done" assumption with its test. First findings: a writer frozen
 past its lease TTL could still commit an old stripe write-back over the
 new writer's flushed data (open; fencing proposal in design-fencing.md), and
 `Session::close()` wrote a stale cache back after the lease was lost (fixed).
+Later rounds: fencing landed (client side by chaos); power loss holds (40
+cuts); k+1 replay bugs 1a/1c fixed on readpath; Jepsen green with readpath's
+READER_STALE_MAX; open: owfs-wire handshake without timeout (4a, perf) and
+stripe write-back deleting the versions of a commit that was applied but
+whose reply was lost (6a, stripes). `owfs-chaos check <history>` re-checks a
+saved Jepsen history.
 **Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
 new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
 in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
@@ -529,6 +609,29 @@ incremental from metadata diffs, restore, verify, prune). Cluster level 12
 ops `TierTargetSet/PolicySet/Copied/Release/Rehydrate`.
 Clients read released data straight from S3 (`owfs_client::tier`, LRU
 cache, de-duplicated misses). `owfsctl tier ...`, `owfsctl backup ...`.
+**Protocol gateways, round 2 (agent gateway):** NFSv3 locking (NLM v4 with
+blocked-lock GRANTED callbacks, FREE_ALL, NSM SM_NOTIFY in and out, grace
+for reclaims with `--state-dir`) and a portmapper/rpcbind responder
+(`--portmap`, `--register`). SMB: Samba 4.23.6 built with `vfs_owfs`
+(`scripts/gateway/build-samba.sh`, under /var/lib/gateway, smbd on
+127.0.0.1); smbclient and the kernel CIFS client pass. `owfs-posixvfs`
+adapts posixfs's `PosixFs` (per-inode I/O handles revalidated against the
+change counter, so S3 sees other gateways' writes at once; protocol opens
+are real opens; lock owners encode (client, owner)). `--backend
+owfs:<meta>[#fs]` in owfs-nfsd, owfs-s3d and libowfs_gw.
+`scripts/gateway/cluster-e2e.sh` runs the NFS (v3, v4.1, v4.2), S3 (boto3)
+and SMB (smbclient, cifs) client suites on a private 4+2 cluster: all pass.
+Workspace: 260 tests green.
+
+**Protocol gateways, round 3 (agent gateway):** packaging. `owfs-nfsd.service`
+and `owfs-s3d.service` (disabled by default; `OWFS_GW_BACKEND`,
+`OWFS_NFSD_ARGS`, `OWFS_S3D_ARGS` in owfs.env; exports in
+/etc/owfs/nfs-exports, S3 users in /etc/owfs/s3d-users), `--exports-file`
+for owfs-nfsd, clean shutdown on SIGTERM (and rpcbind unregistration) for
+both daemons. The owfs deb carries owfs-nfsd, owfs-s3d, libowfs_gw.so and
+owfs_gw.h; vfs_owfs (GPLv3) stays a separate build against the site's
+Samba (`packaging/etc/smb.conf.owfs.example`). `scripts/gateway/packaging-check.sh`.
+
 **Offbox round 1 (clients off the storage server):** the benchmark scripts
 can put clients elsewhere: `scripts/bench-clients.sh` (sourced by
 bench-cpu.sh and bench-aggregate.sh, defaults unchanged) runs ublk + fio on
@@ -567,3 +670,14 @@ that timed out give up instead of dialing in turn. Refused connections
 (breaker_trips, breaker_rejects). Tests in owfs-wire: silent host fails the
 handshake in time, breaker fails fast/probes/closes, refused connections
 don't trip it.
+
+**Drive health gets the store's counters (perf, D1).** The chunk server
+now feeds `DriveState::set_io_source` from `store::IoWindow`: device read
+and write op counts and p50/p99 over the last minute (diffed from the
+store's cumulative log2-µs histograms, a snapshot every 10 s), plus device
+I/O errors and checksum mismatches since start. So `owfs_drive_io_errors_total`,
+`owfs_drive_checksum_errors_total` and the `owfs_drive_window_*` series, and
+the eject policy's store triggers, now have data outside tests. Test:
+`io_window_reports_only_the_last_window`. Also: `v3::replay_scales` checks
+its 5 s bound only in optimized builds (a debug build on the loaded server
+took 7-8 s).

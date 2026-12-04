@@ -214,9 +214,14 @@ namespace. SMB is Samba with our VFS module `vfs_owfs` over a C ABI
 (`libowfs_gw`), like vfs_ceph does with libcephfs: a native SMB server
 (auth, signing, leases, AD, Windows ACLs) is years of work. Cost: Samba's
 VFS ABI is tied to one Samba build, so the module is built inside a Samba
-source tree; the module is GPLv3 (Samba's licence), the rest stays
-Apache-2.0. All three sit on a dependency-free `owfs-vfs` trait that
+source tree; `samba/vfs_owfs.c` is a separate GPLv3 module (Samba's
+licence; it links only Samba and libowfs_gw's C ABI), the rest of owfs
+stays LGPL-3.0-only. All three sit on a dependency-free `owfs-vfs` trait that
 posixfs's `owfs-posix` is adapted to; an in-memory `MemFs` backs the tests.
+Packaging follows the licences: the owfs deb ships owfs-nfsd, owfs-s3d and
+libowfs_gw (LGPL); vfs_owfs is never in it and is built per site against
+the Samba it will load into. The gateway units are disabled by default and
+listen on 127.0.0.1 until the admin opens them up.
 ### 2026-12-03 — Inode numbers carry their filesystem
 `ino = fs << 40 | local`. Filesystem 0 is the existing namespace, unchanged.
 Anything holding an inode or chunk id knows its filesystem (and tenant)
@@ -454,3 +459,19 @@ for up to one back-off (≤ 10 s); its shards are read degraded meanwhile.
 Reads get a shorter timeout (3 s) than writes (10 s), because a reader can
 fall back to other shards. A put may legitimately wait behind a group commit
 on a loaded drive.
+
+### 2026-12-04 — Placement by L3 domain; polling modes stay opt-in
+Small-I/O CPU is dominated by tokio-worker hops, not the I/O driver (qd1
+read: 60 of 72 owfs µs). Confining each chunk server to one CCD (its
+workers and I/O driver share an L3) cut CPU per 4k read by up to a third and
+raised IOPS by half at qd64, so placement is expressed by cache domain:
+`OWFS_CPUS=l3:<n>` (resolved from sysfs, wrapping), not hand-written
+cpulists that differ per machine. It stays off by default: the right split
+depends on how many CPUs the clients need (on ublk, squeezing 8 ublk servers
+onto 3 CCDs cost a third of the write throughput). The spin budget and
+SQPOLL also stay off: spin moves CPU onto the driver without removing any
+(+10–20% per I/O for −4 µs), so it belongs on a dedicated polling core;
+SQPOLL's kernel threads compete with the workers on a 32-CPU box (−30%).
+On an IOPOLL ring a flush runs synchronously (fdatasync on the driver
+thread): such rings reject non-polled ops, and a second ring only for
+flushes would add a wait path for one op per group commit.

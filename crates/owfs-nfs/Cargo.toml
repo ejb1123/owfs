@@ -7,6 +7,7 @@ description = "NFS v3 (+MOUNT, NLM) and v4.1/4.2 server for owfs, over owfs-vfs"
 
 [dependencies]
 owfs-vfs = { path = "../owfs-vfs" }
+owfs-posixvfs = { path = "../owfs-posixvfs" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

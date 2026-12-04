@@ -11,6 +11,7 @@ owfs-fault = { path = "../owfs-fault" }
 owfs-blockio = { path = "../owfs-blockio" }
 owfs-chunkserver = { path = "../owfs-chunkserver" }
 owfs-client = { path = "../owfs-client" }
+owfs-wire = { path = "../owfs-wire" }
 owfs-meta = { path = "../owfs-meta" }
 owfs-manager = { path = "../owfs-manager" }
 owfs-volume = { path = "../owfs-volume" }

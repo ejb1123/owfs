@@ -58,8 +58,11 @@ struct Args {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    owfs_core::cpus::init_process();
+    let workers = owfs_core::worker_threads(2);
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(owfs_core::worker_threads(2))
+        .worker_threads(workers)
+        .on_thread_start(owfs_core::cpus::worker_hook(workers))
         .enable_all()
         .build()?
         .block_on(run())
@@ -151,12 +154,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             if r.stripes_repaired > 0 || r.stuck > 0 {
                 tracing::info!(?r, "repair");
             }
-            m.drain_pass().await?;
+            timed(&obs, Pass::Drain, m.drain_pass()).await?;
             if last_eject.elapsed() >= Duration::from_secs(args.eject_secs) {
                 // Drive health never blocks the passes after it.
-                match m.eject_pass().await {
-                    Ok(e) if e.ejected.is_some() || !e.removed.is_empty() || !e.swapped.is_empty() => tracing::warn!(?e, "drive health"),
-                    Ok(_) => {}
+                match timed(&obs, Pass::Eject, m.eject_pass()).await {
+                    Ok(e) => {
+                        obs.eject_done(&e).await;
+                        if e.ejected.is_some() || !e.removed.is_empty() || !e.swapped.is_empty() {
+                            tracing::warn!(?e, "drive health");
+                        }
+                    }
                     Err(e) => tracing::warn!(error = %e, "drive health pass failed"),
                 }
                 last_eject = tokio::time::Instant::now();

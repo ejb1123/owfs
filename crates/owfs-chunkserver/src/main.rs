@@ -33,6 +33,12 @@ struct Args {
     /// Busy-poll a full core for completions (lowest latency, WEKA-style).
     #[arg(long)]
     spin: bool,
+    /// Spin up to this many microseconds for requests and completions after
+    /// the last I/O before sleeping (0 = never spin, the default; env
+    /// OWFS_IO_SPIN_US). A CPU budget per idle period instead of --spin's
+    /// full core.
+    #[arg(long)]
+    spin_us: Option<u64>,
     /// RDMA (RoCE/InfiniBand) listen address for the data protocol: `auto`
     /// (the TCP address's IP, port + 1000, if an RDMA device serves it;
     /// never on loopback), `off`, or `ip:port`. Clients use it when they can
@@ -75,6 +81,16 @@ fn parse_size(s: &str) -> Result<u64, String> {
     num.parse::<u64>().map(|n| n * mult).map_err(|e| format!("bad size {s:?}: {e}"))
 }
 
+/// --spin wins; else a spin budget from --spin-us or OWFS_IO_SPIN_US.
+fn poll_mode(spin: bool, spin_us: Option<u64>) -> PollMode {
+    let us = spin_us.or_else(|| std::env::var("OWFS_IO_SPIN_US").ok().and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+    match (spin, us) {
+        (true, _) => PollMode::Spin,
+        (false, 0) => PollMode::Adaptive,
+        (false, us) => PollMode::Budget(std::time::Duration::from_micros(us)),
+    }
+}
+
 fn rdma_listener(spec: &str, tcp: std::net::SocketAddr) -> Result<Option<owfs_wire::rdma::Server>, String> {
     use owfs_wire::rdma::{device_count, RdmaConfig, Server};
     let cfg = RdmaConfig::from_env();
@@ -101,8 +117,11 @@ fn rdma_listener(spec: &str, tcp: std::net::SocketAddr) -> Result<Option<owfs_wi
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    owfs_core::cpus::init_process();
+    let workers = owfs_core::worker_threads(4);
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(owfs_core::worker_threads(4))
+        .worker_threads(workers)
+        .on_thread_start(owfs_core::cpus::worker_hook(workers))
         .enable_all()
         .build()?
         .block_on(run())
@@ -124,7 +143,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     owfs_auth::tls::init().await?; // OWFS_TLS: fail now on a bad configuration
 
-    let opts = IoOptions { backend: args.io_backend, poll: if args.spin { PollMode::Spin } else { PollMode::Adaptive } };
+    owfs_chunkserver::ioq::on_driver_start(|| {
+        owfs_core::cpus::pin_thread();
+    });
+    let opts = IoOptions { backend: args.io_backend, poll: poll_mode(args.spin, args.spin_us) };
     let dev_name = args.device.to_string_lossy().into_owned();
     let (io, created) = if owfs_spdk::Spec::is_spdk(&dev_name) {
         // SPDK user-space NVMe driver (feature `spdk`): the drive must be
@@ -185,7 +207,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     owfs_chunkserver::accept_capabilities(owfs_auth::token());
     let drive = owfs_chunkserver::drive::DriveState::open(Default::default(), &args.device);
+    // Device latency, I/O errors and checksum mismatches for the drive
+    // health policy, over the last minute.
+    let io_window = owfs_chunkserver::store::IoWindow::new(store.clone(), std::time::Duration::from_secs(60));
+    drive.set_io_source(move || io_window.sample());
     tracing::info!(kind = %drive.info.kind, model = ?drive.info.model, serial = ?drive.info.serial, slot = ?drive.info.slot, led = drive.info.locate_led, "drive");
+    // Store-side signals (device latency, I/O errors, checksum mismatches)
+    // over a 60 s window, read fresh on every /drive/health.
+    let window = owfs_chunkserver::drive::StoreWindow::new(std::time::Duration::from_secs(60));
+    let s = store.clone();
+    drive.set_io_source(move || window.sample(std::time::Instant::now(), s.health()));
     drive.spawn_poller(std::time::Duration::from_secs(args.drive_poll_secs.max(1)));
     tokio::select! {
         r = owfs_chunkserver::serve_full(listener, store, owfs_auth::token(), rdma, Some(drive)) => r?,
