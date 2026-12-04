@@ -429,6 +429,12 @@ a write done" assumption with its test. First findings: a writer frozen
 past its lease TTL could still commit an old stripe write-back over the
 new writer's flushed data (open; fencing proposal in design-fencing.md), and
 `Session::close()` wrote a stale cache back after the lease was lost (fixed).
+Later rounds: fencing landed (client side by chaos); power loss holds (40
+cuts); k+1 replay bugs 1a/1c fixed on readpath; Jepsen green with readpath's
+READER_STALE_MAX; open: owfs-wire handshake without timeout (4a, perf) and
+stripe write-back deleting the versions of a commit that was applied but
+whose reply was lost (6a, stripes). `owfs-chaos check <history>` re-checks a
+saved Jepsen history.
 **Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
 new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
 in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
