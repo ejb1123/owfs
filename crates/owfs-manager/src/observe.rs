@@ -296,7 +296,7 @@ impl Observer {
             }
             for (id, (v, _)) in &d.verdict {
                 // Gone from the lists: healthy again, unless the node itself is gone.
-                if !now.contains_key(id) && live.as_ref().map_or(true, |l| l.contains(id)) {
+                if !now.contains_key(id) && live.as_ref().is_none_or(|l| l.contains(id)) {
                     let msg = format!("drive {} healthy again (was {v})", drive_name(*id, d.idents.get(id)));
                     evs.push(NewEvent::new(Severity::Info, kind::DRIVE_HEALTHY, &self.source, msg).node(*id));
                 }

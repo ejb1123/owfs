@@ -398,6 +398,8 @@ impl PackedFile {
 }
 
 /// An open file's data.
+// One per open file: a Box would add an indirection on every read and write.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum FileData {
     Stripes(StripeCache),
     Packed(PackedFile),
