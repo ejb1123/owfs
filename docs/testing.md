@@ -194,6 +194,8 @@ chunk server (`xdp::server`) in owx-b against `ClientConn` in owx-a:
 PUT/GET/GET_RANGE/DELETE up to 1.5 MiB, a wrong token rejected, and the client
 noticing the server going away. The owx reliability layer itself is
 tested without root or a network (`cargo test -p owfs-wire owx`).
+`scripts/bench-xdp.sh [mem|store]` (through `scripts/remote.sh bench`)
+compares TCP and owx on the same veth pair with `wirebench`.
 
 ## Rules for ublk devices on shared hosts
 

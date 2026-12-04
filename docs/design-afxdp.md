@@ -45,7 +45,12 @@ frames past `ack` (its buffer less messages the application hasn't read).
 
 Per connection, both directions: selective repeat. Cumulative `ack` plus a
 32-frame `sack` bitmap; retransmit on RTO (smoothed RTT + 4×var, min 200 µs,
-backoff) and on 3 duplicate acks; window in frames with AIMD (start 64,
+backoff) and on 3 duplicate acks. A timeout resends only the oldest frame;
+if the next ack covers frames sent before the timeout and never resent, the
+timeout was spurious (a stalled peer, not a loss: F-RTO, RFC 5682): the
+window is restored and the RTO raised to cover the delay seen (Eifel
+response, RFC 4015). Otherwise everything in flight at the timeout is resent.
+Window in frames with AIMD (start 64,
 halve on loss, +1 per RTT, capped by the receiver's advertised free
 buffers; a shut window is probed once per persist timeout, backing off while
 it stays shut). Acks are piggybacked on reverse DATA when there is any, otherwise

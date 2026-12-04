@@ -383,25 +383,36 @@ impl Io {
     }
 
     fn receive(&mut self, buf: &mut Vec<(Path, Header, Vec<u8>)>) -> bool {
-        // Copy frames out first: handling them needs `self` (and the UMEM
-        // frames go straight back to the kernel). Control and ACK frames are
-        // small; DATA is copied once more into the message by `Conn` anyway.
+        // DATA and ACK of open connections go straight from the UMEM frame
+        // into `Conn` (which copies a DATA payload once, into its message).
+        // Anything else needs all of `self`: copied out and handled after
+        // the frames went back to the kernel, in arrival order.
         buf.clear();
         let (local, mac) = (self.local, self.mac);
-        self.xsk.recv(|f| {
+        let now = self.now();
+        let conns = &mut self.conns;
+        let mut touched = Vec::new();
+        let n = self.xsk.recv(|f| {
             let Some((src_mac, src, dst, payload)) = frame::parse(f) else { return };
             if dst != local {
                 return;
             }
-            if let Ok((h, p)) = Header::decode(payload) {
-                buf.push((Path { src_mac: mac, dst_mac: src_mac, src: local, dst: src }, h, p.to_vec()));
+            let Ok((h, p)) = Header::decode(payload) else { return };
+            if matches!(h.kind, Kind::Data | Kind::Ack) && buf.is_empty() {
+                if let Some(s) = conns.get_mut(&(src, h.conn)) {
+                    s.conn.on_frame(&h, p, now);
+                    s.last_rx = now;
+                    if h.kind == Kind::Data && touched.last() != Some(&(src, h.conn)) {
+                        touched.push((src, h.conn));
+                    }
+                }
+                return;
             }
+            buf.push((Path { src_mac: mac, dst_mac: src_mac, src: local, dst: src }, h, p.to_vec()));
         });
-        if buf.is_empty() {
+        if n == 0 {
             return false;
         }
-        let now = self.now();
-        let mut touched = Vec::new();
         for (path, h, p) in buf.drain(..) {
             let key = (path.dst, h.conn);
             match h.kind {
