@@ -37,6 +37,9 @@ impl System {
     /// Identify the drive behind `device` (a /dev node, a by-id link, or
     /// an image file).
     pub fn inventory(&self, device: &Path) -> DriveInfo {
+        if let Some(d) = self.spdk_inventory(&device.to_string_lossy()) {
+            return d;
+        }
         let resolved = self.resolve(device);
         let name = resolved.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let block = self.p(&format!("sys/block/{name}"));
@@ -69,6 +72,27 @@ impl System {
             d.locate_led = self.led(addr).exists();
         }
         d
+    }
+
+    /// A drive owned by SPDK (`spdk:trtype=PCIe,traddr=0000:5e:00.0,...`):
+    /// bound to vfio-pci, so no /dev/nvme* and no SMART through the kernel,
+    /// but its PCI function still names the bay (slot, locate LED, NUMA
+    /// node). NVMe-oF specs (`trtype=TCP`/`RDMA`) are remote: kind `spdk`,
+    /// nothing local to find. None: not an spdk: spec.
+    fn spdk_inventory(&self, spec: &str) -> Option<DriveInfo> {
+        let params = spec.strip_prefix("spdk:")?;
+        let mut d = DriveInfo { kind: "spdk".into(), dev: spec.to_string(), ..Default::default() };
+        let get = |k: &str| params.split(',').find_map(|kv| kv.split_once('=').filter(|(key, _)| key.eq_ignore_ascii_case(k)).map(|(_, v)| v.to_string()));
+        if get("trtype").is_some_and(|t| t.eq_ignore_ascii_case("pcie")) {
+            if let Some(addr) = get("traddr") {
+                let dev = self.p(&format!("sys/bus/pci/devices/{addr}"));
+                d.numa_node = read_trim(&dev.join("numa_node")).and_then(|s| s.parse().ok()).filter(|n: &i32| *n >= 0);
+                d.slot = self.slot_of(&addr);
+                d.locate_led = self.led(&addr).exists();
+                d.pci_addr = Some(addr);
+            }
+        }
+        Some(d)
     }
 
     fn resolve(&self, device: &Path) -> PathBuf {
@@ -387,6 +411,19 @@ mod tests {
         assert_eq!(sys.locate_state(&d), Some(true));
         sys.set_locate(&d, false).unwrap();
         assert_eq!(sys.locate_state(&d), Some(false));
+    }
+
+    #[test]
+    fn spdk_drives_keep_their_bay() {
+        let t = fake_root();
+        let sys = System { root: t.path().to_path_buf() };
+        // nvme0's PCI function, bound to vfio-pci for SPDK.
+        let d = sys.inventory(Path::new("spdk:trtype=PCIe,traddr=0000:42:00.0,ns=1"));
+        assert_eq!((d.kind.as_str(), d.pci_addr.as_deref(), d.slot.as_deref(), d.locate_led), ("spdk", Some("0000:42:00.0"), Some("167"), true), "{d:?}");
+        assert_eq!(d.serial, None, "no kernel driver: no sysfs identity, none invented");
+        // NVMe-oF: remote, nothing local.
+        let d = sys.inventory(Path::new("spdk:trtype=TCP,adrfam=IPv4,traddr=10.0.0.5,trsvcid=4420,subnqn=nqn.x"));
+        assert_eq!((d.kind.as_str(), d.pci_addr.as_deref(), d.slot.as_deref(), d.locate_led), ("spdk", None, None, false), "{d:?}");
     }
 
     #[test]
