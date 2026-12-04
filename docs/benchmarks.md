@@ -374,11 +374,21 @@ exclusive lock, baseline (phase2 cce400c) and resil back to back.
   resil treats it like ESTALE (94ffe85).
 - **Degraded reads are the weak spot, not rebuild:** one node down cuts
   4k random reads 8× (156k → 19k IOPS, p99 1 ms → 20 ms) and sequential
-  reads 5×, on both trees. phase2 cce400c reads a whole segment to recover
+  reads 5×, on both trees and still on phase2 a717a62 (17k). phase2 cce400c reads a whole segment to recover
   a missing block; readpath e755ca2 (not yet on phase2) range-reads only
   the needed rows of k other shards. Rerun against it once merged.
-- The "two" phase (two more nodes at once, 4 of 9 down at 3+2) leaves
-  88 groups stuck: under investigation.
+- Two more nodes at once (4 of 9 down at 3+2, 50 groups 2-lost, rerun
+  on resil fa6e6bc): 92 epochs (~1.4 GiB) rebuilt in 21.4 s, 65 MiB/s.
+  The first try reported 88 groups stuck: the bench's drives were sized
+  for 9 nodes and the 5 survivors ran out of space (fixed in the bench).
+  One group was reported stuck once; a rerun with logging had none and no
+  warnings (not reproduced).
+- **Gap found: the newest epoch of a volume is never repaired** (the
+  writer may still append to it). Every phase leaves one group behind;
+  after the two-node failure it is 2-lost, and on an idle volume nothing
+  opens a newer epoch, so it stays one failure from loss indefinitely.
+  Proposal to @reduce on the board (fence the writer by starting a new
+  empty epoch, then repair the old newest like any sealed epoch).
 
 `examples/metabench.rs` (metadata service alone, journals in /dev/shm,
 64 concurrent clients, then 1; ops/s):
