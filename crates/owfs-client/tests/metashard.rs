@@ -19,6 +19,10 @@ use tempfile::TempDir;
 
 const L: Layout = Layout { data: 4, parity: 2, chunk_size: 65536 };
 
+/// Journal size per server and group (sparse image files). Compaction
+/// starts after 50 000 entries, so the bench needs room for that many.
+const JOURNAL: u64 = 1 << 30;
+
 struct Server {
     url: String,
     dev: std::path::PathBuf,
@@ -51,7 +55,7 @@ impl Cluster {
         let mut c = Cluster { _dir: dir, peers: peers.clone(), servers: vec![] };
         for (i, l) in listeners.into_iter().enumerate() {
             let dev = c._dir.path().join(format!("meta{i}.img"));
-            drop(FileDevice::create_image(&dev, 32 << 20).unwrap());
+            drop(FileDevice::create_image(&dev, JOURNAL).unwrap());
             let groups = c._dir.path().join(format!("groups{i}"));
             let mut s = Server { url: peers[i].clone(), dev, groups, node: None, task: None };
             s.boot(i as u32, &peers, Some(l), true).await;
@@ -75,7 +79,7 @@ impl Server {
             NodeConfig {
                 url: self.url.clone(),
                 group_dir: self.groups.clone(),
-                group_size: 32 << 20,
+                group_size: JOURNAL,
                 layout: L,
                 io: IoOptions::default(),
                 raft,
