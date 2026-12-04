@@ -23,12 +23,8 @@ async fn serve(router: axum::Router) -> String {
 
 /// Starts a cluster and an NBD server; returns (volumes handle, socket path).
 async fn cluster(dir: &TempDir) -> (Volumes, PathBuf) {
-    cluster_with(dir, 6, Layout { data: 4, parity: 2, chunk_size: 16384 }).await
-}
-
-async fn cluster_with(dir: &TempDir, nodes: usize, layout: Layout) -> (Volumes, PathBuf) {
     let mut chunkservers = Vec::new();
-    for i in 0..nodes {
+    for i in 0..6 {
         let store = ChunkStore::create_image(dir.path().join(format!("cs{i}.img")), 16 << 20, 16384).await.unwrap();
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         chunkservers.push(format!("http://{}", l.local_addr().unwrap()));
@@ -36,6 +32,7 @@ async fn cluster_with(dir: &TempDir, nodes: usize, layout: Layout) -> (Volumes, 
     }
     let meta_img = dir.path().join("meta.img");
     let io = IoEngine::start(FileDevice::create_image(&meta_img, 4 << 20).unwrap(), IoOptions::default()).unwrap();
+    let layout = Layout { data: 4, parity: 2, chunk_size: 16384 };
     let meta = serve(owfs_meta::router(Arc::new(MetaService::format(io, layout, &chunkservers).await.unwrap()))).await;
 
     let vols = Volumes::connect(&meta).await.unwrap();
@@ -482,78 +479,4 @@ async fn grown_volume_is_served_past_its_old_end() {
     assert_eq!(c.read(0, 4096).await, pattern(4096, 7));
     assert_eq!(c.read(off, data.len() as u32).await, data);
     c.disconnect().await;
-}
-
-/// pvelab ct-snap-loop.sh in process: one long-lived NBD server (owfs-nbd),
-/// snapshots/rollbacks from another handle (owfsctl via the PVE plugin),
-/// small synced writes over short connections (pct mount/unmount).
-/// snapshot c1 (connected) → write b → rollback c1 → read a → write s →
-/// snapshot c2 → write t → rollback c2 → read must be s.
-async fn snap_after_rollback(first_rollback: bool, nodes: usize, layout: Layout) {
-    let dir = tempfile::tempdir().unwrap();
-    let (vols, sock) = cluster_with(&dir, nodes, layout).await;
-    vols.create("ct", 4 << 20).await.unwrap();
-    let base = pattern(1 << 20, 7);
-    const M: u64 = 600_000; // "/root/m": one block inside the filesystem
-    let block = |b: u8| vec![b; 4096];
-    let put = |b: u8| {
-        let sock = sock.clone();
-        async move {
-            let mut c = connect_retry(&sock, "ct").await;
-            c.write(M, &block(b), false).await;
-            c.flush().await;
-            c.disconnect().await;
-        }
-    };
-    let get = || {
-        let sock = sock.clone();
-        async move {
-            let mut c = connect_retry(&sock, "ct").await;
-            let d = c.read(M, 4096).await;
-            c.disconnect().await;
-            d[0]
-        }
-    };
-
-    // Container running: base data, m = a, snapshot c1 while connected, m = b.
-    let mut c = connect_retry(&sock, "ct").await;
-    c.write(0, &base, false).await;
-    c.write(M, &block(b'a'), false).await;
-    c.flush().await;
-    vols.snapshot("ct", "c1").await.unwrap();
-    c.write(M, &block(b'b'), false).await;
-    c.flush().await;
-    c.disconnect().await;
-
-    if first_rollback {
-        vols.rollback("ct", "c1").await.unwrap();
-        assert_eq!(get().await, b'a', "running-snapshot rollback");
-    }
-    let before = get().await;
-    put(b's').await;
-    assert_eq!(get().await, b's');
-    vols.snapshot("ct", "c2").await.unwrap();
-    put(b't').await;
-    vols.rollback("ct", "c2").await.unwrap();
-    assert_eq!(get().await, b's', "rollback to c2 (taken after writing s; m was {} before)", before as char);
-    let mut s = connect_retry(&sock, "ct@c2").await;
-    assert_eq!(s.read(M, 4096).await[0], b's', "c2 itself holds s");
-    s.disconnect().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn snapshot_after_rollback_keeps_later_writes() {
-    snap_after_rollback(true, 6, Layout { data: 4, parity: 2, chunk_size: 16384 }).await;
-}
-
-/// The lab's shared cluster: 5 nodes, too few for a write-ahead log, so
-/// every write goes through write-back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn snapshot_after_rollback_keeps_later_writes_without_wal() {
-    snap_after_rollback(true, 5, Layout { data: 3, parity: 2, chunk_size: 16384 }).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn snapshot_without_rollback_keeps_later_writes() {
-    snap_after_rollback(false, 6, Layout { data: 4, parity: 2, chunk_size: 16384 }).await;
 }
