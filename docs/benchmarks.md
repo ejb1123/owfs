@@ -954,3 +954,34 @@ front-end (owfs-ublk) CPU on seq rewrite 3.21 / 3.26 → 3.10 / 3.07 CPU-s/GiB
 mostly copies: ublk buffer → stripe slot, slot → shards, shards → wire/RDMA
 pool. Removing the latter two needs a wire PUT that sends from borrowed
 shards (owfs-wire's API).
+
+## Segment read path, before/after the readpath branch (2026-12-04)
+
+In-process volbench (`scripts/bench-readpath-vol.sh`): one segment volume
+(3+2) on 5 in-process chunk servers on /dev/shm images, over TCP; client
+runtime 4 workers; the volume is filled by a sequential write, then read.
+Base = phase2 f55270a (the last phase2 without readpath); new = readpath
+8ce7ebf. Base and new ran back to back per queue depth under the exclusive
+lock; three runs at qd 1/64, one at qd 16. Ranges are min–max over runs.
+
+| workload | base | readpath | change |
+|---|---|---|---|
+| rand read 4k qd1 | 16.1–17.0k IOPS, p50 56–59 µs, 72–76 µs CPU/IO | 15.5–15.9k IOPS, p50 62–64 µs, 70–72 µs CPU/IO | −4…−7% IOPS (+5 µs wait, less CPU) |
+| rand read 4k qd16 | 82.0k IOPS, p99 581 µs | 86.5k IOPS, p99 556 µs | +5% |
+| rand read 4k qd64 | 112.5–113.4k IOPS, p99 1491–1518 µs | 125.7–128.8k IOPS, p99 1196–1263 µs | **+11…+14%, p99 −17…−20%** |
+| seq read 512k qd32 | 3002–3080 MiB/s, 3.5–3.7 CPU-s/GiB | 2714–2767 MiB/s, 3.7 CPU-s/GiB | −9…−12% (p99 9 → 11 ms) |
+| rand read 64k qd32 | 1695–1729 MiB/s | 1601–1606 MiB/s | −6…−7% |
+
+- What wins: a random 4k read of a durable block is one range read into
+  one buffer (no zero-fill, futures set or copy), and slow shards are
+  hedged with a row rebuild. That cuts the tail at depth.
+- What still loses: multi-block reads and qd-1 latency. CPU per I/O or
+  per GiB is equal or lower, so the cost is waiting, not work. Hedging
+  timers are the first suspect: an earlier hedging-off run gave about +5%
+  on seq. Under investigation (profile next).
+- Fixed on the way: W1 verification loaded each segment's summary on its
+  first read. A writer never replays its own segments, so seq read paid an
+  extra summary read per segment (−32% before 8ce7ebf; the writer now
+  caches the tags it wrote).
+- The ublk numbers (8 volumes, RDMA, `scripts/bench-readpath.sh`) are not
+  measured yet.
