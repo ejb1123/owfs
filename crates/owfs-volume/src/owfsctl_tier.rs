@@ -265,10 +265,6 @@ pub async fn tier(cmd: TierCmd, meta: &MetaClient, meta_url: &str, json: bool) -
     Ok(())
 }
 
-async fn store(meta: &MetaClient, w: &Where) -> Result<Store, VolumeError> {
-    Ok(store_at(meta, w).await?.0)
-}
-
 /// The backup store, plus the credentials name and bucket it uses.
 async fn store_at(meta: &MetaClient, w: &Where) -> Result<(Store, String, TierTarget), VolumeError> {
     let (name, t) = match (&w.target, &w.endpoint, &w.bucket) {
