@@ -232,3 +232,51 @@ async fn applied_commit_with_lost_reply_keeps_its_versions() {
     let r = c.cache(ino, 16).await;
     assert!(r.read(0, data.len() as u64).await.unwrap() == data);
 }
+
+/// A reader opening while the writer's last flush is only in the
+/// write-ahead log and the writer commits it (close, write-back) between
+/// the reader loading the stripe map and the log state: the reader must
+/// still see the write (metashard's snapshot-after-rollback reproducer,
+/// "read after reconnect").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reader_opening_during_a_log_commit_sees_the_write() {
+    use owfs_fault::{Action, Rule};
+    let _g = owfs_fault::serial();
+    let c = Cluster::start().await;
+    let meta = MetaClient::new(&c.meta_url).unwrap();
+    let ino = meta.create(ROOT, "race", 0o644).await.unwrap().inode.unwrap().ino;
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(4 * STRIPE as u64), ..Default::default() }).await.unwrap();
+    let old: Vec<u8> = (0..4 * STRIPE / CS).flat_map(|i| pattern(CS, 500 + i as u64)).collect();
+    let mut w = c.cache(ino, 64).await;
+    w.write(0, &old).await.unwrap();
+    w.destage().await.unwrap();
+    // A snapshot keeps the old stripe versions alive after the write-back
+    // replaces them (as after a rollback, where the live volume shares its
+    // versions with the snapshot): a reader with the old map can still read
+    // them, instead of failing over to a fresh map.
+    meta.snapshot(ino, "keep").await.unwrap();
+
+    // A small write made durable in the log only.
+    w.enable_wal();
+    let new = pattern(3000, 77);
+    w.write(70_000, &new).await.unwrap();
+    w.flush().await.unwrap();
+    assert!(w.wal_records() > 0, "the flush went to the log");
+    let mut want = old.clone();
+    want[70_000..73_000].copy_from_slice(&new);
+
+    // The reader loads the map, then stalls; the writer commits the log.
+    owfs_fault::cfg("cache.view.after_map", Rule::new(Action::Delay(std::time::Duration::from_millis(500))).times(1));
+    let url = c.meta_url.clone();
+    let reader = tokio::spawn(async move {
+        let meta = MetaClient::new(&url).unwrap();
+        let dc = data_client(&meta.config().await.unwrap()).unwrap();
+        let r = StripeCache::open(meta, dc, ino, true, 16).await.unwrap();
+        r.read(0, 4 * STRIPE as u64).await.unwrap()
+    });
+    while owfs_fault::fired("cache.view.after_map") == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    w.destage().await.unwrap();
+    assert!(reader.await.unwrap() == want, "reader lost a write made durable in the log");
+}

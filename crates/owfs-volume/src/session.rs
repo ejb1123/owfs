@@ -202,9 +202,12 @@ impl Data {
         }
     }
     async fn reload(&mut self, as_writer: bool) -> Result<(), ClientError> {
+        // Boxed: a cold path (lease changes, reader refresh) whose futures
+        // (replay, takeover rewrite) would otherwise be part of every
+        // write's future; debug builds overflowed a 2 MiB test stack.
         match self {
-            Data::Stripes(c) => c.reload(as_writer).await,
-            Data::Segments(v) => v.reload(as_writer).await,
+            Data::Stripes(c) => Box::pin(c.reload(as_writer)).await,
+            Data::Segments(v) => Box::pin(v.reload(as_writer)).await,
         }
     }
     /// Everything durable in its final place (handover, close): stripes
