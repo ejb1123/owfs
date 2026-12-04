@@ -55,8 +55,7 @@ Notes from building it:
 
 ## Results
 
-**Latest (round 8, 2026-12-04 10:16, phase2 `31fbb1c`, pvelab `3c45524`;
-also covers `d5173ff`, which changes nothing on the Proxmox data path):
+**Latest (round 10, 2026-12-04 12:32, phase2 `238cc41`):
 all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
 mode). Linked clones on the segments layout now pass too (cluster level 4,
 phase2 `5ef899e`). Both storages, VMs and containers, no leaked devices or
@@ -281,4 +280,13 @@ this result stands for it. Raw logs: `/var/lib/pvelab/results/20261204-101608/`.
 Packages built from 97bc45d (owfs-client flog/seglog, owfs-volume ublk and
 owfs-nbd changes). **51 PASS + online resize on `owfs` refused as
 designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261204-120128/`.
+
+### Round 10: 2026-12-04 12:32, phase2 `238cc41` (+gateway), full matrix
+
+The gateway merge changes the package (owfs-nfsd, owfs-s3d, libowfs_gw.so,
+a new default owfs.env) but not the Proxmox data path. The upgrade was the
+first real test of the conffile fix: both nodes kept their OWFS_META, the
+new default landed as `/etc/owfs/owfs.env.dpkg-dist`, and owfs-nbd restarted
+(12:21). **51 PASS + online resize on `owfs` refused as designed**, no
+leaks. Raw logs: `/var/lib/pvelab/results/20261204-123219/`.
 
