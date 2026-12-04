@@ -519,22 +519,30 @@ impl DriveState {
     /// this off the async workers, see `spawn_poller`).
     pub fn poll(&self) -> DriveHealth {
         let mut h = self.poller.lock().unwrap().poll(unix_now());
-        h.io = self.io.lock().unwrap().as_ref().map(|f| f());
-        h.locate = self.sys.locate_state(&self.info);
-        if let Some(f) = self.inject.lock().unwrap().as_ref() {
-            f(&mut h);
-        }
+        self.refresh(&mut h);
         *self.health.lock().unwrap() = h.clone();
         h
     }
 
-    /// The latest reading (polling now if there's none yet).
+    /// The latest reading (polling now if there's none yet). SMART and the
+    /// error log come from the last poll (ioctls, every `--drive-poll-secs`);
+    /// the store counters, LED state and test hook are cheap and read fresh,
+    /// so the manager's shorter pass sees I/O errors as they happen.
     pub fn health(&self) -> DriveHealth {
-        let h = self.health.lock().unwrap().clone();
+        let mut h = self.health.lock().unwrap().clone();
         if h.at == 0 {
             return self.poll();
         }
+        self.refresh(&mut h);
         h
+    }
+
+    fn refresh(&self, h: &mut DriveHealth) {
+        h.io = self.io.lock().unwrap().as_ref().map(|f| f());
+        h.locate = self.sys.locate_state(&self.info);
+        if let Some(f) = self.inject.lock().unwrap().as_ref() {
+            f(h);
+        }
     }
 
     /// Poll every `every` in the background.

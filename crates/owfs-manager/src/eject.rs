@@ -28,6 +28,11 @@ use owfs_meta::fs::{DriveIdent, NodeInfo, NodeState, NO_NODE};
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
+#[derive(serde::Serialize)]
+struct LocateReq {
+    on: bool,
+}
+
 /// Tunables. Defaults follow the design; tests shrink the windows.
 #[derive(Debug, Clone)]
 pub struct EjectConfig {
@@ -392,7 +397,7 @@ impl Manager {
                         let slot = n.drive.as_ref().and_then(|d| d.slot.clone());
                         let serial = n.drive.as_ref().and_then(|d| d.serial.clone());
                         tracing::warn!(node = n.id, ?slot, ?serial, reason = %n.eject.as_ref().unwrap().reason, "ejected drive drained and removed: replace it");
-                        let led = self.http.post(format!("{}/drive/locate", n.url.trim_end_matches('/'))).json(&serde_json::json!({"on": true})).send().await;
+                        let led = self.http.post(format!("{}/drive/locate", n.url.trim_end_matches('/'))).json(&LocateReq { on: true }).send().await;
                         if !matches!(led, Ok(r) if r.status().is_success()) {
                             tracing::info!(node = n.id, "no locate LED to light");
                         }
