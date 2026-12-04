@@ -135,7 +135,7 @@ impl ClientConn {
         tokio::spawn(async move {
             let why = loop {
                 match rx.recv().await {
-                    Event::Msg(m) => {
+                    Event::Msg(mut m) => {
                         if m.len() < RESP_HDR || m.len() - RESP_HDR != u32_at(&m, 12) as usize {
                             break io::Error::new(io::ErrorKind::InvalidData, "malformed owx response");
                         }
@@ -143,7 +143,8 @@ impl ClientConn {
                         let status = Status::from_u8(m[8]);
                         let w = p.lock().unwrap().as_mut().and_then(|q| q.remove(&id));
                         if let Some(w) = w {
-                            let _ = w.send(Ok((status, m[RESP_HDR..].to_vec())));
+                            m.drain(..RESP_HDR); // in place: no second buffer for a 1 MiB body
+                            let _ = w.send(Ok((status, m)));
                         }
                     }
                     Event::Closed(e) => break e,

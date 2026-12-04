@@ -60,6 +60,8 @@ pub struct Attacher {
 
 const NBD_UNIT: &str = "owfs-csi-nbd";
 const UNIT_PREFIX: &str = "owfs-csi-ublk-";
+/// nbd-client per mapped NBD volume (ioctl mode keeps it running).
+const NBDC_PREFIX: &str = "owfs-csi-nbdc-";
 const HOST_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 impl Attacher {
@@ -69,6 +71,14 @@ impl Attacher {
 
     fn own_bin(&self, name: &str) -> String {
         self.bin_dir.join(name).to_string_lossy().into_owned()
+    }
+
+    /// This binary (its `nbd-connect` helper) as the launcher sees it.
+    fn csi_bin(&self) -> String {
+        match self.launcher {
+            Launcher::Direct => std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "owfs-csi".into()),
+            Launcher::Systemd => self.host_dir.join("bin").join("owfs-csi").to_string_lossy().into_owned(),
+        }
     }
 
     /// The binary as the server's launcher sees it.
@@ -103,8 +113,9 @@ impl Attacher {
         if self.launcher == Launcher::Systemd {
             let bin = self.host_dir.join("bin");
             std::fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
-            for name in ["owfs-ublk", "owfs-nbd"] {
-                let (src, dst, tmp) = (self.bin_dir.join(name), bin.join(name), bin.join(format!(".{name}.new")));
+            let me = std::env::current_exe().map_err(|e| e.to_string())?;
+            for (name, src) in [("owfs-ublk", self.bin_dir.join("owfs-ublk")), ("owfs-nbd", self.bin_dir.join("owfs-nbd")), ("owfs-csi", me)] {
+                let (dst, tmp) = (bin.join(name), bin.join(format!(".{name}.new")));
                 if !src.exists() {
                     continue;
                 }
@@ -297,11 +308,23 @@ impl Attacher {
                 continue;
             }
             let dev = format!("/dev/nbd{id}");
-            match run("nbd-client", &["-unix", &sock, "-N", vol, &dev]).await {
-                Ok(_) => return Ok(PathBuf::from(dev)),
+            // Set up with ioctls, not netlink, so NBD_SET_SIZE can grow it
+            // live (crate::nbd). A process stays in NBD_DO_IT for the
+            // connection's lifetime, so it runs as a host unit like the ublk
+            // servers: a plugin restart mustn't cut the device.
+let argv = vec![self.csi_bin(), "nbd-connect".into(), sock.clone(), vol.to_string(), dev.clone()];
+            match self.launch(&format!("{NBDC_PREFIX}{vol}"), &argv, true).await {
+                Ok(()) => {}
                 Err(e) if e.contains("busy") || e.contains("in use") => continue,
                 Err(e) => return Err(format!("mapping {vol}: {e}")),
             }
+            for _ in 0..100 {
+                if Path::new(&format!("/sys/block/nbd{id}/pid")).exists() {
+                    return Ok(PathBuf::from(dev));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            return Err(format!("mapping {vol}: {dev} did not connect"));
         }
         Err("no free /dev/nbdN (modprobe nbd nbds_max=...)".into())
     }
@@ -322,7 +345,17 @@ impl Attacher {
                 if !Path::new(&format!("/sys/block/{name}/pid")).exists() {
                     return Ok(());
                 }
-                run("nbd-client", &["-d", &d]).await.map(|_| ())
+                let dev = dev.to_path_buf();
+                tokio::task::spawn_blocking(move || crate::nbd::disconnect(&dev)).await.map_err(|e| e.to_string())??;
+                // The process holding the connection exits (and its unit
+                // goes) once the device is disconnected.
+                for _ in 0..100 {
+                    if !Path::new(&format!("/sys/block/{name}/pid")).exists() {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(format!("{d} still connected after disconnect"))
             }
         }
     }
@@ -346,9 +379,9 @@ impl Attacher {
         }
     }
 
-    /// Ask the device to pick up a grown volume now. ublk servers re-read
-    /// the size on SIGHUP; NBD devices can't grow while connected.
-    pub async fn refresh_size(&self, kind: Kind, dev: &Path) -> Result<(), String> {
+    /// Ask the device to pick up a grown volume now: ublk servers re-read
+    /// the size on SIGHUP; NBD devices are grown with NBD_SET_SIZE.
+    pub async fn refresh_size(&self, kind: Kind, dev: &Path, size: u64) -> Result<(), String> {
         match kind {
             Kind::Ublk => {
                 if let Some((_, _, pid)) = self.ublk_list().await?.into_iter().find(|(d, _, _)| d == dev) {
@@ -356,7 +389,16 @@ impl Attacher {
                 }
                 Ok(())
             }
-            Kind::Nbd => Ok(()),
+            // The kernel grows a connected NBD device on NBD_SET_SIZE (devices
+            // set up with ioctls: `nbd-client -L`); owfs-nbd picks up the new
+            // size on the first request past the old end.
+            Kind::Nbd => {
+                if crate::sys::device_size(dev).is_ok_and(|s| s >= size) {
+                    return Ok(());
+                }
+                let dev = dev.to_path_buf();
+                tokio::task::spawn_blocking(move || crate::nbd::set_size(&dev, size)).await.map_err(|e| e.to_string())?
+            }
         }
     }
 }

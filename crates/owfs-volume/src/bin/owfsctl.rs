@@ -1034,43 +1034,10 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
     }
     if let Cmd::Health = cli.cmd {
-        use owfs_meta::fs::{NodeState, NO_NODE};
+        use owfs_meta::fs::NodeState;
         let cfg = meta.config().await?;
-        let state: std::collections::HashMap<u32, NodeState> = cfg.nodes.iter().map(|n| (n.id, n.state)).collect();
-        let stripes = meta.all_stripes().await?;
-        let degraded = stripes
-            .iter()
-            .filter(|(_, _, l)| l.nodes.iter().any(|n| *n == NO_NODE || state.get(n) != Some(&NodeState::Up)))
-            .count();
+        let ex = owfs_client::health::exposure(&meta).await?;
         let up = cfg.nodes.iter().filter(|n| n.state == NodeState::Up).count();
-        // Failure domains: a stripe survives losing any one domain only if
-        // the shards it has already lost (on nodes that aren't Up) plus the
-        // most it has in any one domain don't exceed its parity.
-        let dom: std::collections::HashMap<u32, String> = cfg.nodes.iter().map(|n| (n.id, n.domain_key())).collect();
-        let domains: std::collections::HashSet<&String> =
-            cfg.nodes.iter().filter(|n| n.state == NodeState::Up).map(|n| &dom[&n.id]).collect();
-        // Each file's own layout (wide 16+2 next to 4+2), looked up once per file.
-        let mut layouts: std::collections::HashMap<u64, owfs_meta::fs::Layout> = std::collections::HashMap::new();
-        for (ino, _, _) in &stripes {
-            if !layouts.contains_key(ino) {
-                let l = meta.inode(*ino).await.ok().and_then(|i| i.layout).unwrap_or(cfg.layout);
-                layouts.insert(*ino, l);
-            }
-        }
-        let placed: Vec<(owfs_meta::fs::Layout, &Vec<u32>)> = stripes.iter().map(|(ino, _, l)| (layouts[ino], &l.nodes)).collect();
-        let mut exposed = 0usize;
-        // Layouts with exposed stripes that have too few domains to ever spread.
-        let mut too_wide: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for (layout, nodes) in &placed {
-            let live: Vec<u32> = nodes.iter().copied().filter(|n| state.get(n) == Some(&NodeState::Up)).collect();
-            let lost = nodes.len() - live.len();
-            if lost + owfs_core::placement::max_per_domain(live, |n| dom[&n].clone()) > layout.parity as usize {
-                exposed += 1;
-                if domains.len() < layout.domains_for_domain_loss() {
-                    too_wide.insert(format!("{layout} needs {}", layout.domains_for_domain_loss()));
-                }
-            }
-        }
         // Data transport per chunk server (its /rdma counters; older
         // servers without the endpoint show as unknown).
         let http = owfs_auth::http_builder().timeout(std::time::Duration::from_secs(2)).build().ok();
@@ -1089,8 +1056,9 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 transports.iter().map(|(id, url, v)| serde_json::json!({"id": id, "url": url, "rdma": v})).collect();
             println!(
                 "{}",
-                serde_json::json!({"stripes": stripes.len(), "degraded": degraded, "nodes_up": up, "nodes": cfg.nodes.len(),
-                    "domains": domains.len(), "domain_exposed": exposed, "transport": t})
+                serde_json::json!({"stripes": ex.stripes, "epochs": ex.epochs, "degraded": ex.degraded, "nodes_up": up,
+                    "nodes": cfg.nodes.len(), "domains": ex.domains, "domain_exposed": ex.domain_exposed,
+                    "too_few_domains": ex.too_few_domains, "too_wide": ex.too_wide, "transport": t})
             );
         } else {
             for (id, url, v) in &transports {
@@ -1110,16 +1078,22 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                     ),
                 }
             }
-            println!("{} stripes, {degraded} degraded; {up}/{} nodes up", stripes.len(), cfg.nodes.len());
-            match exposed {
-                0 => println!("{} failure domains; every stripe survives losing any one domain", domains.len()),
+            println!(
+                "{} stripes, {} segment epochs; {} degraded; {up}/{} nodes up",
+                ex.stripes,
+                ex.epochs,
+                ex.degraded,
+                cfg.nodes.len()
+            );
+            match ex.domain_exposed {
+                0 => println!("{} failure domains; everything survives losing any one domain", ex.domains),
                 n => println!(
-                    "{} failure domains; {n} stripes would become unreadable if one domain failed{}",
-                    domains.len(),
-                    if too_wide.is_empty() {
+                    "{} failure domains; {n} stripes/epochs would become unreadable if one domain failed{}",
+                    ex.domains,
+                    if ex.too_wide.is_empty() {
                         " (the manager is spreading them)".to_string()
                     } else {
-                        format!(" (too few domains: {})", too_wide.into_iter().collect::<Vec<_>>().join(", "))
+                        format!(" (too few domains: {})", ex.too_wide.join(", "))
                     }
                 ),
             }
