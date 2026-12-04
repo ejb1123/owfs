@@ -9,4 +9,5 @@ needless_range_loop      # index loops over parallel shard/tag arrays in hot pat
 manual_is_multiple_of    # `x % BLOCK != 0` alignment checks are the house idiom
 chunks_exact_to_as_chunks  # as_chunks would churn crypto and seglog hot paths for no gain
 assertions_on_constants  # compile-time layout facts asserted in tests on purpose
+result_large_err         # tonic handlers return Result<_, tonic::Status> (CSI): the gRPC idiom
 map_entry                # contains_key/insert around an .await (entry() can't hold across it)
