@@ -1,0 +1,611 @@
+//! The physical drive behind a chunk server: identity (sysfs), health (NVMe
+//! SMART and error log through the admin passthrough ioctl), and the bay's
+//! locate LED (kernel LED class). Design: docs/design-drive-health.md.
+//!
+//! Everything reads from a `root` ("/" in production, a fake tree in tests)
+//! and reports only what the system actually exposes: absent fields stay
+//! `None`, nothing is guessed. Image files are `kind: "file"`.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub use owfs_core::drive::*;
+
+fn read_trim(p: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(p).ok()?;
+    let s = s.trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// Where sysfs-like paths are looked up (tests use a fake tree).
+#[derive(Debug, Clone)]
+pub struct System {
+    pub root: PathBuf,
+}
+
+impl Default for System {
+    fn default() -> Self {
+        Self { root: PathBuf::from("/") }
+    }
+}
+
+impl System {
+    fn p(&self, rel: &str) -> PathBuf {
+        self.root.join(rel.trim_start_matches('/'))
+    }
+
+    /// Identify the drive behind `device` (a /dev node, a by-id link, or
+    /// an image file).
+    pub fn inventory(&self, device: &Path) -> DriveInfo {
+        let resolved = self.resolve(device);
+        let name = resolved.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let block = self.p(&format!("sys/block/{name}"));
+        let mut d = DriveInfo { dev: resolved.display().to_string(), ..Default::default() };
+        if name.is_empty() || !block.exists() {
+            d.kind = "file".into();
+            d.size_bytes = std::fs::metadata(device).map(|m| m.len()).unwrap_or(0);
+            return d;
+        }
+        d.size_bytes = read_trim(&block.join("size")).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 512;
+        d.wwid = read_trim(&block.join("wwid")).or_else(|| read_trim(&block.join("device/wwid")));
+        d.by_id = self.by_id(&name);
+        let ctrl = nvme_controller(&name).filter(|c| self.p(&format!("sys/class/nvme/{c}")).exists());
+        let Some(ctrl) = ctrl else {
+            d.kind = "block".into();
+            d.model = read_trim(&block.join("device/model"));
+            d.serial = read_trim(&block.join("device/serial"));
+            return d;
+        };
+        d.kind = "nvme".into();
+        let c = self.p(&format!("sys/class/nvme/{ctrl}"));
+        d.model = read_trim(&c.join("model"));
+        d.serial = read_trim(&c.join("serial"));
+        d.firmware = read_trim(&c.join("firmware_rev"));
+        d.pci_addr = read_trim(&c.join("address"));
+        d.numa_node = read_trim(&c.join("numa_node")).and_then(|s| s.parse().ok()).filter(|n: &i32| *n >= 0);
+        d.controller = Some(ctrl);
+        if let Some(addr) = &d.pci_addr {
+            d.slot = self.slot_of(addr);
+            d.locate_led = self.led(addr).exists();
+        }
+        d
+    }
+
+    fn resolve(&self, device: &Path) -> PathBuf {
+        // A by-id link (or any symlink) to the real node; in a fake tree
+        // links are relative inside it, so canonicalize there.
+        match std::fs::canonicalize(device) {
+            Ok(p) => match p.strip_prefix(&self.root) {
+                Ok(rel) if self.root != Path::new("/") => Path::new("/").join(rel),
+                _ => p,
+            },
+            Err(_) => device.to_path_buf(),
+        }
+    }
+
+    /// The `nvme-<model>_<serial>` by-id name pointing at block device `name`.
+    fn by_id(&self, name: &str) -> Option<String> {
+        let dir = self.p("dev/disk/by-id");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .filter(|e| std::fs::read_link(e.path()).ok().and_then(|t| t.file_name().map(|f| f == name)).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| !n.starts_with("nvme-eui.") && !n.starts_with("nvme-nvme.") && !n.ends_with("_1"))
+            .collect();
+        names.sort_by_key(|n| (n.len(), n.clone()));
+        names.into_iter().next()
+    }
+
+    /// PCIe slot whose address is this function's device (`0000:42:00` for
+    /// `0000:42:00.0`).
+    fn slot_of(&self, pci_addr: &str) -> Option<String> {
+        let dev = pci_addr.rsplit_once('.').map_or(pci_addr, |(d, _)| d);
+        let mut slots: Vec<(String, String)> = std::fs::read_dir(self.p("sys/bus/pci/slots"))
+            .ok()?
+            .flatten()
+            .filter_map(|e| Some((e.file_name().to_string_lossy().to_string(), read_trim(&e.path().join("address"))?)))
+            .collect();
+        slots.sort();
+        slots.into_iter().find(|(_, a)| a == dev).map(|(n, _)| n)
+    }
+
+    fn led(&self, pci_addr: &str) -> PathBuf {
+        self.p(&format!("sys/class/leds/{pci_addr}:enclosure:locate"))
+    }
+
+    /// Locate LED state (None: no LED).
+    pub fn locate_state(&self, d: &DriveInfo) -> Option<bool> {
+        let addr = d.pci_addr.as_ref()?;
+        read_trim(&self.led(addr).join("brightness")).map(|b| b != "0")
+    }
+
+    /// Turn the bay's locate LED on or off.
+    pub fn set_locate(&self, d: &DriveInfo, on: bool) -> Result<(), String> {
+        let addr = d.pci_addr.as_ref().filter(|_| d.locate_led).ok_or("locate LED not supported on this drive")?;
+        let path = self.led(addr).join("brightness");
+        std::fs::write(&path, if on { "1" } else { "0" }).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+/// `nvme0n1` → `nvme0` (namespace → controller); `nvme0c1n1` → `nvme0`.
+fn nvme_controller(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("nvme")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let after = &rest[digits.len()..];
+    (!digits.is_empty() && (after.starts_with('n') || after.starts_with('c'))).then(|| format!("nvme{digits}"))
+}
+
+// ------------------------------------------------------------------ SMART
+
+fn le_u64(b: &[u8], o: usize) -> u64 {
+    // 128-bit counters: the low 64 bits are plenty.
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// Parse a 512-byte SMART/health log page.
+pub fn parse_smart(b: &[u8]) -> Option<Smart> {
+    if b.len() < 512 {
+        return None;
+    }
+    Some(Smart {
+        critical_warning: b[0],
+        temperature_k: u16::from_le_bytes([b[1], b[2]]),
+        available_spare: b[3],
+        spare_threshold: b[4],
+        percentage_used: b[5],
+        data_units_read: le_u64(b, 32),
+        data_units_written: le_u64(b, 48),
+        power_on_hours: le_u64(b, 128),
+        unsafe_shutdowns: le_u64(b, 144),
+        media_errors: le_u64(b, 160),
+        error_log_entries: le_u64(b, 176),
+        warning_temp_minutes: u32::from_le_bytes(b[192..196].try_into().unwrap()),
+        critical_temp_minutes: u32::from_le_bytes(b[196..200].try_into().unwrap()),
+    })
+}
+
+/// One error-log entry (log page 0x01, 64 bytes each).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorEntry {
+    pub error_count: u64,
+    pub sqid: u16,
+    /// Status code type and status code (status field without the phase bit).
+    pub sct: u8,
+    pub sc: u8,
+}
+
+impl ErrorEntry {
+    /// Does this entry say the *drive* misbehaved (media, data integrity,
+    /// transfer or internal error), as opposed to a host sending a command
+    /// the drive doesn't support (invalid opcode/field: harmless, and what
+    /// fills most error logs)?
+    pub fn is_drive_error(&self) -> bool {
+        match (self.sct, self.sc) {
+            (2, _) => true,                  // media and data integrity errors
+            (0, 0x04) | (0, 0x06) => true,   // data transfer error, internal error
+            (0, 0x01) | (0, 0x02) => false,  // invalid opcode / field
+            (0, 0x0b) => false,              // invalid namespace or format
+            _ => false,
+        }
+    }
+}
+
+/// Parse error-log entries (empty ones, error_count 0, are skipped).
+pub fn parse_error_log(b: &[u8]) -> Vec<ErrorEntry> {
+    b.chunks_exact(64)
+        .filter_map(|e| {
+            let error_count = le_u64(e, 0);
+            if error_count == 0 {
+                return None;
+            }
+            let sf = u16::from_le_bytes([e[12], e[13]]) >> 1;
+            Some(ErrorEntry { error_count, sqid: u16::from_le_bytes([e[8], e[9]]), sct: ((sf >> 8) & 7) as u8, sc: (sf & 0xff) as u8 })
+        })
+        .collect()
+}
+
+/// Drive errors among entries newer than `seen` (an error_count).
+pub fn new_drive_errors(entries: &[ErrorEntry], seen: u64) -> u64 {
+    entries.iter().filter(|e| e.error_count > seen && e.is_drive_error()).count() as u64
+}
+
+/// Reads log pages from an NVMe controller (`/dev/nvmeX`). A trait so
+/// tests feed captured pages.
+pub trait LogSource: Send + Sync {
+    fn log_page(&self, lid: u8, len: usize) -> Result<Vec<u8>, String>;
+}
+
+/// The real thing: `ioctl(NVME_IOCTL_ADMIN_CMD)` Get Log Page.
+pub struct NvmeAdmin {
+    pub dev: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl LogSource for NvmeAdmin {
+    fn log_page(&self, lid: u8, len: usize) -> Result<Vec<u8>, String> {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        #[derive(Default)]
+        struct PassthruCmd {
+            opcode: u8,
+            flags: u8,
+            rsvd1: u16,
+            nsid: u32,
+            cdw2: u32,
+            cdw3: u32,
+            metadata: u64,
+            addr: u64,
+            metadata_len: u32,
+            data_len: u32,
+            cdw10: u32,
+            cdw11: u32,
+            cdw12: u32,
+            cdw13: u32,
+            cdw14: u32,
+            cdw15: u32,
+            timeout_ms: u32,
+            result: u32,
+        }
+        const _: () = assert!(std::mem::size_of::<PassthruCmd>() == 72);
+        // _IOWR('N', 0x41, struct nvme_passthru_cmd)
+        const NVME_IOCTL_ADMIN_CMD: u64 = (3 << 30) | (72 << 16) | ((b'N' as u64) << 8) | 0x41;
+        let len = len.div_ceil(4) * 4;
+        let mut buf = vec![0u8; len];
+        let f = std::fs::File::open(&self.dev).map_err(|e| format!("{}: {e}", self.dev.display()))?;
+        let numd = (len / 4 - 1) as u32;
+        let mut cmd = PassthruCmd {
+            opcode: 0x02, // Get Log Page
+            nsid: 0xffff_ffff,
+            addr: buf.as_mut_ptr() as u64,
+            data_len: len as u32,
+            cdw10: ((numd & 0xffff) << 16) | lid as u32,
+            cdw11: numd >> 16,
+            timeout_ms: 5000,
+            ..Default::default()
+        };
+        // SAFETY: valid fd; cmd and buf outlive the call; data_len matches buf.
+        let r = unsafe { libc::ioctl(f.as_raw_fd(), NVME_IOCTL_ADMIN_CMD as _, &mut cmd as *mut PassthruCmd) };
+        if r < 0 {
+            return Err(format!("{}: get log page {lid:#x}: {}", self.dev.display(), std::io::Error::last_os_error()));
+        }
+        if r > 0 {
+            return Err(format!("{}: get log page {lid:#x}: NVMe status {r:#x}", self.dev.display()));
+        }
+        Ok(buf)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl LogSource for NvmeAdmin {
+    fn log_page(&self, _lid: u8, _len: usize) -> Result<Vec<u8>, String> {
+        Err("NVMe admin commands need Linux".into())
+    }
+}
+
+/// Error-log entries to read each poll (64 bytes each). The log is a ring
+/// of `elpe + 1` entries; the newest come first, so a few pages suffice
+/// between polls.
+pub const ERROR_LOG_ENTRIES: usize = 64;
+
+/// Polls a drive's SMART and error log, keeping the error-log cursor.
+pub struct HealthPoller {
+    src: Option<Box<dyn LogSource>>,
+    seen: Option<u64>,
+    drive_errors: u64,
+}
+
+impl HealthPoller {
+    pub fn new(src: Option<Box<dyn LogSource>>) -> Self {
+        Self { src, seen: None, drive_errors: 0 }
+    }
+
+    /// The real poller for `info` (None when it isn't an NVMe drive).
+    pub fn for_drive(root: &Path, info: &DriveInfo) -> Self {
+        let src = info.controller.as_ref().map(|c| Box::new(NvmeAdmin { dev: root.join("dev").join(c) }) as Box<dyn LogSource>);
+        Self::new(src)
+    }
+
+    pub fn poll(&mut self, now: u64) -> DriveHealth {
+        let mut h = DriveHealth { at: now, ..Default::default() };
+        let Some(src) = &self.src else {
+            h.smart_error = Some("not an NVMe drive".into());
+            return h;
+        };
+        match src.log_page(0x02, 512).map(|b| parse_smart(&b)) {
+            Ok(Some(s)) => h.smart = Some(s),
+            Ok(None) => h.smart_error = Some("short SMART log".into()),
+            Err(e) => h.smart_error = Some(e),
+        }
+        if let Ok(b) = src.log_page(0x01, ERROR_LOG_ENTRIES * 64) {
+            let entries = parse_error_log(&b);
+            let top = entries.iter().map(|e| e.error_count).max().unwrap_or(0);
+            // The first poll sets the baseline: errors from before this
+            // process started (e.g. old admin-queue noise) don't count.
+            if let Some(seen) = self.seen {
+                self.drive_errors += new_drive_errors(&entries, seen);
+            }
+            self.seen = Some(self.seen.unwrap_or(0).max(top));
+        }
+        h.drive_errors = self.drive_errors;
+        h.error_log_seen = self.seen.unwrap_or(0);
+        h
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A fake sysfs/dev tree shaped like the R6515's nvme0.
+    fn fake_root() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let w = |p: &str, s: &str| {
+            let p = r.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, s).unwrap();
+        };
+        w("sys/block/nvme0n1/size", "15002931888\n");
+        w("sys/block/nvme0n1/wwid", "eui.8ce38ee205503f01\n");
+        w("sys/class/nvme/nvme0/model", "KCD61LUL7T68                            \n");
+        w("sys/class/nvme/nvme0/serial", "31C0A0FYT7C8        \n");
+        w("sys/class/nvme/nvme0/firmware_rev", "8001    \n");
+        w("sys/class/nvme/nvme0/address", "0000:42:00.0\n");
+        w("sys/class/nvme/nvme0/numa_node", "-1\n");
+        w("sys/bus/pci/slots/166/address", "0000:43:00\n");
+        w("sys/bus/pci/slots/167/address", "0000:42:00\n");
+        w("sys/class/leds/0000:42:00.0:enclosure:locate/brightness", "0\n");
+        w("dev/nvme0n1", "");
+        std::fs::create_dir_all(r.join("dev/disk/by-id")).unwrap();
+        for n in ["nvme-KCD61LUL7T68_31C0A0FYT7C8", "nvme-KCD61LUL7T68_31C0A0FYT7C8_1", "nvme-eui.00000000000000008ce38ee205503f01"] {
+            symlink("../../nvme0n1", r.join("dev/disk/by-id").join(n)).unwrap();
+        }
+        t
+    }
+
+    #[test]
+    fn inventory_from_sysfs() {
+        let t = fake_root();
+        let sys = System { root: t.path().to_path_buf() };
+        let d = sys.inventory(&t.path().join("dev/disk/by-id/nvme-KCD61LUL7T68_31C0A0FYT7C8"));
+        assert_eq!(d.kind, "nvme");
+        assert_eq!(d.dev, "/dev/nvme0n1");
+        assert_eq!(d.model.as_deref(), Some("KCD61LUL7T68"));
+        assert_eq!(d.serial.as_deref(), Some("31C0A0FYT7C8"));
+        assert_eq!(d.firmware.as_deref(), Some("8001"));
+        assert_eq!(d.wwid.as_deref(), Some("eui.8ce38ee205503f01"));
+        assert_eq!(d.by_id.as_deref(), Some("nvme-KCD61LUL7T68_31C0A0FYT7C8"));
+        assert_eq!(d.controller.as_deref(), Some("nvme0"));
+        assert_eq!((d.pci_addr.as_deref(), d.slot.as_deref(), d.numa_node), (Some("0000:42:00.0"), Some("167"), None));
+        assert_eq!(d.size_bytes, 15002931888 * 512);
+        assert!(d.locate_led);
+
+        assert_eq!(sys.locate_state(&d), Some(false));
+        sys.set_locate(&d, true).unwrap();
+        assert_eq!(sys.locate_state(&d), Some(true));
+        sys.set_locate(&d, false).unwrap();
+        assert_eq!(sys.locate_state(&d), Some(false));
+    }
+
+    #[test]
+    fn image_files_are_files() {
+        let t = tempfile::tempdir().unwrap();
+        let img = t.path().join("cs0.img");
+        std::fs::write(&img, vec![0u8; 8192]).unwrap();
+        let sys = System { root: t.path().to_path_buf() };
+        let d = sys.inventory(&img);
+        assert_eq!((d.kind.as_str(), d.size_bytes, d.locate_led), ("file", 8192, false));
+        assert!(sys.set_locate(&d, true).unwrap_err().contains("not supported"));
+        assert_eq!(nvme_controller("nvme12n3").as_deref(), Some("nvme12"));
+        assert_eq!(nvme_controller("nvme0c1n1").as_deref(), Some("nvme0"));
+        assert_eq!(nvme_controller("sda"), None);
+    }
+
+    /// nvme0's real pages (2026-12-03): healthy SMART, 2386 admin-queue
+    /// invalid-opcode entries. None of them is a drive error.
+    fn nvme0_smart() -> Vec<u8> {
+        let mut b = vec![0u8; 512];
+        b[1..3].copy_from_slice(&309u16.to_le_bytes());
+        b[3] = 100;
+        b[4] = 36;
+        b[5] = 1;
+        b[128..136].copy_from_slice(&15115u64.to_le_bytes());
+        b[144..152].copy_from_slice(&88u64.to_le_bytes());
+        b[176..184].copy_from_slice(&2386u64.to_le_bytes());
+        b
+    }
+
+    fn entry(count: u64, sqid: u16, status_field: u16) -> Vec<u8> {
+        let mut e = vec![0u8; 64];
+        e[0..8].copy_from_slice(&count.to_le_bytes());
+        e[8..10].copy_from_slice(&sqid.to_le_bytes());
+        e[12..14].copy_from_slice(&status_field.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn smart_and_error_log_parsing() {
+        let s = parse_smart(&nvme0_smart()).unwrap();
+        assert_eq!((s.critical_warning, s.temperature_k, s.available_spare, s.spare_threshold), (0, 309, 100, 36));
+        assert_eq!((s.power_on_hours, s.unsafe_shutdowns, s.error_log_entries, s.media_errors), (15115, 88, 2386, 0));
+        assert!(parse_smart(&[0u8; 100]).is_none());
+
+        // 0x6002: status 0x3001 = generic, invalid opcode (with More set).
+        let log: Vec<u8> = [entry(2386, 0, 0x6002), entry(0, 0, 0)].concat();
+        let e = parse_error_log(&log);
+        assert_eq!(e, vec![ErrorEntry { error_count: 2386, sqid: 0, sct: 0, sc: 1 }]);
+        assert!(!e[0].is_drive_error());
+        // Unrecovered read error (SCT 2, SC 0x81) on an I/O queue: a drive error.
+        let media = parse_error_log(&entry(2387, 3, (0x0281 << 1) | 1));
+        assert!(media[0].is_drive_error());
+        assert_eq!(new_drive_errors(&media, 2386), 1);
+        assert_eq!(new_drive_errors(&media, 2387), 0, "already seen");
+    }
+
+    struct Fake(std::sync::Mutex<Vec<Vec<u8>>>, Vec<u8>);
+    impl LogSource for Fake {
+        fn log_page(&self, lid: u8, _len: usize) -> Result<Vec<u8>, String> {
+            Ok(if lid == 0x02 { self.1.clone() } else { self.0.lock().unwrap().remove(0) })
+        }
+    }
+
+    #[test]
+    fn poller_counts_only_new_drive_errors() {
+        let pages = vec![
+            entry(2386, 0, 0x6002),                                            // baseline: old noise
+            [entry(2388, 2, (0x0281 << 1) | 1), entry(2387, 0, 0x6002)].concat(), // 1 media error, 1 noise
+            entry(2388, 2, (0x0281 << 1) | 1),                                 // nothing new
+        ];
+        let mut p = HealthPoller::new(Some(Box::new(Fake(std::sync::Mutex::new(pages), nvme0_smart()))));
+        let h = p.poll(1);
+        assert_eq!((h.drive_errors, h.error_log_seen, h.smart.as_ref().unwrap().available_spare), (0, 2386, 100));
+        assert_eq!(p.poll(2).drive_errors, 1);
+        assert_eq!(p.poll(3).drive_errors, 1);
+        let mut none = HealthPoller::new(None);
+        assert!(none.poll(4).smart_error.is_some());
+    }
+}
+
+// ------------------------------------------------------------- the server
+
+/// A chunk server's drive: identity, the latest health reading, the LED.
+pub struct DriveState {
+    pub sys: System,
+    pub info: DriveInfo,
+    poller: std::sync::Mutex<HealthPoller>,
+    health: std::sync::Mutex<DriveHealth>,
+    /// Store-side I/O counters, when the store provides them.
+    io: std::sync::Mutex<Option<Box<dyn Fn() -> IoStats + Send + Sync>>>,
+    /// Test hook: adjust every reading (inject errors, latency…).
+    inject: std::sync::Mutex<Option<Box<dyn Fn(&mut DriveHealth) + Send + Sync>>>,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl DriveState {
+    /// The drive behind `device`, looked up under `sys`.
+    pub fn open(sys: System, device: &Path) -> std::sync::Arc<Self> {
+        let info = sys.inventory(device);
+        let poller = HealthPoller::for_drive(&sys.root, &info);
+        Self::with_poller(sys, info, poller)
+    }
+
+    pub fn with_poller(sys: System, info: DriveInfo, poller: HealthPoller) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            sys,
+            info,
+            poller: std::sync::Mutex::new(poller),
+            health: Default::default(),
+            io: Default::default(),
+            inject: Default::default(),
+        })
+    }
+
+    /// Where the store's I/O counters come from.
+    pub fn set_io_source(&self, f: impl Fn() -> IoStats + Send + Sync + 'static) {
+        *self.io.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// Test hook: every reading passes through `f`.
+    pub fn inject(&self, f: impl Fn(&mut DriveHealth) + Send + Sync + 'static) {
+        *self.inject.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// Take a fresh reading (SMART and error log are blocking ioctls: run
+    /// this off the async workers, see `spawn_poller`).
+    pub fn poll(&self) -> DriveHealth {
+        let mut h = self.poller.lock().unwrap().poll(unix_now());
+        self.refresh(&mut h);
+        *self.health.lock().unwrap() = h.clone();
+        h
+    }
+
+    /// The latest reading (polling now if there's none yet). SMART and the
+    /// error log come from the last poll (ioctls, every `--drive-poll-secs`);
+    /// the store counters, LED state and test hook are cheap and read fresh,
+    /// so the manager's shorter pass sees I/O errors as they happen.
+    pub fn health(&self) -> DriveHealth {
+        let mut h = self.health.lock().unwrap().clone();
+        if h.at == 0 {
+            return self.poll();
+        }
+        self.refresh(&mut h);
+        h
+    }
+
+    fn refresh(&self, h: &mut DriveHealth) {
+        h.io = self.io.lock().unwrap().as_ref().map(|f| f());
+        h.locate = self.sys.locate_state(&self.info);
+        if let Some(f) = self.inject.lock().unwrap().as_ref() {
+            f(h);
+        }
+    }
+
+    /// Poll every `every` in the background.
+    pub fn spawn_poller(self: &std::sync::Arc<Self>, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let m = me.clone();
+                let h = tokio::task::spawn_blocking(move || m.poll()).await;
+                if let Ok(h) = h {
+                    if let Some(e) = &h.smart_error {
+                        tracing::debug!(error = %e, "no SMART");
+                    }
+                }
+                tokio::time::sleep(every).await;
+            }
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct LocateReq {
+    on: bool,
+}
+
+/// `GET /drive`, `GET /drive/health`, `POST /drive/locate {on}`.
+pub fn routes(d: std::sync::Arc<DriveState>) -> axum::Router {
+    use axum::{http::StatusCode, routing::get, Json};
+    axum::Router::new()
+        .route(
+            "/drive",
+            get({
+                let d = d.clone();
+                move || async move {
+                    let mut v = serde_json::to_value(&d.info).unwrap_or_default();
+                    v["locate"] = serde_json::json!(d.sys.locate_state(&d.info));
+                    Json(v)
+                }
+            }),
+        )
+        .route(
+            "/drive/health",
+            get({
+                let d = d.clone();
+                move || async move {
+                    let d = d.clone();
+                    Json(tokio::task::spawn_blocking(move || d.health()).await.unwrap_or_default())
+                }
+            }),
+        )
+        .route(
+            "/drive/locate",
+            axum::routing::post({
+                let d = d.clone();
+                move |Json(r): Json<LocateReq>| async move {
+                    match d.sys.set_locate(&d.info, r.on) {
+                        Ok(()) => {
+                            tracing::info!(on = r.on, slot = ?d.info.slot, serial = ?d.info.serial, "locate LED");
+                            (StatusCode::OK, Json(serde_json::json!({ "locate": r.on })))
+                        }
+                        Err(e) => (StatusCode::NOT_IMPLEMENTED, Json(serde_json::json!({ "error": e }))),
+                    }
+                }
+            }),
+        )
+}

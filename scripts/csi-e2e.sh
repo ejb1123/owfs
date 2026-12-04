@@ -35,7 +35,7 @@ apiVersion: v1
 kind: Pod
 metadata: {name: $1}
 spec:
-  nodeName: $3
+  nodeSelector: {kubernetes.io/hostname: $3}  # not nodeName: that skips the scheduler, and WaitForFirstConsumer PVCs then never bind
   terminationGracePeriodSeconds: 1
   containers:
     - name: c

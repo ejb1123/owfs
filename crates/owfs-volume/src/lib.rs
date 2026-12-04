@@ -2,6 +2,8 @@
 //! shared by every front end (`session`), and an NBD server (`nbd`) that
 //! exports volumes to QEMU or the kernel's nbd client.
 
+/// Filesystem keys (W9): enable, rotate, load.
+pub mod fskeys;
 pub mod metrics;
 pub mod nbd;
 pub mod nodeadmin;

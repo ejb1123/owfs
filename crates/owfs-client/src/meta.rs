@@ -703,6 +703,24 @@ impl MetaClient {
     pub async fn set_node_drain(&self, id: u32, drain: bool) -> Result<(), ClientError> {
         self.post("/nodes/drain", &owfs_meta::NodeDrainReq { id, drain }).await
     }
+    /// Record the physical drive behind a node.
+    pub async fn set_node_drive(&self, id: u32, drive: Option<owfs_meta::fs::DriveIdent>) -> Result<(), ClientError> {
+        self.post("/nodes/drive", &owfs_meta::NodeDriveReq { id, drive }).await
+    }
+    /// Start ejecting a node (drain it, with a reason), or stop (None).
+    pub async fn eject_node(&self, id: u32, reason: Option<String>) -> Result<(), ClientError> {
+        self.post("/nodes/eject", &owfs_meta::NodeEjectReq { id, reason }).await
+    }
+    /// Hold a node: never auto-eject it.
+    pub async fn set_node_hold(&self, id: u32, hold: bool) -> Result<(), ClientError> {
+        self.post("/nodes/hold", &owfs_meta::NodeHoldReq { id, hold }).await
+    }
+    pub async fn eject_policy(&self) -> Result<owfs_meta::fs::EjectPolicy, ClientError> {
+        self.get("/cluster/eject-policy").await
+    }
+    pub async fn set_eject_policy(&self, p: owfs_meta::fs::EjectPolicy) -> Result<owfs_meta::fs::EjectPolicy, ClientError> {
+        self.post("/cluster/eject-policy", &p).await
+    }
     /// Unregister a drained or Out node nothing references any more.
     pub async fn remove_node(&self, id: u32) -> Result<(), ClientError> {
         self.post("/nodes/remove", &owfs_meta::NodeIdReq { id }).await

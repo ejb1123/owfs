@@ -32,9 +32,8 @@ declare -A MAC=([k1]=52:54:00:78:00:11 [k2]=52:54:00:78:00:12)
 declare -A MEM=([k1]=8192 [k2]=4096)
 declare -A CPU=([k1]=4 [k2]=2)
 SNAP_VER=v8.2.1
-# Device attach method on the nodes: nbd while owfs-ublk is banned on the
-# dev server (board, 2026-12-03); ublk is the driver's default.
-ATTACH=${ATTACH:-nbd}
+# Device attach method on the nodes (ublk, the driver's default, or nbd).
+ATTACH=${ATTACH:-ublk}
 REL=$ROOT/target/release
 
 say() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
@@ -153,20 +152,20 @@ cmd_owfs() {
     sudo chmod 600 /etc/owfs/token
     echo OWFS_META=http://$ip:7000 | sudo tee /etc/owfs/owfs.env >/dev/null
     for i in 1 2 3 4 5 6; do
-      printf '[Service]\nExecStart=/usr/local/bin/owfs-chunkserver --listen $ip:720\$i --device /var/lib/owfs/cs\$i.img --create-size 4G\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n' | sudo tee /etc/systemd/system/owfs-cs\$i.service >/dev/null
+      printf \"[Service]\\nExecStart=/usr/local/bin/owfs-chunkserver --listen $ip:720\$i --device /var/lib/owfs/cs\$i.img --create-size 4G\\nRestart=on-failure\\n[Install]\\nWantedBy=multi-user.target\\n\" | sudo tee /etc/systemd/system/owfs-cs\$i.service >/dev/null
     done
     CS=''; for i in 1 2 3 4 5 6; do CS=\"\$CS --chunkserver http://$ip:720\$i\"; done
     FMT=''; [ -f /var/lib/owfs/meta.img ] || { sudo truncate -s 512M /var/lib/owfs/meta.img; FMT=--format; }
     printf \"[Service]\nExecStart=/usr/local/bin/owfs-meta --listen $ip:7000 --device /var/lib/owfs/meta.img \$CS --layout 4+2\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n\" | sudo tee /etc/systemd/system/owfs-meta.service >/dev/null
     printf '[Service]\nExecStart=/usr/local/bin/owfs-manager --meta http://$ip:7000\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n' | sudo tee /etc/systemd/system/owfs-manager.service >/dev/null
     sudo systemctl daemon-reload
-    for i in 1 2 3 4 5 6; do sudo systemctl enable -q --now owfs-cs\$i; sudo systemctl restart owfs-cs\$i; done
+    for i in 1 2 3 4 5 6; do sudo systemctl enable -q owfs-cs\$i; sudo systemctl restart owfs-cs\$i; done
     for i in 1 2 3 4 5 6; do curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null http://$ip:720\$i/health; done
     if [ -n \"\$FMT\" ]; then
       sudo /usr/local/bin/owfs-meta --listen $ip:7000 --device /var/lib/owfs/meta.img \$CS --layout 4+2 --format &
       P=\$!; curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null http://$ip:7000/health; sudo kill \$P; wait \$P || true
     fi
-    sudo systemctl enable -q --now owfs-meta owfs-manager; sudo systemctl restart owfs-meta owfs-manager
+    sudo systemctl enable -q owfs-meta owfs-manager; sudo systemctl restart owfs-meta owfs-manager
     curl -s --retry 50 --retry-connrefused --retry-delay 0 --retry-max-time 20 -o /dev/null http://$ip:7000/health
     sudo owfsctl status"
   # The token for k2 (and the Kubernetes secret).
@@ -205,23 +204,8 @@ cmd_deploy() {
 
 cmd_sanity() {
   say "csi-sanity (owfs-csi --mode all, direct launcher, in csi-k1)"
-  vssh k1 'set -e
-    if [ ! -x ~/go/bin/csi-sanity ]; then
-      command -v go >/dev/null || { sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq golang-go git >/dev/null; }
-      GOFLAGS=-buildvcs=false go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.3.1
-    fi'
-  vssh k1 "set -e
-    W=/var/lib/csi-sanity; sudo rm -rf \$W; sudo mkdir -p \$W
-    sudo env OWFS_TOKEN_FILE=/etc/owfs/token /usr/local/bin/owfs-csi --mode all --node-id sanity-node \
-      --endpoint unix://\$W/csi.sock --meta http://${IP[k1]}:7000 --state-dir \$W/state --bin-dir /usr/local/bin --attach $ATTACH >\$W/driver.log 2>&1 &
-    P=\$!
-    trap 'sudo kill \$P; wait \$P 2>/dev/null; for d in \$(sudo owfs-ublk list | awk \"{print \\\$1}\"); do sudo owfs-ublk unmap \$d; done; for d in /sys/block/nbd*/pid; do [ -e \$d ] && sudo nbd-client -d /dev/\$(basename \$(dirname \$d)); done; sudo pkill -x owfs-nbd || true' EXIT
-    for _ in \$(seq 50); do [ -S \$W/csi.sock ] && break; sleep 0.2; done
-    sudo ~/go/bin/csi-sanity --csi.endpoint \$W/csi.sock --csi.stagingdir \$W/staging --csi.mountdir \$W/target \
-      --csi.testvolumesize 67108864 --csi.testvolumeexpandsize 134217728 --ginkgo.v=false ${SANITY_ARGS:-} 2>&1 | tail -40
-    rc=\${PIPESTATUS[0]}
-    echo \"--- driver log (errors) ---\"; grep -E 'ERROR|WARN' \$W/driver.log | tail -20 || true
-    exit \$rc"
+  vscp k1 '/tmp/' $ROOT/scripts/csi-sanity.sh
+  vssh k1 bash /tmp/csi-sanity.sh http://${IP[k1]}:7000 $ATTACH ${SANITY_ARGS:-}
 }
 
 cmd_e2e() {

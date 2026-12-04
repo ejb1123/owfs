@@ -57,6 +57,10 @@ impl Op {
                 | Op::SetLevel { .. }
                 | Op::SetNodeDrain { .. }
                 | Op::RemoveNode { .. }
+                | Op::SetNodeDrive { .. }
+                | Op::EjectNode { .. }
+                | Op::SetNodeHold { .. }
+                | Op::SetEjectPolicy { .. }
                 | Op::TenantCreate { .. }
                 | Op::TenantUpdate { .. }
                 | Op::TenantDelete { .. }

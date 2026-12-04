@@ -21,7 +21,7 @@ state.
 **Metadata at scale (metashard):** Raft membership changes (stable member
 ids, learners, single-voter changes, leader self-removal, leadership
 transfer; `owfs-meta --join --url`, `owfsctl meta members|add|remove|transfer`,
-level 15). Sharded metadata (level 16): `MetaNode` hosts many groups per
+level 16). Sharded metadata (level 17): `MetaNode` hosts many groups per
 process (`/g/<g>/`, journals in `--group-dir`), the root group holds the
 routing table and global state (synced into every group through its log),
 buckets of 4096 per filesystem move between groups under live traffic

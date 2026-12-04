@@ -46,6 +46,9 @@ enum Cmd {
     /// After an offline `owfs-fsck`.
     #[command(subcommand)]
     Fsck(FsckCmd),
+    /// Physical drives: identity, health, locate LED.
+    #[command(subcommand)]
+    Drive(DriveCmd),
     /// Data protection: how many stripes are degraded (a shard on a node
     /// that isn't Up, or not placed). The manager repairs them.
     Health,
@@ -239,6 +242,10 @@ enum FsCmd {
         /// Object quota (files + directories).
         #[arg(long, value_parser = parse_limit)]
         max_inodes: Option<Limit>,
+        /// Encrypt every volume and file in it: a filesystem key wrapped by
+        /// the KMS master key ($OWFS_KMS), wrapping their keys.
+        #[arg(long)]
+        encrypt: bool,
     },
     /// List filesystems you can see.
     List,
@@ -265,8 +272,21 @@ enum FsCmd {
         #[arg(long, value_parser = parse_limit)]
         max_inodes: Option<Limit>,
     },
-    /// Delete an empty filesystem.
+    /// Delete an empty filesystem (and its keys: crypto-erase).
     Delete { name: String },
+    /// Rotate a filesystem's keys. `--kek`: rewrap them with the KMS's
+    /// current master key (nothing else changes). `--new-gen`: a new
+    /// filesystem key for new volumes. `--retire N`: stop using generation N.
+    /// Without a flag: turn encryption on for an unencrypted filesystem.
+    Rekey {
+        name: String,
+        #[arg(long)]
+        kek: bool,
+        #[arg(long)]
+        new_gen: bool,
+        #[arg(long)]
+        retire: Option<u8>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -315,6 +335,15 @@ enum TokenCmd {
 enum ClusterCmd {
     /// Show the cluster feature level and what each metadata server supports.
     Level,
+    /// Show or set auto-eject: drain drives that are failing (faulty) or
+    /// persistently slower than their peers (slow). owfs-manager also needs
+    /// --auto-eject to act.
+    EjectPolicy {
+        #[arg(long, value_parser = ["on", "off"])]
+        faulty: Option<String>,
+        #[arg(long, value_parser = ["on", "off"])]
+        slow: Option<String>,
+    },
     /// After every metadata server runs the new release: enable its
     /// features (raise the cluster feature level). Not reversible.
     Upgrade {
@@ -371,6 +400,22 @@ enum MetaCmd {
 }
 
 #[derive(Subcommand)]
+enum DriveCmd {
+    /// A node's drive: model, serial, slot, SMART, error counts, latency.
+    Info {
+        /// Node id or drive serial.
+        target: String,
+    },
+    /// Blink (on) or stop (off) the drive bay's locate LED.
+    Locate {
+        /// Node id or drive serial.
+        target: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum FsckCmd {
     /// Turn the stripes `owfs-fsck --lost FILE` found unrecoverable into
     /// holes (zeros) in the files that still use them, so reads stop
@@ -381,7 +426,24 @@ enum FsckCmd {
 #[derive(Subcommand)]
 enum NodeCmd {
     /// List chunk servers and their states.
-    List,
+    List {
+        /// Also show each drive (model, serial, slot) and eject/hold state.
+        #[arg(long)]
+        drives: bool,
+    },
+    /// Take a drive out for good: drain it (protection never drops), then
+    /// owfs-manager removes it and lights its locate LED.
+    Eject {
+        id: u32,
+        #[arg(long, default_value = "operator")]
+        reason: String,
+    },
+    /// Stop ejecting a node (it takes new data again).
+    Uneject { id: u32 },
+    /// Never auto-eject this node.
+    Hold { id: u32 },
+    /// Let the auto-eject policy consider this node again.
+    Unhold { id: u32 },
     /// Register a new chunk server (the manager rebalances onto it). Checks
     /// first that it is reachable and its device and protocol are usable.
     Add {
@@ -656,18 +718,37 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
     if let Cmd::Node(cmd) = &cli.cmd {
         use owfs_meta::fs::NodeState;
         match cmd {
-            NodeCmd::List => {
+            NodeCmd::List { drives } => {
                 let nodes = meta.config().await?.nodes;
                 if cli.json {
                     println!("{}", serde_json::to_string(&nodes).unwrap());
                 } else {
                     for n in nodes {
                         let d = if n.domain.is_empty() { "-" } else { n.domain.as_str() };
-                        let state = format!("{:?}{}", n.state, if n.draining { ",draining" } else { "" }).to_lowercase();
-                        println!("{:>4}  {:<14}  {:<16} {}", n.id, state, d, n.url);
+                        let flags = [(n.eject.is_some(), ",ejecting"), (n.draining && n.eject.is_none(), ",draining"), (n.hold, ",hold")];
+                        let extra: String = flags.iter().filter(|(on, _)| *on).map(|(_, s)| *s).collect();
+                        let state = format!("{:?}{extra}", n.state).to_lowercase();
+                        println!("{:>4}  {:<18}  {:<16} {}", n.id, state, d, n.url);
+                        if *drives {
+                            let dr = n.drive.clone().unwrap_or_default();
+                            let o = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+                            println!("      drive {} serial {} slot {}", o(&dr.model), o(&dr.serial), o(&dr.slot));
+                            if let Some(e) = &n.eject {
+                                println!("      eject: {}", e.reason);
+                            }
+                        }
                     }
                 }
             }
+            NodeCmd::Eject { id, reason } => meta.eject_node(*id, Some(reason.clone())).await.map_err(|e| match e {
+                owfs_client::ClientError::Fs(owfs_meta::fs::FsError::Busy) => VolumeError::Invalid(format!(
+                    "not ejecting node {id}: too few other nodes would be left to hold a full stripe"
+                )),
+                e => e.into(),
+            })?,
+            NodeCmd::Uneject { id } => meta.eject_node(*id, None).await?,
+            NodeCmd::Hold { id } => meta.set_node_hold(*id, true).await?,
+            NodeCmd::Unhold { id } => meta.set_node_hold(*id, false).await?,
             NodeCmd::Domain { id, domain } => meta.set_node_domain(*id, domain).await?,
             NodeCmd::Add { url, domain, force, wait } => {
                 if !force {
@@ -845,8 +926,45 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
         }
         return Ok(());
     }
+    if let Cmd::Drive(cmd) = &cli.cmd {
+        match cmd {
+            DriveCmd::Info { target } => {
+                let (_, url) = nodeadmin::find_node(&meta, target).await.map_err(VolumeError::Invalid)?;
+                let (info, health) = nodeadmin::drive_info(&url).await.map_err(VolumeError::Invalid)?;
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "drive": info, "health": health })).unwrap());
+            }
+            DriveCmd::Locate { target, state } => {
+                let (id, url) = nodeadmin::find_node(&meta, target).await.map_err(VolumeError::Invalid)?;
+                nodeadmin::locate(&url, state == "on").await.map_err(|e| VolumeError::Invalid(format!("node {id}: {e}")))?;
+                if !cli.json {
+                    println!("node {id}: locate LED {state}");
+                }
+            }
+        }
+        return Ok(());
+    }
+    if let Cmd::Cluster(ClusterCmd::EjectPolicy { faulty, slow }) = &cli.cmd {
+        let mut p = meta.eject_policy().await?;
+        if faulty.is_some() || slow.is_some() {
+            if let Some(f) = faulty {
+                p.faulty = f == "on";
+            }
+            if let Some(s) = slow {
+                p.slow = s == "on";
+            }
+            p = meta.set_eject_policy(p).await?;
+        }
+        if cli.json {
+            println!("{}", serde_json::to_string(&p).unwrap());
+        } else {
+            let o = |b: bool| if b { "on" } else { "off" };
+            println!("auto-eject: faulty {}, slow {} (owfs-manager acts only with --auto-eject)", o(p.faulty), o(p.slow));
+        }
+        return Ok(());
+    }
     if let Cmd::Cluster(cmd) = &cli.cmd {
         let info = match cmd {
+            ClusterCmd::EjectPolicy { .. } => unreachable!(),
             ClusterCmd::Level => meta.level().await?,
             ClusterCmd::Upgrade { level } => meta.raise_level(*level).await?,
         };
@@ -1107,7 +1225,7 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             };
             import(&vols, &name, size, ec.options(layout, false)).await?
         }
-        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami
+        Cmd::Node(_) | Cmd::Health | Cmd::Cluster(_) | Cmd::Fsck(_) | Cmd::Drive(_) | Cmd::Filesystem(_) | Cmd::Tenant(_) | Cmd::Token(_) | Cmd::Whoami
         | Cmd::Tls(_) | Cmd::Kms(_) | Cmd::Tier(_) | Cmd::Backup { .. } | Cmd::Events { .. } | Cmd::Meta(_) => {
             unreachable!()
         }
@@ -1172,6 +1290,20 @@ async fn fs_id(meta: &MetaClient, spec: &str) -> Result<u32, VolumeError> {
     }
 }
 
+fn keys_text(c: &Option<owfs_meta::tenancy::FsCrypt>) -> String {
+    match c {
+        None => "not encrypted".into(),
+        Some(c) => {
+            let gens: Vec<String> = c
+                .keys
+                .iter()
+                .map(|k| format!("gen {} ({}:{}{})", k.gen, k.provider, k.kek, if k.retired { ", retired" } else { "" }))
+                .collect();
+            format!("encrypted{}: {}", if c.encrypt_new { ", new volumes/files encrypted" } else { "" }, gens.join(", "))
+        }
+    }
+}
+
 fn layout_text(l: Option<owfs_meta::fs::Layout>) -> String {
     l.map_or("cluster default".into(), |l| format!("{}+{} {}", l.data, l.parity, human(l.chunk_size as u64)))
 }
@@ -1196,7 +1328,8 @@ async fn tenancy_cmd(meta: &MetaClient, cli: Cli) -> Result<(), VolumeError> {
                 }
             }
         }
-        Cmd::Filesystem(FsCmd::Create { name, tenant, ec, chunk_size, volume_layout, max_bytes, max_inodes }) => {
+        Cmd::Filesystem(FsCmd::Create { name, tenant, ec, chunk_size, volume_layout, max_bytes, max_inodes, encrypt }) => {
+            let kms = if encrypt { Some(owfs_client::crypt::kms()?) } else { None }; // fail before creating anything
             let tenant = match tenant {
                 Some(t) => Some(tenant_id(meta, &t).await?),
                 None => None,
@@ -1206,8 +1339,28 @@ async fn tenancy_cmd(meta: &MetaClient, cli: Cli) -> Result<(), VolumeError> {
                 None => None,
             };
             let req = FsCreateReq { tenant, name, layout, volume_layout, quota: quota(Quota::default(), max_bytes, max_inodes) };
-            let f = meta.fs_create(&req).await.map_err(|e| fs_err(&req.name, e))?;
-            if cli.json { json(&f) } else { println!("created filesystem {}/{} (id {})", f.tenant_name, f.fs.name, f.fs.id) }
+            let mut f = meta.fs_create(&req).await.map_err(|e| fs_err(&req.name, e))?;
+            if let Some(kms) = kms {
+                f = owfs_volume::fskeys::enable(meta, kms, f.fs.id).await.map_err(|e| fs_err(&req.name, e))?;
+            }
+            let enc = if f.fs.crypt.is_some() { ", encrypted" } else { "" };
+            if cli.json { json(&f) } else { println!("created filesystem {}/{} (id {}{enc})", f.tenant_name, f.fs.name, f.fs.id) }
+        }
+        Cmd::Filesystem(FsCmd::Rekey { name, kek, new_gen, retire }) => {
+            let id = fs_id(meta, &name).await?;
+            let f = match (kek, new_gen, retire) {
+                (true, false, None) => owfs_volume::fskeys::rewrap(meta, owfs_client::crypt::kms()?, id).await,
+                (false, true, None) => owfs_volume::fskeys::new_generation(meta, owfs_client::crypt::kms()?, id).await,
+                (false, false, Some(g)) => owfs_volume::fskeys::retire(meta, id, g).await,
+                (false, false, None) => owfs_volume::fskeys::enable(meta, owfs_client::crypt::kms()?, id).await,
+                _ => return Err(VolumeError::Invalid("give one of --kek, --new-gen, --retire".into())),
+            }
+            .map_err(|e| fs_err(&name, e))?;
+            if cli.json {
+                json(&f)
+            } else {
+                println!("filesystem {}/{}: {}", f.tenant_name, f.fs.name, keys_text(&f.fs.crypt));
+            }
         }
         Cmd::Filesystem(FsCmd::List) => {
             let list = meta.filesystems().await?;
@@ -1239,6 +1392,7 @@ async fn tenancy_cmd(meta: &MetaClient, cli: Cli) -> Result<(), VolumeError> {
                 println!("filesystem {}/{} (id {}), root inode {}", f.tenant_name, f.fs.name, f.fs.id, f.root);
                 println!("  layout {}, new volumes: {}", layout_text(f.fs.layout), format!("{:?}", f.fs.volume_layout).to_lowercase());
                 println!("  {} in {} inodes; quota {} / {} inodes", human(f.usage.bytes), f.usage.inodes, opt(f.fs.quota.bytes), count(f.fs.quota.inodes));
+                println!("  {}", keys_text(&f.fs.crypt));
             }
         }
         Cmd::Filesystem(FsCmd::Usage { name }) => {
