@@ -17,13 +17,23 @@
 //! A segment counts as written when all `k + m` shards are durable; any
 //! failure abandons the epoch (sealed at its last good segment) and the
 //! segment is written again in a new one that avoids the failed nodes.
+//!
+//! Encrypted logs (`Inode.crypt`, `LEVEL_FILE_CRYPT`): as encrypted segment
+//! volumes, each epoch names the key generation it is written with
+//! (`EpochStart.key_gen`) and data slots are AES-XTS ciphertext, tweaked by
+//! (log, `SEG_STRIPE | epoch`, segment, slot). Slots are written once, so
+//! tweaks never repeat. Summaries stay plaintext (file inodes and block
+//! numbers, no data or tags). The cleaner reads (decrypts) and appends
+//! (encrypts with the current generation), so cleaning an old-generation
+//! epoch rekeys its live data.
 
 use crate::meta::MetaClient;
 use crate::seglog::{encode_segment_parts, fetch_segment_on, seg_chunk, summary_blocks, BLOCK, ENTRY, FEAT_FILE_ENTRIES, KIND_DATA, SUM_HDR, SUM_MAGIC};
 use crate::{Client, ClientError};
 use owfs_core::StripeId;
 use owfs_meta::files_api::FileRelocateReq;
-use owfs_meta::fs::{FExt, FMove, FsError, LiveRun, NO_NODE, SEG_STRIPE};
+use owfs_crypt::{Family, VolumeCipher};
+use owfs_meta::fs::{FExt, FMove, FsError, LiveRun, VolCrypt, NO_NODE, SEG_STRIPE};
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -52,6 +62,8 @@ pub struct Run<'a> {
 
 struct Epoch {
     epoch: u64,
+    /// Key generation its data is encrypted with (encrypted logs).
+    gen: Option<u8>,
     nodes: Vec<u32>,
     /// Last segment written (0: none yet).
     last: u64,
@@ -70,6 +82,8 @@ pub struct FileLog {
     m: usize,
     /// Rows per segment.
     rows: usize,
+    /// Encrypted log: its keys (as of the last epoch start) and cipher.
+    crypt: StdMutex<Option<(VolCrypt, Arc<VolumeCipher>)>>,
     state: Mutex<Option<Epoch>>,
     avoid: StdMutex<HashMap<u32, Instant>>,
     /// Epochs the cleaner freed: (when, epoch, last segment, nodes); their
@@ -87,13 +101,18 @@ impl Drop for FileLog {
 impl FileLog {
     /// Become the writer of a file log of filesystem `fs`: adopt an idle one
     /// (its lease free), else create one. `holder` names this client.
-    pub async fn open(meta: MetaClient, data: Client, fs: u32, holder: &str) -> Result<Self, ClientError> {
+    /// `crypt`: an encrypted log, created with these keys (adopted logs
+    /// must be encrypted too, with their own keys); None: a plaintext log.
+    pub async fn open(meta: MetaClient, data: Client, fs: u32, holder: &str, crypt: Option<VolCrypt>) -> Result<Self, ClientError> {
         for log in meta.flogs(fs).await? {
-            if let Ok(r) = meta.lease_acquire(log, holder, false).await {
-                return Self::start(meta, data, log, holder, r.gen).await;
+            // Plaintext and encrypted logs never mix.
+            if meta.inode(log).await.is_ok_and(|i| i.crypt.is_some() == crypt.is_some()) {
+                if let Ok(r) = meta.lease_acquire(log, holder, false).await {
+                    return Self::start(meta, data, log, holder, r.gen).await;
+                }
             }
         }
-        let log = meta.flog_create(fs).await?.inode.ok_or_else(|| ClientError::Meta("flog create returned no inode".into()))?.ino;
+        let log = meta.flog_create(fs, crypt).await?.inode.ok_or_else(|| ClientError::Meta("flog create returned no inode".into()))?.ino;
         let r = Self::acquire_new(&meta, log, holder).await?;
         Self::start(meta, data, log, holder, r).await
     }
@@ -114,6 +133,10 @@ impl FileLog {
     async fn start(meta: MetaClient, data: Client, ino: u64, holder: &str, fence: Option<u64>) -> Result<Self, ClientError> {
         let inode = meta.inode(ino).await?;
         let l = inode.layout.ok_or_else(|| ClientError::Meta(format!("file log {ino} has no layout")))?;
+        let crypt = match &inode.crypt {
+            Some(c) => Some((c.clone(), crate::crypt::cipher(&meta, ino, c).await?)),
+            None => None,
+        };
         // An adopted log: its newest epoch is sealed by our first one, at
         // the last segment that decodes (segments are contiguous from 1,
         // and all k + m shards of each are written before the next, so a
@@ -139,7 +162,7 @@ impl FileLog {
                             hi = mid - 1;
                         }
                     }
-                    state = Some(Epoch { epoch: *e, nodes: nodes.clone(), last: lo, foreign: true });
+                    state = Some(Epoch { epoch: *e, gen: log.key_gen(*e), nodes: nodes.clone(), last: lo, foreign: true });
                 }
             }
         }
@@ -161,6 +184,7 @@ impl FileLog {
             k: l.data as usize,
             m: l.parity as usize,
             rows: rows(&l),
+            crypt: StdMutex::new(crypt),
             state: Mutex::new(state),
             avoid: StdMutex::new(HashMap::new()),
             doomed: StdMutex::new(Vec::new()),
@@ -323,7 +347,19 @@ impl FileLog {
             let seg = ep.last + 1;
             let summary = encode_file_summary(self.ino, ep.epoch, seg, runs, sum_blocks, blocks);
             let mut parts: Vec<&[u8]> = vec![&summary];
-            parts.extend(runs.iter().map(|r| r.blocks));
+            // Encrypted log: the data slots as ciphertext (a copy; the
+            // caller's blocks stay plaintext).
+            let sealed: Vec<u8>;
+            match ep.gen {
+                Some(g) => {
+                    let c = self.cipher()?;
+                    let mut buf: Vec<u8> = runs.iter().flat_map(|r| r.blocks.iter().copied()).collect();
+                    c.encrypt_blocks(g, family(self.ino, ep.epoch, seg), sum_blocks as u32, &mut buf).map_err(|e| ClientError::Crypt(e.to_string()))?;
+                    sealed = buf;
+                    parts.push(&sealed);
+                }
+                None => parts.extend(runs.iter().map(|r| r.blocks)),
+            }
             let shards = encode_segment_parts(self.k, self.m, &parts)?;
             let puts = shards.into_iter().enumerate().map(|(i, sh)| {
                 let node = ep.nodes[i];
@@ -374,13 +410,60 @@ impl FileLog {
         // Seal the epoch we leave (even an empty one: sealed epochs are what
         // repair rebuilds and the cleaner may free).
         let seal = prev.map(|e| (e.epoch, e.last.min(SEGS_PER_EPOCH)));
-        // key_gen None: file logs are not encrypted yet (security round 2 covers
-        // volume segment logs only; follow-up @security @posixfs).
-        let m = self.meta.epoch_start_fenced(self.ino, nodes.clone(), seal, self.fence, None).await?;
+        // Encrypted log: the epoch uses the newest key generation. Keys may
+        // have been rotated since we looked (ESTALE: the generation we know
+        // was dropped): reload them first, and on a refusal.
+        self.reload_keys().await?;
+        let mut retried = false;
+        let m = loop {
+            let key_gen = self.crypt.lock().unwrap().as_ref().map(|(_, c)| c.current());
+            match self.meta.epoch_start_fenced(self.ino, nodes.clone(), seal, self.fence, key_gen).await {
+                Err(ClientError::Fs(FsError::Stale)) if key_gen.is_some() && !retried => {
+                    retried = true;
+                    self.reload_keys().await?;
+                }
+                r => break r?,
+            }
+        };
         let log = m.inode.and_then(|i| i.seg).ok_or_else(|| ClientError::Meta("epoch start returned no log".into()))?;
         let (epoch, nodes) = log.epochs.last().cloned().ok_or_else(|| ClientError::Meta("no epoch".into()))?;
-        Ok(Epoch { epoch, nodes, last: 0, foreign: false })
+        Ok(Epoch { epoch, gen: log.key_gen(epoch), nodes, last: 0, foreign: false })
     }
+
+    /// The log's cipher (encrypted logs only).
+    fn cipher(&self) -> Result<Arc<VolumeCipher>, ClientError> {
+        self.crypt.lock().unwrap().as_ref().map(|(_, c)| c.clone()).ok_or_else(|| ClientError::Crypt(format!("file log {} has no keys", self.ino)))
+    }
+
+    /// Pick up rotated keys: the filesystem's key was rotated (derived
+    /// keys: add a generation under its newest key, so new epochs use it),
+    /// or someone else changed the log's keys.
+    async fn reload_keys(&self) -> Result<(), ClientError> {
+        let Some(known) = self.crypt.lock().unwrap().as_ref().map(|(c, _)| c.clone()) else { return Ok(()) };
+        let mut now = self.meta.inode(self.ino).await?.crypt.ok_or_else(|| ClientError::Crypt(format!("file log {} lost its keys", self.ino)))?;
+        if now.keys.iter().all(|k| k.provider == crate::crypt::DERIVED) {
+            let want = crate::crypt::derived_rotate(&self.meta, owfs_meta::tenancy::fs_of(self.ino), &now).await?;
+            if want != now {
+                match self.meta.set_volume_keys(self.ino, now.gens(), want.clone()).await {
+                    Ok(_) => now = want,
+                    // Changed meanwhile: the next epoch start looks again.
+                    Err(ClientError::Fs(FsError::Stale)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if now != known {
+            let c = crate::crypt::cipher(&self.meta, self.ino, &now).await?;
+            *self.crypt.lock().unwrap() = Some((now, c));
+        }
+        Ok(())
+    }
+}
+
+/// The tweak family of a file-log segment: the identity of its chunks
+/// (`SEG_STRIPE | epoch`, version = segment), as for segment volumes.
+fn family(log: u64, epoch: u64, seg: u64) -> Family {
+    Family { ino: log, stripe: SEG_STRIPE | epoch, version: seg }
 }
 
 /// The summary of a file-log segment (v2, `FEAT_FILE_ENTRIES`).
@@ -409,10 +492,28 @@ fn encode_file_summary(log: u64, epoch: u64, seg: u64, runs: &[Run<'_>], sum_blo
 }
 
 /// Where a file log's epochs live: epoch -> nodes, cached per log; refreshed
-/// when an epoch isn't known (new, or moved by repair/rebalance).
+/// when an epoch isn't known (new, or moved by repair/rebalance). For an
+/// encrypted log also its cipher and each epoch's key generation.
 #[derive(Default)]
 pub struct EpochCache {
-    logs: StdMutex<HashMap<u64, (usize, usize, HashMap<u64, Vec<u32>>)>>,
+    logs: StdMutex<HashMap<u64, LogView>>,
+}
+
+#[derive(Clone)]
+struct LogView {
+    k: usize,
+    m: usize,
+    epochs: HashMap<u64, Vec<u32>>,
+    keys: HashMap<u64, u8>,
+    crypt: Option<(VolCrypt, Arc<VolumeCipher>)>,
+}
+
+/// Where one epoch is, and how to decrypt it (None: plaintext).
+struct EpochView {
+    k: usize,
+    m: usize,
+    nodes: Vec<u32>,
+    open: Option<(Arc<VolumeCipher>, u8)>,
 }
 
 impl EpochCache {
@@ -420,44 +521,87 @@ impl EpochCache {
         Arc::new(Self::default())
     }
 
-    async fn nodes(&self, meta: &MetaClient, log: u64, epoch: u64, refresh: bool) -> Result<(usize, usize, Vec<u32>), ClientError> {
+    async fn epoch(&self, meta: &MetaClient, log: u64, epoch: u64, refresh: bool) -> Result<EpochView, ClientError> {
+        let view = |v: &LogView| -> Option<Result<EpochView, ClientError>> {
+            let nodes = v.epochs.get(&epoch)?.clone();
+            let open = match &v.crypt {
+                None => None,
+                Some((_, c)) => match v.keys.get(&epoch) {
+                    Some(&g) if c.has(g) => Some((c.clone(), g)),
+                    _ => return None, // a generation we don't know yet: refresh
+                },
+            };
+            Some(Ok(EpochView { k: v.k, m: v.m, nodes, open }))
+        };
+        let old = self.logs.lock().unwrap().get(&log).cloned();
         if !refresh {
-            if let Some((k, m, e)) = self.logs.lock().unwrap().get(&log) {
-                if let Some(n) = e.get(&epoch) {
-                    return Ok((*k, *m, n.clone()));
-                }
+            if let Some(r) = old.as_ref().and_then(view) {
+                return r;
             }
         }
         let i = meta.inode(log).await?;
         let l = i.layout.ok_or_else(|| ClientError::Meta(format!("file log {log} has no layout")))?;
-        let epochs: HashMap<u64, Vec<u32>> = i.seg.map(|s| s.epochs.into_iter().collect()).unwrap_or_default();
-        let n = epochs.get(&epoch).cloned();
-        self.logs.lock().unwrap().insert(log, (l.data as usize, l.parity as usize, epochs));
-        n.map(|n| (l.data as usize, l.parity as usize, n)).ok_or(ClientError::Fs(FsError::Stale))
+        let crypt = match i.crypt {
+            None => None,
+            // Reuse the cipher unless the keys changed (rotation).
+            Some(c) => match old.and_then(|o| o.crypt).filter(|(k, _)| *k == c) {
+                Some(kc) => Some(kc),
+                None => {
+                    let cipher = crate::crypt::cipher(meta, log, &c).await?;
+                    Some((c, cipher))
+                }
+            },
+        };
+        let seg = i.seg.unwrap_or_default();
+        let v = LogView {
+            k: l.data as usize,
+            m: l.parity as usize,
+            keys: seg.epoch_keys.iter().copied().collect(),
+            epochs: seg.epochs.into_iter().collect(),
+            crypt,
+        };
+        let r = view(&v);
+        self.logs.lock().unwrap().insert(log, v);
+        match r {
+            Some(r) => r,
+            None if self.logs.lock().unwrap().get(&log).is_some_and(|v| v.epochs.contains_key(&epoch)) => {
+                Err(ClientError::Crypt(format!("file log {log} epoch {epoch}: no key for its generation")))
+            }
+            None => Err(ClientError::Fs(FsError::Stale)),
+        }
     }
 }
 
 /// Read the blocks of `ext` (a run in a file log): range reads of exactly
 /// those slots, per shard; if any fails, decode the whole segment. ESTALE
 /// if its epoch is gone (the cleaner moved it: re-fetch the file's map).
+/// Encrypted logs: decrypted here (callers always get plaintext).
 pub async fn read_run(meta: &MetaClient, data: &Client, epochs: &EpochCache, ext: FExt) -> Result<Vec<u8>, ClientError> {
     for refresh in [false, true] {
-        let (k, m, nodes) = match epochs.nodes(meta, ext.log, ext.epoch, refresh).await {
+        let ev = match epochs.epoch(meta, ext.log, ext.epoch, refresh).await {
             Ok(x) => x,
             Err(ClientError::Fs(FsError::Stale)) if !refresh => continue,
             Err(e) => return Err(e),
         };
-        if let Some(out) = read_slots(data, ext, k, &nodes).await {
-            return Ok(out);
+        let (k, m, nodes) = (ev.k, ev.m, &ev.nodes);
+        let mut out = match read_slots(data, ext, k, nodes).await {
+            Some(out) => out,
+            // Degraded (or the epoch moved under us): whole-segment decode.
+            None => match fetch_segment_on(data, ext.log, k, m, ext.epoch, ext.seg, nodes, None).await {
+                Some(d) => {
+                    let mut out = Vec::with_capacity(ext.len as usize * BLOCK);
+                    for s in ext.slot..ext.slot + ext.len {
+                        out.extend_from_slice(d.slot(s as usize));
+                    }
+                    out
+                }
+                None => continue,
+            },
+        };
+        if let Some((c, g)) = &ev.open {
+            c.decrypt_blocks(*g, family(ext.log, ext.epoch, ext.seg), ext.slot, &mut out).map_err(|e| ClientError::Crypt(e.to_string()))?;
         }
-        // Degraded (or the epoch moved under us): whole-segment decode.
-        if let Some(d) = fetch_segment_on(data, ext.log, k, m, ext.epoch, ext.seg, &nodes, None).await {
-            let mut out = Vec::with_capacity(ext.len as usize * BLOCK);
-            for s in ext.slot..ext.slot + ext.len {
-                out.extend_from_slice(d.slot(s as usize));
-            }
-            return Ok(out);
-        }
+        return Ok(out);
     }
     Err(ClientError::Meta(format!("file log {} epoch {} segment {}: unreadable", ext.log, ext.epoch, ext.seg)))
 }
