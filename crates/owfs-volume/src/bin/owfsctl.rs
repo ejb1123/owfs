@@ -1351,7 +1351,7 @@ fn keys_text(c: &Option<owfs_meta::tenancy::FsCrypt>) -> String {
                 .iter()
                 .map(|k| format!("gen {} ({}:{}{})", k.gen, k.provider, k.kek, if k.retired { ", retired" } else { "" }))
                 .collect();
-            format!("encrypted{}: {}", if c.encrypt_new { ", new volumes/files encrypted" } else { "" }, gens.join(", "))
+            format!("encrypted{}: {}", if c.encrypt_new { ", new volumes encrypted (files not yet)" } else { "" }, gens.join(", "))
         }
     }
 }
