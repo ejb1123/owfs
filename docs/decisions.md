@@ -762,3 +762,7 @@ So: a reduced cut goes to the blocking pool from 64 KiB up; a plain cut
 stays inline unless `OWFS_SEG_BUILD_OFFLOAD_KB` is set (an A/B knob for
 host mode, where the runtime's core also serves ublk queues; volbench
 can't reproduce that). No format or wire change.
+Host mode A/B (poll, 2026-12-05, per-core `owfs-ublk host`): offloading
+full segments changed nothing (lone volume 1 MiB writes ≈1.5 GiB/s on and
+off; 8 volumes 4k randwrite within noise), so the knob stays unset there
+too.

@@ -971,9 +971,15 @@ unless that core has 8 more in flight than the next), per-device clients:
 
 Sharing the data clients across devices (`OWFS_UBLK_HOST_SHARE=1`) cost
 another 9–10% of 4k read IOPS; more RDMA connections per chunk server
-(8) cost 20%. A lone volume's 1 MiB writes lose because its segment writer
-(`log_writer`) builds segments inline on one core. Default stays a process
-per volume.
+(8) cost 20%. Default stays a process per volume.
+
+The lone-volume 1 MiB write loss is not the segment build. With reduce's
+`OWFS_SEG_BUILD_OFFLOAD_KB=512` (full segments built on the blocking pool,
+15a5474, phase2 d62529e), per-core daemon, on / off alternated twice: 1
+volume 1 MiB write qd16 1538 / 1615 vs 1559 / 1551 IOPS (≈1.5 GiB/s either
+way), 8 volumes 4k randwrite qd16 447k / 464k vs 442k / 455k. The chunk
+servers spend ~3.1 ms CPU per 1 MiB write against ~1.1 ms in owfs-ublk, so
+the cap is elsewhere; plain builds stay inline (reduce's default).
 
 **Read IOPS at qd64 right after random writes.** With randwrite jobs just
 before, 4k randread qd64 (process per volume) gave 171–223k at 83–114 µs of

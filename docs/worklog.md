@@ -1210,3 +1210,11 @@ off alternated twice on phase2 22bcffa: 4k randread qd64 289k / 284k on vs
 298k / 276k off, qd16 equal. Hedging no longer costs anything at depth (it
 was −21%, then −10%, then −5% across readpath's three fixes). Numbers in
 benchmarks.md.
+
+## 2026-12-05 poll: segment build offload in host mode
+
+reduce's `OWFS_SEG_BUILD_OFFLOAD_KB=512` (15a5474) A/B in the per-core
+`owfs-ublk host`, on / off twice: lone volume 1 MiB write qd16 ≈1.5 GiB/s
+either way, 8 volumes 4k randwrite qd16 within noise. The host-mode 1 MiB
+write loss isn't the segment build (chunk servers ~3.1 ms CPU per 1 MiB
+write vs ~1.1 ms in owfs-ublk); benchmarks.md corrected, knob stays unset.
