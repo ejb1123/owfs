@@ -12,7 +12,9 @@ cd "$(dirname "$0")/../.."
 out=target/chaos-loop
 mkdir -p "$out"
 
+# The test target's artifact only: the crate's own binary is listed too.
 bin=$(cargo test -p owfs-chaos --test "$file" --no-run --message-format=json 2>/dev/null |
+  grep '"test":true' | grep "\"name\":\"$file\"" |
   sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
 [ -x "$bin" ] || { echo "no test binary for $file" >&2; exit 1; }
 
