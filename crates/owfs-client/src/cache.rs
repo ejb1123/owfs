@@ -711,9 +711,11 @@ impl StripeCache {
     }
 
     /// Bytes `a..b` of a stored stripe, reading only the 4 KiB blocks of the
-    /// data shards that hold them (range reads, verified end to end). None
-    /// means "use the whole-stripe path": a shard unavailable, log records
-    /// overlaid, or nothing gained.
+    /// data shards that hold them (range reads, verified end to end). A
+    /// shard that is down or unreadable has just those blocks rebuilt from
+    /// k others (`read_range_degraded`). None means "use the whole-stripe
+    /// path": fewer than k shards answer, log records overlaid, or nothing
+    /// gained.
     async fn load_part(&self, stripe: u64, a: usize, b: usize) -> Option<Vec<u8>> {
         if self.overlay.contains_key(&stripe) {
             return None;
@@ -737,24 +739,34 @@ impl StripeCache {
             const BLK: usize = owfs_wire::RANGE_BLOCK;
             let cs = self.data.layout().chunk_size();
             let mut reads = Vec::new();
+            let loc = &loc;
             for i in a / cs..=(hi - 1) / cs {
                 let (lo_i, hi_i) = (a.max(i * cs) - i * cs, hi.min((i + 1) * cs) - i * cs);
                 let node = *loc.nodes.get(i)?;
-                if node == NO_NODE {
-                    return None;
-                }
                 let first = lo_i / BLK;
                 let count = hi_i.div_ceil(BLK) - first;
                 let c = ChunkId { stripe: StripeId { inode: loc.ino, stripe }, version: loc.version, index: i as u8 };
                 reads.push(async move {
-                    let d = self.data.get_shard_range(node, &c, first as u32, count as u32).await?;
-                    if self.data.cipher(self.ino).is_some() {
-                        // Whole 4 KiB blocks (shards are padded to chunk size).
-                        let mut d = d.into_vec();
-                        self.data.decrypt_shard(self.ino, &c, first as u32, &mut d).ok()?;
-                        return d.get(lo_i - first * BLK..hi_i - first * BLK).map(|s| s.to_vec());
-                    }
-                    d.get(lo_i - first * BLK..hi_i - first * BLK).map(|s| s.to_vec())
+                    let (lo, hi) = (lo_i - first * BLK, hi_i - first * BLK);
+                    let direct = match node {
+                        NO_NODE => None,
+                        _ => self.data.get_shard_range(node, &c, first as u32, count as u32).await,
+                    };
+                    let encrypted = self.data.cipher(self.ino).is_some();
+                    let mut d = match direct {
+                        Some(d) if !encrypted => return d.get(lo..hi).map(|s| s.to_vec()),
+                        Some(d) => d.into_vec(),
+                        // Shard down or unreadable: rebuild just these
+                        // blocks from the same blocks of k other shards
+                        // instead of falling back to the whole stripe
+                        // (16 × 4 KiB, not 16 × 64 KiB, for a 4 KiB read on
+                        // 16+2). Parity covers the ciphertext, so rebuilt
+                        // rows decrypt like stored ones.
+                        None => self.data.read_range_degraded(c.stripe, loc, i, first as u32, count as u32).await?,
+                    };
+                    // Whole 4 KiB blocks (shards are padded to chunk size).
+                    self.data.decrypt_shard(self.ino, &c, first as u32, &mut d).ok()?;
+                    d.get(lo..hi).map(|s| s.to_vec())
                 });
             }
             for part in futures::future::join_all(reads).await {

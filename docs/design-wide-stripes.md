@@ -136,12 +136,17 @@ others. Placement is stored, so nothing is recomputed later.
 ### 7. Degraded and partial reads on wide stripes
 
 Small reads already fetch only the 4 KiB blocks they need (`GET_RANGE`). When
-one of those shards is missing, the cache today falls back to reading the
-whole stripe: for 16+2 with 64 KiB chunks a 4 KiB degraded read moves
+one of those shards was missing, the cache used to fall back to reading the
+whole stripe: for 16+2 with 64 KiB chunks a 4 KiB degraded read moved
 1 MiB. Reed-Solomon works per byte position, so the same block range of any
 `k` shards decodes that range alone: `Client::read_range_degraded` reads
 blocks `[first, first + count)` from `k` surviving shards and decodes only
-those rows (16 × 4 KiB for the example instead of 1 MiB).
+those rows (16 × 4 KiB for the example instead of 1 MiB). The stripe cache's
+small-read path (`StripeCache::load_part`) calls it for a shard that is
+down or whose range read fails, and falls back to the whole stripe only if
+fewer than `k` others answer. On encrypted volumes parity is computed over
+the data shards' ciphertext, so the rebuilt rows are ciphertext too and
+decrypt like stored blocks.
 
 ### 8. Erasure-coding cost
 
