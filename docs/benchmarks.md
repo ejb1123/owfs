@@ -1,5 +1,39 @@
 # Benchmarks
 
+## Metrics overhead per I/O (observe, 2026-12-05)
+
+`cargo run --release -p owfs-metrics --example overhead`, exclusive
+(`remote.sh bench`), AMD EPYC 73F3 (16 cores, 32 threads). 20 M updates
+split over N threads, all updating the same statics back to back: a worst
+case, since real threads do an I/O between updates. ns per update per thread.
+
+"Per-I/O record" is exactly what a chunk server records per shard op
+(`ChunkMetrics::start` + `Started::done`; nbd/ublk volumes do the same):
+in-flight +1/-1, two clock reads, ops and bytes counters, one latency
+histogram observation.
+
+| update | 1 thread | 8 threads | 32 threads |
+|---|---|---|---|
+| plain shared `AtomicU64` (reference) | 1.9 | 72 | 576 |
+| `Counter::inc` | 1.9 | 2.1 | 25 |
+| `Histogram::observe` | 4.1 | 4.2 | 172 |
+| `Timer::start` + `observe_since` | 56 | 56 | 295 |
+| **per-I/O record, `UpDown` in-flight, 16 shards** | **64** | **65** | **351** |
+| per-I/O record, shared `Gauge` in-flight, 8 shards (before) | 63 | 457-625 | 1376-1449 |
+
+- Uncontended, one I/O costs 64 ns of metrics, almost all of it the two
+  `Instant::now()` reads. Against a 4 KiB shard op (tens of µs on this
+  server's NVMe or RDMA path) that is 0.1-0.3%.
+- The in-flight count was one shared `AtomicI64` bumped twice per I/O. With
+  8 busy threads its cache line bounced between cores and the record cost
+  0.5-0.6 µs; with 32, 1.4 µs (up to a few % of a fast shard op). The
+  new sharded `UpDown` keeps 8 threads at the single-thread cost (65 ns);
+  SHARDS went from 8 to 16 so that 32 threads put two, not four, on a
+  shard (1449 → 351 ns in this saturating loop).
+- Before/after rows are from the same run. Code: crates/owfs-metrics
+  (`UpDown`, `SHARDS`), crates/owfs-chunkserver/src/metrics.rs,
+  crates/owfs-volume/src/metrics.rs.
+
 ## Real hardware: the dev server (2026-12-03)
 
 Single server, 5 × KIOXIA CD6 7.68 TB (PCIe links at Gen3 x4), 32 cores,
@@ -877,8 +911,27 @@ Reading:
 - Max latency stays high at 85% (seconds, while a pass's relocations hold
   the write budget at zero); the catch-up stall after a sequential fill is
   inherent to starting with no garbage.
-- Hot/cold separation: relocated blocks already go to cleaner-only
-  segments; a skewed workload (HOT=0.9/0.1) is the next measurement.
+- Hot/cold separation: see the skewed runs below.
+
+**Skewed overwrites (2026-12-05).** `HOT=0.9/0.1`: 90% of overwrites hit
+the first 10% of the volume. Same setup, 4k, cleaner 79e6365, exclusive,
+back to back with uniform:
+
+| Fill | Workload | guest MiB/s | write amp | cleaner share (÷ 1.81) | CPU-s per guest GiB | max ms |
+|---|---|---|---|---|---|---|
+| 70% | uniform | 50.3 | 6.65 | 3.7 | 59 | 1470 |
+| 70% | 90/10 | **239.7** | 2.69 | 1.5 | 21 | 1429 |
+| 85% | uniform | 19.9 | 21.6 | 12 | 182 | 18604 |
+| 85% | 90/10 | **86.6** | 6.19 | 3.4 | 48 | 2737 |
+
+Skew already gives 4.4–4.8× the uniform throughput: cost-benefit picks the
+hot epochs that empty fast, and relocated (cold) blocks go to cleaner-only
+segments, so they don't mix with hot guest writes again. That's most of
+what LFS's hot/cold separation buys. At 70% the cleaner adds half the
+3+2 cost on top. At 85% a guest-write temperature split could maybe take
+the 3.4 toward 2. That would need per-block heat state (on maps of 0.5–1.3M
+extents) and a second open guest stream per writer. Not worth it now
+(decisions.md).
 
 ## Small I/O: placement and polling (poll, 2026-12-04)
 
@@ -1321,9 +1374,83 @@ reads again after `randwrite`; 2 GiB volume, 3+2, qd64):
 
 The drop is not readpath's: base shows it too, and readpath stays +5%
 ahead after the writes. Hedging is not it either (same drop with it off).
-Nor is the session tick or cleaner: the tick held the cache lock 5 times,
-0.17 s in all, and no cleaning ran. Both client and server pay about 5 µs
-more per read, consistent with fragmentation: ~1.2M single-block extents
-in the client's map, and many more small chunks for the chunk servers to
-index. Not chased further yet.
 
+**Update 2026-12-05: it's mostly the background cleaner.** The note above
+said no cleaning ran; that was wrong. With ≥30 % of the cluster free,
+`clean_policy` cleans epochs under half live, a pass a second, up to 8
+victim epochs a pass. 6 s of qd64 random writes rewrite the 2 GiB volume
+about 2.3×, so half the sealed space is dead and the cleaner relocates
+tens of thousands of blocks while the reads run. Rounds of 6 s (volbench
+`RR2_ROUNDS=3`; the cleaner switch was a temporary diagnostic, not
+committed):
+
+| reads after the writes | round 1 | round 2 | round 3 |
+|---|---|---|---|
+| cleaner on (as shipped) | 90.8k | 87.9k | 72.3k |
+| cleaner off | 103.2k | 109.2k | 111.1k |
+
+Reads before the writes: 121k. With the cleaner on, it moved 45k, 61k and
+83k blocks in rounds 1–3 (a rerun: 109.7k before, 86.4k / 79.2k / 76.0k
+after), and reads fall further each round as it speeds up. With it off,
+the loss is 15 % in round 1 and 8 % by round 3, still closing.
+
+What it isn't:
+- The tag cache (`OWFS_TAG_CACHE_MB=1024`): 91.6k.
+- The chunk servers' CRC cache, made unbounded: 91.3k.
+- The client map: it does go from 11k extents to 517k, one per block.
+  But a lookup (`ExtentMap::runs(lba, 1)`, microbenchmark) costs 0.53 µs
+  there against 0.22 µs, so +0.3 µs a read.
+
+The cleaner's relocation reads are efficient: whole 64 KiB data shards,
+not block by block. What costs is the amount it moves when space is
+plentiful. Pacing it (a relocation budget in relaxed mode, or yielding to
+guest I/O) is the cleaner's call; handed over on the board.
+
+
+## Daemon allocator: glibc, tuned glibc, mimalloc (widestripe, 2026-12-05)
+
+The question from "Erasure coding, narrow and wide layouts": glibc trims
+freed 64 KiB shard buffers and faults them back in (16+2 encode 3.2 →
+10.3 GiB/s per core with `MALLOC_TRIM_THRESHOLD_`/`MALLOC_TOP_PAD_`/
+`MALLOC_MMAP_THRESHOLD_`), so should the daemons tune glibc (`mallopt`) or
+switch to mimalloc? Measured end to end on the dev server, phase2 22bcffa:
+- **Stripe volumes**, `scripts/bench-stripes.sh` (5 chunk servers on tmpfs,
+  3+2, 8 volumes, ublk). "mimalloc" = `#[global_allocator]` mimalloc in
+  owfs-chunkserver, owfs-meta, owfs-ublk and owfs-nbd (a measurement build,
+  not committed); "tuned" = the three variables above for every process.
+  Two runs each, in opposite orders.
+- **Segment volumes**, volbench in-process (`MIMALLOC=1` switches its
+  allocator; client and servers share it), 4 client workers, 3+2 on 5 nodes
+  and 16+2 on 18 nodes. glibc and mimalloc twice each.
+
+| Stripes, 8 volumes, ublk | glibc | tuned glibc | mimalloc |
+|---|---|---|---|
+| seq write 1M qd32 | 0.67 GiB/s, 7.2–7.6 CPU-s/GiB | 0.67–0.68, 7.3–7.6 | 0.70, 7.2–7.3 |
+| seq read 1M qd32 | 3.55–3.68, 4.2–4.4 | 3.72, 4.1–4.2 | 3.73–3.77, 4.2–4.3 |
+| rand read 4k qd64 | 388–391k IOPS, 15.6 | 379–384k, 15.6–15.8 | **405–409k, 14.7–14.8** |
+| rand write 4k qd64 | 11.5k IOPS, 443 (first run 9.3k, cold) | 11.5k, 439–441 | 11.7–11.9k, 433–434 |
+| seq rewrite 1M qd32 | 1.83–2.08 GiB/s, 8.8–9.9 | 1.79–2.12, 8.7–9.8 | 2.03–2.11, 8.3–8.5 |
+
+| Segments, volbench | glibc | tuned glibc | mimalloc |
+|---|---|---|---|
+| 3+2 seq write 512k | 1443–1464 MiB/s | 1466 | 1422–1441 |
+| 3+2 seq read 512k | 2713–2873 MiB/s | 2887 | 2982–3008 |
+| 3+2 rand read 4k qd128 | 126.9–127.0k IOPS, 88.7–88.9 µs CPU/IO | 127.7k, 88.5 | 123.6–125.2k, 85.4–86.5 |
+| 3+2 rand read 64k qd32 | 25.9–26.1k | 26.2k | 26.6–26.9k |
+| 3+2 rand write 4k qd128 | 54.8–55.6k | 55.6k | 55.3–56.0k |
+| 16+2 seq write 512k | 2559–2587 MiB/s | 2592 | 2536–2601 |
+| 16+2 seq read 512k | 2113–2132 MiB/s | 2079 | 2200–2261 |
+| 16+2 rand read 4k qd128 | 127.3–129.3k | 131.9k | 125.1–125.3k |
+| 16+2 rand read 64k qd32 | 9.5–9.8k | 9.8k | 9.9–10.0k |
+| 16+2 rand write 4k qd128 | **240–246k IOPS, 28.9–29.4 µs CPU/IO** | 244k | **78–79k, 38.4 µs** |
+
+- **Tuned glibc** changes nothing measurable end to end: the trimming seen
+  in the encode micro-benchmark doesn't show at system level (other costs
+  dominate, and steady traffic keeps the heap warm).
+- **mimalloc** gives a few percent where reads allocate per request (stripe
+  4k reads +4–5% IOPS at −5% CPU; segment sequential and 64k reads +3–7%)
+  but loses 2–3% on segment 4k reads and **68% on 16+2 segment 4k writes**
+  (reproducible: five runs, 78–80k against 240–246k; CPU per I/O 28.9 →
+  38.4 µs, +33%, in client and server threads alike). Not mimalloc's purging: `MIMALLOC_PURGE_DELAY=-1`
+  gives 80k. Root cause not chased further.
+- Decision: keep glibc defaults in the daemons (decisions.md, 2026-12-05).

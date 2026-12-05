@@ -169,6 +169,7 @@ still works for offline use.
 | `remote.sh run 'sudo scripts/gateway/smb-client-test.sh'` | | smbclient + kernel CIFS against Samba/`vfs_owfs` (after `build-samba.sh`) |
 | `remote.sh run 'cargo build --release && sudo scripts/gateway/cluster-e2e.sh'` | | all three client suites on a private 4+2 cluster (`--backend owfs:`) |
 | `remote.sh run 'cargo build --release && scripts/gateway/packaging-check.sh'` | | gateway units (`systemd-analyze verify`), clean SIGTERM stop, `--exports-file`, and the owfs deb's gateway contents (no GPLv3 module) |
+| `remote.sh run 'cargo build --release && sudo scripts/gateway/package-upgrade-test.sh'` | | the `owfs` → `owfs-storage` rename in a throwaway dpkg root: old removed, files taken over, edited owfs.env kept; apt simulation of the 1-Wire swap when the host's lists carry it |
 
 Each script sets a random `OWFS_TOKEN`. Last run (2026-12-03): all four pass.
 

@@ -522,6 +522,15 @@ impl MetaService {
         if let Some(m) = self.halted() {
             return Err(MetaError::Upgrade(m));
         }
+        let home = op.home_ino();
+        let r = self.propose_entry(op).await;
+        if let (Some(ino), Ok(_)) = (home, &r) {
+            self.note_write(ino);
+        }
+        r
+    }
+
+    async fn propose_entry(&self, op: Op) -> Result<crate::Mutated, MetaError> {
         let (index, term, rx) = {
             let _append = self.append_lock.lock().await;
             let term = {

@@ -75,7 +75,7 @@ echo "ok: owfs-s3d SIGTERM exit 0"
 # 4. The deb (build-deb.sh needs the whole release build and dpkg-deb).
 if command -v dpkg-deb >/dev/null && [ -x "$BIN/owfs-meta" ]; then
   OUT="$WORK/deb" packaging/build-deb.sh >/dev/null
-  DEB=$(ls "$WORK"/deb/owfs_*.deb)
+  DEB=$(ls "$WORK"/deb/owfs-storage_*.deb)
   dpkg-deb -c "$DEB" > "$WORK/contents"
   for f in usr/bin/owfs-nfsd usr/bin/owfs-s3d usr/lib/libowfs_gw.so usr/include/owfs_gw.h \
            lib/systemd/system/owfs-nfsd.service lib/systemd/system/owfs-s3d.service \

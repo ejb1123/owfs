@@ -100,6 +100,8 @@ struct Gen {
     wal: aead::LessSafeKey,
     /// Masks integrity tags (see `tag_mask`).
     tag: aes::Aes256,
+    /// Keyed content ids (see `content_id`).
+    id: ring::hmac::Key,
 }
 
 impl Gen {
@@ -118,7 +120,13 @@ impl Gen {
             .map_err(|_| CryptError::BadKey("hkdf"))?;
         use aes::cipher::KeyInit;
         let tag = aes::Aes256::new((&tk[..]).into());
-        Ok(Self { xts, wal, tag })
+        let mut ik = Zeroizing::new([0u8; 32]);
+        let id_info = [b"owfs-content-id-v1".as_slice()];
+        prk.expand(&id_info, ring::hkdf::HKDF_SHA256)
+            .and_then(|o| o.fill(&mut ik[..]))
+            .map_err(|_| CryptError::BadKey("hkdf"))?;
+        let id = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &ik[..]);
+        Ok(Self { xts, wal, tag, id })
     }
 }
 
@@ -217,6 +225,15 @@ impl VolumeCipher {
         Ok(u32::from_le_bytes(blk[..4].try_into().unwrap()))
     }
 
+    /// A keyed content id of `data` (HMAC-SHA256 under a key derived from
+    /// generation `gen`): equal data gives equal ids under one key (so
+    /// content-addressed copies, e.g. backup chunks, still dedup), but
+    /// unlike a plain hash it can't be used to confirm a guess of the data.
+    pub fn content_id(&self, gen: u8, data: &[u8]) -> Result<[u8; 32], CryptError> {
+        let t = ring::hmac::sign(&self.gen(gen)?.id, data);
+        Ok(t.as_ref().try_into().expect("HMAC-SHA256 is 32 bytes"))
+    }
+
     /// Seal a write-ahead-log record body with the current generation:
     /// `gen u8 | nonce[12] | ciphertext | tag[16]`. `aad` binds it to its
     /// place (e.g. ino, epoch, sequence).
@@ -306,6 +323,17 @@ mod tests {
         assert_eq!(a, plain);
         assert!(matches!(c.encrypt_blocks(3, fam, 0, &mut b), Err(CryptError::NoKey(3))));
         assert!(matches!(c.encrypt_blocks(2, fam, 0, &mut b[..100]), Err(CryptError::Unaligned(100))));
+    }
+
+    #[test]
+    fn content_ids_are_keyed() {
+        let (c, d) = (cipher(&[1, 2]), cipher(&[3]));
+        let a = c.content_id(2, b"same data").unwrap();
+        assert_eq!(a, c.content_id(2, b"same data").unwrap(), "deterministic");
+        assert_ne!(a, c.content_id(2, b"other data").unwrap());
+        assert_ne!(a, c.content_id(1, b"same data").unwrap(), "per generation");
+        assert_ne!(&a[..], &ring::digest::digest(&ring::digest::SHA256, b"same data").as_ref()[..], "not a plain hash");
+        assert!(matches!(d.content_id(2, b"x"), Err(CryptError::NoKey(2))));
     }
 
     #[test]

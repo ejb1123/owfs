@@ -313,6 +313,10 @@ struct AppendState {
     /// (epoch, last seq) of an append dropped before `flush_end` (its caller
     /// was cancelled): handled like a failed append by the next flush.
     abandoned: std::sync::Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// (epoch, node) of log copies that straggled past an append's return
+    /// and then failed or stayed out (`WalJob::run`): the next flush avoids
+    /// the node and closes that epoch.
+    suspect: std::sync::Arc<std::sync::Mutex<Vec<(u64, u32)>>>,
     /// Bumped whenever an append ends, so waiting flushes retry.
     ended: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
 }
@@ -341,20 +345,86 @@ impl Drop for JobGuard {
 }
 
 impl WalJob {
-    /// Put every record on its nodes, all in parallel.
+    /// Put every record on its nodes, all in parallel. Once every record
+    /// has its quorum the remaining copies get `straggler_grace`, not the
+    /// whole put timeout (W4: a silent log node held every synced write
+    /// 10 s). A copy still out then finishes in the background; if it fails
+    /// or is still out after `STRAGGLER_SUSPECT`, its node is reported
+    /// (`AppendState::suspect`) and the next flush closes the epoch, so
+    /// later appends go to other nodes.
     pub async fn run(mut self) -> WalJob {
         let (ino, epoch, first) = (self.ino, self.epoch, self.first);
-        let data = &self.data;
-        let puts: FuturesUnordered<_> = self
+        let start = Instant::now();
+        let mut puts: FuturesUnordered<_> = self
             .records
             .iter()
             .enumerate()
             .flat_map(|(k, rec)| self.nodes.iter().enumerate().map(move |(replica, &node)| (k, replica, node, rec)))
-            .map(|(k, replica, node, rec)| async move {
-                (k, node, data.put_shard(node, &wal_chunk(ino, epoch, first + k as u64, replica), rec.clone()).await)
+            .map(|(k, replica, node, rec)| {
+                let put = self.data.put_shard_owned(node, wal_chunk(ino, epoch, first + k as u64, replica), rec.clone());
+                async move { (k, node, put.await) }
             })
             .collect();
-        self.acks = puts.collect().await;
+        let need = WAL_QUORUM.min(self.nodes.len());
+        let mut ok_per_record = vec![0usize; self.records.len()];
+        let mut short = self.records.len(); // records below their quorum
+        let mut deadline: Option<tokio::time::Instant> = None;
+        let mut out: Vec<(usize, u32)> = (0..self.records.len()).flat_map(|k| self.nodes.iter().map(move |&n| (k, n))).collect();
+        loop {
+            let next = match deadline {
+                None => puts.next().await,
+                Some(d) => match tokio::time::timeout_at(d, puts.next()).await {
+                    Ok(n) => n,
+                    Err(_) => break,
+                },
+            };
+            let Some((k, node, ok)) = next else { break };
+            if let Some(p) = out.iter().position(|&(j, n)| j == k && n == node) {
+                out.swap_remove(p);
+            }
+            self.acks.push((k, node, ok));
+            if ok {
+                ok_per_record[k] += 1;
+                if ok_per_record[k] == need {
+                    short -= 1;
+                    if short == 0 {
+                        deadline = Some(tokio::time::Instant::now() + crate::straggler_grace(start.elapsed()));
+                    }
+                }
+            }
+        }
+        if !puts.is_empty() {
+            // Every record has its quorum (below it every put was waited
+            // for); the stragglers' records are durable already.
+            let suspect = self.guard.state.suspect.clone();
+            let suspect_at = tokio::time::Instant::from_std(start) + crate::STRAGGLER_SUSPECT;
+            tokio::spawn(async move {
+                let mut reported = false;
+                loop {
+                    let next = if reported {
+                        puts.next().await
+                    } else {
+                        match tokio::time::timeout_at(suspect_at, puts.next()).await {
+                            Ok(n) => n,
+                            Err(_) => {
+                                reported = true;
+                                let mut nodes: Vec<u32> = out.iter().map(|&(_, n)| n).collect();
+                                nodes.sort_unstable();
+                                nodes.dedup();
+                                tracing::warn!(ino, epoch, ?nodes, "write-ahead log copies still out; closing the epoch");
+                                suspect.lock().unwrap().extend(nodes.into_iter().map(|n| (epoch, n)));
+                                continue;
+                            }
+                        }
+                    };
+                    let Some((k, node, ok)) = next else { break };
+                    if !ok {
+                        tracing::warn!(ino, epoch, record = first + k as u64, node, "straggling write-ahead log copy failed; closing the epoch");
+                        suspect.lock().unwrap().push((epoch, node));
+                    }
+                }
+            });
+        }
         self
     }
 }
@@ -1026,6 +1096,20 @@ impl StripeCache {
         }
         if self.append.running.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(FlushStep::Wait(self.append.ended.subscribe()));
+        }
+        let suspects = std::mem::take(&mut *self.append.suspect.lock().unwrap());
+        if let Some(w) = self.wal.as_mut() {
+            for (epoch, node) in suspects {
+                w.avoid.insert(node, Instant::now());
+                // Its records are durable (they had their quorum); close it
+                // the way a failed append does, so the next append starts an
+                // epoch on other nodes once a write-back has folded this one.
+                if w.epoch == epoch {
+                    w.retire = Some((epoch, w.seq));
+                    w.epoch = 0;
+                    w.overflow = true;
+                }
+            }
         }
         if let Some((epoch, last)) = self.append.abandoned.lock().unwrap().take() {
             // Some of its records may exist: never reuse those seqs.

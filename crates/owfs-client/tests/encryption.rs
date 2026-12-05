@@ -317,6 +317,119 @@ async fn raw_segment_shards(c: &Cluster, ino: u64) -> Vec<Vec<u8>> {
     out
 }
 
+/// Integrity tags of encrypted segment volumes: stored masked (no CRC of a
+/// plaintext block appears in the plaintext summaries; a plaintext volume
+/// is the control), checked by reads and `verify`, and they still catch a
+/// shard holding wrong bytes (valid chunk CRCs): reads rebuild, decrypt
+/// and return the right data; the writer's verify repairs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segment_integrity_tags_are_masked_and_checked() {
+    use owfs_client::seglog::SegVolume;
+    use owfs_meta::fs::{Compress, Reduce};
+    let c = Cluster::start().await;
+    let meta = c.meta();
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    let open = |ino: u64, writer: bool| {
+        let meta = c.meta();
+        async move {
+            let dc = data_client(&meta.config().await.unwrap()).unwrap();
+            let mut v = SegVolume::open(meta, dc, ino).await.unwrap();
+            if writer {
+                v.reload(true).await.unwrap();
+            }
+            v
+        }
+    };
+    const BLK: usize = 4096;
+    const BLOCKS: usize = 256;
+    // Every 4 KiB block different: a marker, the block's number, filler.
+    let image: Vec<u8> = (0..BLOCKS * BLK)
+        .map(|i| match i % 64 {
+            0..8 => b"SECRET!!"[i % 8],
+            8..16 => ((i / BLK) as u64).to_le_bytes()[i % 8],
+            _ => (i as u8).wrapping_mul(31),
+        })
+        .collect();
+    let crcs: std::collections::HashSet<[u8; 4]> = image.chunks(BLK).map(|b| crc32c::crc32c(b).to_le_bytes()).collect();
+    assert_eq!(crcs.len(), BLOCKS);
+    let chunk = |ino: u64, epoch: u64, seg: u64, i: usize| owfs_core::ChunkId {
+        stripe: owfs_core::StripeId { inode: ino, stripe: owfs_meta::fs::SEG_STRIPE | epoch },
+        version: seg,
+        index: i as u8,
+    };
+    // Plaintext CRCs of our blocks found in the summary slots (the first
+    // block of each data shard of every segment).
+    let crcs_in_summaries = |ino: u64| {
+        let (meta, dc, crcs) = (c.meta(), dc.clone(), &crcs);
+        async move {
+            let mut found = 0;
+            for (epoch, nodes) in meta.inode(ino).await.unwrap().seg.unwrap().epochs {
+                for seg in 1.. {
+                    let Some(first) = dc.get_raw(nodes[0], &chunk(ino, epoch, seg, 0)).await else { break };
+                    let mut area = vec![first];
+                    for (i, &n) in nodes.iter().enumerate().take(4).skip(1) {
+                        area.extend(dc.get_raw(n, &chunk(ino, epoch, seg, i)).await);
+                    }
+                    found += area.iter().map(|b| b[..b.len().min(BLK)].windows(4).filter(|w| crcs.contains(*w)).count()).sum::<usize>();
+                }
+            }
+            found
+        }
+    };
+    let lz4 = Reduce { compress: Compress::Lz4, ..Default::default() };
+    for (name, encrypt, reduce) in [("tags-clear", false, Reduce::default()), ("tags-enc", true, Reduce::default()), ("tags-enc-lz4", true, lz4)] {
+        let ino = meta.create(ROOT, name, 0o600).await.unwrap().inode.unwrap().ino;
+        meta.seg_init(ino).await.unwrap();
+        if encrypt {
+            let crypt = owfs_client::crypt::new_crypt_with(owfs_client::crypt::kms().unwrap(), ino).await.unwrap();
+            meta.set_volume_keys(ino, vec![], crypt).await.unwrap();
+        }
+        meta.setattr(owfs_meta::SetAttrReq { ino, size: Some((BLOCKS * BLK) as u64), ..Default::default() }).await.unwrap();
+        if !reduce.is_off() {
+            meta.seg_set_reduce(ino, reduce).await.unwrap();
+        }
+        let w = open(ino, true).await;
+        w.write(0, &image).await.unwrap();
+        w.flush().await.unwrap();
+
+        let found = crcs_in_summaries(ino).await;
+        if encrypt {
+            // Masked: at most a chance 4-byte match or two.
+            assert!(found <= 2, "{name}: {found} plaintext block CRCs in the summaries");
+        } else {
+            assert!(found >= BLOCKS, "{name} (control): plain tags are visible, found {found}");
+        }
+
+        let r = open(ino, false).await;
+        assert_eq!(r.read(0, image.len() as u64).await.unwrap(), image, "{name}");
+        let rep = r.verify(0, BLOCKS as u64, false).await.unwrap();
+        assert_eq!((rep.checked, rep.untagged, rep.bad.len()), (BLOCKS as u64, 0, 0), "{name}: every block tagged and matching");
+        // Corruption on the uncompressed one (a compressed unit with wrong
+        // bytes mostly fails to decompress before any tag is looked at,
+        // and lz4 here fits a segment's data into a slot or two).
+        if !encrypt || !reduce.is_off() {
+            continue;
+        }
+
+        // Shard 1 of segment 1 replaced by another shard's bytes (as a
+        // misdirected write would leave it; the chunk server's CRCs are valid).
+        let (epoch, nodes) = meta.inode(ino).await.unwrap().seg.unwrap().epochs[0].clone();
+        let o = dc.get_raw(nodes[1], &chunk(ino, epoch, 1, 1)).await.unwrap();
+        let mut b = dc.get_raw(nodes[4], &chunk(ino, epoch, 1, 4)).await.unwrap();
+        b.resize(o.len(), 0x5a);
+        assert!(dc.put_shard(nodes[1], &chunk(ino, epoch, 1, 1), b).await);
+
+        let r = open(ino, false).await;
+        assert_eq!(r.read(0, image.len() as u64).await.unwrap(), image, "{name}: rebuilt around the bad shard");
+        let (bad, fixed) = r.integrity_counts();
+        assert!(bad > 0 && bad == fixed, "{name}: bad {bad} fixed {fixed}");
+        let rep = w.verify(0, BLOCKS as u64, true).await.unwrap();
+        assert!(!rep.bad.is_empty() && rep.repaired == rep.bad.len() as u64, "{name}: verify finds and repairs: {:?}", (rep.bad.len(), rep.repaired));
+        let rep = open(ino, false).await.verify(0, BLOCKS as u64, false).await.unwrap();
+        assert_eq!((rep.checked, rep.bad.len()), (BLOCKS as u64, 0), "{name}: repaired in place");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segment_volumes_are_ciphertext_replay_and_rekey() {
     use owfs_client::seglog::SegVolume;

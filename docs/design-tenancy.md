@@ -325,7 +325,12 @@ FsCrypt { fmt: u32 (1), keys: [{ gen: u8, provider: String, kek: String,
 
 `provider`/`kek` name the KMS key that wraps this generation of the
 filesystem key (`file` + key id, or `vault` + key name). `encrypt_new`:
-every volume/file created in the filesystem is encrypted. New op
+every **volume** created in the filesystem is encrypted. **Files are not
+yet:** POSIX/FUSE-created files get `crypt: None` and are stored as
+plaintext stripes (packed file logs are refused in such a filesystem, so
+the client keeps them striped). Encrypting files needs client-side
+encryption on the posix data path and a feature level (posixfs/security's
+parked file-log design), so it is the user's decision. New op
 `FsSetKeys { id, expect_gens, crypt }`: conditional replace (ESTALE unless
 the current generations are `expect_gens`), like `SetVolumeKeys`. Routes:
 `POST /fs/{id}/keys` (tenant admin) `{expect_gens, crypt}`; reading is part
