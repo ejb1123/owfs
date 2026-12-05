@@ -1444,21 +1444,24 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         )
         .route(
             "/nodes/drive",
-            post(|State(s): Svc, Json(r): Json<NodeDriveReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeDriveReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.set_node_drive(r.id, r.drive).await?;
                 R::Ok(Json(()))
             }),
         )
         .route(
             "/nodes/eject",
-            post(|State(s): Svc, Json(r): Json<NodeEjectReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeEjectReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.eject_node(r.id, r.reason).await?;
                 R::Ok(Json(()))
             }),
         )
         .route(
             "/nodes/hold",
-            post(|State(s): Svc, Json(r): Json<NodeHoldReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeHoldReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.set_node_hold(r.id, r.hold).await?;
                 R::Ok(Json(()))
             }),
@@ -1466,7 +1469,10 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         .route(
             "/cluster/eject-policy",
             get(|State(s): Svc| async move { R::Ok(Json(s.eject_policy().await?)) })
-                .post(|State(s): Svc, Json(p): Json<fs::EjectPolicy>| async move { R::Ok(Json(s.set_eject_policy(p).await?)) }),
+                .post(|State(s): Svc, c: Caller, Json(p): Json<fs::EjectPolicy>| async move {
+                    s.allow(&c, Cluster).await?;
+                    R::Ok(Json(s.set_eject_policy(p).await?))
+                }),
         )
         .route(
             "/nodes/drain",
