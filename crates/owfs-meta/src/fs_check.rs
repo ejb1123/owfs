@@ -91,6 +91,7 @@ impl Fs {
         self.check_tree(&mut out);
         self.check_stripes(&mut out);
         self.check_volumes(&mut out);
+        self.check_file_logs(&mut out);
         self.check_registry(&mut out);
         self.check_tenancy(&mut out);
         out
@@ -156,7 +157,9 @@ impl Fs {
                     // while open, kept until `Reap` (posixfs). Not an error,
                     // but offline nobody has it open: its space is held for
                     // nothing until a client reaps it.
-                    if n == 0 && i.nlink == 0 {
+                    if n == 0 && i.nlink == 0 && self.is_flog(i.ino) {
+                        // A file log: hidden by design (check_file_logs).
+                    } else if n == 0 && i.nlink == 0 {
                         out.push(p("orphan-inode", format!("#{} ({kind:?}, {} bytes) is unlinked, waiting for Reap", i.ino, i.size)));
                     } else if n == 0 {
                         out.push(p("unreachable", format!("inode #{} ({kind:?}) is in no directory but has nlink {}", i.ino, i.nlink)));
@@ -271,8 +274,10 @@ impl Fs {
         }
 
         // Usage is kept incrementally op by op; recount it from the inodes.
+        // File logs are hidden and not charged (FlogCreate doesn't count
+        // them); their blocks are charged to the packed files.
         let mut fresh = Tenancy::default();
-        for i in self.inodes.values() {
+        for i in self.inodes.values().filter(|i| !self.is_flog(i.ino)) {
             fresh.account(i.ino, None, Some(acct(i)));
         }
         let fs_ids: BTreeSet<u32> = t.usage.keys().chain(fresh.usage.keys()).copied().collect();
@@ -418,6 +423,96 @@ impl Fs {
         }
     }
 
+    /// File logs (hidden segment logs that hold packed files' blocks) and
+    /// packed files' block maps (fs/files.rs).
+    fn check_file_logs(&self, out: &mut Vec<Problem>) {
+        use super::files::{FExt, BLOCK_BYTES};
+        let state = self.files.state();
+        for &log in &state.flogs {
+            let Some(i) = self.inodes.get(&log) else {
+                out.push(p("file-log", format!("file log #{log} has no inode")));
+                continue;
+            };
+            if i.kind != Kind::File || i.seg.is_none() || i.layout.is_none() || i.wal.is_some() {
+                out.push(p("file-log", format!("file log #{log} is not a file with a segment log and a layout")));
+            }
+            if i.nlink != 0 || self.dirs.values().any(|d| d.values().any(|&c| c == log)) {
+                out.push(p("file-log", format!("file log #{log} has a name (nlink {}): it must stay hidden", i.nlink)));
+            }
+            if self.maps.get(&log).is_some_and(|m| !m.is_empty()) || state.maps.iter().any(|(f, _)| *f == log) {
+                out.push(p("file-log", format!("file log #{log} has stripes or a block map of its own")));
+            }
+        }
+        // Every slot a run covers, to find two runs sharing one:
+        // (log, epoch, seg) -> [(first slot, end, file, block)].
+        let mut slots: BTreeMap<(u64, u64, u64), Vec<(u32, u32, u64, u64)>> = BTreeMap::new();
+        for (ino, runs) in &state.maps {
+            let Some(i) = self.inodes.get(ino) else {
+                out.push(p("orphan-map", format!("block map ({} runs) for deleted inode #{ino}", runs.len())));
+                continue;
+            };
+            let path = || self.path_of(*ino);
+            if i.kind != Kind::File {
+                out.push(p("file-log", format!("{:?} {} has a block map", i.kind, path())));
+            }
+            if i.seg.is_some() || i.wal.is_some() || i.origin.is_some() || self.maps.get(ino).is_some_and(|m| !m.is_empty()) {
+                out.push(p("file-log", format!("packed file {} also has stripes, a segment log, a WAL or an origin", path())));
+            }
+            let eof = i.size.div_ceil(BLOCK_BYTES);
+            let mut prev_end = 0u64;
+            for &(blk, e) in runs {
+                let FExt { len, log, epoch, seg, slot } = e;
+                let end = blk + len as u64;
+                if len == 0 {
+                    out.push(p("file-log", format!("{}: empty run at block {blk}", path())));
+                }
+                if blk < prev_end {
+                    out.push(p("file-log", format!("{}: runs overlap at block {blk}", path())));
+                }
+                prev_end = prev_end.max(end);
+                if end > eof {
+                    out.push(p("file-log", format!("{}: run at blocks {blk}..{end} is past the end of the file ({} bytes)", path(), i.size)));
+                }
+                if !state.flogs.contains(&log) {
+                    out.push(p("dangling-extent", format!("{}: blocks {blk}..{end} point into #{log}, which is not a file log", path())));
+                    continue;
+                }
+                if crate::tenancy::fs_of(log) != crate::tenancy::fs_of(*ino) {
+                    out.push(p("file-log", format!("{}: blocks {blk}..{end} are in another filesystem's file log #{log}", path())));
+                }
+                let Some(sl) = self.inodes.get(&log).and_then(|l| l.seg.as_ref()) else { continue };
+                if sl.nodes(epoch).is_none() {
+                    out.push(p("dangling-extent", format!("{}: blocks {blk}..{end} are in epoch {epoch} of file log #{log}, which no longer exists", path())));
+                    continue;
+                }
+                if let Some(last) = sl.sealed(epoch) {
+                    if seg == 0 || seg > last {
+                        out.push(p("dangling-extent", format!("{}: blocks {blk}..{end} are in segment {epoch}/{seg} of file log #{log}, past its sealed end {last}", path())));
+                    }
+                }
+                slots.entry((log, epoch, seg)).or_default().push((slot, slot.saturating_add(len), *ino, blk));
+            }
+        }
+        for ((log, epoch, seg), mut v) in slots {
+            v.sort_unstable();
+            for w in v.windows(2) {
+                if w[1].0 < w[0].1 {
+                    out.push(p(
+                        "shared-slot",
+                        format!(
+                            "file log #{log} segment {epoch}/{seg} slot {}: {} block {} and {} block {} point at the same data",
+                            w[1].0,
+                            self.path_of(w[0].2),
+                            w[0].3,
+                            self.path_of(w[1].2),
+                            w[1].3
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     fn check_registry(&self, out: &mut Vec<Problem>) {
         let needs = |what: &str, level: u32, out: &mut Vec<Problem>| {
             if self.level < level {
@@ -430,6 +525,9 @@ impl Fs {
         if self.inodes.values().any(|i| i.seg.is_some()) {
             needs("segment volumes", 3, out);
         }
+        if !self.flogs().is_empty() {
+            needs("file logs", super::files::LEVEL_FILE_SEGS, out);
+        }
         if self.nodes.values().any(|n| n.draining) || self.node_floor > 0 {
             needs("node drain/removal", LEVEL_DRAIN, out);
         }
@@ -439,5 +537,101 @@ impl Fs {
                 out.push(p("registry", format!("two nodes with URL {}", n.url)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod file_log_tests {
+    use super::super::files::{FExt, LEVEL_FILE_SEGS};
+    use super::*;
+
+    const L: Layout = Layout { data: 4, parity: 2, chunk_size: 65536 };
+
+    fn run(fs: &mut Fs, op: Op) -> FsResult<Vec<FreedStripe>> {
+        let op = fs.resolve_ids(op);
+        fs.check(&op)?;
+        Ok(fs.apply(&op))
+    }
+    fn kinds(fs: &Fs) -> Vec<String> {
+        fs.fsck().into_iter().map(|p| format!("{}: {}", p.kind, p.detail)).collect()
+    }
+    fn ext(log: u64, epoch: u64, seg: u64, slot: u32, len: u32) -> FExt {
+        FExt { len, log, epoch, seg, slot }
+    }
+
+    /// A file log with a sealed epoch (segments 1..=4) and a newest one,
+    /// and two packed files.
+    fn setup() -> (Fs, u64, u64, u64) {
+        let mut fs = Fs::new();
+        run(&mut fs, Op::SetLevel { level: MAX_LEVEL }).unwrap();
+        assert!(MAX_LEVEL >= LEVEL_FILE_SEGS);
+        for id in 0..6 {
+            run(&mut fs, Op::AddNode { id, url: format!("http://n{id}") }).unwrap();
+        }
+        let log = fs.next_ino();
+        run(&mut fs, Op::FlogCreate { ino: ALLOCATE, layout: L, fs: 0 }).unwrap();
+        run(&mut fs, Op::EpochStart { ino: log, nodes: (0..6).collect(), seal: None, fence: None, key_gen: None }).unwrap();
+        run(&mut fs, Op::EpochStart { ino: log, nodes: (0..6).collect(), seal: Some((1, 4)), fence: None, key_gen: None }).unwrap();
+        let mut files = vec![];
+        for name in ["a", "b"] {
+            let f = fs.next_ino();
+            run(&mut fs, Op::Create { parent: ROOT, name: name.into(), ino: f, mode: 0o644, now: 1, layout: L }).unwrap();
+            files.push(f);
+        }
+        let (a, b) = (files[0], files[1]);
+        run(&mut fs, Op::FileWrite { ino: a, log, exts: vec![(0, ext(log, 1, 2, 0, 8))], size: Some(8 * 4096), now: 2 }).unwrap();
+        run(&mut fs, Op::FileWrite { ino: b, log, exts: vec![(0, ext(log, 2, 1, 0, 3))], size: Some(3 * 4096), now: 2 }).unwrap();
+        (fs, log, a, b)
+    }
+
+    #[test]
+    fn a_healthy_file_log_is_clean() {
+        let (fs, log, a, _) = setup();
+        assert!(fs.is_flog(log) && fs.is_packed(a));
+        // The hidden file log is not an orphan.
+        assert_eq!(kinds(&fs), Vec::<String>::new());
+        assert_eq!(Fs::restore(fs.snapshot()).fsck(), vec![], "same after a snapshot round trip");
+    }
+
+    #[test]
+    fn damaged_block_maps_are_found() {
+        let (mut fs, log, a, b) = setup();
+        // b's run now overlaps a's slots (a cleaner or write bug), and a has
+        // a run in a segment past the sealed end, one in a freed epoch, and
+        // one past EOF.
+        let mut st = fs.files.state();
+        for (ino, runs) in st.maps.iter_mut() {
+            if *ino == b {
+                runs[0].1 = ext(log, 1, 2, 4, 3);
+            }
+            if *ino == a {
+                runs.push((8, ext(log, 1, 9, 0, 1)));
+                runs.push((9, ext(log, 7, 1, 0, 1)));
+                runs.push((40, ext(log, 2, 1, 5, 1)));
+            }
+        }
+        fs.inodes.get_mut(&a).unwrap().size = 10 * 4096;
+        // A block map left behind by a deleted inode.
+        st.maps.push((999_999, vec![(0, ext(log, 2, 1, 9, 1))]));
+        fs.files = super::super::files::Files::restore(st);
+        let k = kinds(&fs);
+        for want in [
+            "shared-slot: file log",
+            "dangling-extent: /a: blocks 8..9 are in segment 1/9",
+            "dangling-extent: /a: blocks 9..10 are in epoch 7",
+            "file-log: /a: run at blocks 40..41 is past the end",
+            "orphan-map: block map (1 runs) for deleted inode #999999",
+        ] {
+            assert!(k.iter().any(|x| x.starts_with(want)), "{want:?} not in {k:#?}");
+        }
+    }
+
+    #[test]
+    fn a_named_file_log_is_found() {
+        let (mut fs, log, _, _) = setup();
+        fs.dirs.get_mut(&ROOT).unwrap().insert("log".into(), log);
+        fs.inodes.get_mut(&log).unwrap().nlink = 1;
+        let k = kinds(&fs);
+        assert!(k.iter().any(|x| x.starts_with(&format!("file-log: file log #{log} has a name"))), "{k:#?}");
     }
 }
