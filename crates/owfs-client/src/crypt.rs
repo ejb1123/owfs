@@ -37,14 +37,24 @@ fn vol_key(gen: u8, w: Wrapped) -> VolKey {
     VolKey { gen, provider: w.provider, kek: w.kek, wrapped: B64.encode(&w.wrapped) }
 }
 
-/// Unwrap every key generation of volume `ino` with `kms`.
+/// Provider of derived keys (`LEVEL_FILE_CRYPT`): POSIX files and file
+/// logs of an encrypted filesystem. No wrapped key is stored; the key is
+/// `kms::file_key(fs_key, ino)` with the filesystem key named by `kek`
+/// (`<fs>/<gen>`), so it can be set at create, before the inode number
+/// is known, and is still bound to the inode.
+pub const DERIVED: &str = "fs-derived";
+/// `VolKey.wrapped` of a derived key (metadata wants it non-empty).
+const DERIVED_MARK: &str = "ZGVyaXZlZA=="; // base64("derived")
+
+/// Unwrap (or derive) every key generation of volume `ino` with `kms`.
 pub async fn cipher_with(kms: &Kms, ino: u64, c: &VolCrypt) -> Result<Arc<VolumeCipher>, ClientError> {
     if c.fmt != FORMAT || c.cipher != owfs_crypt::CIPHER {
         return Err(err(format!("volume {ino} uses encryption format {} ({}); this client knows {FORMAT}: upgrade owfs", c.fmt, c.cipher)));
     }
     let mut keys = Vec::with_capacity(c.keys.len());
     for k in &c.keys {
-        keys.push((k.gen, kms.unwrap(ino, &wrapped(k)?).await.map_err(err)?));
+        let key = if k.provider == DERIVED { kms.fs.derive(ino, &k.kek).map_err(err)? } else { kms.unwrap(ino, &wrapped(k)?).await.map_err(err)? };
+        keys.push((k.gen, key));
     }
     VolumeCipher::new(c.fmt, keys).map_err(err)
 }
@@ -132,7 +142,7 @@ pub async fn load_fs_key(kms: &Kms, meta: &MetaClient, fs: u32, gen: u8) -> Resu
 }
 
 async fn load_fs_keys(kms: &Kms, meta: &MetaClient, c: &VolCrypt) -> Result<(), ClientError> {
-    for k in c.keys.iter().filter(|k| k.provider == "fs" && !kms.fs.has(&k.kek)) {
+    for k in c.keys.iter().filter(|k| (k.provider == "fs" || k.provider == DERIVED) && !kms.fs.has(&k.kek)) {
         let (fs, gen) = parse_fs_kek(&k.kek)?;
         load_fs_key(kms, meta, fs, gen).await?;
     }
@@ -155,6 +165,31 @@ pub async fn new_crypt_in_fs(kms: &Kms, meta: &MetaClient, fs: u32, fc: &FsCrypt
     Ok(VolCrypt { fmt: FORMAT, cipher: owfs_crypt::CIPHER.into(), keys: vec![vol_key(1, w)] })
 }
 
+/// Keys for a new POSIX file or file log in filesystem `fs` (which encrypts
+/// new files): one derived generation under the filesystem's newest key.
+/// The same for every inode (the inode number goes into the derivation),
+/// so callers may reuse it for many creates.
+pub async fn derived_crypt(meta: &MetaClient, fs: u32, fc: &FsCrypt) -> Result<VolCrypt, ClientError> {
+    let kek = current_fs_kek(kms()?, meta, fs, fc).await?;
+    Ok(VolCrypt { fmt: FORMAT, cipher: owfs_crypt::CIPHER.into(), keys: vec![VolKey { gen: 1, provider: DERIVED.into(), kek, wrapped: DERIVED_MARK.into() }] })
+}
+
+/// `c` (derived keys) plus a generation under the filesystem's newest key
+/// (after the filesystem key was rotated). New data uses it; data under
+/// older generations stays readable until rewritten (the file-log cleaner
+/// rewrites it). Unchanged if the newest generation already uses that key.
+pub async fn derived_rotate(meta: &MetaClient, fs: u32, c: &VolCrypt) -> Result<VolCrypt, ClientError> {
+    let fc = meta.filesystem(fs).await?.fs.crypt.ok_or_else(|| err(format!("filesystem {fs} has no keys")))?;
+    let kek = current_fs_kek(kms()?, meta, fs, &fc).await?;
+    if c.keys.last().is_some_and(|k| k.kek == kek) {
+        return Ok(c.clone());
+    }
+    let next = c.keys.iter().map(|k| k.gen).max().unwrap_or(0).checked_add(1).ok_or_else(|| err("255 key generations used"))?;
+    let mut out = c.clone();
+    out.keys.push(VolKey { gen: next, provider: DERIVED.into(), kek, wrapped: DERIVED_MARK.into() });
+    Ok(out)
+}
+
 /// The filesystem a volume's keys are wrapped under, if any.
 fn fs_of_crypt(c: &VolCrypt) -> Option<u32> {
     c.keys.iter().rev().find(|k| k.provider == "fs").and_then(|k| parse_fs_kek(&k.kek).ok()).map(|(f, _)| f)
@@ -166,6 +201,11 @@ fn fs_of_crypt(c: &VolCrypt) -> Option<u32> {
 /// key (so old filesystem generations can be retired), master-wrapped ones
 /// with the KMS's current master key.
 pub async fn rotate(meta: &MetaClient, ino: u64, c: &VolCrypt, kek_only: bool) -> Result<VolCrypt, ClientError> {
+    if c.keys.iter().any(|k| k.provider == DERIVED) {
+        // Nothing wrapped to rewrap: a derived key changes with its
+        // filesystem key (`derived_rotate`).
+        return Err(err(format!("inode {ino} has derived keys (a POSIX file or file log): rotate its filesystem's key instead")));
+    }
     let kms = kms()?;
     load_fs_keys(kms, meta, c).await?;
     let fs = match fs_of_crypt(c) {

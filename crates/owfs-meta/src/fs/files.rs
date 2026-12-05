@@ -25,6 +25,10 @@ use std::collections::BTreeSet;
 
 /// Cluster level of the file-log ops (assigned by main, LEVELS.md).
 pub const LEVEL_FILE_SEGS: u32 = 18;
+/// Encrypted file logs and posix files: `FlogCreate.crypt`, `MkNode.crypt`
+/// (assigned by main, LEVELS.md). Below it, encrypted files stay striped
+/// and plaintext as before.
+pub const LEVEL_FILE_CRYPT: u32 = 21;
 
 /// Most extents a packed file may have; past that (or `BIG_FILE` bytes) the
 /// client moves it to its own segment log.
@@ -217,15 +221,28 @@ impl Fs {
         }
     }
 
+    /// Does filesystem `fs` encrypt new files (`FsCrypt.encrypt_new`)?
+    pub(super) fn fs_encrypts_new(&self, fs: u32) -> bool {
+        self.tenancy.filesystems.get(&fs).and_then(|f| f.crypt.as_ref()).is_some_and(|c| c.encrypt_new)
+    }
+
     pub(super) fn check_files(&self, op: &Op) -> FsResult<()> {
         match op {
-            Op::FlogCreate { ino, layout, fs } => {
+            Op::FlogCreate { ino, layout, fs, crypt } => {
                 // The filesystem must exist (its root does) and the inode
                 // number come from it.
                 self.get(fs_root(*fs))?;
                 self.check_new_ino(fs_root(*fs), *ino)?;
                 if layout.data == 0 {
                     return Err(FsError::Invalid);
+                }
+                if let Some(c) = crypt {
+                    if self.level < LEVEL_FILE_CRYPT {
+                        return Err(FsError::NotSupported);
+                    }
+                    if !c.valid() {
+                        return Err(FsError::Invalid);
+                    }
                 }
             }
             Op::FileWrite { ino, log, exts, .. } => {
@@ -238,11 +255,15 @@ impl Fs {
                 if i.seg.is_some() || i.wal.is_some() || i.origin.is_some() || self.maps.get(ino).is_some_and(|m| !m.is_empty()) {
                     return Err(FsError::Invalid);
                 }
-                // File logs store plaintext: never an encrypted file, nor
-                // one in a filesystem that encrypts new files.
-                let fs_encrypts = self.tenancy.filesystems.get(&fs_of(*ino)).and_then(|f| f.crypt.as_ref()).is_some_and(|c| c.encrypt_new);
-                if i.crypt.is_some() || fs_encrypts {
-                    return Err(FsError::Invalid);
+                // An encrypted file, or any file of a filesystem that
+                // encrypts new files, only goes into an encrypted log
+                // (`LEVEL_FILE_CRYPT`; below it file logs are plaintext,
+                // and such files stay striped).
+                if i.crypt.is_some() || self.fs_encrypts_new(fs_of(*ino)) {
+                    let log_encrypted = self.inodes.get(log).is_some_and(|l| l.crypt.is_some());
+                    if self.level < LEVEL_FILE_CRYPT || !log_encrypted {
+                        return Err(FsError::Invalid);
+                    }
                 }
                 self.check_runs(Some(*ino), *log, exts.iter().map(|(_, e)| e))?;
                 let mut runs: Vec<(u64, u64)> = exts.iter().map(|(b, e)| (*b, *b + e.len as u64)).collect();
@@ -294,7 +315,7 @@ impl Fs {
 
     pub(super) fn apply_files(&mut self, op: &Op) -> Vec<FreedStripe> {
         match op.clone() {
-            Op::FlogCreate { ino, layout, .. } => {
+            Op::FlogCreate { ino, layout, crypt, .. } => {
                 self.inodes.insert(
                     ino,
                     Inode {
@@ -313,7 +334,7 @@ impl Fs {
                         posix: Posix::default(),
                         lease_gen: 0,
                         lease_holder: String::new(),
-                        crypt: None,
+                        crypt,
                         tier: None,
                     },
                 );
@@ -380,7 +401,7 @@ mod tests {
             run(&mut fs, Op::AddNode { id, url: format!("http://n{id}") }).unwrap();
         }
         let log = fs.next_ino();
-        run(&mut fs, Op::FlogCreate { ino: ALLOCATE, layout: L, fs: 0 }).unwrap();
+        run(&mut fs, Op::FlogCreate { ino: ALLOCATE, layout: L, fs: 0, crypt: None }).unwrap();
         run(&mut fs, Op::EpochStart { ino: log, nodes: (0..6).collect(), seal: None, fence: None, key_gen: None }).unwrap();
         let f = fs.next_ino();
         run(&mut fs, Op::Create { parent: ROOT, name: "f".into(), ino: f, mode: 0o644, now: 1, layout: L }).unwrap();
@@ -459,5 +480,66 @@ mod tests {
         assert!(!back.orphans().contains(&log), "a file log is not an orphan");
         run(&mut fs, Op::Unlink { parent: ROOT, name: "f".into(), now: 2 }).unwrap();
         assert!(fs.flog_usage(log).is_empty());
+    }
+
+    fn derived() -> VolCrypt {
+        let k = VolKey { gen: 1, provider: "fs-derived".into(), kek: "0/1".into(), wrapped: "ZGVyaXZlZA==".into() };
+        VolCrypt { fmt: 1, cipher: "aes-256-xts".into(), keys: vec![k] }
+    }
+    fn mk(name: &str, kind: Kind, crypt: Option<VolCrypt>) -> Op {
+        let layout = (kind == Kind::File).then_some(L);
+        Op::MkNode { parent: ROOT, name: name.into(), ino: ALLOCATE, kind, mode: 0o644, umask: 0, uid: 0, gid: 0, rdev: 0, target: None, now: 1, layout, crypt }
+    }
+    fn encrypt_fs0(fs: &mut Fs) {
+        let key = crate::tenancy::FsKey { gen: 1, provider: "file".into(), kek: "m1".into(), wrapped: "d3JhcHBlZA==".into(), retired: false };
+        let crypt = crate::tenancy::FsCrypt { fmt: crate::tenancy::FS_CRYPT_FMT, keys: vec![key], encrypt_new: true };
+        run(fs, Op::FsSetKeys { id: 0, expect_gens: vec![], crypt: Some(crypt) }).unwrap();
+    }
+
+    /// `LEVEL_FILE_CRYPT`: in a filesystem that encrypts new files, regular
+    /// files are created with keys and packed only into encrypted logs.
+    #[test]
+    fn encrypting_filesystem_needs_keys_and_encrypted_logs() {
+        let (mut fs, plain_log, old) = setup();
+        encrypt_fs0(&mut fs);
+        assert_eq!(run(&mut fs, mk("p", Kind::File, None)).map(|_| ()), Err(FsError::Invalid), "a new file without keys");
+        assert_eq!(run(&mut fs, mk("d", Kind::Dir, Some(derived()))).map(|_| ()), Err(FsError::Invalid), "keys on a directory");
+        run(&mut fs, mk("d", Kind::Dir, None)).unwrap();
+        let p = fs.next_ino();
+        run(&mut fs, mk("p", Kind::File, Some(derived()))).unwrap();
+        assert_eq!(fs.get(p).unwrap().crypt, Some(derived()));
+        // Not into a plaintext log: neither the new encrypted file nor the
+        // old plaintext one (the filesystem encrypts now).
+        for f in [p, old] {
+            let r = run(&mut fs, Op::FileWrite { ino: f, log: plain_log, exts: vec![(0, ext(plain_log, 1, 1, 1, 1))], size: Some(4096), now: 2 });
+            assert_eq!(r, Err(FsError::Invalid), "file {f} into a plaintext log");
+        }
+        // An encrypted log: its epochs carry a key generation.
+        let log = fs.next_ino();
+        run(&mut fs, Op::FlogCreate { ino: ALLOCATE, layout: L, fs: 0, crypt: Some(derived()) }).unwrap();
+        let start = |key_gen| Op::EpochStart { ino: log, nodes: (0..6).collect(), seal: None, fence: None, key_gen };
+        assert_eq!(run(&mut fs, start(None)).map(|_| ()), Err(FsError::Invalid), "an encrypted log's epoch names its key");
+        run(&mut fs, start(Some(1))).unwrap();
+        for f in [p, old] {
+            run(&mut fs, Op::FileWrite { ino: f, log, exts: vec![(0, ext(log, 1, 1, 1, 1))], size: Some(4096), now: 3 }).unwrap();
+        }
+        let back = Fs::restore(serde_json::from_str(&serde_json::to_string(&fs.snapshot()).unwrap()).unwrap());
+        assert_eq!(back.get(log).unwrap().crypt, Some(derived()));
+        assert_eq!(back.get(p).unwrap().crypt, Some(derived()));
+    }
+
+    /// Below `LEVEL_FILE_CRYPT`: keys on creates are refused and files of
+    /// encrypting filesystems are created (and stay striped) as before.
+    #[test]
+    fn file_crypt_needs_its_level() {
+        let mut fs = Fs::new();
+        run(&mut fs, Op::SetLevel { level: LEVEL_FILE_CRYPT - 1 }).unwrap();
+        encrypt_fs0(&mut fs);
+        let r = run(&mut fs, Op::FlogCreate { ino: ALLOCATE, layout: L, fs: 0, crypt: Some(derived()) });
+        assert_eq!(r.map(|_| ()), Err(FsError::NotSupported));
+        assert_eq!(run(&mut fs, mk("e", Kind::File, Some(derived()))).map(|_| ()), Err(FsError::NotSupported));
+        let f = fs.next_ino();
+        run(&mut fs, mk("f", Kind::File, None)).unwrap();
+        assert!(fs.get(f).unwrap().crypt.is_none());
     }
 }

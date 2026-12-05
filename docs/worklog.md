@@ -1268,3 +1268,51 @@ under 2 s, the epoch moves off the node, a fresh reader sees every write).
 - Ruled out: the client tag cache (1 GiB: no change), the chunk-server CRC cache (unbounded: no change), and the client map. The map grows to 517k extents, but a lookup costs only +0.3 µs (microbenchmark).
 - volbench: `RR2_ROUNDS` repeats `randread2` and reports the blocks the cleaner moved during each round, plus the map size.
 - Cleaner pacing in relaxed mode (≥30 % free: <50 % live victims, a pass a second, up to 8 epochs) is @cleaner's; handed over with the numbers.
+
+## 2026-12-04 posixfs: no packing in filesystems that encrypt new files
+owfs-posix packed new files in a filesystem with `encrypt_new`, and
+metadata refuses `FileWrite` there (file logs are plaintext), so the first
+write-back failed with EINVAL. The `Packer` now asks the filesystem
+(`GET /fs/{id}`, cached 30 s) before packing an empty file. A first flush
+that is refused anyway (encryption turned on after the check) converts
+the file to stripes. Test `posix::encrypting_filesystem_keeps_new_files_striped`
+(panics on the old code). No metadata change. Encrypted file logs
+(security's proposal, tweak (b)) need a new level: parked for the user.
+
+## 2026-12-05 posixfs: encrypted POSIX files and file logs (LEVEL_FILE_CRYPT = 21)
+User decision (via main): POSIX/FUSE files in an `encrypt_new` filesystem
+are ciphertext like volumes. Built with security's design input
+(design-posixfs §3.4b, on-disk-formats level 21 row).
+- **Derived keys.** Wrapped volume keys are bound to the inode number,
+  which metadata allocates at create, so a create can't carry one. Files
+  and file logs get `VolKey { provider: "fs-derived", kek: "<fs>/<gen>" }`,
+  with key = `kms::file_key(fs_key, ino)`. This rides atomically on the new
+  `MkNode.crypt` / `FlogCreate.crypt` and needs no KMS call per file
+  (owfs-client crypt.rs `DERIVED`, `derived_crypt`, `derived_rotate`;
+  owfs-crypt `FsKeyring::derive`).
+- **Meta (level 21):**
+  - In an encrypting filesystem, a regular file created without keys is
+    refused (EINVAL).
+  - `FileWrite` of a file with keys, or of any file there, needs a log with
+    keys.
+  - A `crypt` below the level is refused (ENOTSUP).
+- **flog:** epochs carry `key_gen`; data slots are XTS-sealed with family
+  (log, `SEG_STRIPE|epoch`, seg), block = slot; `read_run` decrypts. A
+  writer's next epoch picks up a rotated filesystem key (SetVolumeKeys adds
+  a derived generation). The cleaner rekeys as it moves.
+- **owfs-posix:** `FsModes` caches each filesystem's keys. Creates there
+  carry derived keys, so striped files are ciphertext through the existing
+  stripe path. The Packer keeps logs per (fs, encrypted). A client mounted
+  before the raise re-reads the level on a refused create.
+- **Tests:**
+  - `posix::encrypted_filesystem_files_are_ciphertext`: the new packed and
+    striped files' plaintext is on no chunk-server image; the old files'
+    plaintext is, which shows the scan works. Old and new files read from
+    another client. An old packed file rewritten goes to an encrypted log.
+    After fs-key rotation the adopted log has gens [(1,"0/1"),(2,"0/2")],
+    new epochs are on gen 2, and old data reads.
+  - `flog::encrypted_log_rekeys_through_the_cleaner`.
+  - owfs-meta `encrypting_filesystem_needs_keys_and_encrypted_logs`,
+    `file_crypt_needs_its_level`.
+- Replaces ae7fb3c's test (fake keys no longer work at 21). The fallback to
+  stripes on a refused first flush stays.
