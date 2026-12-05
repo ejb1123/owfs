@@ -81,6 +81,14 @@ impl MetaService {
         Ok(self.fs.lock().await.shard_map().clone())
     }
 
+    /// The routing table as tenant `t` sees it: its filesystems only.
+    pub async fn shard_map_for_tenant(&self, t: u32) -> Result<ShardMap, MetaError> {
+        self.check_read()?;
+        let fs = self.fs.lock().await;
+        let own = fs.tenancy().filesystems().into_iter().filter(|f| f.tenant == t).map(|f| f.id).collect();
+        Ok(fs.shard_map().for_filesystems(&own))
+    }
+
     /// Adopt the root's global state (non-root leader). No-op if current.
     pub async fn global_sync(&self, global: Global) -> Result<(), MetaError> {
         if self.fs.lock().await.global().epoch >= global.epoch {
@@ -265,9 +273,20 @@ pub(crate) fn routes() -> Router<Arc<MetaService>> {
                 s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.global().await?))
             }))
+        // Tenant hosts route with it too (a sharded cluster would otherwise
+        // send every request to the root): they get only their own
+        // filesystems' placement (`ShardMap::for_filesystems`).
         .route("/shard/map", get(|State(s): Svc, c: Caller| async move {
-                s.allow(&c, Cluster).await?;
-                R::Ok(Json(s.shard_map().await?))
+                match c.0.tenant() {
+                    None => {
+                        s.allow(&c, Cluster).await?;
+                        R::Ok(Json(s.shard_map().await?))
+                    }
+                    Some(t) => {
+                        s.allow(&c, crate::access::Access::TenantRead(t)).await?;
+                        R::Ok(Json(s.shard_map_for_tenant(t).await?))
+                    }
+                }
             }))
         .route("/shard/load", get(|State(s): Svc, c: Caller| async move {
                 s.allow(&c, Cluster).await?;

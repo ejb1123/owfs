@@ -53,6 +53,9 @@ pub const TENANT_ROUTES: &[&str] = &[
     "/auth/capability",
     // Cluster settings a client needs to connect (no secrets).
     "/config",
+    // Routing on a sharded cluster: the caller's own filesystems only
+    // (shardsvc.rs, `ShardMap::for_filesystems`). `/global` stays closed.
+    "/shard/map",
     // Namespace and volumes (Read/Write on the inodes).
     "/inode/{ino}",
     "/lookup/{parent}/{name}",
@@ -783,13 +786,18 @@ mod tests {
             ("POST", "/nodes/hold"),
             ("GET", "/cluster/eject-policy"),
             ("POST", "/cluster/eject-policy"),
-            ("GET", "/shard/map"),
+            ("GET", "/global"),
             ("POST", "/txn/prepare"),
             ("POST", "/placement"),
         ] {
             let (s, v) = api.call(&admin, m, path, json!({})).await;
             assert_eq!((s, v["error"].as_str()), (403, Some("EACCES")), "{m} {path}");
         }
+        // The routing table is open to tenants, filtered to their own
+        // filesystems (none yet here).
+        let (s, v) = api.call(&admin, "GET", "/shard/map", json!({})).await;
+        assert_eq!(s, 200, "{v}");
+        assert!(v["homes"].as_array().is_none_or(|h| h.is_empty()) && v["splits"].as_array().is_none_or(|h| h.is_empty()), "{v}");
         for pattern in TENANT_ROUTES {
             let path = pattern.split('/').map(|p| if p.starts_with('{') { "1" } else { p }).collect::<Vec<_>>().join("/");
             // An unmatched path is axum's bare 404; a handler's 404 carries
