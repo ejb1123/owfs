@@ -1284,3 +1284,17 @@ reduce's `OWFS_SEG_BUILD_OFFLOAD_KB=512` (15a5474) A/B in the per-core
 either way, 8 volumes 4k randwrite qd16 within noise. The host-mode 1 MiB
 write loss isn't the segment build (chunk servers ~3.1 ms CPU per 1 MiB
 write vs ~1.1 ms in owfs-ublk); benchmarks.md corrected, knob stays unset.
+
+## 2026-12-05 poll: lat::timed doubled every future it wrapped
+
+owfs-ublk spent ~10% of its CPU in memmove at qd16. `-Zprint-type-sizes`
+(stable, `RUSTC_BOOTSTRAP=1`) traced it to `lat::timed`: as an `async fn`
+it kept both its argument and the moved-to local, so each layer was twice
+its inner future, and ublk's per-request future reached 45 KB (copied into
+its box every request). `Timed<F>` is a hand-written future holding `f`
+once, with the same semantics; 17 call sites unchanged. ublk `handle`
+future 45,096 → 6,528 B; owfs-ublk CPU per I/O −4…−15% (benchmarks.md
+"Request future size"). Tests: `lat` timed_adds_almost_nothing_and_passes_through,
+ublk `spawned_request_future_is_small` caps the boxed future at 16 KB.
+Announced to latency (lat.rs owner); `WireClient::guarded` has the same
+doubling (perf's).

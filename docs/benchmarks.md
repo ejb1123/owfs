@@ -1051,6 +1051,31 @@ vs off 244k (−10%); hedging only nodes above 1.5× their peers' median
 drop is fragmentation (readpath). Box load 21–36 during the last run, so
 compare on/off pairs, not the absolute numbers with earlier runs.
 
+**Request future size (`lat::timed`, 2026-12-05).** A perf profile of
+owfs-ublk (8 volumes, 4k randread qd16) had `memmove` at 9.6% self (12.5%
+with children). `-Zprint-type-sizes` showed why: `lat::timed` was an
+`async fn`, which keeps its argument's slot after moving it into a local,
+so each timing layer doubled what it wrapped (`put_inner` 2,472 B →
+`guarded` 4,984 → `timed` 10,008; `SegVolume::read` 11,136 → `Data::read`
+22,400 → `Session::read` 45,024), and every ublk request copies that state
+into its box. As a plain `Timed<F>` future, ublk's `handle` future is
+6,528 B instead of 45,096. Old/new binaries alternated twice (8 volumes,
+null_blk stores, box load 18–25):
+
+| owfs-ublk µs CPU per I/O (IOPS) | old | new |
+|---|---|---|
+| randwrite qd1 | 45.7 / 44.2 (158k / 174k) | 41.0 / 41.5 (192k / 189k) |
+| randread qd1 | 77.5 / 78.9 (69k / 68k) | 74.7 / 72.1 (70k / 71k) |
+| randwrite qd16 | 28.2 / 26.0 (198k / 427k) | 23.6 / 22.2 (450k / 542k) |
+| randwrite qd64 | 28.5 / 23.6 (197k / 508k) | 23.4 / 21.1 (497k / 600k) |
+| randread qd16, reads only | 37.9 / 37.2 (295k / 266k) | 36.6 / 35.8 (301k / 305k) |
+| randread qd64, reads only | 35.4 / 35.4 (316k / 316k) | 29.9 / 33.8 (316k / 328k) |
+
+(In the run with writes first, qd64 reads were lower for the new build
+because it had written more, the after-writes effect above; reads-only is
+the clean comparison.) `WireClient::guarded` still doubles `put_inner`
+(owfs-wire, perf's).
+
 ## FUSE mount, with and without the kernel writeback cache (posixfs, 2026-12-04)
 
 `scripts/bench-fuse.sh`: private cluster as above (tmpfs chunk stores,
