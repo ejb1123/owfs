@@ -143,7 +143,7 @@ echo "== done"
 cat <<HINT
 
 On every Proxmox host (they reach this server at $ADDR):
-  apt install ./owfs_*.deb ./libpve-storage-owfs-perl_*.deb
+  apt install ./owfs-storage_*.deb ./libpve-storage-owfs-perl_*.deb
   scp root@$ADDR:$ETC/token $ETC/token          # same cluster token everywhere
   echo "OWFS_META=$METAS" > $ETC/owfs.env
   systemctl enable --now owfs-nbd                 # local NBD endpoint for QEMU

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build owfs_<ver>_<arch>.deb and libpve-storage-owfs-perl_<ver>_all.deb
+# Build owfs-storage_<ver>_<arch>.deb and libpve-storage-owfs-perl_<ver>_all.deb
 # from a release build. Run on Linux (Debian/Ubuntu/Proxmox):
 #   cargo build --release && packaging/build-deb.sh
 # Building needs cmake and libclang (the RDMA transport's rdma-core shim);
@@ -12,7 +12,9 @@ OUT=${OUT:-target/debian}
 BIN=target/release
 rm -rf "$OUT" && mkdir -p "$OUT"
 
-# ---- owfs: binaries + systemd units
+# ---- owfs-storage: binaries + systemd units
+# Not called `owfs`: Ubuntu/Debian ship an unrelated `owfs` (1-Wire file
+# system, 3.x) whose higher version made unattended-upgrade replace ours.
 P=$OUT/owfs
 install -d $P/DEBIAN $P/usr/bin $P/lib/systemd/system $P/etc/owfs $P/usr/share/doc/owfs
 install -d -m 0700 $P/etc/owfs/s3   # S3 credentials per tier target (owfsctl tier target add)
@@ -32,8 +34,12 @@ install -m 0644 packaging/etc/*.example $P/usr/share/doc/owfs/
 install -m 0644 README.md $P/usr/share/doc/owfs/
 install -d $P/usr/share/owfs/prometheus
 install -m 0644 packaging/prometheus/*.yml $P/usr/share/owfs/prometheus/
+# Our pre-rename package was called `owfs`: Conflicts/Replaces: take over its files and remove
+# it. Unversioned on purpose: with `owfs (<< 1)` apt could satisfy the
+# relation by "upgrading" to the 1-Wire `owfs` 3.x. The 1-Wire `owfs` is a
+# metapackage; its owserver/owfs-fuse/... packages stay installable.
 cat > $P/DEBIAN/control <<CTL
-Package: owfs
+Package: owfs-storage
 Version: $VERSION
 Architecture: $ARCH
 Maintainer: owfs developers
@@ -41,6 +47,8 @@ Section: admin
 Priority: optional
 Depends: libc6, fuse3, nbd-client, gdisk
 Recommends: qemu-utils, ibverbs-providers, librdmacm1t64 | librdmacm1
+Conflicts: owfs
+Replaces: owfs
 Description: owfs - distributed erasure-coded storage on raw NVMe
  Chunk servers own raw block devices, the metadata service journals the
  namespace on a raw device, the manager rebuilds and rebalances, and volumes
@@ -54,6 +62,19 @@ cat > $P/DEBIAN/postinst <<'SH'
 #!/bin/sh
 set -e
 if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+# Taking over from our pre-rename `owfs` package: dpkg ran its prerm
+# ("remove in-favour owfs-storage"), which stopped every owfs service.
+# Bring back what would run at boot (the enabled units), once, on that
+# transition only: the old package is then left in config-files state.
+if [ "$1" = configure ] && [ -z "$2" ] && [ -d /run/systemd/system ] &&
+   [ "$(dpkg-query -W -f='${db:Status-Status}|${Maintainer}' owfs 2>/dev/null)" = "config-files|owfs developers" ]; then
+  units=$(systemctl list-unit-files --no-legend --state=enabled 'owfs-*' | awk '{print $1}' | grep -v '@\.service$' || true)
+  insts=$(systemctl list-units --all --plain --no-legend 'owfs-*@*' | awk '{print $1}' || true)
+  for u in $units $insts; do
+    systemctl is-enabled -q "$u" 2>/dev/null || continue
+    systemctl is-active -q "$u" || { echo "owfs-storage: starting $u (stopped by the old owfs package's removal)" >&2; systemctl start --no-block "$u" || true; }
+  done
+fi
 if [ ! -s /etc/owfs/token ]; then
   echo "owfs: no cluster token yet. On ONE node run:" >&2
   echo "  head -c 32 /dev/urandom | base64 > /etc/owfs/token && chmod 600 /etc/owfs/token" >&2
@@ -68,7 +89,7 @@ if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
 fi
 SH
 chmod 0755 $P/DEBIAN/postinst $P/DEBIAN/prerm
-dpkg-deb --root-owner-group --build $P "$OUT/owfs_${VERSION}_${ARCH}.deb" >/dev/null
+dpkg-deb --root-owner-group --build $P "$OUT/owfs-storage_${VERSION}_${ARCH}.deb" >/dev/null
 
 # ---- libpve-storage-owfs-perl: the Proxmox plugin
 P=$OUT/pve
@@ -81,7 +102,7 @@ Architecture: all
 Maintainer: owfs developers
 Section: perl
 Priority: optional
-Depends: owfs (= $VERSION), libjson-perl
+Depends: owfs-storage (= $VERSION), libjson-perl
 Description: Proxmox VE storage plugin for owfs
  VM disks as owfs volumes, attached to QEMU over NBD.
 CTL

@@ -1169,6 +1169,17 @@ the lease, so its log can't move under it. Failpoint
 (fails with the recheck disabled). `scripts/stripes/loop-test.sh` loops an
 owfs-volume test under CPU hogs pinned to the test's cores.
 
+**Package rename (agent gateway, main's ask):** the deb is `owfs-storage`
+(`Conflicts`/`Replaces: owfs`), after Ubuntu's 1-Wire `owfs` replaced ours
+through unattended-upgrade. deploy-server.sh, the release workflow, pvelab's
+install/validate scripts, README and the single-node setup use the new name.
+On the transition from the old package the postinst restarts the enabled
+owfs units (the old prerm stops them). `scripts/gateway/package-upgrade-test.sh`
+installs the old then the new deb into a throwaway dpkg root (maintainer
+scripts stripped, so the host's services are never touched): old package
+removed, files taken over, an edited owfs.env kept.
+
+
 **Cleaner: purge deletes no longer hold the session cache lock (W4;
 reduce and latency's failbench).** With a silent node, guest writes stalled
 for ~9.7 s next to `wire.delete`. The cleaner task called `purge` through
