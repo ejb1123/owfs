@@ -547,7 +547,8 @@ impl Manager {
     /// Rebuild the lost or empty positions of a volume's newest epoch while
     /// holding its write lease, so nothing appends meanwhile (a writer would
     /// leave the new position out of every later segment, a hole nothing
-    /// sees). Busy: a writer has it (it was asked to hand over); next pass.
+    /// sees). Busy: a writer has it; it is asked to hand over and we wait
+    /// for that (bounded), else next pass.
     async fn repair_newest_epoch(
         &self,
         ino: u64,
@@ -557,10 +558,21 @@ impl Manager {
         avoid: Vec<usize>,
         holes: Vec<(usize, Vec<u64>)>,
     ) -> Result<EpochOutcome, ClientError> {
-        match self.meta.lease_acquire(ino, REPAIR_HOLDER, false).await {
-            Ok(_) => {}
-            Err(ClientError::Fs(FsError::Busy | FsError::NotFound)) => return Ok(EpochOutcome::Stale),
-            Err(e) => return Err(e),
+        // Busy asks the writer to hand over: it lets go at its next renewal
+        // (every LEASE_TTL / 3), and metadata then holds the lease for us
+        // for HANDOVER_HOLD. Wait for that rather than leaving until the
+        // next pass: an unclaimed hold stalls the writer for nothing, and
+        // could again every pass.
+        let deadline = Instant::now() + owfs_meta::LEASE_TTL / 3 + owfs_meta::HANDOVER_HOLD;
+        loop {
+            match self.meta.lease_acquire(ino, REPAIR_HOLDER, false).await {
+                Ok(_) => break,
+                Err(ClientError::Fs(FsError::Busy)) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(ClientError::Fs(FsError::Busy | FsError::NotFound)) => return Ok(EpochOutcome::Stale),
+                Err(e) => return Err(e),
+            }
         }
         // Still the newest, with the same placement? (A writer may have
         // rolled it just before we got the lease.)

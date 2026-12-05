@@ -34,6 +34,21 @@ the gap to base (−4…−9% seq, −4…−5% 64k) is about the CRC32C of W1.
 Layout ruled out: 3.7 runs and 10.6 shard reads per 512k read, as 46-slot
 segments give.
 
+**Degraded small reads move only their rows (widestripe, with stripes' file
+ownership per main).** `StripeCache::load_part` used to give up when a data
+shard in the range was down or its range read failed, so a 4 KiB read on a
+degraded 16+2 stripe (64 KiB chunks) fetched the whole stripe, 1 MiB. It
+now rebuilds just the needed blocks with `Client::read_range_degraded`
+(the same rows of `k` other shards) and falls back to the whole stripe only
+if fewer than `k` answer. Encrypted volumes: parity covers the data shards'
+ciphertext, so rebuilt rows decrypt like stored ones (this was the open
+merge-checklist item with security). The plain fast path is unchanged (no
+extra copy). Tests: wide.rs `degraded_small_reads_through_the_cache_fetch_only_their_rows`
+(chunk server down, ≤ 17 × 4 KiB, was 1 MiB), encryption.rs
+`degraded_small_reads_decrypt_rebuilt_rows` (4+2 encrypted, server down) and
+`degraded_small_reads_of_a_shard_with_no_node` (a stripe written with one
+shard pending repair); all three fetch the whole stripe on the old code.
+
 **`owfs-ublk host` (poll agent, round 3, with rdma's agreement):** one
 process serving every volume on a host (`crates/owfs-volume/src/ublk_host.rs`;
 ublk.rs split into `serve` + `run_device`). `map` hands volumes to it over a
@@ -897,7 +912,10 @@ load). Leases, round 3: a leader change during a renewal holds (2d); a
 renewal held up past a takeover was re-granted with a new generation that
 `WriteLease::renew` ignored, so a segment writer acknowledged into an epoch
 the takeover had sealed (2e, fixed in session.rs: a renewal with a new
-generation drops the lease).
+generation drops the lease). Under CPU load (`scripts/chaos/loop-test.sh`)
+2d also showed handover starvation: a busy writer re-took the lease it had just
+handed over before the asker polled again (fixed server-side by metashard's
+handover reservation).
 **Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
 new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
 in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
