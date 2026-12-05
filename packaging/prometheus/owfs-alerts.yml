@@ -14,19 +14,19 @@ groups:
           description: "Prometheus can't scrape it: the process is down, the host unreachable, or the token wrong."
 
       - alert: OwfsMetaNoLeader
-        expr: max(owfs_raft_is_leader) == 0 or absent(owfs_raft_is_leader)
+        expr: max by (group) (owfs_raft_is_leader) == 0 or absent(owfs_raft_is_leader)
         for: 30s
         labels: { severity: critical }
         annotations:
-          summary: "No metadata leader: the cluster can't create, commit or open volumes"
-          description: "No owfs-meta server reports being Raft leader. Check that a majority of metadata servers are up and can reach each other."
+          summary: "No metadata leader{{ with $labels.group }} for group {{ . }}{{ end }}: its part of the namespace can't be changed"
+          description: "No owfs-meta server reports being Raft leader of that group (no group label: the root group, which holds the node table and routing). Check that a majority of metadata servers are up and can reach each other."
 
       - alert: OwfsMetaSplitLeaders
-        expr: sum(owfs_raft_is_leader) > 1
+        expr: sum by (group) (owfs_raft_is_leader) > 1
         for: 2m
         labels: { severity: warning }
         annotations:
-          summary: "{{ $value }} metadata servers report being leader for 2 minutes"
+          summary: "{{ $value }} metadata servers report being leader{{ with $labels.group }} of group {{ . }}{{ end }} for 2 minutes"
           description: "Normal for a moment during an election; persistent means a partition. Only the newest term's leader can commit."
 
       - alert: OwfsMetaHalted

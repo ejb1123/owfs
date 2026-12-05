@@ -1,5 +1,15 @@
 # Worklog
 
+## 2026-12-05
+
+**observe: metadata /metrics across Raft groups.** A metadata server's
+`/metrics` showed only its root group; the groups metashard hosts next to
+it were invisible (no leader, lag or proposal latency per group). Each
+scrape now adds every hosted group's Raft, proposal, lease, halted and
+inode series with `group="N"`; root series stay unlabeled, so dashboards
+and alerts written before sharding keep working. Leader alerts count per
+group. Tested in metashard's in-process 3-server, 2-group test.
+
 ## 2026-12-04
 
 **readpath: 8 volumes over ublk/RDMA, and reads that cost more requests
