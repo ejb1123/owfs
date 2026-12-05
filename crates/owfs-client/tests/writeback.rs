@@ -280,3 +280,48 @@ async fn reader_opening_during_a_log_commit_sees_the_write() {
     w.destage().await.unwrap();
     assert!(reader.await.unwrap() == want, "reader lost a write made durable in the log");
 }
+
+/// The other half of the same race: the reader's view is consistent, but
+/// it reads the log records after taking the view, and the writer's commit
+/// deletes them in between (the cleanup runs in the background right after
+/// the commit). The replay finds no records, as if the log were empty; the
+/// reader must notice the mark moved and take a fresh view (reduce's
+/// full-suite runs, 2026-12-05).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reader_whose_log_records_vanish_before_replay_sees_the_write() {
+    use owfs_fault::{Action, Rule};
+    let _g = owfs_fault::serial();
+    let c = Cluster::start().await;
+    let meta = MetaClient::new(&c.meta_url).unwrap();
+    let ino = meta.create(ROOT, "vanish", 0o644).await.unwrap().inode.unwrap().ino;
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(4 * STRIPE as u64), ..Default::default() }).await.unwrap();
+    let old: Vec<u8> = (0..4 * STRIPE / CS).flat_map(|i| pattern(CS, 600 + i as u64)).collect();
+    let mut w = c.cache(ino, 64).await;
+    w.write(0, &old).await.unwrap();
+    w.destage().await.unwrap();
+    meta.snapshot(ino, "keep").await.unwrap(); // old versions stay readable
+
+    w.enable_wal();
+    let new = pattern(3000, 81);
+    w.write(70_000, &new).await.unwrap();
+    w.flush().await.unwrap();
+    assert!(w.wal_records() > 0, "the flush went to the log");
+    let mut want = old.clone();
+    want[70_000..73_000].copy_from_slice(&new);
+
+    // The reader takes its view (old map, record not yet applied), then
+    // stalls; the writer commits and its cleanup deletes the record.
+    owfs_fault::cfg("cache.view.before_replay", Rule::new(Action::Delay(std::time::Duration::from_millis(800))).times(1));
+    let url = c.meta_url.clone();
+    let reader = tokio::spawn(async move {
+        let meta = MetaClient::new(&url).unwrap();
+        let dc = data_client(&meta.config().await.unwrap()).unwrap();
+        let r = StripeCache::open(meta, dc, ino, true, 16).await.unwrap();
+        r.read(0, 4 * STRIPE as u64).await.unwrap()
+    });
+    while owfs_fault::fired("cache.view.before_replay") == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    w.destage().await.unwrap();
+    assert!(reader.await.unwrap() == want, "reader lost a write whose log record was cleaned up before it read it");
+}
