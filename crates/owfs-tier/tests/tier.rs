@@ -297,7 +297,7 @@ async fn backup_segment_volume_full_incremental_restore_prune() {
     w.snapshot("s1").await.unwrap();
     let image1 = image.clone();
     let src = SegSource(SegVolume::open_snapshot(c.meta(), c.data().await, ino, "s1").await.unwrap());
-    let (m1, st) = backup::push(&store, &src, "v", "s1", 0, "segments", None, None).await.unwrap();
+    let (m1, st) = backup::push(&store, &src, "v", "s1", 0, "segments", None, None, None).await.unwrap();
     assert_eq!(st.chunks, 10);
     assert_eq!(m1.chunks.len(), 5, "zero chunks aren't stored");
     assert_eq!(st.uploaded, 5 * backup::CHUNK);
@@ -308,14 +308,14 @@ async fn backup_segment_volume_full_incremental_restore_prune() {
     w.snapshot("s2").await.unwrap();
     let changed = backup::changed_ranges(&c.meta(), &c.data().await, ino, "s1", "s2").await.unwrap().expect("s1 exists");
     let src = SegSource(SegVolume::open_snapshot(c.meta(), c.data().await, ino, "s2").await.unwrap());
-    let (m2, st) = backup::push(&store, &src, "v", "s2", 0, "segments", Some(&m1), Some(&changed)).await.unwrap();
+    let (m2, st) = backup::push(&store, &src, "v", "s2", 0, "segments", Some(&m1), Some(&changed), None).await.unwrap();
     assert_eq!(st.read, backup::CHUNK, "only the changed chunk was read: {st:?}");
     assert_eq!(st.uploaded, backup::CHUNK);
     assert_eq!(m2.parent.as_deref(), Some(m1.id.as_str()));
     assert_eq!(m2.chunks.len(), 5, "one chunk replaced");
 
     // Without the parent snapshot: read everything, upload only new data.
-    let (m3, st) = backup::push(&store, &src, "v", "s2", 0, "segments", Some(&m2), None).await.unwrap();
+    let (m3, st) = backup::push(&store, &src, "v", "s2", 0, "segments", Some(&m2), None, None).await.unwrap();
     assert_eq!((st.read, st.uploaded), (size, 0), "{st:?}");
     assert_eq!(m3.chunks, m2.chunks);
 
@@ -327,13 +327,13 @@ async fn backup_segment_volume_full_incremental_restore_prune() {
     // Restore s1 into a segment volume and s2 into a stripe volume.
     let r1 = c.seg_volume("r1", size).await;
     let sink = SegSink(c.open_seg(r1, true).await);
-    backup::restore(&store, &store.load("v", &m1.id).await.unwrap(), &sink).await.unwrap();
+    backup::restore(&store, &store.load("v", &m1.id).await.unwrap(), &sink, None).await.unwrap();
     sink.0.flush().await.unwrap();
     assert_eq!(c.open_seg(r1, false).await.read(0, size).await.unwrap(), image1);
     let r2 = c.meta().create(ROOT, "r2", 0o600).await.unwrap().inode.unwrap().ino;
     let sink = StripeSink(Mutex::new(c.stripes(r2).await));
     sink.0.lock().await.write(size - 1, &[0]).await.unwrap();
-    backup::restore(&store, &m2, &sink).await.unwrap();
+    backup::restore(&store, &m2, &sink, None).await.unwrap();
     sink.0.lock().await.flush().await.unwrap();
     assert_eq!(c.stripes(r2).await.read(0, size).await.unwrap(), image);
 
@@ -344,7 +344,7 @@ async fn backup_segment_volume_full_incremental_restore_prune() {
     c.s3srv.set_object("bkt", &victim, vec![1; good.len()]);
     let r3 = c.seg_volume("r3", size).await;
     let sink = SegSink(c.open_seg(r3, true).await);
-    assert!(backup::restore(&store, &m2, &sink).await.unwrap_err().to_string().contains("corrupt"));
+    assert!(backup::restore(&store, &m2, &sink, None).await.unwrap_err().to_string().contains("corrupt"));
     c.s3srv.set_object("bkt", &victim, good);
     assert!(backup::verify(&store, &m2).await.unwrap().is_empty());
 
@@ -380,7 +380,7 @@ async fn backup_stripe_volume_incremental() {
     w.flush().await.unwrap();
     meta.snapshot(ino, "a").await.unwrap();
     let src = StripeSource(StripeCache::open_snapshot(c.meta(), c.data().await, ino, "a").await.unwrap());
-    let (m1, _) = backup::push(&store, &src, "s", "a", 0, "stripes", None, None).await.unwrap();
+    let (m1, _) = backup::push(&store, &src, "s", "a", 0, "stripes", None, None, None).await.unwrap();
     w.write(9 << 20, &pattern(10, 5)).await.unwrap();
     image[9 << 20..(9 << 20) + 10].copy_from_slice(&pattern(10, 5));
     w.flush().await.unwrap();
@@ -388,12 +388,12 @@ async fn backup_stripe_volume_incremental() {
     let changed = backup::changed_ranges(&meta, &c.data().await, ino, "a", "b").await.unwrap().unwrap();
     assert_eq!(changed, vec![((9 << 20) / STRIPE as u64 * STRIPE as u64, STRIPE as u64)]);
     let src = StripeSource(StripeCache::open_snapshot(c.meta(), c.data().await, ino, "b").await.unwrap());
-    let (m2, st) = backup::push(&store, &src, "s", "b", 0, "stripes", Some(&m1), Some(&changed)).await.unwrap();
+    let (m2, st) = backup::push(&store, &src, "s", "b", 0, "stripes", Some(&m1), Some(&changed), None).await.unwrap();
     assert_eq!((st.read, st.uploaded), (backup::CHUNK, backup::CHUNK));
     assert!(backup::changed_ranges(&meta, &c.data().await, ino, "gone", "b").await.unwrap().is_none());
     let r = c.seg_volume("r", size).await;
     let sink = SegSink(c.open_seg(r, true).await);
-    backup::restore(&store, &m2, &sink).await.unwrap();
+    backup::restore(&store, &m2, &sink, None).await.unwrap();
     sink.0.flush().await.unwrap();
     assert_eq!(c.open_seg(r, false).await.read(0, size).await.unwrap(), image);
 }
@@ -561,7 +561,7 @@ async fn mount_pushed_snapshot_in_another_cluster() {
     w.snapshot("s").await.unwrap();
     let store = Store::new(a.s3(), "c1/");
     let src = SegSource(SegVolume::open_snapshot(a.meta(), a.data().await, ino, "s").await.unwrap());
-    let (m, _) = backup::push(&store, &src, "src", "s", 0, "segments", None, None).await.unwrap();
+    let (m, _) = backup::push(&store, &src, "src", "s", 0, "segments", None, None, None).await.unwrap();
 
     // Cluster B: its own metadata and chunk servers; the bucket is cluster A's.
     let b = Cluster::start().await;
@@ -583,7 +583,7 @@ async fn mount_pushed_snapshot_in_another_cluster() {
     assert_eq!(b.open_seg(mino, false).await.read(0, size).await.unwrap(), image);
 
     // Hydrate (the writer copies every data chunk in), detach, drop the bucket.
-    let img = owfs_client::tier::RemoteImage::open(&b.meta().inode(mino).await.unwrap().seg.unwrap().remote.unwrap()).await.unwrap();
+    let img = owfs_client::tier::RemoteImage::open(&b.meta().inode(mino).await.unwrap().seg.unwrap().remote.unwrap(), &b.meta()).await.unwrap();
     let both = SegBoth(v);
     let n = backup::hydrate(&img, &both, &both).await.unwrap();
     assert_eq!(n, m.chunks.len() as u64 * backup::CHUNK);
@@ -611,4 +611,122 @@ impl Sink for SegBoth {
     async fn write(&self, off: u64, data: &[u8]) -> Result<(), TierError> {
         Ok(self.0.write(off, data).await?)
     }
+}
+
+/// One file KEK directory for the whole test binary (OWFS_KMS is read once).
+fn kms_dir() -> &'static std::path::Path {
+    static D: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    D.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        owfs_crypt::kms::FileKms::generate(d.path()).unwrap();
+        std::env::set_var("OWFS_KMS", format!("file:{}", d.path().display()));
+        d
+    })
+    .path()
+}
+
+/// An encrypted segment volume of `size` bytes.
+async fn encrypted_seg_volume(c: &Cluster, name: &str, size: u64) -> u64 {
+    kms_dir();
+    let meta = c.meta();
+    let ino = meta.create(ROOT, name, 0o600).await.unwrap().inode.unwrap().ino;
+    meta.seg_init(ino).await.unwrap();
+    let crypt = owfs_client::crypt::new_crypt_with(owfs_client::crypt::kms().unwrap(), ino).await.unwrap();
+    meta.set_volume_keys(ino, vec![], crypt).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(size), ..Default::default() }).await.unwrap();
+    ino
+}
+
+/// Pushes of an encrypted volume put only ciphertext in the bucket and the
+/// wrapped keys in the manifest (v2); restore and mount decrypt with the
+/// key provider; a key rotation makes the next incremental a full push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encrypted_volume_backups_are_ciphertext() {
+    const MARK: &[u8] = b"PLAINTEXT-MARKER";
+    let c = Cluster::start().await;
+    let meta = c.meta();
+    let store = Store::new(c.s3(), "c1/");
+    let size: u64 = 16 << 20; // 4 backup chunks
+    let ino = encrypted_seg_volume(&c, "enc", size).await;
+    let marked: Vec<u8> = MARK.iter().copied().cycle().take(1 << 20).collect();
+    let mut image = vec![0u8; size as usize];
+    let mut w = c.open_seg(ino, true).await;
+    for i in 0..3u64 {
+        let off = i * (4 << 20) + 4096 * i;
+        w.write(off, &marked).await.unwrap();
+        image[off as usize..off as usize + marked.len()].copy_from_slice(&marked);
+    }
+    w.snapshot("s1").await.unwrap();
+
+    let crypt = meta.inode(ino).await.unwrap().crypt.unwrap();
+    let enc = backup::ChunkCipher::for_volume(&meta, ino, &crypt).await.unwrap();
+    let src = SegSource(SegVolume::open_snapshot(c.meta(), c.data().await, ino, "s1").await.unwrap());
+    let (m1, st) = backup::push(&store, &src, "enc", "s1", 0, "segments", None, None, Some(&enc)).await.unwrap();
+    assert_eq!((m1.chunks.len(), st.uploaded), (3, 3 * backup::CHUNK));
+    assert_eq!(m1.version, 2);
+    let mc = m1.crypt.as_ref().expect("manifest carries the wrapped keys");
+    assert_eq!((mc.ino, mc.gen, &mc.keys), (ino, 1, &crypt));
+
+    // Only ciphertext in the bucket, and no hash of the plaintext.
+    let keys = c.objects("c1/backup/v1/chunks/");
+    assert_eq!(keys.len(), 3);
+    let mut padded = image[..backup::CHUNK as usize].to_vec();
+    padded.resize(backup::CHUNK as usize, 0);
+    let plain_hash = owfs_s3::sigv4::hex(&<sha2::Sha256 as sha2::Digest>::digest(&padded));
+    for k in &keys {
+        let raw = c.s3srv.object("bkt", k).unwrap();
+        assert!(!raw.windows(MARK.len()).any(|w| w == MARK), "plaintext in {k}");
+        assert!(!k.ends_with(&plain_hash), "chunk named by its plaintext hash");
+    }
+
+    // verify needs no keys; restore needs them.
+    assert!(backup::verify(&store, &m1).await.unwrap().is_empty());
+    let loaded = store.load("enc", &m1.id).await.unwrap();
+    assert_eq!(loaded, m1);
+    let r1 = c.seg_volume("r1", size).await;
+    let sink = SegSink(c.open_seg(r1, true).await);
+    assert!(backup::restore(&store, &loaded, &sink, None).await.unwrap_err().to_string().contains("encrypted"));
+    let dec = backup::ChunkCipher::for_backup(Some(&meta), mc).await.unwrap();
+    backup::restore(&store, &loaded, &sink, Some(&dec)).await.unwrap();
+    sink.0.flush().await.unwrap();
+    assert_eq!(c.open_seg(r1, false).await.read(0, size).await.unwrap(), image);
+    // Without the cluster (no filesystem keys needed here): the KMS alone.
+    backup::ChunkCipher::for_backup(None, mc).await.unwrap();
+
+    // Incremental with the same keys reuses the parent's chunks.
+    w.write(4096, b"changed").await.unwrap();
+    image[4096..4103].copy_from_slice(b"changed");
+    w.snapshot("s2").await.unwrap();
+    let changed = backup::changed_ranges(&meta, &c.data().await, ino, "s1", "s2").await.unwrap().unwrap();
+    let src = SegSource(SegVolume::open_snapshot(c.meta(), c.data().await, ino, "s2").await.unwrap());
+    let (m2, st) = backup::push(&store, &src, "enc", "s2", 0, "segments", Some(&m1), Some(&changed), Some(&enc)).await.unwrap();
+    assert_eq!((st.read, st.uploaded), (backup::CHUNK, backup::CHUNK), "{st:?}");
+    assert_eq!(m2.parent.as_deref(), Some(m1.id.as_str()));
+    // A plain parent is never reused for an encrypted push (and vice versa).
+    let (m_plainparent, _) = backup::push(&store, &src, "enc", "s2", 0, "segments", Some(&m2), Some(&changed), None).await.unwrap();
+    assert_eq!((m_plainparent.parent, m_plainparent.version, m_plainparent.crypt), (None, 1, None));
+
+    // Key rotation: a new generation, so the next push is full under it.
+    let rotated = owfs_client::crypt::add_generation_with(owfs_client::crypt::kms().unwrap(), ino, &crypt).await.unwrap();
+    meta.set_volume_keys(ino, crypt.gens(), rotated.clone()).await.unwrap();
+    let enc2 = backup::ChunkCipher::for_volume(&meta, ino, &rotated).await.unwrap();
+    assert_eq!(enc2.crypt().gen, 2);
+    let (m3, st) = backup::push(&store, &src, "enc", "s2", 0, "segments", Some(&m2), Some(&changed), Some(&enc2)).await.unwrap();
+    assert_eq!((m3.parent.as_deref(), st.read), (None, size), "{st:?}");
+    assert!(m3.chunks.iter().all(|c| !m2.chunks.contains(c)), "new generation, new ciphertext");
+
+    // Mount the push in place, into an encrypted volume.
+    std::env::set_var("OWFS_S3_ENCMOUNT_ACCESS_KEY_ID", AK);
+    std::env::set_var("OWFS_S3_ENCMOUNT_SECRET_ACCESS_KEY", SK);
+    let mino = encrypted_seg_volume(&c, "mounted", size).await;
+    let base = owfs_meta::fs::RemoteBase {
+        store: owfs_meta::fs::TierTarget { endpoint: c.s3srv.endpoint(), bucket: "bkt".into(), region: String::new(), prefix: "c1/".into(), virtual_host: false },
+        creds: "encmount".into(),
+        manifest: store.manifest_key("enc", &m3.id),
+        size,
+    };
+    meta.set_remote_base(mino, Some(base)).await.unwrap();
+    let v = c.open_seg(mino, false).await;
+    assert!(v.is_mounted_backup());
+    assert_eq!(v.read(0, size).await.unwrap(), image, "mounted encrypted push decrypts");
 }

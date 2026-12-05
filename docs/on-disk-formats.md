@@ -300,14 +300,24 @@ index's CRC. A newer index version is refused by readers (unknown version).
 
 ```
 <prefix>backup/v1/chunks/<sha256[0..2]>/<sha256>   4 MiB of volume data, zero-padded at the end of the volume
-<prefix>backup/v1/manifests/<volume>/<id>.json      JSON: format "owfs-backup", version 1, id, volume, snapshot,
-                                                    snapshot_created, size, chunk_size, layout, parent, created,
-                                                    chunks [[index, sha256], ...] (all-zero chunks omitted), uploaded
+<prefix>backup/v1/manifests/<volume>/<id>.json      JSON: format "owfs-backup", version 1 (plain) or 2 (encrypted),
+                                                    id, volume, snapshot, snapshot_created, size, chunk_size, layout,
+                                                    parent, created, chunks [[index, sha256], ...] (all-zero chunks
+                                                    omitted), uploaded, crypt (v2 only)
 <prefix>backup/v1/pending/<id>                       a push in progress
 ```
 
 Readers refuse a manifest with another `format` or a newer `version`;
 new fields are additive (serde defaults).
+
+**Encrypted pushes (version 2)**, from volumes with `Inode.crypt`:
+`crypt = {ino, gen, keys}` where `keys` is the volume's `VolCrypt` (wrapped
+keys only) and `ino` the inode the wraps are bound to. Each chunk (4 MiB,
+zero-padded) is AES-256-XTS encrypted per 4 KiB block with key generation
+`gen`, `Family {ino, stripe: chunk index, version: u64::MAX}`, block = index
+within the chunk; its name is the SHA-256 of the ciphertext. `version` is 2
+exactly when `crypt` is present, so readers from before encrypted backups
+refuse the manifest rather than return ciphertext.
 
 ## Write-ahead-log records (client → chunk servers)
 
