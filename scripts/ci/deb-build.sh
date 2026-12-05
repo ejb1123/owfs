@@ -11,5 +11,6 @@ export PATH="$HOME/.cargo/bin:$PATH"
 command -v rustup >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain none
 rustup toolchain install # the release in rust-toolchain.toml
 export CARGO_INCREMENTAL=0
-cargo build --release --locked --workspace --bins
+# No --bins: the owfs deb also ships libowfs_gw.so (owfs-capi's cdylib).
+cargo build --release --locked --workspace
 packaging/build-deb.sh

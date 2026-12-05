@@ -154,3 +154,66 @@ async fn healthy_stripe_writes_land_every_shard() {
         }
     }
 }
+
+/// Write 3000 bytes at `off` and flush (synced); `want` tracks the file.
+/// Returns how long the flush took.
+async fn put(c: &mut owfs_client::cache::StripeCache, want: &mut [u8], off: usize, seed: u64) -> Duration {
+    let p: Vec<u8> = (0..3000).map(|i| (i as u64 * 13 + seed) as u8).collect();
+    want[off..off + p.len()].copy_from_slice(&p);
+    c.write(off as u64, &p).await.unwrap();
+    let t = Instant::now();
+    c.flush().await.unwrap();
+    t.elapsed()
+}
+
+/// Synced writes through the write-ahead log: 3 copies, quorum 2. A silent
+/// log node doesn't hold each flush for the put timeout, and the epoch is
+/// closed so later appends go to other nodes; nothing acknowledged is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn log_appends_do_not_wait_out_a_silent_node() {
+    use owfs_client::cache::StripeCache;
+    let dir = tempfile::tempdir().unwrap();
+    let (meta_url, silent, slow_url) = cluster(&dir).await;
+    let meta = MetaClient::new(&meta_url).unwrap();
+    let cfg = meta.config().await.unwrap();
+    let slow = cfg.nodes.iter().find(|n| n.url == slow_url).unwrap().id;
+    let dc = data_client(&cfg).unwrap();
+    // A file whose log lands on the proxied node.
+    let mut ino = 0;
+    for i in 0..100 {
+        let f = meta.create(owfs_meta::fs::ROOT, &format!("f{i}"), 0o644).await.unwrap().inode.unwrap().ino;
+        if dc.up_candidates(StripeId { inode: f, stripe: owfs_meta::fs::WAL_STRIPE })[..3].contains(&slow) {
+            ino = f;
+            break;
+        }
+    }
+    assert_ne!(ino, 0, "no file with a log copy on the proxied node");
+    let size = 4 * 4 * CS;
+    meta.setattr(owfs_meta::SetAttrReq { ino, size: Some(size as u64), ..Default::default() }).await.unwrap();
+    let mut c = StripeCache::open(meta.clone(), dc.clone(), ino, false, 64).await.unwrap();
+    let mut want = data(9);
+    want.resize(size, 7);
+    c.write(0, &want).await.unwrap();
+    c.destage().await.unwrap();
+    c.enable_wal();
+
+    put(&mut c, &mut want, 70_000, 1).await; // healthy: the epoch includes the node
+    assert!(c.wal_records() > 0, "the flush went to the log");
+    let epoch = meta.inode(ino).await.unwrap().wal.unwrap();
+    assert!(epoch.nodes.contains(&slow), "{epoch:?}");
+
+    silent.store(true, Ordering::Release);
+    let took = put(&mut c, &mut want, 80_000, 2).await;
+    assert!(took < Duration::from_secs(2), "a synced write waited {took:?} for a silent log node");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    for (i, off) in [90_000usize, 100_000, 110_000].into_iter().enumerate() {
+        let took = put(&mut c, &mut want, off, 3 + i as u64).await;
+        assert!(took < Duration::from_secs(2), "flush {i} after the node went silent took {took:?}");
+    }
+    let now = meta.inode(ino).await.unwrap().wal.unwrap();
+    assert!(now.epoch > epoch.epoch && !now.nodes.contains(&slow), "the log moved off the silent node: {now:?}");
+
+    // A fresh reader sees every acknowledged write.
+    let r = StripeCache::open(meta.clone(), dc.clone(), ino, false, 16).await.unwrap();
+    assert!(r.read(0, size as u64).await.unwrap() == want, "acknowledged writes read back");
+}

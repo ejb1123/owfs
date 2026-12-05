@@ -10,6 +10,22 @@ shard buffers in a micro-benchmark) measured end to end: stripe volumes
 stripe 4k reads but −68% on 16+2 segment 4k random writes. So no allocator
 change (decisions.md); numbers in benchmarks.md "Daemon allocator".
 
+**observe: metrics overhead measured and cut under contention.** The
+`overhead` example now times exactly what a chunk server records per shard
+op. Uncontended 64 ns per I/O (two clock reads); but the in-flight count was
+one shared atomic, so at 8 threads the record cost 0.5-0.6 µs and at 32,
+1.4 µs. New sharded `owfs_metrics::UpDown` for in-flight counts (chunk
+server, nbd/ublk volumes) and 16 shards instead of 8: 65 ns at 8 threads,
+351 ns at 32 in a saturating loop. benchmarks.md "Metrics overhead".
+
+**observe: metadata /metrics across Raft groups.** A metadata server's
+`/metrics` showed only its root group; the groups metashard hosts next to
+it were invisible (no leader, lag or proposal latency per group). Each
+scrape now adds every hosted group's Raft, proposal, lease, halted and
+inode series with `group="N"`; root series stay unlabeled, so dashboards
+and alerts written before sharding keep working. Leader alerts count per
+group. Tested in metashard's in-process 3-server, 2-group test.
+
 **reduce: segment build placement by size.** The log writer now builds a
 cut under 64 KiB inline whatever the reduce mode (before: every reduced
 cut went through spawn_blocking), and plain cuts stay inline unless
@@ -938,7 +954,11 @@ the takeover had sealed (2e, fixed in session.rs: a renewal with a new
 generation drops the lease). Under CPU load (`scripts/chaos/loop-test.sh`)
 2d also showed handover starvation: a busy writer re-took the lease it had just
 handed over before the asker polled again (fixed server-side by metashard's
-handover reservation).
+handover reservation). W1 media lies: chunk-store failpoints
+(`chunk.io.error`/`chunk.io.delay`/`chunk.write.lost`/`chunk.read.stale`/
+`chunk.read.misdirect`) and tests/media.rs: segments catch lying shards
+(summary tags), lost writes are repaired on both layouts; stripe range reads
+serve a lying node's data (7a, open, stripes).
 **Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
 new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
 in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
@@ -1229,3 +1249,22 @@ cleaner's own amplification is 1.5 and 3.4 on top of 3+2. Cost-benefit
 plus cleaner-only segments already capture most of hot/cold separation;
 splitting guest writes by temperature isn't worth it yet (decisions.md).
 Open: max write latency at 85% uniform (18.6 s).
+
+**Stripes: write-ahead-log appends return at their quorum too (W4).** A
+synced write's log append (`WalJob::run`) joined all 3 copy puts, and a copy
+that failed only avoided its node for the *next* epoch: the current epoch
+kept appending to a silent node, so each synced write could wait out the
+put timeout. Now, once every record has 2 copies, the third gets
+`straggler_grace`, then finishes in the background. If it fails, or is
+still out 500 ms after the append started, the node is reported
+(`AppendState::suspect`). The next flush avoids that node and closes the
+epoch the way a failed append does: retire, write back, and a new epoch on
+other nodes. Test `straggler::log_appends_do_not_wait_out_a_silent_node`
+(the log's epoch includes the proxied node, which goes silent: every flush
+under 2 s, the epoch moves off the node, a fresh reader sees every write).
+
+## 2026-12-05 readpath: reads after random writes: the cleaner, not the read path
+- The 20–25 % drop in random reads right after a random-write burst (volbench `randread2`, 2 GiB volume, qd64) is mostly the background cleaner relocating blocks while the reads run. With the cleaner held off, reads after writes run 103k → 111k over three 6 s rounds (121k before the writes). With it on they run 91k → 72k, and the cleaner moves 45–83k blocks per round. The earlier note ("no cleaning ran") was wrong. benchmarks.md "Reads right after a burst of random writes" has the table.
+- Ruled out: the client tag cache (1 GiB: no change), the chunk-server CRC cache (unbounded: no change), and the client map. The map grows to 517k extents, but a lookup costs only +0.3 µs (microbenchmark).
+- volbench: `RR2_ROUNDS` repeats `randread2` and reports the blocks the cleaner moved during each round, plus the map size.
+- Cleaner pacing in relaxed mode (≥30 % free: <50 % live victims, a pass a second, up to 8 epochs) is @cleaner's; handed over with the numbers.

@@ -3,7 +3,7 @@
 //! flushes. Names: `docs/design-observability.md`.
 
 use crate::store::ChunkStore;
-use owfs_metrics::{Counter, Gauge, Histogram, Out, Registry, Timer};
+use owfs_metrics::{Counter, Histogram, Out, Registry, Timer, UpDown};
 use std::sync::Arc;
 
 /// Shard operations of the data protocol.
@@ -40,12 +40,12 @@ struct OpStats {
 /// one test process keep separate numbers).
 pub struct ChunkMetrics {
     ops: [[OpStats; 4]; 3],
-    inflight: Gauge,
+    inflight: UpDown,
 }
 
 impl Default for ChunkMetrics {
     fn default() -> Self {
-        Self { ops: Default::default(), inflight: Gauge::new() }
+        Self { ops: Default::default(), inflight: UpDown::new() }
     }
 }
 
