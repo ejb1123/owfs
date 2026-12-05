@@ -1327,3 +1327,51 @@ more per read, consistent with fragmentation: ~1.2M single-block extents
 in the client's map, and many more small chunks for the chunk servers to
 index. Not chased further yet.
 
+
+## Daemon allocator: glibc, tuned glibc, mimalloc (widestripe, 2026-12-05)
+
+The question from "Erasure coding, narrow and wide layouts": glibc trims
+freed 64 KiB shard buffers and faults them back in (16+2 encode 3.2 →
+10.3 GiB/s per core with `MALLOC_TRIM_THRESHOLD_`/`MALLOC_TOP_PAD_`/
+`MALLOC_MMAP_THRESHOLD_`), so should the daemons tune glibc (`mallopt`) or
+switch to mimalloc? Measured end to end on the dev server, phase2 22bcffa:
+- **Stripe volumes**, `scripts/bench-stripes.sh` (5 chunk servers on tmpfs,
+  3+2, 8 volumes, ublk). "mimalloc" = `#[global_allocator]` mimalloc in
+  owfs-chunkserver, owfs-meta, owfs-ublk and owfs-nbd (a measurement build,
+  not committed); "tuned" = the three variables above for every process.
+  Two runs each, in opposite orders.
+- **Segment volumes**, volbench in-process (`MIMALLOC=1` switches its
+  allocator; client and servers share it), 4 client workers, 3+2 on 5 nodes
+  and 16+2 on 18 nodes. glibc and mimalloc twice each.
+
+| Stripes, 8 volumes, ublk | glibc | tuned glibc | mimalloc |
+|---|---|---|---|
+| seq write 1M qd32 | 0.67 GiB/s, 7.2–7.6 CPU-s/GiB | 0.67–0.68, 7.3–7.6 | 0.70, 7.2–7.3 |
+| seq read 1M qd32 | 3.55–3.68, 4.2–4.4 | 3.72, 4.1–4.2 | 3.73–3.77, 4.2–4.3 |
+| rand read 4k qd64 | 388–391k IOPS, 15.6 | 379–384k, 15.6–15.8 | **405–409k, 14.7–14.8** |
+| rand write 4k qd64 | 11.5k IOPS, 443 (first run 9.3k, cold) | 11.5k, 439–441 | 11.7–11.9k, 433–434 |
+| seq rewrite 1M qd32 | 1.83–2.08 GiB/s, 8.8–9.9 | 1.79–2.12, 8.7–9.8 | 2.03–2.11, 8.3–8.5 |
+
+| Segments, volbench | glibc | tuned glibc | mimalloc |
+|---|---|---|---|
+| 3+2 seq write 512k | 1443–1464 MiB/s | 1466 | 1422–1441 |
+| 3+2 seq read 512k | 2713–2873 MiB/s | 2887 | 2982–3008 |
+| 3+2 rand read 4k qd128 | 126.9–127.0k IOPS, 88.7–88.9 µs CPU/IO | 127.7k, 88.5 | 123.6–125.2k, 85.4–86.5 |
+| 3+2 rand read 64k qd32 | 25.9–26.1k | 26.2k | 26.6–26.9k |
+| 3+2 rand write 4k qd128 | 54.8–55.6k | 55.6k | 55.3–56.0k |
+| 16+2 seq write 512k | 2559–2587 MiB/s | 2592 | 2536–2601 |
+| 16+2 seq read 512k | 2113–2132 MiB/s | 2079 | 2200–2261 |
+| 16+2 rand read 4k qd128 | 127.3–129.3k | 131.9k | 125.1–125.3k |
+| 16+2 rand read 64k qd32 | 9.5–9.8k | 9.8k | 9.9–10.0k |
+| 16+2 rand write 4k qd128 | **240–246k IOPS, 28.9–29.4 µs CPU/IO** | 244k | **78–79k, 38.4 µs** |
+
+- **Tuned glibc** changes nothing measurable end to end: the trimming seen
+  in the encode micro-benchmark doesn't show at system level (other costs
+  dominate, and steady traffic keeps the heap warm).
+- **mimalloc** gives a few percent where reads allocate per request (stripe
+  4k reads +4–5% IOPS at −5% CPU; segment sequential and 64k reads +3–7%)
+  but loses 2–3% on segment 4k reads and **68% on 16+2 segment 4k writes**
+  (reproducible: five runs, 78–80k against 240–246k; CPU per I/O 28.9 →
+  38.4 µs, +33%, in client and server threads alike). Not mimalloc's purging: `MIMALLOC_PURGE_DELAY=-1`
+  gives 80k. Root cause not chased further.
+- Decision: keep glibc defaults in the daemons (decisions.md, 2026-12-05).

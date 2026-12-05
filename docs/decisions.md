@@ -762,3 +762,15 @@ So: a reduced cut goes to the blocking pool from 64 KiB up; a plain cut
 stays inline unless `OWFS_SEG_BUILD_OFFLOAD_KB` is set (an A/B knob for
 host mode, where the runtime's core also serves ublk queues; volbench
 can't reproduce that). No format or wire change.
+
+### 2026-12-05 — Daemons keep glibc's allocator, untuned (widestripe; perf to confirm)
+Open since the EC measurements (2026-12-03): tune glibc with `mallopt`, or
+make mimalloc the daemons' global allocator. Measured end to end
+(benchmarks.md "Daemon allocator"): glibc tuning gains nothing measurable;
+mimalloc gains 3–7% on some read paths but costs 68% of 4k random-write
+IOPS on 16+2 segment volumes (and 2–3% on segment 4k reads). Neither is
+worth a dependency or a per-daemon setting, so the daemons stay on glibc
+defaults; volbench keeps its `MIMALLOC=1` switch for A/B work. Revisit if
+a profile shows allocator time on a hot path (readpath saw glibc arena-lock
+waits in the client before its batching fix in `read_slots_with`), or if a
+newer mimalloc doesn't regress the wide write case.
