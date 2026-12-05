@@ -938,7 +938,11 @@ the takeover had sealed (2e, fixed in session.rs: a renewal with a new
 generation drops the lease). Under CPU load (`scripts/chaos/loop-test.sh`)
 2d also showed handover starvation: a busy writer re-took the lease it had just
 handed over before the asker polled again (fixed server-side by metashard's
-handover reservation).
+handover reservation). W1 media lies: chunk-store failpoints
+(`chunk.io.error`/`chunk.io.delay`/`chunk.write.lost`/`chunk.read.stale`/
+`chunk.read.misdirect`) and tests/media.rs: segments catch lying shards
+(summary tags), lost writes are repaired on both layouts; stripe range reads
+serve a lying node's data (7a, open, stripes).
 **Tiering and snapshot-to-object (branch tiering, design-tiering.md):**
 new crates `owfs-s3` (SigV4 S3 client, multipart streaming, retries; an
 in-process S3 server for tests) and `owfs-tier` (the mover: heat polled from
