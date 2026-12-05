@@ -53,6 +53,29 @@ Notes from building it:
 - Binaries built on the Ubuntu 26.04 server need at most GLIBC 2.39, so they
   run on Debian 13 (2.41).
 
+### One node down (`scripts/pvelab/one-node.sh`)
+
+A 2-node cluster without a qdevice has no majority when one node is down.
+`one-node.sh` shuts pve2 down and checks what that means and how to get
+pve1 working again (run 2026-12-05 03:31, phase2 `22bcffa`, all 8 checks
+PASS):
+
+| step | result |
+|---|---|
+| pve2 shut down | pve1 `Quorate: No` within ~20 s |
+| `qm create` on pve1 | refused: `/etc/pve` (pmxcfs) is read-only without quorum, so no guest can be created, started or changed; running guests keep running |
+| `pvecm expected 1` on pve1 | quorate again at once |
+| VM 9395 with a 1 GiB disk on `owfs` and on `owfs-seg` | created, started, stopped, destroyed; no volume left behind |
+| pve2 started | rejoins in ~25 s; expected votes go back to 2 by themselves; both owfs storages active on pve2 |
+
+The owfs side needs nothing: storage state lives in the owfs cluster, not
+on the node, so a single quorate node maps and allocates as usual.
+`pvecm expected 1` is for a lab or a planned outage only: if both nodes
+ran with it during a network split, each would think it was alone and
+could start the same guest. owfs' write lease keeps two writers off one
+volume (the second gets ESTALE), but the guest that loses it then sees
+I/O errors. A production cluster wants a third vote (qdevice).
+
 ## Results
 
 **Latest (round 19, 2026-12-05 01:13, phase2 `c8240e7`):
