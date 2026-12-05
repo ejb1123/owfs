@@ -120,6 +120,9 @@ pub struct MetaService {
     /// when): leases held elsewhere may still be live, so only renewals
     /// are granted for one TTL (like after a leader change).
     moved_in: std::sync::Mutex<Vec<(u32, shard::Buckets, Instant)>>,
+    /// Writes committed through this server as leader, per (fs, bucket),
+    /// since it started (soft state, for `GET /shard/load`).
+    load: std::sync::Mutex<HashMap<(u32, u16), u64>>,
 }
 
 /// What replaying a journal yields: the snapshot (if any) and the entries after it.
@@ -366,6 +369,7 @@ impl MetaService {
             replicators: Default::default(),
             conf_lock: Default::default(),
             moved_in: Default::default(),
+            load: Default::default(),
         }
     }
 
