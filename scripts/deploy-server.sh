@@ -37,7 +37,10 @@ exec 9>/tmp/owfs-dev.lock
 flock -n -x 9 || { echo "[deploy] waiting for the server lock" >&2;
   flock -w 1800 -x 9 || { echo "[deploy] gave up after 30 min waiting for the server lock" >&2; exit 1; }; }
 mkdir -p ~/owfs
-rsync -a --delete --exclude target "$HOME/$STAGE/" "$HOME/owfs/"
+# No -t: changed files get a fresh mtime. `rsync -a` kept the laptop's
+# mtimes, older than ~/owfs/target's artifacts, so cargo skipped rebuilding
+# changed crates (a stale owfs-spdk rlib without `Admin`). -c: copy by content.
+rsync -rlpc --delete --exclude target "$HOME/$STAGE/" "$HOME/owfs/"
 cd ~/owfs && source ~/.cargo/env
 cargo build --release -q
 packaging/build-deb.sh >/dev/null
