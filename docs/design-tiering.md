@@ -266,6 +266,17 @@ Layout-agnostic: a push reads the snapshot through `Session::open("vol@snap")`
   backup's chunks (SHA-256 checked, cached); writes stay local. Usable at
   once, in any cluster that can reach the bucket. `owfsctl tier fetch`
   copies every data chunk in under the write lease and detaches the base.
+- **Encrypted volumes** (security): a push of an encrypted volume is
+  sealed, so nothing reaches the bucket in plaintext. Chunk ids are
+  `x<gen>-<HMAC-SHA256>` under a key derived from the volume key (equal
+  chunks of one volume still dedup; unlike SHA-256 of the plaintext, an id
+  can't confirm a guess of the data), bodies are AES-256-GCM
+  (`owfs_client::crypt::BackupSeal`). The manifest adds `crypt` (the
+  volume's wrapped keys, never key material) and `crypt_ino` (what the
+  wraps are bound to). Restore and mount need the same key provider; they
+  create the new volume encrypted with keys of its own, and open + check
+  every chunk against its id. An incremental push needs a parent sealed
+  the same way. Plaintext manifests are unchanged (no new fields).
 - **Delete / prune**: `backup delete` removes a manifest; `backup prune`
   deletes chunks no manifest references, refusing to run while a `pending/`
   marker younger than 24 h exists (a push writes one first and removes it

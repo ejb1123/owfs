@@ -145,6 +145,27 @@ ctl tier policy set v-stripes --target s3t --copy-after 0
 $BIN/owfs-tier --meta $META --once --state "$W/tier-state.json" --no-heat >"$W/tier.log" 2>&1 || { cat "$W/tier.log"; fail "daemon pass"; }
 [ -s "$W/tier-state.json" ] && pass "state file written" || fail "no state file"
 
+say "encrypted volume backups"
+export OWFS_KMS="file:$W/kek"
+ctl kms new-key --dir "$W/kek" >/dev/null
+ctl volume create v-enc --size 48M --layout segments --encrypt >/dev/null
+ctl volume import v-enc < "$W/d1"
+ctl volume snapshot create v-enc s
+ctl backup --target s3t push v-enc s >/dev/null
+eid=$(ctl backup --target s3t list v-enc)
+sealed=$(ctl --json backup --target s3t show "$eid" | python3 -c 'import json,sys; m=json.load(sys.stdin); print(bool(m.get("crypt")) and all(h.startswith("x") for _, h in m["chunks"]))')
+eq "push of an encrypted volume is sealed (wrapped keys, keyed chunk ids)" "$sealed" True
+ctl backup --target s3t verify "$eid" >/dev/null && pass "verify without keys"
+ctl backup --target s3t restore "$eid" r-enc --layout stripes >/dev/null
+eq "encrypted restore reads back" "$(ctl volume export r-enc | sum)" "$(sum < "$W/d1")"
+ctl volume info r-enc | grep -q "encrypted: key generations" && pass "restored volume is encrypted" || fail "r-enc not encrypted"
+ctl backup --target s3t mount "$eid" m-enc >/dev/null
+eq "encrypted mount reads back" "$(ctl volume export m-enc | sum)" "$(sum < "$W/d1")"
+ctl volume info m-enc | grep -q "encrypted: key generations" && pass "mounted volume is encrypted" || fail "m-enc not encrypted"
+# Without the key provider the push can't be read.
+OWFS_KMS= $BIN/owfsctl --meta $META backup --target s3t restore "$eid" r-nokey >/dev/null 2>&1 && fail "restored without keys" || pass "no key provider, no restore"
+unset OWFS_KMS
+
 say "prune"
 # A push whose data nothing else shares, then deleted.
 ctl volume create v-x --size 8M >/dev/null

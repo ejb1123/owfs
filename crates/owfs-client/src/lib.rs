@@ -173,7 +173,7 @@ pub struct Client {
 const GRACE_FLOOR: Duration = Duration::from_millis(5);
 /// A shard put still out this long after its stripe write started marks
 /// its node slow.
-const STRAGGLER_SUSPECT: Duration = Duration::from_millis(500);
+pub(crate) const STRAGGLER_SUSPECT: Duration = Duration::from_millis(500);
 /// How long a slow node is placed after every other Up node.
 const SLOW_AVOID: Duration = Duration::from_secs(30);
 
@@ -181,13 +181,13 @@ const SLOW_AVOID: Duration = Duration::from_secs(30);
 /// landed `to_quorum` after the start: twice that, at least `GRACE_FLOOR`
 /// (as seglog's segment writes do). A busy node usually finishes within it;
 /// a silent one no longer holds the write for the whole put timeout.
-fn straggler_grace(to_quorum: Duration) -> Duration {
+pub(crate) fn straggler_grace(to_quorum: Duration) -> Duration {
     (to_quorum * 2).max(GRACE_FLOOR)
 }
 
 /// A shard put that owns everything it needs, so a straggler can outlive
 /// the write that started it.
-async fn put_owned(w: Option<Arc<owfs_wire::WireClient>>, load: Arc<load::LoadTable>, node: u32, c: ChunkId, data: Vec<u8>) -> bool {
+pub(crate) async fn put_owned(w: Option<Arc<owfs_wire::WireClient>>, load: Arc<load::LoadTable>, node: u32, c: ChunkId, data: Vec<u8>) -> bool {
     let Some(w) = w else { return false };
     let _busy = load.start_write(node);
     matches!(w.put(&c, data).await, Ok(owfs_wire::Status::Ok))
@@ -414,6 +414,11 @@ impl Client {
     /// both sides can, else TCP. None if the node is unknown or unreachable.
     pub async fn shard_transport(&self, node: u32) -> Option<owfs_wire::Transport> {
         self.wire(node)?.transport().await.ok()
+    }
+
+    /// `put_shard` as a future that borrows nothing (see `put_owned`).
+    pub(crate) fn put_shard_owned(&self, node: u32, c: ChunkId, data: Vec<u8>) -> impl std::future::Future<Output = bool> + Send + 'static {
+        put_owned(self.wire(node), self.load.clone(), node, c, data)
     }
 
     pub async fn put_shard(&self, node: u32, c: &ChunkId, data: Vec<u8>) -> bool {

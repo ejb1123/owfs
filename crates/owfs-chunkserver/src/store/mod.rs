@@ -49,6 +49,14 @@ pub enum StoreError {
     Io(#[from] io::Error),
 }
 
+/// Chaos failpoints on every chunk I/O (owfs-fault; no-ops unless its
+/// `enabled` feature is on): `chunk.io.delay` (a slow drive; configure it
+/// with `Action::Delay`) and `chunk.io.error` (EIO).
+async fn io_fault() -> Result<(), StoreError> {
+    let _ = owfs_fault::point_async("chunk.io.delay").await;
+    owfs_fault::point_async("chunk.io.error").await.map_err(|_| StoreError::Io(io::Error::from_raw_os_error(libc::EIO)))
+}
+
 /// On-disk format of an opened device, as reported by `/format` and `--inspect`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FormatInfo {
@@ -275,12 +283,43 @@ impl ChunkStore {
 
     /// Durably store a chunk, replacing any previous copy.
     pub async fn put(&self, id: &ChunkId, payload: &[u8]) -> Result<(), StoreError> {
+        io_fault().await?;
+        if owfs_fault::hit("chunk.write.lost") {
+            return Ok(()); // a drive acknowledging a write it never made
+        }
         each!(self, s => s.put(id, payload).await)
     }
 
     /// Read a whole chunk, verifying its checksums.
     pub async fn get(&self, id: &ChunkId) -> Result<Vec<u8>, StoreError> {
+        io_fault().await?;
+        let id = &self.lie(id).unwrap_or(*id);
         self.counted(each!(self, s => s.get(id).await))
+    }
+
+    /// Chaos (owfs-fault, compiled out unless its `enabled` feature is on):
+    /// the chunk a lying drive serves instead of `id`, data and stored CRCs
+    /// alike. `chunk.read.stale`: an older version of the same shard, if
+    /// this node still holds one. `chunk.read.misdirect`: this node's chunk
+    /// of a neighbouring stripe (the wrong LBA).
+    fn lie(&self, id: &ChunkId) -> Option<ChunkId> {
+        if !owfs_fault::ENABLED {
+            return None;
+        }
+        if owfs_fault::hit("chunk.read.stale") {
+            let held = self.list_stripe(&id.stripe).ok()?;
+            let older = held.iter().filter(|&&(v, i)| i == id.index && v < id.version).map(|&(v, _)| v).max()?;
+            return Some(ChunkId { version: older, ..*id });
+        }
+        if owfs_fault::hit("chunk.read.misdirect") {
+            for n in [id.stripe.stripe.wrapping_add(1), id.stripe.stripe.wrapping_sub(1)] {
+                let stripe = StripeId { stripe: n, ..id.stripe };
+                if let Some(&(version, index)) = self.list_stripe(&stripe).ok()?.iter().max() {
+                    return Some(ChunkId { stripe, version, index });
+                }
+            }
+        }
+        None
     }
 
     /// Count a checksum failure (drive health) and pass the result on.
@@ -311,6 +350,8 @@ impl ChunkStore {
     /// verifying just those blocks (v3; v2 reads and verifies the whole
     /// chunk, then slices).
     pub async fn get_range(&self, id: &ChunkId, first: u32, count: u32) -> Result<Range, StoreError> {
+        io_fault().await?;
+        let id = &self.lie(id).unwrap_or(*id);
         let r = self.get_range_inner(id, first, count).await;
         self.counted(r)
     }
@@ -334,6 +375,8 @@ impl ChunkStore {
     /// `get_range` without copying the data out of the read buffer (v3;
     /// v2 copies as before). Returns the data and each block's CRC.
     pub async fn get_range_body(&self, id: &ChunkId, first: u32, count: u32) -> Result<(Box<dyn AsRef<[u8]> + Send + Sync>, Vec<u32>), StoreError> {
+        io_fault().await?;
+        let id = &self.lie(id).unwrap_or(*id);
         let r = match &self.0 {
             Kind::V3(s) => s.get_range_buf(id, first, count).await.map(|(d, c)| (Box::new(d) as Box<dyn AsRef<[u8]> + Send + Sync>, c)),
             Kind::V2(_) => self.get_range_inner(id, first, count).await.map(|r| (Box::new(r.data) as Box<dyn AsRef<[u8]> + Send + Sync>, r.crcs)),

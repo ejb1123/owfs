@@ -16,10 +16,11 @@
 
 use crate::TierError;
 use futures::stream::{FuturesUnordered, StreamExt};
+use owfs_client::crypt::BackupSeal;
 use owfs_client::meta::MetaClient;
 use owfs_client::seglog::{ExtentMap, SegVolume};
 use owfs_client::{Client, ClientError};
-use owfs_meta::fs::FsError;
+use owfs_meta::fs::{FsError, VolCrypt};
 use owfs_s3::{S3Error, S3};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -60,6 +61,25 @@ pub struct Manifest {
     /// Bytes this push uploaded (new chunks).
     #[serde(default)]
     pub uploaded: u64,
+    /// An encrypted volume's push: its wrapped keys (never key material;
+    /// restoring needs the same key provider), bound to volume `crypt_ino`.
+    /// Its chunks are sealed ([`BackupSeal`]): ids are keyed, not SHA-256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypt: Option<VolCrypt>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub crypt_ino: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// How an encrypted volume's push is sealed: the volume's keys (as stored
+/// in its inode, wrapped) and the cipher they unwrap to.
+pub struct Sealing {
+    pub crypt: VolCrypt,
+    pub ino: u64,
+    pub seal: BackupSeal,
 }
 
 impl Manifest {
@@ -189,7 +209,14 @@ impl Store {
         if m.format != FORMAT || m.version > VERSION {
             return Err(TierError::Other(format!("backup {volume}/{id}: format {} v{} (this build reads {FORMAT} v{VERSION})", m.format, m.version)));
         }
-        if m.chunk_size == 0 || m.chunks.iter().any(|(i, h)| h.len() != 64 || i * m.chunk_size >= m.size.max(1)) {
+        // Chunk ids become object keys: SHA-256 hex, or (encrypted push)
+        // `x<gen hex>-<HMAC hex>`.
+        let hex64 = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
+        let id_ok = |h: &str| match &m.crypt {
+            None => hex64(h),
+            Some(_) => BackupSeal::is_sealed_id(h) && h.len() == 68 && h.as_bytes()[3] == b'-' && h[1..3].bytes().all(|b| b.is_ascii_hexdigit()) && hex64(&h[4..]),
+        };
+        if m.chunk_size == 0 || m.chunks.iter().any(|(i, h)| !id_ok(h) || i * m.chunk_size >= m.size.max(1)) {
             return Err(TierError::Other(format!("backup {volume}/{id}: inconsistent manifest")));
         }
         Ok(m)
@@ -273,13 +300,37 @@ pub async fn push<S: Source>(
     parent: Option<&Manifest>,
     changed: Option<&[(u64, u64)]>,
 ) -> Result<(Manifest, PushStats), TierError> {
+    push_sealed(store, src, volume, snapshot, snapshot_created, layout, parent, changed, None).await
+}
+
+/// `push`, sealing every chunk when `sealing` is given (an encrypted
+/// volume: nothing reaches the bucket in plaintext). An incremental push
+/// needs a parent sealed the same way (encrypted or not).
+#[allow(clippy::too_many_arguments)]
+pub async fn push_sealed<S: Source>(
+    store: &Store,
+    src: &S,
+    volume: &str,
+    snapshot: &str,
+    snapshot_created: i64,
+    layout: &str,
+    parent: Option<&Manifest>,
+    changed: Option<&[(u64, u64)]>,
+    sealing: Option<&Sealing>,
+) -> Result<(Manifest, PushStats), TierError> {
     check_component("volume", volume)?;
+    if let Some(p) = parent {
+        if p.crypt.is_some() != sealing.is_some() {
+            let what = if p.crypt.is_some() { "encrypted" } else { "not encrypted" };
+            return Err(TierError::Other(format!("parent {} is {what}, unlike this push: push a full backup", p.id)));
+        }
+    }
     let size = src.size();
     let id = new_id();
     let pending = store.pending_key(&id);
     let marker = serde_json::json!({ "volume": volume, "snapshot": snapshot, "started": owfs_s3::time::now_secs() });
     store.s3.put(&pending, serde_json::to_vec(&marker).unwrap()).await?;
-    let r = push_inner(store, src, size, parent, changed).await;
+    let r = push_inner(store, src, size, parent, changed, sealing.map(|s| &s.seal)).await;
     let r = match r {
         Ok((chunks, stats)) => {
             let m = Manifest {
@@ -296,6 +347,8 @@ pub async fn push<S: Source>(
                 created: owfs_s3::time::now_secs(),
                 chunks: chunks.into_iter().collect(),
                 uploaded: stats.uploaded,
+                crypt: sealing.map(|s| s.crypt.clone()),
+                crypt_ino: sealing.map_or(0, |s| s.ino),
             };
             match store.s3.put(&store.manifest_key(volume, &id), serde_json::to_vec_pretty(&m).unwrap()).await {
                 Ok(_) => Ok((m, stats)),
@@ -314,6 +367,7 @@ async fn push_inner<S: Source>(
     size: u64,
     parent: Option<&Manifest>,
     changed: Option<&[(u64, u64)]>,
+    seal: Option<&BackupSeal>,
 ) -> Result<(BTreeMap<u64, String>, PushStats), TierError> {
     let n = size.div_ceil(CHUNK);
     let mut st = PushStats { chunks: n, ..Default::default() };
@@ -362,7 +416,10 @@ async fn push_inner<S: Source>(
                     return Ok::<_, TierError>((i, None, read, 0u64, false));
                 }
                 d.resize(CHUNK as usize, 0);
-                let h = sha_hex(&d);
+                let h = match seal {
+                    Some(s) => s.id(&d),
+                    None => sha_hex(&d),
+                };
                 let fresh = known.lock().unwrap().insert(h.clone());
                 let mut up = 0;
                 let mut dedup = !fresh;
@@ -371,7 +428,11 @@ async fn push_inner<S: Source>(
                     if store.s3.head(&key).await?.is_some() {
                         dedup = true;
                     } else {
-                        store.s3.put(&key, d).await?;
+                        let body = match seal {
+                            Some(s) => s.seal(&h, &d),
+                            None => d,
+                        };
+                        store.s3.put(&key, body).await?;
                         up = CHUNK;
                     }
                 }
@@ -404,8 +465,19 @@ pub struct RestoreStats {
 }
 
 /// Write every chunk of `m` into `sink` (a new, empty volume of at least
-/// `m.size` bytes), verifying each chunk's SHA-256.
+/// `m.size` bytes), verifying each chunk's SHA-256. An encrypted push
+/// needs its keys: [`restore_sealed`].
 pub async fn restore<K: Sink>(store: &Store, m: &Manifest, sink: &K) -> Result<RestoreStats, TierError> {
+    restore_sealed(store, m, sink, None).await
+}
+
+/// `restore`, opening sealed chunks with `seal` (the cipher of the
+/// manifest's `crypt`, unwrapped for `crypt_ino`).
+pub async fn restore_sealed<K: Sink>(store: &Store, m: &Manifest, sink: &K, seal: Option<&BackupSeal>) -> Result<RestoreStats, TierError> {
+    if m.crypt.is_some() && seal.is_none() {
+        return Err(TierError::Other(format!("backup {} is encrypted: restoring it needs its volume keys", m.id)));
+    }
+    let seal = seal.filter(|_| m.crypt.is_some());
     let mut st = RestoreStats::default();
     let mut work = m.chunks.iter();
     let mut inflight = FuturesUnordered::new();
@@ -417,9 +489,11 @@ pub async fn restore<K: Sink>(store: &Store, m: &Manifest, sink: &K) -> Result<R
                     S3Error::NotFound => TierError::Other(format!("backup {}: chunk {h} is missing from the bucket", m.id)),
                     e => e.into(),
                 })?;
-                if sha_hex(&d) != *h {
-                    return Err(TierError::Other(format!("backup {}: chunk {h} is corrupt", m.id)));
-                }
+                let d = match seal {
+                    Some(s) => s.open(h, &d).map_err(|e| TierError::Other(format!("backup {}: {e}", m.id)))?.into(),
+                    None if sha_hex(&d) != *h => return Err(TierError::Other(format!("backup {}: chunk {h} is corrupt", m.id))),
+                    None => d,
+                };
                 let off = i * m.chunk_size;
                 let len = m.chunk_size.min(m.size - off) as usize;
                 sink.write(off, &d[..len.min(d.len())]).await?;

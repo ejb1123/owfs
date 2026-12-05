@@ -74,6 +74,50 @@ impl Op {
                 | Op::Event { .. }
         )
     }
+
+    /// The inode whose bucket a namespace op is charged to for load
+    /// balancing: the directory for entry ops, the inode itself otherwise
+    /// (the same inode `check_placement_of` requires to be writable here
+    /// first). None for global, shard and transaction ops.
+    pub fn home_ino(&self) -> Option<u64> {
+        match self {
+            Op::Mkdir { parent, .. }
+            | Op::Create { parent, .. }
+            | Op::MkNode { parent, .. }
+            | Op::Unlink { parent, .. }
+            | Op::Rmdir { parent, .. }
+            | Op::Orphan { parent, .. }
+            | Op::Rename { parent, .. }
+            | Op::Rename2 { parent, .. }
+            | Op::Link { parent, .. } => Some(*parent),
+            Op::Clone { src, .. } => Some(*src),
+            Op::SetAttr { ino, .. }
+            | Op::CommitStripes { ino, .. }
+            | Op::WalStart { ino, .. }
+            | Op::UpdatePlacement { ino, .. }
+            | Op::Snapshot { ino, .. }
+            | Op::DeleteSnapshot { ino, .. }
+            | Op::Rollback { ino, .. }
+            | Op::SegInit { ino }
+            | Op::EpochStart { ino, .. }
+            | Op::MapCheckpoint { ino, .. }
+            | Op::UpdateEpochPlacement { ino, .. }
+            | Op::EpochFree { ino, .. }
+            | Op::SegSnapshot { ino, .. }
+            | Op::SegSnapshotDelete { ino, .. }
+            | Op::UpdateWalPlacement { ino, .. }
+            | Op::SetAttrs { ino, .. }
+            | Op::SetXattr { ino, .. }
+            | Op::RemoveXattr { ino, .. }
+            | Op::Reap { ino }
+            | Op::SetReduce { ino, .. }
+            | Op::LeaseFence { ino, .. }
+            | Op::SetVolumeKeys { ino, .. }
+            | Op::TierPolicySet { ino, .. }
+            | Op::SetRemoteBase { ino, .. } => Some(*ino),
+            _ => None,
+        }
+    }
 }
 
 fn in_set(m: &BTreeMap<u32, Buckets>, ino: u64) -> bool {

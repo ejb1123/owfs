@@ -361,6 +361,95 @@ async fn backup_segment_volume_full_incremental_restore_prune() {
     assert!(store.prune(0).await.is_err());
 }
 
+/// An encrypted volume's push is sealed: chunk names are keyed ids (not
+/// SHA-256 of the plaintext), bodies are ciphertext, the manifest carries
+/// the wrapped keys; incremental pushes still dedup; restore needs the keys
+/// and refuses a corrupted or swapped chunk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_of_encrypted_volume_is_sealed() {
+    use owfs_client::crypt::BackupSeal;
+    use owfs_crypt::zeroize::Zeroizing;
+    use sha2::Digest;
+    let key = |seed: u8| Zeroizing::new((0..64u8).map(|i| i.wrapping_mul(7) ^ seed).collect::<Vec<u8>>());
+    let seal = BackupSeal(owfs_crypt::VolumeCipher::new(owfs_crypt::FORMAT, [(1u8, key(0x5a))]).unwrap());
+    let wrong = BackupSeal(owfs_crypt::VolumeCipher::new(owfs_crypt::FORMAT, [(1u8, key(0x33))]).unwrap());
+    let crypt = owfs_meta::fs::VolCrypt {
+        fmt: owfs_crypt::FORMAT,
+        cipher: owfs_crypt::CIPHER.into(),
+        keys: vec![owfs_meta::fs::VolKey { gen: 1, provider: "file".into(), kek: "k".into(), wrapped: "d3JhcHBlZA==".into() }],
+    };
+    let c = Cluster::start().await;
+    let store = Store::new(c.s3(), "c1/");
+    let size: u64 = 16 << 20; // 4 backup chunks
+    let ino = c.seg_volume("e", size).await;
+    let sealing = backup::Sealing { crypt: crypt.clone(), ino, seal: seal.clone() };
+    let mut image = vec![0u8; size as usize];
+    let mut w = c.open_seg(ino, true).await;
+    for i in 0..3u64 {
+        let off = i * (4 << 20) + 777;
+        let d = pattern(1 << 20, 40 + i);
+        w.write(off, &d).await.unwrap();
+        image[off as usize..off as usize + d.len()].copy_from_slice(&d);
+    }
+    w.snapshot("s1").await.unwrap();
+    let src = SegSource(SegVolume::open_snapshot(c.meta(), c.data().await, ino, "s1").await.unwrap());
+    let (m1, st) = backup::push_sealed(&store, &src, "e", "s1", 0, "segments", None, None, Some(&sealing)).await.unwrap();
+    assert_eq!((m1.chunks.len(), st.uploaded), (3, 3 * backup::CHUNK));
+    assert_eq!((m1.crypt.as_ref(), m1.crypt_ino), (Some(&crypt), ino), "manifest carries the wrapped keys");
+    let loaded = store.load("e", &m1.id).await.unwrap();
+    assert_eq!(loaded, m1, "crypt survives the round trip");
+    // Nothing in the bucket names or holds the plaintext.
+    let needle = &pattern(1 << 20, 40)[1000..1064];
+    for (i, h) in &m1.chunks {
+        assert!(BackupSeal::is_sealed_id(h), "{h}");
+        let plain = &image[(*i * backup::CHUNK) as usize..((*i + 1) * backup::CHUNK) as usize];
+        assert_ne!(*h, owfs_s3::sigv4::hex(&sha2::Sha256::digest(plain)), "not the plaintext hash");
+    }
+    for k in c.objects("c1/backup/v1/chunks/") {
+        let body = c.s3srv.object("bkt", &k).unwrap();
+        assert!(!body.windows(needle.len()).any(|x| x == needle), "plaintext in {k}");
+    }
+
+    // Incremental: one chunk changes, one upload; a plaintext push can't
+    // use a sealed parent.
+    w.write((8 << 20) + 5, &pattern(2000, 99)).await.unwrap();
+    image[(8 << 20) + 5..(8 << 20) + 2005].copy_from_slice(&pattern(2000, 99));
+    w.snapshot("s2").await.unwrap();
+    let src = SegSource(SegVolume::open_snapshot(c.meta(), c.data().await, ino, "s2").await.unwrap());
+    let (m2, st) = backup::push_sealed(&store, &src, "e", "s2", 0, "segments", Some(&m1), None, Some(&sealing)).await.unwrap();
+    assert_eq!(st.uploaded, backup::CHUNK, "{st:?}");
+    assert!(backup::push(&store, &src, "e", "s2", 0, "segments", Some(&m1), None).await.unwrap_err().to_string().contains("encrypted"));
+
+    // Restore: needs the keys, the right ones; then byte-exact.
+    let r = c.seg_volume("er", size).await;
+    let sink = SegSink(c.open_seg(r, true).await);
+    assert!(backup::restore(&store, &m2, &sink).await.unwrap_err().to_string().contains("encrypted"));
+    assert!(backup::restore_sealed(&store, &m2, &sink, Some(&wrong)).await.is_err(), "another volume's keys");
+    backup::restore_sealed(&store, &m2, &sink, Some(&seal)).await.unwrap();
+    sink.0.flush().await.unwrap();
+    assert_eq!(c.open_seg(r, false).await.read(0, size).await.unwrap(), image);
+
+    // A chunk with flipped bytes, or another valid chunk stored under its
+    // name, is refused.
+    let (h0, h1) = (&m2.chunks[0].1, &m2.chunks[1].1);
+    let key0 = format!("c1/backup/v1/chunks/{}/{h0}", &h0[..2]);
+    let good = c.s3srv.object("bkt", &key0).unwrap();
+    let mut flipped = good.clone();
+    flipped[100] ^= 1;
+    for bad in [flipped, c.s3srv.object("bkt", &format!("c1/backup/v1/chunks/{}/{h1}", &h1[..2])).unwrap()] {
+        c.s3srv.set_object("bkt", &key0, bad);
+        let r = c.seg_volume(&format!("bad{}", rand_suffix()), size).await;
+        assert!(backup::restore_sealed(&store, &m2, &SegSink(c.open_seg(r, true).await), Some(&seal)).await.is_err());
+    }
+    c.s3srv.set_object("bkt", &key0, good);
+}
+
+fn rand_suffix() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Stripe volumes: the incremental diff comes from the snapshot maps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backup_stripe_volume_incremental() {

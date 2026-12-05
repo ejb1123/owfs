@@ -13,6 +13,7 @@ owfs-core.workspace = true
 owfs-metrics = { path = "../owfs-metrics" }
 owfs-blockio = { path = "../owfs-blockio" }
 owfs-spdk = { path = "../owfs-spdk" }
+owfs-fault = { path = "../owfs-fault" }
 thiserror.workspace = true
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }

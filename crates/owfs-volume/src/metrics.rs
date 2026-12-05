@@ -3,7 +3,7 @@
 //! the write lease. Series are labelled `volume`; they live in
 //! `owfs_metrics::global()`, so `owfs_metrics::serve` exports them.
 
-use owfs_metrics::{Counter, Family, Gauge, Histogram, Timer};
+use owfs_metrics::{Counter, Family, Gauge, Histogram, Timer, UpDown};
 use std::sync::{Arc, OnceLock};
 
 /// Volume I/O ops as the front ends see them.
@@ -28,7 +28,7 @@ struct OpStats {
 #[derive(Default)]
 pub struct VolumeStats {
     ops: [OpStats; 4],
-    inflight: Gauge,
+    inflight: UpDown,
     pub(crate) lease_held: Gauge,
     /// Reader sessions (READER_STALE_MAX rule): refreshes that failed,
     /// reads refused as too stale, and when the last refresh succeeded

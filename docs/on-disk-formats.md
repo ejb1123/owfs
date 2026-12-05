@@ -196,8 +196,13 @@ plaintext one; `EpochFree` drops the entry). Only the data slots of data
 segments are encrypted: family `(ino, SEG_STRIPE | epoch, version = segment)`,
 block = slot number within the segment. Summaries and map/checkpoint
 segments stay plaintext, so replay, repair and fsck need no keys.
-Encrypted volumes write no integrity tags for now (they'd be CRCs of
-plaintext in a plaintext summary).
+Integrity tags (`FEAT_TAGS`) of an encrypted segment are stored masked:
+`crc32c(plain 4K) ^ VolumeCipher::tag_mask(gen, family, tag index)` with the
+epoch's key generation and the segment's family (an AES PRF under the
+generation's tag key; a one-time pad, as a segment's place is written once).
+No flag: an epoch with a key generation has masked tags. A CRC of plaintext
+in a plaintext summary would let anyone holding the shards confirm guesses
+of block contents. Keyless tools (fsck, rebuild, tiering) don't check tags.
 
 ## Segment-log volumes (client → chunk servers)
 

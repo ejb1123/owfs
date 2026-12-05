@@ -421,6 +421,7 @@ type N = State<Arc<MetaNode>>;
 /// The whole server: the root group's routes at the bare paths, every
 /// group's routes under `/g/{g}/`, and the node-level admin routes.
 pub fn node_router(node: Arc<MetaNode>) -> Router {
+    crate::metrics::register_node(&node); // the other groups' series in /metrics
     let admin = Router::new()
         .route(
             "/shard/move",

@@ -106,7 +106,7 @@ status, live migration (write lease handover). Easiest install: the `.deb`s belo
 
 ```sh
 cargo build --release && packaging/build-deb.sh
-apt install ./target/debian/owfs_*.deb            # every node
+apt install ./target/debian/owfs-storage_*.deb            # every node
 apt install ./target/debian/libpve-storage-owfs-perl_*.deb   # Proxmox nodes
 head -c 32 /dev/urandom | base64 > /etc/owfs/token  # once per cluster; copy to all nodes
 ```
