@@ -444,6 +444,12 @@ enum FsckCmd {
     /// holes (zeros) in the files that still use them, so reads stop
     /// failing. Run with the cluster up; files in use are skipped.
     MarkLost { file: std::path::PathBuf },
+    /// Online, read-only: count stripes, segments and write-ahead-log
+    /// records that are fully protected, degraded, or unreadable (fewer
+    /// than k shards on Up nodes), from metadata and every Up chunk
+    /// server's inventory. Run after a scrub (it drops corrupt chunks).
+    /// Exits 2 if anything is unreadable.
+    Online,
 }
 
 #[derive(Subcommand)]
@@ -985,6 +991,35 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             for s in &lost.segments {
                 println!("{} segment {}/{}: lost (segment volumes: restore from a backup)", s.path, s.epoch, s.seg);
             }
+            for r in &lost.file_runs {
+                println!(
+                    "{} blocks {}..{}: lost (file log #{} segment {}/{}); left as is: rewrite or delete the file, or restore it from a backup",
+                    r.path,
+                    r.blk,
+                    r.blk + r.len as u64,
+                    r.log,
+                    r.epoch,
+                    r.seg
+                );
+            }
+        }
+        return Ok(());
+    }
+    if let Cmd::Fsck(FsckCmd::Online) = &cli.cmd {
+        let r = nodeadmin::online_check(&meta).await?;
+        if cli.json {
+            println!("{}", serde_json::to_string(&r).unwrap());
+        } else {
+            println!("nodes scanned: {:?}{}", r.scanned, if r.unreachable.is_empty() { String::new() } else { format!(", UNREACHABLE: {:?} (counted as missing)", r.unreachable) });
+            println!("stripes:     {:>10} total, {:>8} degraded, {:>6} unreadable", r.stripes, r.stripes_degraded, r.stripes_unreadable);
+            println!("segments:    {:>10} total, {:>8} degraded, {:>6} unreadable", r.segments, r.segments_degraded, r.segments_unreadable);
+            println!("wal records: {:>10} total, {:>8} degraded, {:>6} unreadable", r.wal_records, r.wal_records_degraded, r.wal_records_unreadable);
+            for e in &r.examples {
+                println!("UNREADABLE {e}");
+            }
+        }
+        if r.unreadable() > 0 {
+            std::process::exit(2);
         }
         return Ok(());
     }

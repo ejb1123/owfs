@@ -317,3 +317,53 @@ async fn drain_takes_the_lease_from_an_active_writer() {
     assert_eq!(got, [block(1), block(2), block(3)].concat());
     r.close().await;
 }
+
+/// `owfsctl fsck online`: clean on a healthy cluster; a dead node makes
+/// groups degraded but readable; losing more shards than parity makes a
+/// stripe and a segment unreadable, and the check names them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn online_check_counts_degraded_and_unreadable() {
+    use owfs_core::{ChunkId, StripeId};
+    use owfs_volume::nodeadmin::online_check;
+    let mut c = Cluster::start(8).await;
+    let meta = c.meta();
+    let f = c.write_file("f", &sample(600_000, 11)).await;
+    let sv = meta.create(ROOT, "segvol", 0o600).await.unwrap().inode.unwrap().ino;
+    meta.seg_init(sv).await.unwrap();
+    meta.setattr(owfs_meta::SetAttrReq { ino: sv, size: Some(8 << 20), ..Default::default() }).await.unwrap();
+    let mut w = c.segvol(sv, true).await;
+    w.write(0, &sample(1 << 20, 12)).await.unwrap();
+    w.flush().await.unwrap();
+    w.checkpoint().await.unwrap();
+    drop(w);
+
+    let r = online_check(&meta).await.unwrap();
+    assert!(r.stripes > 0 && r.segments > 0, "{r:?}");
+    assert_eq!((r.degraded(), r.unreadable(), r.unreachable.len()), (0, 0, 0), "healthy: {r:?}");
+
+    // One node dies (metadata still says Up): degraded, all readable.
+    let (_, loc) = meta.stripes(f).await.unwrap().into_iter().next().unwrap();
+    let dead = loc.nodes[0];
+    c.kill(dead as usize).await;
+    let r = online_check(&meta).await.unwrap();
+    assert_eq!(r.unreachable, vec![dead], "{r:?}");
+    assert!(r.stripes_degraded > 0 && r.unreadable() == 0, "one node down: {r:?}");
+
+    // Two more shards of that stripe gone: 3 of 6 left, 4+2 needs 4.
+    let dc = data_client(&meta.config().await.unwrap()).unwrap();
+    for i in [1usize, 2] {
+        let ch = ChunkId { stripe: StripeId { inode: loc.ino, stripe: 0 }, version: loc.version, index: i as u8 };
+        dc.delete_shard(loc.nodes[i], &ch).await;
+    }
+    // Three shards of one segment gone from live nodes.
+    let (epoch, nodes) = meta.inode(sv).await.unwrap().seg.unwrap().epochs[0].clone();
+    let live: Vec<usize> = (0..nodes.len()).filter(|&i| nodes[i] != dead).take(3).collect();
+    for &i in &live {
+        let ch = ChunkId { stripe: StripeId { inode: sv, stripe: owfs_meta::fs::SEG_STRIPE | epoch }, version: 1, index: i as u8 };
+        dc.delete_shard(nodes[i], &ch).await;
+    }
+    let r = online_check(&meta).await.unwrap();
+    assert_eq!((r.stripes_unreadable, r.segments_unreadable), (1, 1), "{r:?}");
+    assert!(r.examples.iter().any(|e| e.starts_with(&format!("stripe {}/0 ", loc.ino))), "{:?}", r.examples);
+    assert!(r.examples.iter().any(|e| e.starts_with(&format!("segment {sv} epoch {epoch} #1:"))), "{:?}", r.examples);
+}

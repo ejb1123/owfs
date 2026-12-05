@@ -1603,11 +1603,15 @@ impl Fs {
         .with_usage()
     }
 
-    /// Rebuild the derived usage counters from the inodes.
+    /// Rebuild the derived usage counters from the inodes. File logs are
+    /// hidden and never charged (`FlogCreate` has no `usage_keys`), so
+    /// they're skipped here too, or a restored replica would disagree with
+    /// one that applied the log.
     fn with_usage(mut self) -> Self {
         self.tenancy.usage.clear();
-        for i in self.inodes.values() {
-            self.tenancy.account(i.ino, None, Some(acct(i)));
+        let inodes: Vec<(u64, (bool, u64))> = self.inodes.values().filter(|i| !self.is_flog(i.ino)).map(|i| (i.ino, acct(i))).collect();
+        for (ino, a) in inodes {
+            self.tenancy.account(ino, None, Some(a));
         }
         self
     }

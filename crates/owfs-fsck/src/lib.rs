@@ -457,7 +457,18 @@ impl Check<'_> {
     }
 
     async fn check_segments(&mut self) {
+        // Packed files' runs per file-log segment: (log, epoch, seg) ->
+        // (file, first block, blocks). A file log's segments are only data
+        // through these; a lost one is reported against its files.
+        let mut file_runs: HashMap<(u64, u64, u64), Vec<(u64, u64, u32)>> = HashMap::new();
+        let packed: Vec<u64> = self.fs.inodes().iter().map(|i| i.ino).filter(|&i| self.fs.is_packed(i)).collect();
+        for f in packed {
+            for (blk, e) in self.fs.file_map(f).unwrap_or_default() {
+                file_runs.entry((e.log, e.epoch, e.seg)).or_default().push((f, blk, e.len));
+            }
+        }
         for (ino, seg) in self.fs.seglogs() {
+            let is_flog = self.fs.is_flog(ino);
             let path = self.fs.path_of(ino);
             let Some(l) = self.fs.get(ino).ok().and_then(|i| i.layout) else { continue };
             let (k, m) = (l.data as usize, l.parity as usize);
@@ -476,7 +487,9 @@ impl Check<'_> {
                     .map(|k| k.2)
                     .max()
                     .unwrap_or(0);
-                let last = sealed.unwrap_or(held_max);
+                // A file log's runs may point past what any device holds.
+                let used_max = file_runs.keys().filter(|k| k.0 == ino && k.1 == *epoch).map(|k| k.2).max().unwrap_or(0);
+                let last = sealed.unwrap_or(held_max.max(used_max));
                 let mut tail_from: Option<u64> = None;
                 for s in 1..=last {
                     self.report.segments_checked += 1;
@@ -493,6 +506,13 @@ impl Check<'_> {
                         shards[i] = self.read(n, (ino, sid, s, i as u8)).await;
                     }
                     let Some(img) = owfs_client::seglog::decode_segment_offline(ino, k, m, *epoch, s, shards.clone()) else {
+                        if is_flog {
+                            // Committed runs point here (sealed or not: a
+                            // FileWrite commits after its segment is durable).
+                            let users = file_runs.get(&(ino, *epoch, s)).cloned().unwrap_or_default();
+                            self.file_log_loss(ino, *epoch, s, unknown, &users);
+                            continue;
+                        }
                         if sealed.is_some() {
                             if unknown > 0 {
                                 self.report.add("unverified", true, format!("{path}: segment {epoch}/{s} doesn't decode from the devices given ({unknown} shards on unchecked nodes)"));
@@ -575,6 +595,27 @@ impl Check<'_> {
                 for (e, n) in dangling {
                     self.report.add("checkpoint", true, format!("{path}: {what} map points {n} extents into epoch {e}, which no longer exists"));
                 }
+            }
+        }
+    }
+
+    /// A file-log segment that doesn't decode: lost data for every packed
+    /// file with blocks in it; garbage (a note) if none has.
+    fn file_log_loss(&mut self, log: u64, epoch: u64, seg: u64, unknown: usize, users: &[(u64, u64, u32)]) {
+        if users.is_empty() {
+            if unknown == 0 {
+                self.report.add("segment", false, format!("file log #{log}: segment {epoch}/{seg} doesn't decode; no file uses it (garbage)"));
+            }
+            return;
+        }
+        for &(f, blk, len) in users {
+            let path = self.fs.path_of(f);
+            let at = format!("blocks {blk}..{} in file log #{log} segment {epoch}/{seg}", blk + len as u64);
+            if unknown > 0 {
+                self.report.add("unverified", true, format!("{path}: {at} don't decode from the devices given ({unknown} shards on unchecked nodes)"));
+            } else {
+                self.report.add("lost", true, format!("{path}: {at} don't decode"));
+                self.report.lost.file_runs.push(owfs_meta::offline::LostFileRun { ino: f, path: path.clone(), blk, len, log, epoch, seg });
             }
         }
     }
