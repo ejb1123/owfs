@@ -163,6 +163,34 @@ pub struct Client {
     /// Data-path handshake token, if not the cluster token (a tenant's
     /// refreshed capability; see `MetaClient::capability_source`).
     wire_token: Arc<RwLock<Option<owfs_wire::TokenSource>>>,
+    /// Nodes whose stripe shard puts straggled recently, and since when:
+    /// placed last for `SLOW_AVOID` (see `write_stripe_once`).
+    slow: Arc<std::sync::Mutex<HashMap<u32, std::time::Instant>>>,
+}
+
+/// Least time a stripe write waits for its remaining shards once k + 1 are
+/// durable (see `straggler_grace`).
+const GRACE_FLOOR: Duration = Duration::from_millis(5);
+/// A shard put still out this long after its stripe write started marks
+/// its node slow.
+const STRAGGLER_SUSPECT: Duration = Duration::from_millis(500);
+/// How long a slow node is placed after every other Up node.
+const SLOW_AVOID: Duration = Duration::from_secs(30);
+
+/// How long a stripe write waits for the rest of its shards after k + 1
+/// landed `to_quorum` after the start: twice that, at least `GRACE_FLOOR`
+/// (as seglog's segment writes do). A busy node usually finishes within it;
+/// a silent one no longer holds the write for the whole put timeout.
+fn straggler_grace(to_quorum: Duration) -> Duration {
+    (to_quorum * 2).max(GRACE_FLOOR)
+}
+
+/// A shard put that owns everything it needs, so a straggler can outlive
+/// the write that started it.
+async fn put_owned(w: Option<Arc<owfs_wire::WireClient>>, load: Arc<load::LoadTable>, node: u32, c: ChunkId, data: Vec<u8>) -> bool {
+    let Some(w) = w else { return false };
+    let _busy = load.start_write(node);
+    matches!(w.put(&c, data).await, Ok(owfs_wire::Status::Ok))
 }
 
 impl Client {
@@ -198,6 +226,7 @@ impl Client {
             mismatches: Arc::default(),
             ciphers: Arc::default(),
             wire_token: Arc::default(),
+            slow: Arc::default(),
             tier: Arc::default(),
         })
     }
@@ -333,7 +362,18 @@ impl Client {
         .into_iter()
         .map(|n| n.0)
         .collect();
-        let (up, down): (Vec<u32>, Vec<u32>) = ranked.into_iter().partition(|id| t.state[id] == NodeState::Up);
+        let (mut up, down): (Vec<u32>, Vec<u32>) = ranked.into_iter().partition(|id| t.state[id] == NodeState::Up);
+        // Nodes that straggled lately go last among the Up ones (still
+        // used when needed: never fewer candidates).
+        {
+            let mut slow = self.slow.lock().unwrap();
+            if !slow.is_empty() {
+                slow.retain(|_, since| since.elapsed() < SLOW_AVOID);
+                let (fast, lagging): (Vec<u32>, Vec<u32>) = up.iter().partition(|n| !slow.contains_key(n));
+                up = fast;
+                up.extend(lagging);
+            }
+        }
         let mut out = spread_domains(&up, |n| t.domain_key(n));
         out.extend(spread_domains(&down, |n| t.domain_key(n)));
         out
@@ -505,6 +545,13 @@ impl Client {
     /// A shard whose preferred node fails goes to the next candidate, so
     /// writes stay fully protected whenever enough nodes are alive.
     ///
+    /// Once k + 1 shards are durable the rest get `straggler_grace`, not the
+    /// whole put timeout: a put still out then is recorded at its node and
+    /// finishes in the background (if it fails, scrub or repair rebuilds
+    /// the shard from the k + 1 or more that landed), and its node is placed
+    /// last for `SLOW_AVOID`. Never with fewer than k + 1 durable, nor below
+    /// the write quorum counting those stragglers.
+    ///
     /// Below the quorum it retries with a backoff for up to
     /// `write_patience()` (default 60 s): a chunk server restarting during a
     /// rolling upgrade stalls writes briefly instead of failing them.
@@ -545,31 +592,55 @@ impl Client {
 
         // First round, in parallel: shard i -> i-th candidate (each shard
         // moves into its put; a fallback re-encodes, which is rare).
+        let start = std::time::Instant::now();
         let mut puts: FuturesUnordered<_> = shards
             .into_iter()
             .enumerate()
             .filter_map(|(i, shard)| cands.get(i).map(|&n| (i, n, shard)))
-            .map(|(i, node, shard)| async move {
+            .map(|(i, node, shard)| {
                 let c = ChunkId { stripe: sid, version, index: i as u8 };
-                (i, node, self.put_shard(node, &c, shard).await)
+                let put = put_owned(self.wire(node), self.load.clone(), node, c, shard);
+                async move { (i, node, put.await) }
             })
             .collect();
+        let quorum = (self.layout.data_shards() + 1).min(width);
+        // First-round puts not answered yet, as (shard, node).
+        let mut out: Vec<(usize, u32)> = (0..width.min(cands.len())).map(|i| (i, cands[i])).collect();
         let mut failed = Vec::new();
-        // Wait for *all* PUTs: returning early would cancel stragglers.
-        while let Some((i, node, ok)) = puts.next().await {
+        // Once k + 1 shards are durable the rest get a grace period, not the
+        // whole put timeout (W4: a silent node held every write 10 s).
+        let mut landed = 0;
+        let mut deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let next = match deadline {
+                None => puts.next().await,
+                Some(d) => match tokio::time::timeout_at(d, puts.next()).await {
+                    Ok(n) => n,
+                    Err(_) => break,
+                },
+            };
+            let Some((i, node, ok)) = next else { break };
+            out.retain(|&(j, _)| j != i);
             if ok {
                 placement[i] = node;
+                landed += 1;
+                if landed == quorum {
+                    deadline = Some(tokio::time::Instant::now() + straggler_grace(start.elapsed()));
+                }
             } else {
                 failed.push(i);
             }
         }
-        drop(puts);
         failed.extend(cands.len()..width); // not enough candidates at all
 
         // Fallbacks: retry each failed shard on the remaining candidates.
         let mut next = width.min(cands.len());
-        let shards = if failed.is_empty() { Vec::new() } else { self.encode(inode, stripe, version, bytes)? };
+        let mut fallback_shards = None;
         for i in failed {
+            if fallback_shards.is_none() {
+                fallback_shards = Some(self.encode(inode, stripe, version, bytes)?);
+            }
+            let shards = fallback_shards.as_ref().unwrap();
             while next < cands.len() {
                 let node = cands[next];
                 next += 1;
@@ -577,6 +648,76 @@ impl Client {
                 if self.put_shard(node, &c, shards[i].clone()).await {
                     placement[i] = node;
                     break;
+                }
+            }
+        }
+
+        // Stragglers: still out after the grace.
+        if !puts.is_empty() {
+            let durable = placement.iter().filter(|&&n| n != NO_NODE).count();
+            if durable >= quorum && durable + puts.len() >= self.quorum.required(&self.layout) {
+                // Recorded where they're going and left to finish. One that
+                // lands leaves the stripe whole; one that fails leaves a
+                // shard missing that scrub (node Up) or repair (node Down)
+                // rebuilds, from k + 1 or more durable ones. Either way, a
+                // node that fails or is still out after STRAGGLER_SUSPECT
+                // is placed last for a while, so later writes go around it.
+                let mut waiting = out;
+                for &(i, node) in &waiting {
+                    placement[i] = node;
+                }
+                tracing::debug!(inode, stripe, stragglers = ?waiting, durable, "stripe at k + 1; not waiting for the stragglers");
+                let slow = self.slow.clone();
+                let suspect_at = tokio::time::Instant::from_std(start) + STRAGGLER_SUSPECT;
+                tokio::spawn(async move {
+                    let mut pending = puts;
+                    let mut suspected = false;
+                    loop {
+                        let next = if suspected {
+                            pending.next().await
+                        } else {
+                            match tokio::time::timeout_at(suspect_at, pending.next()).await {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    suspected = true;
+                                    let mut s = slow.lock().unwrap();
+                                    for &(_, node) in &waiting {
+                                        s.insert(node, std::time::Instant::now());
+                                    }
+                                    continue;
+                                }
+                            }
+                        };
+                        let Some((i, node, ok)) = next else { break };
+                        waiting.retain(|&(j, _)| j != i);
+                        if ok {
+                            slow.lock().unwrap().remove(&node);
+                        } else {
+                            tracing::warn!(inode, stripe, version, shard = i, node, "straggling stripe shard put failed; scrub/repair rebuilds it");
+                            slow.lock().unwrap().insert(node, std::time::Instant::now());
+                        }
+                    }
+                });
+            } else {
+                // Not enough without them: wait them out as before.
+                while let Some((i, node, ok)) = puts.next().await {
+                    if ok {
+                        placement[i] = node;
+                        continue;
+                    }
+                    if fallback_shards.is_none() {
+                        fallback_shards = Some(self.encode(inode, stripe, version, bytes)?);
+                    }
+                    let shards = fallback_shards.as_ref().unwrap();
+                    while next < cands.len() {
+                        let node = cands[next];
+                        next += 1;
+                        let c = ChunkId { stripe: sid, version, index: i as u8 };
+                        if self.put_shard(node, &c, shards[i].clone()).await {
+                            placement[i] = node;
+                            break;
+                        }
+                    }
                 }
             }
         }

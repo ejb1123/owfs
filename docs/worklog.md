@@ -1184,3 +1184,21 @@ when is unchanged. Test `seglog::purge_runs_without_the_volume`: each due
 epoch is handed out once, I/O continues on the volume while the deletes
 run on another task, the space comes back, and live and replayed data
 match.
+
+**Stripes: stripe writes return at k + 1 (W4: a silent node held every
+stripe write for the 10 s put timeout).** `write_stripe_once` joined every
+shard put. Now, as seglog's `put_segment` does: once k + 1 shards are
+durable the rest get `straggler_grace` (2× the time to k + 1, 5 ms floor).
+A put that fails fast is still re-placed on another candidate before
+returning. One still out after the grace is recorded at its node and
+finishes in the background; if it fails, the shard is missing and scrub
+(node Up) or repair (node Down) rebuilds it from the k + 1 or more that
+landed. Puts own their wire client now (`put_owned`), so a straggler can
+outlive the write. A node that fails a put, or is still out 500 ms after the
+write started, goes to the back of `candidates()` for 30 s (still used when
+needed), so later stripes go around it. Never returns with fewer than k + 1
+durable, nor below the write quorum counting the stragglers. Tests
+`straggler::stripe_write_does_not_wait_out_a_silent_node` (7 nodes, one
+behind a proxy that goes silent: the write returns in < 2 s with the
+straggler recorded, reads back without waiting, later writes skip the node;
+took 10.0 s with the old wait) and `healthy_stripe_writes_land_every_shard`.
