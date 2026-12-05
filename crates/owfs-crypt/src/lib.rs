@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(a, c.content_id(2, b"same data").unwrap(), "deterministic");
         assert_ne!(a, c.content_id(2, b"other data").unwrap());
         assert_ne!(a, c.content_id(1, b"same data").unwrap(), "per generation");
-        assert_ne!(&a[..], &ring::digest::digest(&ring::digest::SHA256, b"same data").as_ref()[..], "not a plain hash");
+        assert_ne!(&a[..], ring::digest::digest(&ring::digest::SHA256, b"same data").as_ref(), "not a plain hash");
         assert!(matches!(d.content_id(2, b"x"), Err(CryptError::NoKey(2))));
     }
 
