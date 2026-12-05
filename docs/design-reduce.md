@@ -367,6 +367,7 @@ What it says:
   so most blocks dedup into earlier segments and a 64k read scatters).
 - **Sync writes (FUA qd1)** add ~40 µs at p50 (206 → 245 µs), the hop
   to the blocking pool that builds the segment. At qd32 the hop is hidden.
+  (Since 2026-12-05 small cuts are built inline: see step 4 below.)
 
 **Grouped unit reads (543f599).** Neighbouring compressed units of one
 segment are now fetched with one ranged read of the slots they span (up to
@@ -389,7 +390,9 @@ Next steps, in order:
    reads hit the same unit once.
 3. Smaller units (`--unit 2` or 4) for volumes dominated by random 4k
    reads: worse ratio (see the codec table), cheaper reads.
-4. Build small segments inline instead of in spawn_blocking (FUA qd1).
+4. ~~Build small segments inline instead of in spawn_blocking (FUA qd1)~~
+   (done 2026-12-05: cuts under 64 KiB are built inline; 4k FUA qd1 with
+   lz4 +10-11% IOPS, p50 −25 µs; decisions.md).
 
 ## Plan
 

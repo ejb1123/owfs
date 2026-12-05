@@ -42,8 +42,53 @@ pub fn engine(spec: &Spec, opts: IoOptions) -> io::Result<IoEngine> {
     }
 }
 
+/// Admin commands on the controller behind an `spdk:` spec, for drive
+/// health (SMART and error log) while the drive is owned by SPDK and the
+/// kernel's /dev/nvmeX is gone. Shares the controller the I/O engine
+/// attached (one attach per controller and namespace in the process).
+/// Available in every build; without the `spdk` feature `open` returns
+/// `Unsupported`.
+pub struct Admin {
+    #[cfg(feature = "spdk")]
+    dev: std::sync::Arc<SpdkDevice>,
+}
+
+impl Admin {
+    pub fn open(spec: &Spec) -> io::Result<Self> {
+        #[cfg(feature = "spdk")]
+        {
+            Ok(Self { dev: driver::open(spec)? })
+        }
+        #[cfg(not(feature = "spdk"))]
+        {
+            Err(io::Error::new(io::ErrorKind::Unsupported, format!("{spec}: this owfs was built without SPDK support")))
+        }
+    }
+
+    /// NVMe Get Log Page `lid`, `len` bytes (see `SpdkDevice::log_page`).
+    /// Blocks up to 5 s.
+    pub fn log_page(&self, lid: u8, len: usize) -> io::Result<Vec<u8>> {
+        #[cfg(feature = "spdk")]
+        {
+            self.dev.log_page(lid, len)
+        }
+        #[cfg(not(feature = "spdk"))]
+        {
+            let _ = (lid, len);
+            unreachable!("Admin can't be built without the spdk feature")
+        }
+    }
+}
+
 #[cfg(all(test, not(feature = "spdk")))]
 mod tests {
+    #[test]
+    fn admin_without_feature_is_unsupported() {
+        let s = super::Spec::parse("spdk:trtype=PCIe,traddr=0000:01:00.0").unwrap();
+        let e = super::Admin::open(&s).err().unwrap();
+        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+    }
+
     #[test]
     fn engine_without_feature_is_unsupported() {
         let s = super::Spec::parse("spdk:trtype=PCIe,traddr=0000:01:00.0").unwrap();

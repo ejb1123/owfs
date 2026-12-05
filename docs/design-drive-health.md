@@ -75,7 +75,8 @@ Every 60 s (configurable) for NVMe drives:
 `GET /drive/health` returns the latest values + counters; metrics
 (`owfs_drive_*`, observe's crate) export the same; changes become events.
 No SMART for image files or devices without the ioctl: fields are absent,
-never invented.
+never invented. Drives owned by SPDK (`--device spdk:...`, no /dev/nvmeX)
+get the same pages from SPDK's admin queue (`SpdkAdmin`, docs/design-spdk.md).
 
 Client-side signals (readpath W1/W2): checksum mismatches attributed to a
 node, and how often reads hedge away from it. Clients report mismatches to
