@@ -27,6 +27,9 @@ use std::sync::Arc;
 pub struct FlogCreateReq {
     #[serde(default)]
     pub fs: u32,
+    /// An encrypted log (`LEVEL_FILE_CRYPT`).
+    #[serde(default)]
+    pub crypt: Option<crate::fs::VolCrypt>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,9 +57,9 @@ pub struct FileRelocateReq {
 
 impl MetaService {
     /// A new file log in filesystem `fs`, with the filesystem's layout.
-    pub async fn flog_create(&self, fs: u32) -> Result<Mutated, MetaError> {
+    pub async fn flog_create(&self, fs: u32, crypt: Option<crate::fs::VolCrypt>) -> Result<Mutated, MetaError> {
         let layout = self.fs_layout(fs_root(fs)).await;
-        self.mutate(|_| Op::FlogCreate { ino: ALLOCATE, layout, fs }).await
+        self.mutate(move |_| Op::FlogCreate { ino: ALLOCATE, layout, fs, crypt }).await
     }
 
     pub async fn flogs(&self, fs: u32) -> Result<Vec<u64>, MetaError> {
@@ -100,7 +103,7 @@ pub(crate) fn routes() -> Router<Arc<MetaService>> {
             "/flog/create",
             post(|State(s): Svc, c: Caller, Json(r): Json<FlogCreateReq>| async move {
                 s.allow(&c, Write(fs_root(r.fs))).await?;
-                s.flog_create(r.fs).await.map(Json)
+                s.flog_create(r.fs, r.crypt).await.map(Json)
             }),
         )
         .route(

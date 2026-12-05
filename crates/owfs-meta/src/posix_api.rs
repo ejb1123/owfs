@@ -36,6 +36,9 @@ pub enum PosixReq {
         rdev: u64,
         #[serde(default)]
         target: Option<String>,
+        /// A new regular file's encryption (`LEVEL_FILE_CRYPT`).
+        #[serde(default)]
+        crypt: Option<crate::fs::VolCrypt>,
     },
     Link { ino: u64, parent: u64, name: String },
     SetAttrs {
@@ -108,7 +111,7 @@ impl MetaService {
             })
         };
         self.mutate(move |now| match req {
-            PosixReq::MkNode { parent, name, kind, mode, umask, uid, gid, rdev, target } => Op::MkNode {
+            PosixReq::MkNode { parent, name, kind, mode, umask, uid, gid, rdev, target, crypt } => Op::MkNode {
                 parent,
                 name,
                 ino: ALLOCATE,
@@ -121,6 +124,7 @@ impl MetaService {
                 target,
                 now,
                 layout: (kind == Kind::File).then_some(layout),
+                crypt,
             },
             PosixReq::Link { ino, parent, name } => Op::Link { ino, parent, name, now },
             PosixReq::SetAttrs { ino, mode, uid, gid, size, atime, mtime } => {
@@ -197,6 +201,7 @@ mod tests {
             gid: 1000,
             rdev: 0,
             target: (kind == Kind::Symlink).then(|| "/x".into()),
+            crypt: None,
         };
         // A new cluster starts at the newest level.
         assert!(svc.fs_level().await >= LEVEL_POSIX);

@@ -459,8 +459,9 @@ impl MetaClient {
     // ------------------------------------------------ file logs (P3)
 
     /// A new file log in filesystem `fs`.
-    pub async fn flog_create(&self, fs: u32) -> Result<Mutated, ClientError> {
-        self.post("/flog/create", &owfs_meta::files_api::FlogCreateReq { fs }).await
+    /// `crypt`: an encrypted log (`LEVEL_FILE_CRYPT`).
+    pub async fn flog_create(&self, fs: u32, crypt: Option<owfs_meta::fs::VolCrypt>) -> Result<Mutated, ClientError> {
+        self.post("/flog/create", &owfs_meta::files_api::FlogCreateReq { fs, crypt }).await
     }
     pub async fn flogs(&self, fs: u32) -> Result<Vec<u64>, ClientError> {
         self.get(&format!("/flogs/{fs}")).await

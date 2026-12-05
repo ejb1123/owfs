@@ -52,7 +52,7 @@ async fn pack_commit_read_repair_adopt() {
     let f1 = meta.create(ROOT, "a", 0o644).await.unwrap().inode.unwrap().ino;
     let f2 = meta.create(ROOT, "b", 0o644).await.unwrap().inode.unwrap().ino;
 
-    let log = FileLog::open(meta.clone(), data.clone(), 0, "client-1").await.unwrap();
+    let log = FileLog::open(meta.clone(), data.clone(), 0, "client-1", None).await.unwrap();
     let (a, b) = (blocks(3, 1), blocks(9, 2));
     // Both files in one segment.
     let exts = log.append(&[Run { ino: f1, blk: 0, blocks: &a }, Run { ino: f2, blk: 5, blocks: &b }]).await.unwrap();
@@ -91,7 +91,7 @@ async fn pack_commit_read_repair_adopt() {
     // The writer goes away; another client adopts the idle log and appends
     // in a new epoch (the old one gets sealed).
     log.close().await;
-    let log2 = FileLog::open(meta.clone(), data.clone(), 0, "client-2").await.unwrap();
+    let log2 = FileLog::open(meta.clone(), data.clone(), 0, "client-2", None).await.unwrap();
     assert_eq!(log2.ino(), exts[0].log, "idle log adopted, not a new one");
     let e4 = log2.append(&[Run { ino: f2, blk: 0, blocks: &blocks(1, 9) }]).await.unwrap();
     assert!(e4[0].epoch > e3[0].epoch);
@@ -123,4 +123,72 @@ async fn pack_commit_read_repair_adopt() {
     assert_eq!(read_run(&meta, &data, &EpochCache::new(), meta.file_map(f2).await.unwrap()[0].1).await.unwrap(), fresh);
     // Nothing left to clean; this pass also deletes the freed chunks.
     assert_eq!(log2.clean(4, 0.5, std::time::Duration::ZERO).await.unwrap(), (0, 0));
+}
+
+/// Give filesystem 0 key generation `gen`, wrapped by the KMS master key.
+async fn fs_key_gen(meta: &MetaClient, kms: &owfs_crypt::kms::Kms, gen: u8) -> owfs_meta::tenancy::FsCrypt {
+    use base64::Engine;
+    use owfs_meta::tenancy::{FsCrypt, FsKey, FS_CRYPT_FMT};
+    let w = kms.wrap(owfs_crypt::kms::fs_key_ino(0), &owfs_crypt::kms::new_fs_key()).await.unwrap();
+    let key = FsKey { gen, provider: w.provider.clone(), kek: w.kek.clone(), wrapped: base64::engine::general_purpose::STANDARD.encode(&w.wrapped), retired: false };
+    let cur = meta.filesystem(0).await.unwrap().fs.crypt;
+    let expect_gens = cur.as_ref().map(|c| c.keys.iter().map(|k| k.gen).collect()).unwrap_or_default();
+    let mut keys = cur.map(|c| c.keys).unwrap_or_default();
+    keys.push(key);
+    let crypt = FsCrypt { fmt: FS_CRYPT_FMT, keys, encrypt_new: true };
+    meta.fs_set_keys(0, &owfs_meta::access::FsKeysReq { expect_gens, crypt: Some(crypt.clone()) }).await.unwrap();
+    crypt
+}
+
+/// An encrypted file log (`LEVEL_FILE_CRYPT`): epochs name their key
+/// generation; after the filesystem key is rotated, the writer's next
+/// epoch adds a generation under the new key, and the cleaner moves live
+/// data of an old-generation epoch into it (a rekey), still readable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encrypted_log_rekeys_through_the_cleaner() {
+    let c = cluster(7).await;
+    let kek_dir = c._dir.path().join("kek");
+    owfs_crypt::kms::FileKms::generate(&kek_dir).unwrap();
+    // Read once per process; the other test here uses no keys.
+    std::env::set_var("OWFS_KMS", format!("file:{}", kek_dir.display()));
+    let kms = owfs_crypt::kms::Kms::parse(&format!("file:{}", kek_dir.display()), &|_| None).unwrap();
+    let meta = MetaClient::new(&c.url).unwrap();
+    let data = data_client(&meta.config().await.unwrap()).unwrap();
+    let fc = fs_key_gen(&meta, &kms, 1).await;
+    let template = owfs_client::crypt::derived_crypt(&meta, 0, &fc).await.unwrap();
+    let f = meta.create(ROOT, "f", 0o644).await.unwrap().inode.unwrap().ino;
+
+    let log = FileLog::open(meta.clone(), data.clone(), 0, "client-1", Some(template)).await.unwrap();
+    let a = blocks(10, 7);
+    let e1 = log.append(&[Run { ino: f, blk: 0, blocks: &a }]).await.unwrap();
+    meta.file_write(&FileWriteReq { ino: f, log: log.ino(), exts: vec![(0, e1[0])], size: Some(a.len() as u64) }).await.unwrap();
+    let li = meta.inode(log.ino()).await.unwrap();
+    assert_eq!(li.seg.as_ref().unwrap().key_gen(e1[0].epoch), Some(1));
+    assert_eq!(read_run(&meta, &data, &EpochCache::new(), e1[0]).await.unwrap(), a, "decrypted on read");
+
+    // Rotate the filesystem key; the next writer (adopting the log) seals
+    // the old epoch and opens one under a new derived generation.
+    fs_key_gen(&meta, &kms, 2).await;
+    log.close().await;
+    let log = FileLog::open(meta.clone(), data.clone(), 0, "client-2", Some(owfs_client::crypt::derived_crypt(&meta, 0, &meta.filesystem(0).await.unwrap().fs.crypt.unwrap()).await.unwrap())).await.unwrap();
+    let g = meta.create(ROOT, "g", 0o644).await.unwrap().inode.unwrap().ino;
+    let b = blocks(2, 9);
+    let e2 = log.append(&[Run { ino: g, blk: 0, blocks: &b }]).await.unwrap();
+    meta.file_write(&FileWriteReq { ino: g, log: log.ino(), exts: vec![(0, e2[0])], size: Some(b.len() as u64) }).await.unwrap();
+    let li = meta.inode(log.ino()).await.unwrap();
+    let keys: Vec<_> = li.crypt.as_ref().unwrap().keys.iter().map(|k| (k.gen, k.kek.clone())).collect();
+    assert_eq!(keys, vec![(1, "0/1".to_string()), (2, "0/2".to_string())]);
+    assert_eq!(li.seg.as_ref().unwrap().key_gen(e2[0].epoch), Some(2));
+
+    // Clean: f's blocks move out of the generation-1 epoch.
+    let (freed, moved) = log.clean(4, 0.5, std::time::Duration::ZERO).await.unwrap();
+    assert!(freed >= 1 && moved == 10, "freed {freed}, moved {moved}");
+    let map = meta.file_map(f).await.unwrap();
+    let li = meta.inode(log.ino()).await.unwrap();
+    assert!(map.iter().all(|(_, e)| li.seg.as_ref().unwrap().key_gen(e.epoch) == Some(2)), "rekeyed: {map:?}");
+    let mut got = Vec::new();
+    for (_, e) in &map {
+        got.extend(read_run(&meta, &data, &EpochCache::new(), *e).await.unwrap());
+    }
+    assert_eq!(got, a, "f reads the same after the rekey");
 }

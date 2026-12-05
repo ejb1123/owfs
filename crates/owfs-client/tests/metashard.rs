@@ -471,6 +471,7 @@ async fn features_work_on_a_sharded_cluster() {
         gid: 1000,
         rdev: 0,
         target: Some("vol".into()),
+        crypt: None,
     })
     .await
     .unwrap()

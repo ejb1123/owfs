@@ -3,6 +3,9 @@
 # chunk servers on image files in /tmp, one metadata server, 4+2, default
 # chunk size), one mount, fio: 1 MiB sequential write/read and 4 KiB random
 # write/read, 20 s each, for each mount mode in MODES ("default writeback").
+# JOBS picks cases (default all): seqwrite seqread randwrite randread, and
+# randsync (4 KiB random writes into the 256 MiB file, fdatasync after
+# each: the durable small-write-inside-a-big-file case of Track B).
 # Chunk stores are tmpfs files: measures the client path, not drives.
 #
 #   scripts/remote.sh bench 'BIN=... scripts/bench-fuse.sh'
@@ -16,6 +19,8 @@ MNT=$W/mnt
 BASE=${OWFS_POSIX_PORT:-17460}
 MODES=${MODES:-"default writeback"}
 RUNTIME=${RUNTIME:-20}
+JOBS=${JOBS:-"seqwrite seqread randwrite randread randsync"}
+want() { [[ " $JOBS " == *" $1 "* ]]; }
 export OWFS_TOKEN=$(head -c 24 /dev/urandom | base64)
 PIDS=()
 umount_it() {
@@ -50,9 +55,9 @@ PIDS+=($!)
 wait_http "http://127.0.0.1:$BASE/config" || { echo "metadata server did not start"; exit 1; }
 sleep 11 # the new leader's lease grace (file logs take a lease)
 
-run_fio() { # name rw bs size
+run_fio() { # name rw bs size time_based [extra fio args]
   sudo fio --name="$1" --directory="$MNT/$MODE" --rw="$2" --bs="$3" --size="$4" --numjobs=1 --iodepth=1 \
-    --ioengine=psync --runtime="$RUNTIME" --time_based=$5 --end_fsync=1 --group_reporting --output-format=terse 2>/dev/null |
+    --ioengine=psync --runtime="$RUNTIME" --time_based=$5 --end_fsync=1 --group_reporting --output-format=terse "${@:6}" 2>/dev/null |
     awk -F';' -v n="$1" -v m="$MODE" '{ printf "%-10s %-10s read %8.1f MB/s %7.0f IOPS | write %8.1f MB/s %7.0f IOPS\n", m, n, $7/1024, $8, $48/1024, $49 }'
 }
 for MODE in $MODES; do
@@ -62,12 +67,15 @@ for MODE in $MODES; do
   for _ in $(seq 100); do mountpoint -q "$MNT" && break; sleep 0.1; done
   mountpoint -q "$MNT" || { echo "mount did not appear"; tail $W/fuse-$MODE.log; exit 1; }
   sudo mkdir -p "$MNT/$MODE"
-  run_fio seqwrite write 1M 1G 0
+  want seqwrite && run_fio seqwrite write 1M 1G 0
   sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
-  run_fio seqread read 1M 1G 0
-  run_fio randwrite randwrite 4k 256M 1
+  want seqread && run_fio seqread read 1M 1G 0
+  want randwrite && run_fio randwrite randwrite 4k 256M 1
+  # fio's file names are per job name: randsync lays out its own 256 MiB
+  # file first (sequential, so today it is striped), then writes into it.
+  want randsync && run_fio randsync randwrite 4k 256M 1 --fdatasync=1
   sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
-  run_fio randread randread 4k 256M 1
+  want randread && run_fio randread randread 4k 256M 1
   umount_it
   sleep 1
 done

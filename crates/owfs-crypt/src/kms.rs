@@ -347,6 +347,12 @@ impl FsKeyring {
         Ok(Wrapped { provider: "fs".into(), kek: kek.into(), wrapped })
     }
 
+    /// The derived key of inode `ino` under filesystem key `kek`
+    /// ([`file_key`]): POSIX files and file logs of an encrypted filesystem.
+    pub fn derive(&self, ino: u64, kek: &str) -> Result<Zeroizing<Vec<u8>>, CryptError> {
+        Ok(file_key(&*self.get(kek)?, ino))
+    }
+
     pub fn unwrap(&self, ino: u64, w: &Wrapped) -> Result<Zeroizing<Vec<u8>>, CryptError> {
         gcm_unwrap(&*self.get(&w.kek)?, &dek_aad(ino, &w.kek), &w.wrapped)
             .ok_or_else(|| kms_err(format!("volume key doesn't unwrap with filesystem key {} (wrong key or volume)", w.kek)))
