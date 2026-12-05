@@ -2,6 +2,14 @@
 
 ## 2026-12-05
 
+**observe: metrics overhead measured and cut under contention.** The
+`overhead` example now times exactly what a chunk server records per shard
+op. Uncontended 64 ns per I/O (two clock reads); but the in-flight count was
+one shared atomic, so at 8 threads the record cost 0.5-0.6 µs and at 32,
+1.4 µs. New sharded `owfs_metrics::UpDown` for in-flight counts (chunk
+server, nbd/ublk volumes) and 16 shards instead of 8: 65 ns at 8 threads,
+351 ns at 32 in a saturating loop. benchmarks.md "Metrics overhead".
+
 **observe: metadata /metrics across Raft groups.** A metadata server's
 `/metrics` showed only its root group; the groups metashard hosts next to
 it were invisible (no leader, lag or proposal latency per group). Each

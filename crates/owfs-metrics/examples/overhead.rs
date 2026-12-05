@@ -3,13 +3,38 @@
 //!
 //!   cargo run --release -p owfs-metrics --example overhead
 
-use owfs_metrics::{Counter, Histogram, Timer};
+use owfs_metrics::{Counter, Gauge, Histogram, Timer, UpDown};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 static C: Counter = Counter::new();
 static H: Histogram = Histogram::latency();
 static PLAIN: AtomicU64 = AtomicU64::new(0);
+static INFLIGHT: UpDown = UpDown::new();
+static SHARED_INFLIGHT: Gauge = Gauge::new();
+static BYTES: Counter = Counter::new();
+
+/// What the chunk server records per shard op (`ChunkMetrics::start` +
+/// `Started::done`): in-flight gauge up and down, two clock reads, ops and
+/// bytes counters, one latency observation. nbd/ublk volumes do the same.
+fn per_io(_: u64) {
+    INFLIGHT.inc();
+    let t = Timer::start();
+    C.inc();
+    BYTES.add(4096);
+    H.observe_since(t);
+    INFLIGHT.dec();
+}
+
+/// The same with the in-flight count in one shared `Gauge` (before).
+fn per_io_shared_gauge(_: u64) {
+    SHARED_INFLIGHT.inc();
+    let t = Timer::start();
+    C.inc();
+    BYTES.add(4096);
+    H.observe_since(t);
+    SHARED_INFLIGHT.dec();
+}
 
 const N: u64 = 20_000_000;
 
@@ -37,6 +62,8 @@ fn main() {
         run(threads, "Counter::inc", |_| C.inc());
         run(threads, "Histogram::observe", |i| H.observe(i & 0xffff));
         run(threads, "Timer + observe_since", |_| H.observe_since(Timer::start()));
+        run(threads, "per-I/O record (chunk op)", per_io);
+        run(threads, "  same, shared Gauge inflight", per_io_shared_gauge);
     }
-    assert!(C.get() > 0 && H.count() > 0 && PLAIN.load(Ordering::Relaxed) > 0);
+    assert!(INFLIGHT.get() == 0 && SHARED_INFLIGHT.get() == 0 && BYTES.get() > 0 && C.get() > 0 && H.count() > 0 && PLAIN.load(Ordering::Relaxed) > 0);
 }
