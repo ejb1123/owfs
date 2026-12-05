@@ -55,7 +55,7 @@ Notes from building it:
 
 ## Results
 
-**Latest (round 16, 2026-12-04 21:13, phase2 `a63aeae`):
+**Latest (round 18, 2026-12-05 00:11, phase2 `a07ff2f`):
 all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
 mode). This build has the fix for round 11's stripe snapshot data loss; the
 container snapshot/rollback reproducers pass on both storages. Linked clones on the segments layout now pass too (cluster level 4,
@@ -343,4 +343,18 @@ refused as designed**, no leaks. Raw logs:
 Packages built from a63aeae (ublk host daemon: socket bind without
 touching the umask). **51 PASS + online resize on `owfs` refused as
 designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261204-211342/`.
+
+### Round 17: 2026-12-04 23:44, phase2 `f56b9aa`, full matrix
+
+Packages built from f56b9aa (segment read path changes; the meta lease
+handover fix lives in the shared cluster's meta servers, which this run
+did not redeploy). **51 PASS + online resize on `owfs` refused as
+designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261204-234437/`.
+
+### Round 18: 2026-12-05 00:11, phase2 `a07ff2f`, full matrix
+
+Packages built from pvelab `9b02b8f` (= phase2 a07ff2f: client cache
+degraded small reads, manager newest-epoch repair). **51 PASS + online
+resize on `owfs` refused as designed**, no leaks. Raw logs:
+`/var/lib/pvelab/results/20261205-001157/`.
 
