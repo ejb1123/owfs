@@ -19,8 +19,12 @@ HOST=${OWFS_DEV_HOST:-$(head -n1 "$ROOT/.owfs-dev-host" 2>/dev/null || true)}
 [ -n "$HOST" ] || { echo "set OWFS_DEV_HOST=user@host (or write it to $ROOT/.owfs-dev-host)" >&2; exit 2; }
 UPGRADE=${1:-}
 DEPLOYED="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD)@$(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet HEAD || echo +dirty) from $(basename "$ROOT") at $(date -u +%FT%TZ)"
-rsync -az --delete --exclude target --exclude .git --exclude .claude "$ROOT/" "$HOST:owfs/"
-ssh -o BatchMode=yes "$HOST" UPGRADE="$UPGRADE" DEPLOYED="'$DEPLOYED'" 'bash -s' <<'EOF'
+# Stage per source tree, then copy into ~/owfs only once the locks are held:
+# rsyncing straight into ~/owfs before the lock let a waiting deploy's tree
+# be overwritten by another deploy's (mixed-tree builds).
+STAGE="owfs-stage-$(basename "$ROOT")"
+rsync -az --delete --exclude target --exclude .git --exclude .claude "$ROOT/" "$HOST:$STAGE/"
+ssh -o BatchMode=yes "$HOST" UPGRADE="$UPGRADE" DEPLOYED="'$DEPLOYED'" STAGE="$STAGE" 'bash -s' <<'EOF'
 set -euo pipefail
 export LC_ALL=C.UTF-8
 # Exclusive: no benchmarks or tests while the cluster restarts.
@@ -32,6 +36,8 @@ flock -n -x 8 || { echo "[deploy] waiting: a Proxmox lab run is using the cluste
 exec 9>/tmp/owfs-dev.lock
 flock -n -x 9 || { echo "[deploy] waiting for the server lock" >&2;
   flock -w 1800 -x 9 || { echo "[deploy] gave up after 30 min waiting for the server lock" >&2; exit 1; }; }
+mkdir -p ~/owfs
+rsync -a --delete --exclude target "$HOME/$STAGE/" "$HOME/owfs/"
 cd ~/owfs && source ~/.cargo/env
 cargo build --release -q
 packaging/build-deb.sh >/dev/null
