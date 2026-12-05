@@ -25,7 +25,10 @@ Not goals (documented limits): integrity against an attacker who can rewrite
 ciphertext on a drive (XTS is not authenticated, as with dm-crypt and WEKA;
 per-block CRC32C catches accidents, not forgeries); hiding metadata (names,
 sizes, stripe maps, segment summaries' LBA lists stay plaintext in the
-metadata service and segment summaries).
+metadata service and segment summaries). Segment summaries' per-block
+integrity tags are not CRCs of plaintext on encrypted volumes: they are
+masked with `VolumeCipher::tag_mask` (on-disk-formats.md), so they don't
+let anyone confirm a guess of a block's contents.
 
 ## Part 1: TLS
 
@@ -228,6 +231,10 @@ token hash remain visible.
   volume whose `fmt` it doesn't know.
 - WAL: incompat flag, as above. Chunk store, segment summary and checkpoint
   formats: unchanged.
+- Backups (snapshot-to-object): an encrypted volume's push is sealed
+  (keyed chunk ids, AES-256-GCM bodies, wrapped keys in the manifest);
+  design-tiering.md "Encrypted volumes". Restoring needs the same key
+  provider. Tiering's mover copies stored ciphertext as is.
 
 ### Hook points in the data path (to agree on the board)
 

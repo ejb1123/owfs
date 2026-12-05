@@ -57,6 +57,56 @@ pub async fn cipher(meta: &MetaClient, ino: u64, c: &VolCrypt) -> Result<Arc<Vol
     cipher_with(kms, ino, c).await
 }
 
+// ------------------------------------------------ backup chunks
+
+/// Backup chunks of an encrypted volume (`owfs-tier` backup push/restore,
+/// [`crate::tier::RemoteImage`]): named by a keyed content id instead of
+/// the SHA-256 of the plaintext (equal chunks of one volume still dedup,
+/// but the name can't confirm a guess of the data), stored AES-256-GCM
+/// sealed with the volume key's current generation. Ids are
+/// `x<gen, 2 hex>-<HMAC-SHA256 hex>`; plaintext backups use bare SHA-256
+/// hex, so the two never collide.
+#[derive(Clone)]
+pub struct BackupSeal(pub Arc<VolumeCipher>);
+
+impl BackupSeal {
+    fn aad(id: &str) -> Vec<u8> {
+        [b"owfs-backup-chunk-v1:".as_slice(), id.as_bytes()].concat()
+    }
+
+    /// Whether `id` names a sealed chunk.
+    pub fn is_sealed_id(id: &str) -> bool {
+        id.starts_with('x')
+    }
+
+    fn id_with(&self, gen: u8, plain: &[u8]) -> Result<String, ClientError> {
+        Ok(format!("x{gen:02x}-{}", owfs_s3::sigv4::hex(&self.0.content_id(gen, plain).map_err(err)?)))
+    }
+
+    /// The id of chunk `plain` (current generation).
+    pub fn id(&self, plain: &[u8]) -> String {
+        self.id_with(self.0.current(), plain).expect("the current generation is loaded")
+    }
+
+    /// The stored form of chunk `plain` named `id`.
+    pub fn seal(&self, id: &str, plain: &[u8]) -> Vec<u8> {
+        self.0.seal(&Self::aad(id), plain)
+    }
+
+    /// Chunk `id` from its stored form: authenticated, and checked to be
+    /// the content `id` names (so a valid chunk stored under another id
+    /// is refused too).
+    pub fn open(&self, id: &str, body: &[u8]) -> Result<Vec<u8>, ClientError> {
+        let gen = id.get(1..3).and_then(|g| u8::from_str_radix(g, 16).ok()).filter(|_| Self::is_sealed_id(id));
+        let gen = gen.ok_or_else(|| err(format!("backup chunk {id}: not a sealed chunk id")))?;
+        let plain = self.0.open(&Self::aad(id), body).map_err(|e| err(format!("backup chunk {id}: {e}")))?;
+        if self.id_with(gen, &plain)? != id {
+            return Err(err(format!("backup chunk {id}: content doesn't match its id")));
+        }
+        Ok(plain)
+    }
+}
+
 // ------------------------------------------------ filesystem keys (W9)
 
 /// `"<fs>/<gen>"` -> (fs, gen).
