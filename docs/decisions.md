@@ -787,3 +787,15 @@ segments (cold data is never mixed back with hot guest writes). A further
 split of guest writes by block temperature would need per-block heat state
 and a second open epoch per writer, for at most 3.4 → ~2 at 85% full.
 Revisit if real workloads sit above 80% with skew.
+
+### 2026-12-05 — Daemons keep glibc's allocator, untuned (widestripe; perf to confirm)
+Open since the EC measurements (2026-12-03): tune glibc with `mallopt`, or
+make mimalloc the daemons' global allocator. Measured end to end
+(benchmarks.md "Daemon allocator"): glibc tuning gains nothing measurable;
+mimalloc gains 3–7% on some read paths but costs 68% of 4k random-write
+IOPS on 16+2 segment volumes (and 2–3% on segment 4k reads). Neither is
+worth a dependency or a per-daemon setting, so the daemons stay on glibc
+defaults; volbench keeps its `MIMALLOC=1` switch for A/B work. Revisit if
+a profile shows allocator time on a hot path (readpath saw glibc arena-lock
+waits in the client before its batching fix in `read_slots_with`), or if a
+newer mimalloc doesn't regress the wide write case.

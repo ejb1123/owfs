@@ -2,6 +2,14 @@
 
 ## 2026-12-05
 
+**Daemon allocator measured, glibc stays (widestripe).** The open
+"mallopt vs mimalloc" question (from the EC measurements: glibc trims 64 KiB
+shard buffers in a micro-benchmark) measured end to end: stripe volumes
+(bench-stripes.sh, 8 volumes, ublk, two runs) and segment volumes
+(volbench, 3+2 and 16+2). Tuned glibc changes nothing; mimalloc is +4–5% on
+stripe 4k reads but −68% on 16+2 segment 4k random writes. So no allocator
+change (decisions.md); numbers in benchmarks.md "Daemon allocator".
+
 **reduce: segment build placement by size.** The log writer now builds a
 cut under 64 KiB inline whatever the reduce mode (before: every reduced
 cut went through spawn_blocking), and plain cuts stay inline unless
