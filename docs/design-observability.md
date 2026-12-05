@@ -57,12 +57,14 @@ Types (all `const fn new`, so they can be `static`):
 
 | type | cost of an update | notes |
 |---|---|---|
-| `Counter` | 1 relaxed `fetch_add` on a per-thread shard | 8 cache-line-padded shards; summed at scrape |
-| `Gauge` | 1 relaxed store / `fetch_add` | single `AtomicI64` (values set rarely or by one owner) |
+| `Counter` | 1 relaxed `fetch_add` on a per-thread shard | 16 cache-line-padded shards; summed at scrape |
+| `UpDown` | 1 relaxed `fetch_add` on a per-thread shard | sharded, can go down: per-I/O in-flight counts; exposed as a gauge |
+| `Gauge` | 1 relaxed store / `fetch_add` | single `AtomicI64` (values set rarely or by one owner, never per I/O) |
 | `Histogram` | 2 relaxed `fetch_add` (bucket, sum) on a per-thread shard | log2 buckets; count = sum of buckets |
 
 Sharding: each thread gets a shard index once (thread-local, round robin),
 so two cores incrementing the same counter don't bounce one cache line.
+Measured cost per I/O: docs/benchmarks.md, "Metrics overhead".
 
 Histograms: bucket `i` counts values in `[2^(i-1), 2^i)`. `Histogram::latency()`
 takes nanoseconds and exposes seconds, buckets from 1 µs to ~68 s.

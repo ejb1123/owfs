@@ -712,6 +712,47 @@ impl MetaClient {
     pub async fn move_buckets(&self, fs: u32, buckets: owfs_meta::shard::Buckets, to: GroupId) -> Result<Vec<u64>, ClientError> {
         self.post("/shard/move", &owfs_meta::node::MoveBucketsReq { fs, buckets, to }).await
     }
+    /// Each group's write counts per bucket (`GET /shard/load` on its leader).
+    pub async fn bucket_load(&self) -> Result<Vec<owfs_meta::shardsvc::BucketLoad>, ClientError> {
+        let mut out = Vec::new();
+        for g in self.all_groups().await {
+            let conn = self.conn(g).await;
+            let r = self.send(&conn, |base| self.http.get(format!("{base}/shard/load"))).await?;
+            out.push(Self::decode(r).await?);
+        }
+        Ok(out)
+    }
+    /// Sample write load for `window` and plan moves that even it out
+    /// (`shard::plan_rebalance`). Returns the plan and the writes seen. A
+    /// group whose leader changed during the window has no usable counts:
+    /// that's an error, try again.
+    pub async fn rebalance_plan(
+        &self,
+        window: std::time::Duration,
+        max_rounds: usize,
+        tolerance: f64,
+    ) -> Result<(Vec<owfs_meta::shard::PlannedMove>, u64), ClientError> {
+        let before = self.bucket_load().await?;
+        tokio::time::sleep(window).await;
+        let after = self.bucket_load().await?;
+        let mut load = std::collections::BTreeMap::new();
+        for a in &after {
+            let Some(b) = before.iter().find(|b| b.group == a.group) else { continue }; // created meanwhile
+            if b.server != a.server {
+                return Err(ClientError::Meta(format!("group {}'s leader changed while sampling load; try again", a.group)));
+            }
+            let old: std::collections::HashMap<(u32, u16), u64> = b.buckets.iter().map(|&(f, k, n)| ((f, k), n)).collect();
+            for &(f, k, n) in &a.buckets {
+                let d = n.saturating_sub(old.get(&(f, k)).copied().unwrap_or(0));
+                if d > 0 {
+                    *load.entry((f, k)).or_default() += d;
+                }
+            }
+        }
+        let total = load.values().sum();
+        let map = self.refresh_map().await;
+        Ok((owfs_meta::shard::plan_rebalance(&map, &load, max_rounds, tolerance), total))
+    }
     /// Append to the cluster event log; returns its sequence number.
     pub async fn post_event(&self, ev: &owfs_meta::events::NewEvent) -> Result<u64, ClientError> {
         Ok(self.post::<_, owfs_meta::EventAppended>("/events", ev).await?.seq)

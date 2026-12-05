@@ -118,7 +118,7 @@ prepare() {
     nscp "$SSH_KEY.pub" "root@${NODE_IP[$n]}:/root/pvelab.pub"
   done
   local pv; pv=$(nssh "${NODES[0]}" pveversion)
-  local ov; ov=$(nssh "${NODES[0]}" "dpkg-query -W -f='\${Package} \${Version}  ' owfs libpve-storage-owfs-perl")
+  local ov; ov=$(nssh "${NODES[0]}" "dpkg-query -W -f='\${Package} \${Version}  ' owfs-storage libpve-storage-owfs-perl")
   cat > "$SUMMARY" <<MD
 # owfs Proxmox validation $(date '+%Y-%m-%d %H:%M')
 

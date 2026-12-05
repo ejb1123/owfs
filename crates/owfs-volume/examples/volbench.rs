@@ -16,7 +16,8 @@
 //! - `SECS`: seconds per time-based job (5).
 //! - `JOBS`: comma list of jobs to run (default all):
 //!   `seqwrite,seqread,randread,randwrite,fsync,randread64k`, plus
-//!   `randread2` (random reads again after `randwrite`; not in the default).
+//!   `randread2` (random reads again after `randwrite`, `RR2_ROUNDS` times;
+//!   not in the default).
 //! - `QD_RAND` (128), `QD_SEQ` (32), `BS_SEQ` (524288, ublk's max_io).
 //! - `MAX_DIRTY`: stripe write-back buffer in stripes (64, ublk's default).
 //! - `CLIENT_THREADS`, `SERVER_THREADS`: tokio workers (default: one per core).
@@ -350,7 +351,20 @@ async fn bench(cfg: &Cfg, meta: &str, layout: VolumeLayout) {
     if has("randread2") {
         // Random reads again, after the random writes (poll saw reads right
         // after a write burst run slower than reads-only).
-        report(ln, &format!("rand read 4k qd{qr} after writes"), run(s.clone(), Kind::Read, 4096, qr, true, None, cfg.secs).await);
+        // `RR2_ROUNDS` rounds; the background cleaner keeps relocating
+        // while they run, so each line says how much it moved meanwhile.
+        for _ in 0..env::<u32>("RR2_ROUNDS", 1) {
+            let before = s.seg_stats().await.unwrap_or_default();
+            let r = run(s.clone(), Kind::Read, 4096, qr, true, None, cfg.secs).await;
+            let after = s.seg_stats().await.unwrap_or_default();
+            report(ln, &format!("rand read 4k qd{qr} after writes"), r);
+            println!(
+                "{ln}    (meanwhile the cleaner moved {} blocks in {} passes; map {} extents)",
+                after.clean_blocks - before.clean_blocks,
+                after.clean_passes - before.clean_passes,
+                after.map_extents
+            );
+        }
     }
     if has("fsync") {
         report(ln, "rand write 4k fua qd1", run(s.clone(), Kind::Write { fua: true }, 4096, 1, true, None, cfg.secs).await);

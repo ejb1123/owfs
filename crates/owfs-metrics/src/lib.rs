@@ -33,9 +33,11 @@ pub use serve::{open_metrics, serve, textfile, Server, TextFile};
 /// `Content-Type` of the Prometheus text exposition format.
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-/// Shards per counter / histogram. Threads are spread over them round
-/// robin, so a handful of busy cores rarely share a cache line.
-pub const SHARDS: usize = 8;
+/// Shards per counter / up-down counter / histogram. Threads are spread
+/// over them round robin, so busy cores rarely share a cache line. 16: with
+/// 8, 32 threads updating one per-I/O record cost 1.4 µs each
+/// (benchmarks.md, "Metrics overhead").
+pub const SHARDS: usize = 16;
 
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
@@ -100,8 +102,7 @@ impl std::fmt::Debug for Counter {
 
 /// A value that goes up and down (queue depth, bytes in use). One atomic,
 /// not sharded: use it for values one owner sets, or that change far less
-/// often than per I/O. For per-I/O in-flight counts, prefer two `Counter`s
-/// (started, finished) or [`Gauge::inc`]/[`Gauge::dec`] when contention is low.
+/// often than per I/O. For per-I/O in-flight counts use [`UpDown`].
 pub struct Gauge(AtomicI64);
 
 impl Gauge {
@@ -155,6 +156,68 @@ impl std::fmt::Debug for Gauge {
 pub struct GaugeGuard<'a>(&'a Gauge);
 
 impl Drop for GaugeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.dec()
+    }
+}
+
+// ------------------------------------------------------------ UpDown
+
+/// A sharded count that goes up and down: requests in flight, updated on
+/// every I/O from many threads. `inc`/`dec` cost one relaxed `fetch_add` on
+/// this thread's shard (a shared [`Gauge`] makes every core fight over one
+/// cache line); `get` sums the shards. A request may finish on another
+/// thread than it started on, so single shards can go negative; the sum is
+/// exact. Exposed as a gauge.
+pub struct UpDown {
+    shards: [Padded; SHARDS],
+}
+
+impl UpDown {
+    pub const fn new() -> Self {
+        Self { shards: [const { Padded(AtomicU64::new(0)) }; SHARDS] }
+    }
+    #[inline]
+    pub fn add(&self, v: i64) {
+        // Two's complement: wrapping adds of the shards sum to the exact value.
+        self.shards[shard()].0.fetch_add(v as u64, Ordering::Relaxed);
+    }
+    #[inline]
+    pub fn inc(&self) {
+        self.add(1)
+    }
+    #[inline]
+    pub fn dec(&self) {
+        self.add(-1)
+    }
+    /// Current value (sums the shards; not a hot-path call).
+    pub fn get(&self) -> i64 {
+        self.shards.iter().map(|s| s.0.load(Ordering::Relaxed)).fold(0u64, u64::wrapping_add) as i64
+    }
+    /// `inc` now, `dec` when the guard drops (in-flight requests).
+    #[inline]
+    pub fn track(&self) -> UpDownGuard<'_> {
+        self.inc();
+        UpDownGuard(self)
+    }
+}
+
+impl Default for UpDown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for UpDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UpDown({})", self.get())
+    }
+}
+
+/// Decrements its [`UpDown`] on drop. See [`UpDown::track`].
+pub struct UpDownGuard<'a>(&'a UpDown);
+
+impl Drop for UpDownGuard<'_> {
     fn drop(&mut self) {
         self.0.dec()
     }
@@ -667,6 +730,31 @@ pub fn render_with_global(reg: &Registry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_down_sums_exactly_across_threads() {
+        static U: UpDown = UpDown::new();
+        // Up on some threads, down on others: shards go negative, the sum
+        // doesn't.
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| (0..10_000).for_each(|_| U.inc()));
+            }
+        });
+        assert_eq!(U.get(), 80_000);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..19_999).for_each(|_| U.dec()));
+            }
+        });
+        assert_eq!(U.get(), 4);
+        {
+            let _g = U.track();
+            assert_eq!(U.get(), 5);
+        }
+        U.add(-10);
+        assert_eq!(U.get(), -6);
+    }
 
     #[test]
     fn counter_shards_sum() {
