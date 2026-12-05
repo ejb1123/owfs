@@ -762,3 +762,15 @@ So: a reduced cut goes to the blocking pool from 64 KiB up; a plain cut
 stays inline unless `OWFS_SEG_BUILD_OFFLOAD_KB` is set (an A/B knob for
 host mode, where the runtime's core also serves ublk queues; volbench
 can't reproduce that). No format or wire change.
+
+## 2026-12-05 No separate hot/cold guest streams in the cleaner (for now)
+
+Measured (benchmarks.md, "Skewed overwrites"): with 90% of overwrites on
+10% of the volume, the current cleaner already reaches 4.4–4.8× its uniform
+throughput, and the cleaner's own amplification is 1.5 (70% full) and 3.4
+(85%) on top of 3+2. The two pieces that make LFS work on skewed loads are
+in place: cost-benefit victim choice, and relocated blocks in cleaner-only
+segments (cold data is never mixed back with hot guest writes). A further
+split of guest writes by block temperature would need per-block heat state
+and a second open epoch per writer, for at most 3.4 → ~2 at 85% full.
+Revisit if real workloads sit above 80% with skew.

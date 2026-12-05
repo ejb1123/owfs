@@ -1202,3 +1202,11 @@ durable, nor below the write quorum counting the stragglers. Tests
 behind a proxy that goes silent: the write returns in < 2 s with the
 straggler recorded, reads back without waiting, later writes skip the node;
 took 10.0 s with the old wait) and `healthy_stripe_writes_land_every_shard`.
+
+**Cleaner: skewed overwrites measured (2026-12-05).** steadybench with
+HOT=0.9/0.1 against uniform, 4k, 70/85% full (benchmarks.md "Skewed
+overwrites"): 239.7 vs 50.3 MiB/s at 70%, 86.6 vs 19.9 MiB/s at 85%; the
+cleaner's own amplification is 1.5 and 3.4 on top of 3+2. Cost-benefit
+plus cleaner-only segments already capture most of hot/cold separation;
+splitting guest writes by temperature isn't worth it yet (decisions.md).
+Open: max write latency at 85% uniform (18.6 s).

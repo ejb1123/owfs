@@ -407,8 +407,12 @@ from the design above, and why:
   elsewhere refresh within ~1 s, and before any read once that's due).
   While victims are emptied, dedup never references them (`cleaning`).
   Released (object-tier) epochs: background cleaning only under 10% live.
-  `clean()` runs all four steps at once (tests, tools). Numbers:
-  docs/benchmarks.md "Segment volumes in steady state".
+  `clean()` runs all four steps at once (tests, tools). The chunk
+  deletes run without the session's cache lock (`take_purge` under it,
+  `Purge::run` after; W4). Hot/cold: relocated blocks go to cleaner-only
+  segments, and guest writes aren't split by temperature (measured not
+  worth it yet, decisions.md 2026-12-05). Numbers: docs/benchmarks.md
+  "Segment volumes in steady state".
 - **Sealed epochs.** When a writer leaves an epoch, the next `EpochStart`
   records `(epoch, last segment)` as sealed (a new writer seals its
   predecessor's newest epoch at what replay could read). Replay then knows
