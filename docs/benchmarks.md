@@ -877,8 +877,27 @@ Reading:
 - Max latency stays high at 85% (seconds, while a pass's relocations hold
   the write budget at zero); the catch-up stall after a sequential fill is
   inherent to starting with no garbage.
-- Hot/cold separation: relocated blocks already go to cleaner-only
-  segments; a skewed workload (HOT=0.9/0.1) is the next measurement.
+- Hot/cold separation: see the skewed runs below.
+
+**Skewed overwrites (2026-12-05).** `HOT=0.9/0.1`: 90% of overwrites hit
+the first 10% of the volume. Same setup, 4k, cleaner 79e6365, exclusive,
+back to back with uniform:
+
+| Fill | Workload | guest MiB/s | write amp | cleaner share (÷ 1.81) | CPU-s per guest GiB | max ms |
+|---|---|---|---|---|---|---|
+| 70% | uniform | 50.3 | 6.65 | 3.7 | 59 | 1470 |
+| 70% | 90/10 | **239.7** | 2.69 | 1.5 | 21 | 1429 |
+| 85% | uniform | 19.9 | 21.6 | 12 | 182 | 18604 |
+| 85% | 90/10 | **86.6** | 6.19 | 3.4 | 48 | 2737 |
+
+Skew already gives 4.4–4.8× the uniform throughput: cost-benefit picks the
+hot epochs that empty fast, and relocated (cold) blocks go to cleaner-only
+segments, so they don't mix with hot guest writes again. That's most of
+what LFS's hot/cold separation buys. At 70% the cleaner adds half the
+3+2 cost on top. At 85% a guest-write temperature split could maybe take
+the 3.4 toward 2. That would need per-block heat state (on maps of 0.5–1.3M
+extents) and a second open guest stream per writer. Not worth it now
+(decisions.md).
 
 ## Small I/O: placement and polling (poll, 2026-12-04)
 
