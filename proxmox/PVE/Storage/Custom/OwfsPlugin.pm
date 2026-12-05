@@ -83,7 +83,7 @@ sub properties {
             optional => 1,
         },
         'owfs-layout' => {
-            description => "Layout of new disks: 'stripes' (default) or 'segments' (4 KiB redirect-on-write: much faster random writes; no linked clones yet).",
+            description => "Layout of new disks: 'stripes' (default) or 'segments' (4 KiB redirect-on-write: much faster random writes). Each entry lists only disks of its own layout.",
             type => 'string',
             enum => [ 'stripes', 'segments' ],
             optional => 1,
@@ -127,6 +127,15 @@ sub owfsctl {
 # `pct` runs with taint checks (perl -T): anything read from command
 # output, files, readlink or glob must be validated before exec/unlink.
 # The metadata URL list, validated (it ends up in exec arguments).
+# Layout of this storage entry's disks. An entry without 'owfs-layout' means
+# stripes: that is what it has always created and what list_images shows for
+# it. Disks are always created with an explicit --layout, so owfsctl's own
+# default (which may change) never decides what a Proxmox storage creates.
+sub layout_of {
+    my ($scfg) = @_;
+    return $scfg->{'owfs-layout'} // 'stripes';
+}
+
 sub meta_urls {
     my ($scfg) = @_;
     my $m = $scfg->{'owfs-meta'} or die "owfs: 'owfs-meta' not configured\n";
@@ -266,8 +275,7 @@ sub alloc_image {
     } else {
         $name = $class->find_free_diskname($storeid, $scfg, $vmid, $fmt);
     }
-    my @layout = $scfg->{'owfs-layout'} ? ('--layout', $scfg->{'owfs-layout'}) : ();
-    owfsctl($scfg, 'volume', 'create', $name, '--size', $size_kib * 1024, @layout);
+    owfsctl($scfg, 'volume', 'create', $name, '--size', $size_kib * 1024, '--layout', layout_of($scfg));
     return $name;
 }
 
@@ -312,7 +320,7 @@ sub list_images {
     # Several storage entries may point at one cluster (one per layout):
     # each lists only volumes of its own layout, so Proxmox never sees a disk
     # twice. (Free names are still checked cluster-wide: find_free_diskname.)
-    my $layout = $scfg->{'owfs-layout'} // 'stripes';
+    my $layout = layout_of($scfg);
     for my $v (@$vols) {
         next if ($v->{layout} // 'stripes') ne $layout;
         my ($owner) = $v->{name} =~ m/^(?:vm|base)-(\d+)-/ or next; # not a Proxmox disk
@@ -444,9 +452,8 @@ sub volume_import {
         die "owfs: volume $name already exists\n" if !$allow_rename;
         $name = $class->find_free_diskname($storeid, $scfg, $vmid, 'raw');
     }
-    my @layout = $scfg->{'owfs-layout'} ? ('--layout', $scfg->{'owfs-layout'}) : ();
     my $meta = meta_urls($scfg);
-    run_command([ $OWFSCTL, '--meta', $meta, 'volume', 'import', $name, '--size', $size, @layout ],
+    run_command([ $OWFSCTL, '--meta', $meta, 'volume', 'import', $name, '--size', $size, '--layout', layout_of($scfg) ],
         input => '<&' . fileno($fh), errmsg => "owfs: import into $name failed");
     return "$storeid:$name";
 }

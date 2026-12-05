@@ -30,6 +30,10 @@ my $d0 = $P->alloc_image($sid, $scfg, 100, 'raw', undef, 64 * 1024); # KiB -> 64
 my $d1 = $P->alloc_image($sid, $scfg, 100, 'raw', undef, 16 * 1024);
 is($d0, 'vm-100-disk-0', 'first free disk name');
 is($d1, 'vm-100-disk-1', 'next free disk name');
+# An entry without 'owfs-layout' creates stripe volumes explicitly, whatever
+# owfsctl's own default is: it lists only stripe volumes (list_images).
+is(PVE::Storage::Custom::OwfsPlugin::owfsctl($scfg, 'volume', 'info', $d0)->{layout} // 'stripes', 'stripes',
+   'no owfs-layout: disk created as stripes');
 $P->alloc_image($sid, $scfg, 200, 'raw', 'vm-200-disk-7', 1024);
 ok(!eval { $P->alloc_image($sid, $scfg, 100, 'raw', 'vm-200-disk-8', 1024); 1 }, 'name must match the VM');
 
