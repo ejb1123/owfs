@@ -856,3 +856,66 @@ async fn newest_epoch_repair_takes_the_lease_from_an_active_writer() {
     assert_eq!(got, [block(1), block(2), block(3), block(4)].concat());
     r.close().await;
 }
+
+/// Two nodes of a volume's newest epoch die (4+2: 4 live positions, below
+/// the write quorum of 5). No writer can append to it any more, so repair
+/// doesn't wait out `newest_idle` (default 20 s) with the epoch one failure
+/// from loss: the first pass rebuilds it, under the writer's lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn newest_epoch_below_the_write_quorum_is_repaired_at_once() {
+    use owfs_volume::session::{Session, RENEW_EVERY};
+    use owfs_volume::volume::{VolumeLayout, Volumes};
+    let mut c = Cluster::start(8).await;
+    let vols = Volumes::connect(&c.meta_url).await.unwrap();
+    vols.create_with("resil-frozen", 1 << 20, VolumeLayout::Segments).await.unwrap();
+    let s = Arc::new(Session::open(&vols, "resil-frozen", 16).await.unwrap());
+    let tick = {
+        let s = s.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(RENEW_EVERY);
+            loop {
+                t.tick().await;
+                s.tick().await;
+            }
+        })
+    };
+    let block = |b: u8| vec![b; 4096];
+    s.write(0, &block(1), true).await.unwrap();
+    s.write(4096, &block(2), true).await.unwrap();
+
+    let meta = c.meta();
+    let ino = meta.seglogs().await.unwrap()[0].0;
+    let (epoch, nodes) = meta.inode(ino).await.unwrap().seg.unwrap().epochs.last().cloned().unwrap();
+    let cfg = meta.config().await.unwrap();
+    let urls: Vec<String> = c.servers.iter().map(|s| s.0.clone()).collect();
+    let index = |id: u32| {
+        let url = &cfg.nodes.iter().find(|n| n.id == id).unwrap().url;
+        urls.iter().position(|u| u == url).unwrap()
+    };
+    let (a, b) = (index(nodes[0]), index(nodes[1]));
+    c.kill(a).await;
+    c.kill(b).await;
+
+    // Default newest_idle (20 s).
+    let mcfg = ManagerConfig { down_out: Duration::ZERO, orphan_grace: Duration::ZERO, ..Default::default() };
+    let mut m = Manager::connect(&c.meta_url, mcfg).await.unwrap();
+    m.health_pass().await.unwrap(); // down
+    m.health_pass().await.unwrap(); // out (down_out = 0)
+    let r = m.repair_pass().await.unwrap();
+    // (Handing the lease over may have rolled the writer to a new epoch.)
+    let epochs = meta.inode(ino).await.unwrap().seg.unwrap().epochs;
+    let dead = |n: &u32| *n == nodes[0] || *n == nodes[1];
+    assert!(epochs.iter().all(|(_, n)| !n.iter().any(dead)), "first pass rebuilt epoch {epoch}: {r:?} {epochs:?}");
+    let n2 = epochs.last().unwrap().1.clone();
+
+    // The writer carries on; another failure (m = 2 again) loses nothing.
+    s.write(8192, &block(3), true).await.expect("writer gets the lease back");
+    tick.abort();
+    let _ = tick.await;
+    Arc::try_unwrap(s).ok().expect("tick task gone").close().await;
+    c.kill(index(n2[2])).await;
+    let r = Session::open(&vols, "resil-frozen", 16).await.unwrap();
+    let got = r.read(0, 3 * 4096).await.expect("readable after one more failure");
+    assert_eq!(got, [block(1), block(2), block(3)].concat());
+    r.close().await;
+}

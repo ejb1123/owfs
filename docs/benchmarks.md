@@ -558,6 +558,13 @@ exclusive lock, baseline (phase2 cce400c) and resil back to back.
   half live and the cleaner relocated and freed the degraded epochs while
   "rebuild alone" ran (0–13 of 31 epochs repaired, the rest gone, nothing
   lost). Rebuild times measured that way timed the race, not the rebuild.
+- **Two nodes lost at once (3+2), phase2 d62529e + resil f324cad**, 3 runs:
+  17–20 groups 2-lost, 41–43 epochs (~650–690 MiB) rebuilt in 11.0–12.1 s
+  (54–59 MiB/s); **no 2-lost group left after 4.4–5.6 s**. Before f324cad
+  one run in two reported "never": the volume's newest epoch, 2-lost,
+  waited out `newest_idle` (20 s). Below the write quorum no writer can
+  append to it, so it's now repaired at once. A 1-lost newest epoch (still
+  writable) keeps the wait.
 - Two more nodes at once (4 of 9 down at 3+2, 50 groups 2-lost, rerun
   on resil fa6e6bc): 92 epochs (~1.4 GiB) rebuilt in 21.4 s, 65 MiB/s.
   The first try reported 88 groups stuck: the bench's drives were sized
