@@ -607,7 +607,9 @@ core, since one submitting CPU means one ublk queue. Clients are per
 device by default: sharing them cost 9–10%. So the daemon is opt-in
 (`owfs-ublk host`, `OWFS_UBLK_HOST_CORES`), `map` without it is unchanged,
 and the next steps are segment builds off the async thread (seglog write
-side) and a hedge budget for reads.
+side) and a hedge budget for reads. (2026-12-05: builds off the async
+thread measured no gain in volbench; plain builds stay inline, see that
+entry.)
 
 ### 2026-12-04 — Segment writes return at quorum plus a grace period (reduce)
 failbench showed a 4k FUA write on a segment volume waiting 10.1 s when one
@@ -738,3 +740,25 @@ deleted outside it (`Purge::run`). If the task is aborted mid-run (session
 close, lease lost), the rest of that list stays as orphans for scrub, as
 failed deletes always have. Freed epochs are never readable again and epoch
 numbers are never reused, so a late delete can't hit live data.
+
+### 2026-12-05 — Segment builds: small ones inline, reduced big ones on the blocking pool, plain ones inline (reduce)
+The log writer built a segment inline on its async task when reduce was
+off and on the blocking pool when it was on. Two asks: build small segments
+inline (reduce's FUA qd1 +40 µs, design-reduce.md) and build full segments
+off the async thread (poll, from `owfs-ublk host`, where a lone volume's
+1 MiB writes fell 2.2 → 1.3 GiB/s on per-core runtimes).
+Measured with volbench on the server (segments, 5 nodes 3+2; 2026-12-05):
+- With lz4, building cuts under 64 KiB inline: 4k FUA qd1 **+10%** with one
+  client worker (2542/2574 → 2805/2828 IOPS) and **+11%** with one per core
+  (3107/3167 → 3471/3507), p50 −25 µs, client CPU per I/O −7%; FUA qd32
+  +9% with one worker, equal with one per core; 512k writes unchanged.
+- Without reduce, offloading full segments to the blocking pool **cost
+  12%** of 512k write throughput with one client worker (801/796 → 707/694
+  MiB/s, p50 35 → 113 µs: the handoff per segment) and was noise with one
+  per core. One client worker was nowhere near busy there (about 15% of a
+  core), so EC + CRC wasn't the limit, and nothing showed that offloading
+  would win back host mode's loss.
+So: a reduced cut goes to the blocking pool from 64 KiB up; a plain cut
+stays inline unless `OWFS_SEG_BUILD_OFFLOAD_KB` is set (an A/B knob for
+host mode, where the runtime's core also serves ublk queues; volbench
+can't reproduce that). No format or wire change.

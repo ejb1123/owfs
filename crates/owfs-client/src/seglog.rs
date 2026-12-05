@@ -166,6 +166,29 @@ fn straggler_grace(to_quorum: Duration) -> Duration {
     (to_quorum * 2).max(GRACE_FLOOR)
 }
 
+/// A cut with data reduction on is compressed and hashed on the blocking
+/// pool from this size up; below it, inline on the log writer's task,
+/// where a small synced write doesn't pay the pool handoff (4k FUA qd1 with
+/// lz4: +9% IOPS against always offloading; volbench, 2026-12-05).
+const REDUCE_OFFLOAD_BYTES: usize = 64 << 10;
+
+/// A plain cut (EC and CRCs only) goes to the blocking pool from this size
+/// up: `OWFS_SEG_BUILD_OFFLOAD_KB`, default never. Measured with volbench
+/// (2026-12-05), offloading full segments cost a one-worker client 12% of
+/// its 512k write throughput and gained nothing with one worker per core;
+/// the setting is there for runtimes busy with other work (ublk host mode).
+fn plain_offload_bytes() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OWFS_SEG_BUILD_OFFLOAD_KB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(usize::MAX, |kb| kb << 10)
+    })
+}
+
+/// Whether a cut of `bytes` is built on the blocking pool (see above).
+fn build_offloaded(bytes: usize, reduce_on: bool) -> bool {
+    bytes >= if reduce_on { REDUCE_OFFLOAD_BYTES } else { plain_offload_bytes() }
+}
+
 /// Memory for segment summaries (integrity tags) kept for read
 /// verification, per volume: `OWFS_TAG_CACHE_MB` (default 64). A miss
 /// costs one extra summary read, issued alongside the data read, so this
@@ -4898,7 +4921,7 @@ async fn log_writer(sh: Arc<Shared>) {
                             let st = sh.st.lock().unwrap();
                             (st.reduce, st.tagged)
                         };
-                        let built = if red.is_off() {
+                        let built = if !build_offloaded(cut.blocks.len() * BLOCK, !red.is_off()) {
                             sh.build(&cut, epoch, seg, red, tagged)
                         } else {
                             // Compression and hashing are CPU work: off the async workers.
@@ -5387,6 +5410,19 @@ mod tests {
     fn straggler_grace_is_twice_the_time_to_quorum_with_a_floor() {
         assert_eq!(straggler_grace(Duration::from_micros(300)), GRACE_FLOOR);
         assert_eq!(straggler_grace(Duration::from_millis(20)), Duration::from_millis(40));
+    }
+
+    #[test]
+    fn small_cuts_build_inline_big_reduced_cuts_offload() {
+        // A 4k synced write never pays the blocking-pool handoff.
+        assert!(!build_offloaded(BLOCK, true));
+        assert!(!build_offloaded(REDUCE_OFFLOAD_BYTES - BLOCK, true));
+        assert!(build_offloaded(REDUCE_OFFLOAD_BYTES, true));
+        assert!(build_offloaded(MAX_GROUP_SLOTS * BLOCK, true));
+        if std::env::var_os("OWFS_SEG_BUILD_OFFLOAD_KB").is_none() {
+            // Plain builds stay inline by default, full segments included.
+            assert!(!build_offloaded(MAX_GROUP_SLOTS * BLOCK, false));
+        }
     }
 
     #[test]

@@ -1,5 +1,20 @@
 # Worklog
 
+## 2026-12-05
+
+**reduce: segment build placement by size.** The log writer now builds a
+cut under 64 KiB inline whatever the reduce mode (before: every reduced
+cut went through spawn_blocking), and plain cuts stay inline unless
+`OWFS_SEG_BUILD_OFFLOAD_KB` is set. volbench, segments 3+2, lz4, against
+phase2 22bcffa, alternating, 2 runs each: 4k FUA qd1 2542/2574 → 2805/2828
+IOPS with one client worker, 3107/3167 → 3471/3507 with one per core (p50
+−25 µs, −7% client CPU per I/O); FUA qd32 +9% with one worker, equal with
+one per core; 512k writes equal. poll's ask (full segments off the async
+thread) measured worse in volbench: −12% 512k writes with one worker
+(801/796 vs 707/694 MiB/s), noise with one per core, so it is an opt-in
+knob for an A/B in `owfs-ublk host` mode. Full suite 3× on 22bcffa (for
+stripes' rollback fix; runs 2-3 with this change): 552/0 each.
+
 ## 2026-12-04
 
 **readpath: 8 volumes over ublk/RDMA, and reads that cost more requests
