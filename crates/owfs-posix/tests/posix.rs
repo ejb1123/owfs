@@ -487,3 +487,45 @@ async fn packed_files_share_segments() {
     s.release(h).await.unwrap();
     a.shutdown().await;
 }
+
+/// A filesystem that encrypts new files: file logs are plaintext, so its
+/// new files are striped. A file opened packed just before encryption was
+/// turned on becomes striped on its first flush (metadata refuses the
+/// packed write); a client that asks afterwards never packs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encrypting_filesystem_keeps_new_files_striped() {
+    let c = cluster(LEVEL_POSIX).await;
+    let (a, b) = (fs(&c).await, fs(&c).await);
+    let r = root();
+    let (f0, h0) = a.create(&r, ROOT, "before", 0o644, libc::O_RDWR, true).await.unwrap();
+    a.write(h0, 0, b"packed").await.unwrap();
+    assert_eq!(a.is_packed(f0.ino).await, Some(true));
+    a.release(h0).await.unwrap();
+
+    use owfs_meta::tenancy::{FsCrypt, FsKey, FS_CRYPT_FMT};
+    let key = FsKey { gen: 1, provider: "file".into(), kek: "m1".into(), wrapped: "d3JhcHBlZA==".into(), retired: false };
+    let keys = owfs_meta::access::FsKeysReq { expect_gens: vec![], crypt: Some(FsCrypt { fmt: FS_CRYPT_FMT, keys: vec![key], encrypt_new: true }) };
+    a.meta().fs_set_keys(0, &keys).await.unwrap();
+
+    // `a` still believes the filesystem packs (cached): its first flush
+    // is refused and the file turns striped, without an error.
+    let (f1, h1) = a.create(&r, ROOT, "raced", 0o644, libc::O_RDWR, true).await.unwrap();
+    a.write(h1, 0, &pattern(9000, 1)).await.unwrap();
+    a.flush_file(f1.ino).await.unwrap();
+    assert_eq!(a.is_packed(f1.ino).await, Some(false));
+    a.release(h1).await.unwrap();
+    // `b` asks first: striped from the start.
+    let (f2, h2) = b.create(&r, ROOT, "after", 0o644, libc::O_RDWR, true).await.unwrap();
+    assert_eq!(b.is_packed(f2.ino).await, Some(false));
+    b.write(h2, 0, &pattern(5000, 2)).await.unwrap();
+    b.release(h2).await.unwrap();
+
+    for (ino, want) in [(f0.ino, b"packed".to_vec()), (f1.ino, pattern(9000, 1)), (f2.ino, pattern(5000, 2))] {
+        let h = b.open(&r, ino, libc::O_RDONLY).await.unwrap();
+        assert_eq!(b.read(h, 0, 1 << 20).await.unwrap(), want);
+        b.release(h).await.unwrap();
+    }
+    for ino in [f1.ino, f2.ino] {
+        assert!(a.meta().file_map(ino).await.unwrap().is_empty(), "no extents");
+    }
+}

@@ -1153,3 +1153,13 @@ the lease, so its log can't move under it. Failpoint
 `writeback::reader_whose_log_records_vanish_before_replay_sees_the_write`
 (fails with the recheck disabled). `scripts/stripes/loop-test.sh` loops an
 owfs-volume test under CPU hogs pinned to the test's cores.
+
+## 2026-12-04 posixfs: no packing in filesystems that encrypt new files
+owfs-posix packed new files in a filesystem with `encrypt_new`, and
+metadata refuses `FileWrite` there (file logs are plaintext), so the first
+write-back failed with EINVAL. The `Packer` now asks the filesystem
+(`GET /fs/{id}`, cached 30 s) before packing an empty file. A first flush
+that is refused anyway (encryption turned on after the check) converts
+the file to stripes. Test `posix::encrypting_filesystem_keeps_new_files_striped`
+(panics on the old code). No metadata change. Encrypted file logs
+(security's proposal, tweak (b)) need a new level: parked for the user.

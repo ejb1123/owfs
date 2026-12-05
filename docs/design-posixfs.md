@@ -334,7 +334,12 @@ Metadata (`fs/files.rs`, `files_api.rs`), the client file log
   shard is at most one chunk).
 - `owfs-posix`: a file opens packed when it's empty or already packed and
   has no stripes, log, WAL, origin or encryption; otherwise striped, as
-  before (`Options.packed = false`: always striped). Dirty data is
+  before (`Options.packed = false`: always striped). An empty file is
+  packed only if its filesystem doesn't encrypt new files (`encrypt_new`):
+  file logs are plaintext and metadata refuses their `FileWrite` there.
+  The client asks once per filesystem (cached 30 s); if a first flush is
+  refused anyway (encryption turned on since), the file converts to
+  stripes before anything of it is packed. Dirty data is
   buffered in 4 KiB blocks (2048 per file, then written back); partial
   blocks are read-modify-written. Flushes go through one `Packer` per
   client: a caller queues its runs and whoever holds the turn writes

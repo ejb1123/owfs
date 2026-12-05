@@ -37,6 +37,9 @@ const CLEAN_BELOW: f64 = 0.5;
 /// Freed epochs' chunks are deleted after this (readers holding old
 /// extents re-fetch the map on ESTALE well within it).
 const CLEAN_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a filesystem's "may pack" answer is reused (it changes only
+/// when someone turns `encrypt_new` on or off).
+const PACKS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Runs of a file to store: (file block, whole blocks).
 type Runs = Vec<(u64, Vec<u8>)>;
@@ -58,6 +61,8 @@ pub(crate) struct Packer {
     queue: StdMutex<Vec<Pending>>,
     /// Held while writing a batch: callers queue up behind it.
     turn: Mutex<()>,
+    /// Per filesystem: may its new files be packed, and when we asked.
+    packs_cache: StdMutex<HashMap<u32, (std::time::Instant, bool)>>,
 }
 
 impl Packer {
@@ -70,6 +75,7 @@ impl Packer {
             logs: Mutex::new(HashMap::new()),
             queue: StdMutex::new(Vec::new()),
             turn: Mutex::new(()),
+            packs_cache: StdMutex::new(HashMap::new()),
         });
         // The cleaner: weak, so it ends when the filesystem is dropped.
         let w = Arc::downgrade(&p);
@@ -91,6 +97,34 @@ impl Packer {
                 tracing::warn!(log = l.ino(), error = %e, "file log cleaner pass failed");
             }
         }
+    }
+
+    /// May new files of filesystem `fs` be packed? Not when it encrypts
+    /// new files (`encrypt_new`): file logs are plaintext and metadata
+    /// refuses their `FileWrite`, so those files stay striped. Unknown
+    /// filesystem (no tenancy entry): yes, as metadata's check says.
+    /// Any other error: no (striped always works).
+    pub(crate) async fn packs(&self, fs: u32) -> bool {
+        if let Some(&(at, ok)) = self.packs_cache.lock().unwrap().get(&fs) {
+            if at.elapsed() < PACKS_TTL {
+                return ok;
+            }
+        }
+        let ok = match self.meta.filesystem(fs).await {
+            Ok(f) => !f.fs.crypt.is_some_and(|c| c.encrypt_new),
+            Err(owfs_client::ClientError::Fs(owfs_meta::fs::FsError::NotFound)) => true,
+            Err(e) => {
+                tracing::debug!(fs, error = %e, "filesystem lookup failed: new files stay striped");
+                false
+            }
+        };
+        self.packs_cache.lock().unwrap().insert(fs, (std::time::Instant::now(), ok));
+        ok
+    }
+
+    /// Forget `fs`'s answer (metadata refused a packed write).
+    fn packs_forget(&self, fs: u32) {
+        self.packs_cache.lock().unwrap().remove(&fs);
     }
 
     async fn log(&self, fs: u32) -> Result<Arc<FileLog>> {
@@ -442,7 +476,10 @@ impl FileData {
                 Some(i) => i.clone(),
                 None => meta.inode(ino).await?,
             };
-            if i.seg.is_none() && i.wal.is_none() && i.origin.is_none() && i.crypt.is_none() {
+            let plain = i.seg.is_none() && i.wal.is_none() && i.origin.is_none() && i.crypt.is_none();
+            // An empty file is packed only where packing is allowed; a
+            // file that already has extents stays packed.
+            if plain && (i.size > 0 || p.packs(fs_of(ino)).await) {
                 let f = PackedFile::open(p.clone(), ino, i.size, max_dirty).await?;
                 // An empty map with a size: a striped file (or a sparse one,
                 // which may as well stay striped).
@@ -509,7 +546,19 @@ impl FileData {
     pub(crate) async fn flush(&mut self) -> Result<()> {
         match self {
             Self::Stripes(c) => Ok(c.flush().await?),
-            Self::Packed(f) => f.flush().await,
+            Self::Packed(f) => match f.flush().await {
+                // Metadata refused the first packed write (the filesystem
+                // started encrypting new files since we asked): the file
+                // has nothing packed yet, so it becomes striped instead.
+                Err(Errno::EINVAL) if f.fresh => {
+                    f.p.packs_forget(fs_of(f.ino));
+                    let mut sc = f.to_stripes().await?;
+                    sc.flush().await?;
+                    *self = Self::Stripes(sc);
+                    Ok(())
+                }
+                r => r,
+            },
         }
     }
 
