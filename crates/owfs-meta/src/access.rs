@@ -32,6 +32,99 @@ impl<S: Send + Sync> FromRequestParts<S> for Caller {
     }
 }
 
+/// Routes (matched path patterns) a tenant principal may reach at all.
+/// Each one's handler calls `allow()` with the inodes or tenant it touches.
+/// Every other route is cluster-only, also when a new route forgets its
+/// `allow()` ([`tenant_gate`] refuses tenants before the handler runs). To
+/// open a route to tenants, add it here and check its `allow()` calls.
+pub const TENANT_ROUTES: &[&str] = &[
+    // Identity, tenants, filesystems, credentials, capabilities (access.rs:
+    // each checks TenantRead/TenantAdmin or the caller's own tenant).
+    "/whoami",
+    "/tenants",
+    "/tenants/{id}",
+    "/fs",
+    "/fs/{id}",
+    "/fs/{id}/usage",
+    "/fs/{id}/keys",
+    "/fs/{id}/delete",
+    "/creds",
+    "/creds/{id}/delete",
+    "/auth/capability",
+    // Cluster settings a client needs to connect (no secrets).
+    "/config",
+    // Namespace and volumes (Read/Write on the inodes).
+    "/inode/{ino}",
+    "/lookup/{parent}/{name}",
+    "/readdir/{ino}",
+    "/mkdir",
+    "/create",
+    "/unlink",
+    "/rmdir",
+    "/rename",
+    "/clone",
+    "/setattr",
+    "/stripes/{ino}",
+    "/commit",
+    "/volume/keys",
+    "/snapshot",
+    "/snapshot/delete",
+    "/snapshots/{ino}",
+    "/snapshot/{ino}/{name}",
+    "/rollback",
+    "/lease/acquire",
+    "/lease/release",
+    "/wal/start",
+    "/seg/init",
+    "/seg/epoch",
+    "/seg/checkpoint",
+    "/seg/snapshot",
+    "/seg/snapshot/delete",
+    "/seg/reduce",
+    "/seg/epoch/free",
+    "/seg/epoch/placement",
+    "/tier/policy",
+    "/tier/remote-base",
+    "/entry/{parent}/{name}",
+    // POSIX, sessions and locks (posix_api.rs, lock_api.rs: sessions are
+    // tagged with their tenant).
+    "/posix",
+    "/posix/readdir/{ino}",
+    "/session",
+    "/session/adopt",
+    "/session/close",
+    "/session/events",
+    "/open",
+    "/close",
+    "/lock",
+    "/lock/test",
+    "/unlock",
+    "/grant",
+    "/grant/release",
+    // Packed files (files_api.rs).
+    "/flog/create",
+    "/flogs/{fs}",
+    "/fmap/{ino}",
+    "/file/write",
+    "/file/punch",
+    "/file/relocate",
+    "/flog/{log}/usage",
+    "/flog/{log}/live/{epoch}",
+];
+
+/// Route layer: a tenant principal on a route not in [`TENANT_ROUTES`] gets
+/// 403 EACCES, whatever the handler does. Cluster principals pass.
+pub(crate) async fn tenant_gate(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if matches!(req.extensions().get::<Principal>(), Some(Principal::Tenant { .. })) {
+        let open = req.extensions().get::<axum::extract::MatchedPath>().is_some_and(|p| TENANT_ROUTES.contains(&p.as_str()));
+        if !open {
+            return MetaError::from(FsError::Access).into_response();
+        }
+    }
+    next.run(req).await
+}
+
 /// What a request needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -644,6 +737,73 @@ mod tests {
         // The cluster token still sees everything.
         assert_eq!(api.ok(CLUSTER, "GET", "/fs", Value::Null).await.as_array().unwrap().len(), 4); // default, vms, home, fit
         api.ok(CLUSTER, "GET", &format!("/readdir/{root_a}"), Value::Null).await;
+    }
+
+    /// A route that forgets `allow()` is still closed to tenants.
+    #[tokio::test]
+    async fn the_tenant_gate_closes_routes_that_forget_their_check() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route("/forgot-allow", get(|| async { "open" }))
+            .route("/whoami", get(|| async { "me" }))
+            .route_layer(axum::middleware::from_fn(tenant_gate));
+        let status = |path: &'static str, p: Option<Principal>| {
+            let app = app.clone();
+            async move {
+                let mut r = Request::get(path).body(Body::empty()).unwrap();
+                if let Some(p) = p {
+                    r.extensions_mut().insert(p);
+                }
+                app.oneshot(r).await.unwrap().status().as_u16()
+            }
+        };
+        let tenant = || Some(Principal::Tenant { tenant: 3, cred: 1, role: Role::Admin });
+        assert_eq!(status("/forgot-allow", tenant()).await, 403);
+        assert_eq!(status("/whoami", tenant()).await, 200, "listed routes stay open");
+        assert_eq!(status("/forgot-allow", Some(Principal::Cluster)).await, 200);
+        assert_eq!(status("/forgot-allow", None).await, 200, "no auth layer: cluster");
+    }
+
+    /// On the real router: unlisted routes refuse tenants before their
+    /// handlers run, and every `TENANT_ROUTES` pattern names a real route
+    /// (a renamed route would otherwise turn into a silent 403 for tenants).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tenant_routes_exist_and_the_rest_are_closed() {
+        let (api, _dir) = start().await;
+        let t = api.ok(CLUSTER, "POST", "/tenants", json!({"name": "acme"})).await["id"].as_u64().unwrap();
+        let admin = api.ok(CLUSTER, "POST", "/creds", json!({"tenant": t, "name": "ops", "role": "admin"})).await["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for (m, path) in [
+            ("POST", "/nodes/drive"),
+            ("POST", "/nodes/eject"),
+            ("POST", "/nodes/hold"),
+            ("GET", "/cluster/eject-policy"),
+            ("POST", "/cluster/eject-policy"),
+            ("GET", "/shard/map"),
+            ("POST", "/txn/prepare"),
+            ("POST", "/placement"),
+        ] {
+            let (s, v) = api.call(&admin, m, path, json!({})).await;
+            assert_eq!((s, v["error"].as_str()), (403, Some("EACCES")), "{m} {path}");
+        }
+        for pattern in TENANT_ROUTES {
+            let path = pattern.split('/').map(|p| if p.starts_with('{') { "1" } else { p }).collect::<Vec<_>>().join("/");
+            // An unmatched path is axum's bare 404; a handler's 404 carries
+            // an errno, and a wrong method is 405.
+            let mut found = false;
+            for m in ["GET", "POST"] {
+                let (s, v) = api.call(CLUSTER, m, &path, json!({})).await;
+                found |= !(s == 404 && v.is_null());
+            }
+            assert!(found, "TENANT_ROUTES has {pattern}, which isn't a route");
+        }
+        for m in ["GET", "POST"] {
+            assert_eq!(api.call(CLUSTER, m, "/no/such/route", json!({})).await, (404, Value::Null), "the check above can fail");
+        }
     }
 
     /// Every POSIX and lock route refuses another tenant's inodes (ENOENT,
