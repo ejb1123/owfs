@@ -10,6 +10,22 @@ shard buffers in a micro-benchmark) measured end to end: stripe volumes
 stripe 4k reads but −68% on 16+2 segment 4k random writes. So no allocator
 change (decisions.md); numbers in benchmarks.md "Daemon allocator".
 
+**observe: metrics overhead measured and cut under contention.** The
+`overhead` example now times exactly what a chunk server records per shard
+op. Uncontended 64 ns per I/O (two clock reads); but the in-flight count was
+one shared atomic, so at 8 threads the record cost 0.5-0.6 µs and at 32,
+1.4 µs. New sharded `owfs_metrics::UpDown` for in-flight counts (chunk
+server, nbd/ublk volumes) and 16 shards instead of 8: 65 ns at 8 threads,
+351 ns at 32 in a saturating loop. benchmarks.md "Metrics overhead".
+
+**observe: metadata /metrics across Raft groups.** A metadata server's
+`/metrics` showed only its root group; the groups metashard hosts next to
+it were invisible (no leader, lag or proposal latency per group). Each
+scrape now adds every hosted group's Raft, proposal, lease, halted and
+inode series with `group="N"`; root series stay unlabeled, so dashboards
+and alerts written before sharding keep working. Leader alerts count per
+group. Tested in metashard's in-process 3-server, 2-group test.
+
 **reduce: segment build placement by size.** The log writer now builds a
 cut under 64 KiB inline whatever the reduce mode (before: every reduced
 cut went through spawn_blocking), and plain cuts stay inline unless
