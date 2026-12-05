@@ -306,6 +306,29 @@ impl Default for ShardMap {
 }
 
 impl ShardMap {
+    /// What a tenant host needs to route requests for filesystems `own`
+    /// (`/shard/map` for a tenant caller): the root group and the groups
+    /// serving those filesystems, and only their homes, splits and moves.
+    /// Other tenants' filesystems (ids, placement) don't appear.
+    pub fn for_filesystems(&self, own: &std::collections::BTreeSet<u32>) -> ShardMap {
+        let homes: BTreeMap<u32, GroupId> = self.homes.iter().filter(|(f, _)| own.contains(f)).map(|(f, g)| (*f, *g)).collect();
+        let splits: BTreeMap<u32, Vec<GroupId>> = self.splits.iter().filter(|(f, _)| own.contains(f)).map(|(f, g)| (*f, g.clone())).collect();
+        let moves: Vec<BucketMove> = self.moves.iter().filter(|m| own.contains(&m.fs)).cloned().collect();
+        let mut used: std::collections::BTreeSet<GroupId> = [ROOT_GROUP].into();
+        used.extend(homes.values().copied());
+        used.extend(splits.values().flatten().copied());
+        used.extend(moves.iter().flat_map(|m| [m.from, m.to]));
+        ShardMap {
+            epoch: self.epoch,
+            groups: self.groups.iter().filter(|(g, _)| used.contains(g)).map(|(g, i)| (*g, i.clone())).collect(),
+            homes,
+            splits,
+            moves,
+            next_group: 0,
+            next_move: 0,
+        }
+    }
+
     pub fn group_of_bucket(&self, fs: u32, bucket: u16) -> GroupId {
         if let Some(t) = self.splits.get(&fs) {
             return t[bucket as usize];
@@ -488,6 +511,31 @@ mod tests {
         assert_eq!(m.buckets_of(0, 1).describe(), "0-2047");
         m.assign(0, &Buckets::parse("2048-4095").unwrap(), 1);
         assert!(m.splits.is_empty() && m.homes.get(&0) == Some(&1), "a whole fs in one group compacts to a home");
+    }
+
+    /// A tenant's view of the routing table: its filesystems (homes,
+    /// splits, moves) and the groups serving them plus the root; nothing
+    /// about other filesystems.
+    #[test]
+    fn tenant_view_shows_only_its_filesystems() {
+        let mut m = ShardMap { epoch: 7, ..Default::default() };
+        for g in 0..5 {
+            m.groups.insert(g, GroupInfo { members: vec![format!("http://g{g}")], ..Default::default() });
+        }
+        m.assign(3, &Buckets::All, 2); // ours, homed on 2
+        m.assign(4, &Buckets::parse("0-2047").unwrap(), 1); // ours, split 1/root
+        m.assign(9, &Buckets::All, 3); // someone else's
+        m.moves.push(BucketMove { id: 1, fs: 9, buckets: Buckets::All, from: 3, to: 4, committed: false });
+        let v = m.for_filesystems(&[3, 4].into());
+        assert_eq!(v.epoch, 7);
+        assert_eq!(v.homes.keys().copied().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(v.splits.keys().copied().collect::<Vec<_>>(), vec![4]);
+        assert!(v.moves.is_empty(), "another tenant's move");
+        assert_eq!(v.groups.keys().copied().collect::<Vec<_>>(), vec![0, 1, 2], "root + the groups serving ours");
+        // Routing for our inodes is the same as with the full map.
+        for ino in [make_ino(3, 1, 5), make_ino(4, 1, 5), make_ino(4, 1, 3000)] {
+            assert_eq!(v.group_of(ino), m.group_of(ino));
+        }
     }
 
     fn two_groups() -> ShardMap {

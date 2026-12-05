@@ -187,6 +187,14 @@ dispatch get it too. To open a route to tenants: add it to the list and
 check its `allow()` calls; a test fails if a listed pattern isn't a real
 route, so renames can't quietly lock tenants out.
 
+**Routing on a sharded cluster** (2026-12-05, security): tenant hosts read
+`/shard/map` like any client (otherwise every request goes to the root
+group and filesystems homed elsewhere fail with EWRONGGROUP). A tenant gets
+`ShardMap::for_filesystems`: the root group, the groups serving its own
+filesystems, and only those filesystems' homes, splits and moves; other
+tenants' filesystem ids and placement don't appear. `/global` (all tenants,
+credentials, tier targets) stays cluster-only.
+
 **Digest-only connects** (RDMA, owx/AF_XDP) carry just a token digest, so a
 tenant is admitted through the grant its TCP handshake recorded
 (`limits::for_digest`). Decide once per connection with `limits::admit`
