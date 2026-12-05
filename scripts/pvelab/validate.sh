@@ -6,10 +6,10 @@
 #   ssh $OWFS_DEV_HOST 'cd dev/open-weka-pvelab && sudo scripts/pvelab/validate.sh [owfs|owfs-seg|lxc|storage]...'
 #   sudo scripts/pvelab/validate.sh cleanup     # destroy the lab's VMs/CTs (ids 9100-9399)
 #
-# Suites: owfs owfs-seg lxc (= lxc-owfs lxc-owfs-seg) storage redeploy. Default: everything but redeploy. Results: $LAB_DIR/results/<time>/summary.md (one row
+# Suites: owfs owfs-seg owfs-segnbd lxc (= lxc-owfs lxc-owfs-seg lxc-owfs-segnbd) storage redeploy. Default: everything but redeploy. Results: $LAB_DIR/results/<time>/summary.md (one row
 # per check) and one log per check; failures include the task log and the
 # nodes' journal. VM ids: 91xx on 'owfs' (stripes, NBD), 92xx on 'owfs-seg'
-# (segments, ublk), 93xx containers/misc. Guests get 10.77.0.1xx and are
+# (segments, ublk; 921x on 'owfs-segnbd', segments over NBD), 93xx containers/misc. Guests get 10.77.0.1xx and are
 # reached from the server over ssh (cloud-init user 'debian', lab key).
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -134,8 +134,7 @@ MD
 suite_vm() {  # storage base-id
   local S=$1 B=$2 L=$(( $2 + 1 )) C=$(( $2 + 2 )) R=$(( $2 + 3 )) ip
   ip=$(guest_ip "$B")
-  local stripes=0; [ "$S" = owfs ] && stripes=1
-  local seg=0; [ "$S" = owfs-seg ] && seg=1
+  local ublk=0; nssh "${NODES[0]}" "grep -A8 -E '^owfs: $S\$' /etc/pve/storage.cfg | grep -qE '^\s+owfs-attach ublk'" && ublk=1
   # first-run image import holds the shared server lock (I/O on the shared cluster)
   exec 8<"$LOCKF"; flock -s -w 600 8 || log "dev lock busy for 10 min (deadlocked waiter?); continuing without it"
   step "$S-create" "$S: create VM $B, import Debian cloud image to $S" create_vm "$B" "$S" || { flock -u 8; return; }
@@ -152,7 +151,7 @@ suite_vm() {  # storage base-id
     "vm_stop $B && on $B 'qm migrate $B ${NODES[0]}' && [ \$(where $B) = ${NODES[0]} ] && vm_start $B && check_marker $ip before-s1 && echo RESULT ok"
   step "$S-resize-offline" "$S: resize +1G while stopped" \
     "vm_stop $B && on $B 'qm resize $B scsi0 +1G' && vm_start $B && gssh $ip 'lsblk -bno SIZE /dev/sda | head -1' && echo RESULT \$(gssh $ip 'lsblk -no SIZE /dev/sda | head -1')"
-  EXPECT_FAIL=$((1 - seg)) step "$S-resize-online" "$S: resize +1G while running (expected only with ublk)" \
+  EXPECT_FAIL=$((1 - ublk)) step "$S-resize-online" "$S: resize +1G while running (expected only with ublk)" \
     "a=\$(gssh $ip 'lsblk -bno SIZE /dev/sda | head -1'); on $B 'qm resize $B scsi0 +1G' && sleep 3 && \
      gssh $ip 'echo 1 | sudo tee /sys/class/block/sda/device/rescan >/dev/null'; b=\$(gssh $ip 'lsblk -bno SIZE /dev/sda | head -1'); \
      echo \"guest size \$a -> \$b\"; [ \"\$b\" -gt \"\$a\" ] && echo RESULT guest sees \$a -> \$b"
@@ -218,6 +217,16 @@ suite_storage() {
     "nssh ${NODES[0]} 'pvesm add owfs owfs-tmp --owfs-meta $OWFS_META_URLS --content images --shared 1' && \
      nssh ${NODES[1]} 'sleep 2; pvesm status --storage owfs-tmp && pvesm list owfs-tmp >/dev/null' && \
      nssh ${NODES[0]} 'pvesm remove owfs-tmp' && ! nssh ${NODES[0]} 'grep -q owfs-tmp /etc/pve/storage.cfg' && echo RESULT ok"
+  # Which layout does a storage entry without owfs-layout create, and does it
+  # list what it created? (Track A flips the default to segments: a disk that
+  # is created but not listed would vanish from Proxmox.)
+  step "storage-default-layout" "storage without owfs-layout: new disk's layout, and it is listed" \
+    "nssh ${NODES[0]} 'pvesm add owfs owfs-tmp2 --owfs-meta $OWFS_META_URLS --content images --shared 1' && \
+     v=\$(nssh ${NODES[0]} 'pvesm alloc owfs-tmp2 9399 vm-9399-disk-0 1G' | grep -o 'owfs-tmp2:vm-9399-disk-0') && \
+     l=\$(nssh ${NODES[0]} 'owfsctl --meta $OWFS_META_URLS volume list --json' | python3 -c 'import json,sys; d=json.load(sys.stdin); d=d.get(\"volumes\",d) if isinstance(d,dict) else d; print(next((x.get(\"layout\",\"stripes\") for x in d if x.get(\"name\")==\"vm-9399-disk-0\"),\"?\"))') && \
+     listed=\$(nssh ${NODES[0]} 'pvesm list owfs-tmp2' | grep -c vm-9399-disk-0); \
+     nssh ${NODES[0]} 'pvesm free owfs-tmp2:vm-9399-disk-0; pvesm remove owfs-tmp2'; \
+     echo \"created \$v layout \$l listed \$listed\"; [ \"\$listed\" = 1 ] && echo RESULT default layout \$l, listed"
   step "storage-status" "pvesm status on every node" "for n in ${NODES[*]}; do nssh \$n 'pvesm status' || exit 1; done; echo RESULT ok"
 }
 
@@ -265,7 +274,7 @@ cleanup() {
 # libvirt pauses the nodes mid-run (I/O error). Don't start below 10 GiB.
 free_gb=$(( $(df --output=avail -k "$LAB_DIR" | tail -1) / 1048576 ))
 [ "$free_gb" -ge 10 ] || { echo "only ${free_gb} GiB free on $(df --output=target "$LAB_DIR" | tail -1): not starting" >&2; exit 1; }
-suites=("$@"); [ ${#suites[@]} -gt 0 ] || suites=(owfs owfs-seg lxc storage)
+suites=("$@"); [ ${#suites[@]} -gt 0 ] || suites=(owfs owfs-seg owfs-segnbd lxc storage)
 if [ "${suites[*]}" = redeploy ]; then prepare; suite_redeploy; echo; cat "$SUMMARY"; echo; echo "logs: $RUN"; exit 0; fi
 [ -e "$DEPLOY_LOCK" ] || install -m 0666 /dev/null "$DEPLOY_LOCK"
 exec 7<"$DEPLOY_LOCK"
@@ -275,7 +284,9 @@ for s in "${suites[@]}"; do
   case $s in
     owfs) suite_vm owfs 9101 ;;
     owfs-seg) suite_vm owfs-seg 9201 ;;
-    lxc) suite_lxc owfs 9301; suite_lxc owfs-seg 9311 ;;
+    owfs-segnbd) suite_vm owfs-segnbd 9211 ;;
+    lxc) suite_lxc owfs 9301; suite_lxc owfs-seg 9311; suite_lxc owfs-segnbd 9321 ;;
+    lxc-owfs-segnbd) suite_lxc owfs-segnbd 9321 ;;
     lxc-owfs) suite_lxc owfs 9301 ;;
     lxc-owfs-seg) suite_lxc owfs-seg 9311 ;;
     storage) suite_storage ;;
