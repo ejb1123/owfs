@@ -1,7 +1,7 @@
 # Design: drive awareness, health, auto-eject, locate LEDs (D1)
 
-Status: proposed (branch `fsck`, owner fsck; with observe, resil, perf,
-readpath). Builds on drain/remove ([design-drain-fsck.md](design-drain-fsck.md)).
+Status: **implemented** (`LEVEL_DRIVE` 15): drive identity, SMART and error logs, slow-drive detection, auto-eject policy, locate LEDs.
+Builds on drain/remove ([design-drain-fsck.md](design-drain-fsck.md)).
 
 Goal: owfs knows each drive physically, watches its health, takes failing
 or slow drives out by itself without ever dropping protection, and can

@@ -1,6 +1,6 @@
 # Design: wide stripes and per-file layouts
 
-Status: in progress (branch `widestripe`). Roadmap item 10, gap list §3.
+Status: **implemented** (`LEVEL_FILE_LAYOUT` 8): layouts 1..=16 data, 1..=4 parity; per-file and per-filesystem layouts.
 
 ## Goal
 

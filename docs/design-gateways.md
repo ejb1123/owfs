@@ -1,6 +1,6 @@
 # Design: protocol gateways (NFS v3/v4, SMB, S3)
 
-Status: proposed 2026-12-03 (agent `gateway`). Gap list item 16 / weka-gap §4.
+Status: **implemented** for NFS and S3 (`owfs-nfs`, `owfs-s3gw`, packaged as `owfs-nfsd` / `owfs-s3d`) and a Samba VFS module (`samba/vfs_owfs.c`); see the sections below for what each supports.
 
 ## Goal
 

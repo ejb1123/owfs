@@ -1,7 +1,7 @@
 # Design: fencing stale writers (lease generations)
 
-Status: proposal (chaos), for metashard (lease state, op checks) and stripes
-(commit path). Motivated by durability.md 2b.
+Status: **implemented** (`LEVEL_FENCING` 13): metadata checks lease generations on every writer op; clients carry the fence.
+Motivated by durability.md 2b.
 
 ## The bug
 

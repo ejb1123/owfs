@@ -1,6 +1,6 @@
 # Design: owfs as a POSIX filesystem
 
-Status: **proposed** (branch `posixfs`, 2026-12-03). Roadmap gap item 6.
+Status: **implemented** for rounds 1 and 2 (POSIX metadata, locks, open-unlinked files, reader caching; `LEVEL_POSIX` 6); round 3 (file data on segment logs) in progress. Roadmap gap item 6.
 Owner: posixfs. Builds on [design-4k-placement.md](design-4k-placement.md)
 (segment logs; this is its "P3") and on metashard's sharding design
 (docs/design-metashard.md, branch metashard).

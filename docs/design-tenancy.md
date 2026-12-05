@@ -1,7 +1,7 @@
 # Design: filesystems, quotas, tenants
 
-Status: proposal (branch `tenancy`). Owner: tenancy. Gap list item 9
-(roadmap row 17). Metadata changes agreed with metashard before coding:
+Status: **implemented** (`LEVEL_TENANCY` 7, `LEVEL_FS_KEYS` 14): filesystems, quotas, tenants, tenant isolation on the metadata API and the data path.
+Metadata changes were agreed with metashard before coding:
 see "Agreement with metashard" below.
 
 ## Goals

@@ -1,8 +1,6 @@
 # Design: TLS between nodes, encryption at rest, key management
 
-Status: proposed (security agent, 2026-12-03). Hook points in other owners'
-code are marked **HOOK(owner)** and need their agreement on BOARD.md before
-the change lands.
+Status: **implemented**: TLS between all nodes, encryption at rest per volume and per filesystem (`LEVEL_ENCRYPTION` 10, `LEVEL_FS_KEYS` 14), encrypted backups. File-log encryption (`LEVEL_FILE_CRYPT` 21) in progress.
 
 ## Goals and threat model
 
