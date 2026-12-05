@@ -2168,6 +2168,7 @@ dependencies = [
  "owfs-auth",
  "owfs-blockio",
  "owfs-core",
+ "owfs-fault",
  "owfs-metrics",
  "owfs-spdk",
  "owfs-wire",

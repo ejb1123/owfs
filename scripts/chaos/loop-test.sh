@@ -5,14 +5,16 @@
 #
 #   scripts/chaos/loop-test.sh <test-file> <test-name> [runs=20] [cores=0-3] [hogs=4]
 #
-# Failing runs' output is kept in target/chaos-loop/<test-name>.<run>.log.
+# Ignored tests run too (reproducing a known bug). Failing runs' output is kept in target/chaos-loop/<test-name>.<run>.log.
 set -euo pipefail
 file=$1 name=$2 runs=${3:-20} cores=${4:-0-3} hogs=${5:-4}
 cd "$(dirname "$0")/../.."
 out=target/chaos-loop
 mkdir -p "$out"
 
+# The test target's artifact only: the crate's own binary is listed too.
 bin=$(cargo test -p owfs-chaos --test "$file" --no-run --message-format=json 2>/dev/null |
+  grep '"test":true' | grep "\"name\":\"$file\"" |
   sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
 [ -x "$bin" ] || { echo "no test binary for $file" >&2; exit 1; }
 
@@ -27,7 +29,7 @@ done
 fail=0
 for i in $(seq "$runs"); do
   log="$out/$name.$i.log"
-  if taskset -c "$cores" "$bin" --exact "$name" --nocapture >"$log" 2>&1; then
+  if taskset -c "$cores" "$bin" --exact "$name" --include-ignored --nocapture >"$log" 2>&1; then
     echo "run $i: ok"
     rm -f "$log"
   else

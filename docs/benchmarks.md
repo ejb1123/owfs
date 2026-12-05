@@ -1,5 +1,39 @@
 # Benchmarks
 
+## Metrics overhead per I/O (observe, 2026-12-05)
+
+`cargo run --release -p owfs-metrics --example overhead`, exclusive
+(`remote.sh bench`), AMD EPYC 73F3 (16 cores, 32 threads). 20 M updates
+split over N threads, all updating the same statics back to back: a worst
+case, since real threads do an I/O between updates. ns per update per thread.
+
+"Per-I/O record" is exactly what a chunk server records per shard op
+(`ChunkMetrics::start` + `Started::done`; nbd/ublk volumes do the same):
+in-flight +1/-1, two clock reads, ops and bytes counters, one latency
+histogram observation.
+
+| update | 1 thread | 8 threads | 32 threads |
+|---|---|---|---|
+| plain shared `AtomicU64` (reference) | 1.9 | 72 | 576 |
+| `Counter::inc` | 1.9 | 2.1 | 25 |
+| `Histogram::observe` | 4.1 | 4.2 | 172 |
+| `Timer::start` + `observe_since` | 56 | 56 | 295 |
+| **per-I/O record, `UpDown` in-flight, 16 shards** | **64** | **65** | **351** |
+| per-I/O record, shared `Gauge` in-flight, 8 shards (before) | 63 | 457-625 | 1376-1449 |
+
+- Uncontended, one I/O costs 64 ns of metrics, almost all of it the two
+  `Instant::now()` reads. Against a 4 KiB shard op (tens of µs on this
+  server's NVMe or RDMA path) that is 0.1-0.3%.
+- The in-flight count was one shared `AtomicI64` bumped twice per I/O. With
+  8 busy threads its cache line bounced between cores and the record cost
+  0.5-0.6 µs; with 32, 1.4 µs (up to a few % of a fast shard op). The
+  new sharded `UpDown` keeps 8 threads at the single-thread cost (65 ns);
+  SHARDS went from 8 to 16 so that 32 threads put two, not four, on a
+  shard (1449 → 351 ns in this saturating loop).
+- Before/after rows are from the same run. Code: crates/owfs-metrics
+  (`UpDown`, `SHARDS`), crates/owfs-chunkserver/src/metrics.rs,
+  crates/owfs-volume/src/metrics.rs.
+
 ## Real hardware: the dev server (2026-12-03)
 
 Single server, 5 × KIOXIA CD6 7.68 TB (PCIe links at Gen3 x4), 32 cores,
@@ -1340,11 +1374,37 @@ reads again after `randwrite`; 2 GiB volume, 3+2, qd64):
 
 The drop is not readpath's: base shows it too, and readpath stays +5%
 ahead after the writes. Hedging is not it either (same drop with it off).
-Nor is the session tick or cleaner: the tick held the cache lock 5 times,
-0.17 s in all, and no cleaning ran. Both client and server pay about 5 µs
-more per read, consistent with fragmentation: ~1.2M single-block extents
-in the client's map, and many more small chunks for the chunk servers to
-index. Not chased further yet.
+
+**Update 2026-12-05: it's mostly the background cleaner.** The note above
+said no cleaning ran; that was wrong. With ≥30 % of the cluster free,
+`clean_policy` cleans epochs under half live, a pass a second, up to 8
+victim epochs a pass. 6 s of qd64 random writes rewrite the 2 GiB volume
+about 2.3×, so half the sealed space is dead and the cleaner relocates
+tens of thousands of blocks while the reads run. Rounds of 6 s (volbench
+`RR2_ROUNDS=3`; the cleaner switch was a temporary diagnostic, not
+committed):
+
+| reads after the writes | round 1 | round 2 | round 3 |
+|---|---|---|---|
+| cleaner on (as shipped) | 90.8k | 87.9k | 72.3k |
+| cleaner off | 103.2k | 109.2k | 111.1k |
+
+Reads before the writes: 121k. With the cleaner on, it moved 45k, 61k and
+83k blocks in rounds 1–3 (a rerun: 109.7k before, 86.4k / 79.2k / 76.0k
+after), and reads fall further each round as it speeds up. With it off,
+the loss is 15 % in round 1 and 8 % by round 3, still closing.
+
+What it isn't:
+- The tag cache (`OWFS_TAG_CACHE_MB=1024`): 91.6k.
+- The chunk servers' CRC cache, made unbounded: 91.3k.
+- The client map: it does go from 11k extents to 517k, one per block.
+  But a lookup (`ExtentMap::runs(lba, 1)`, microbenchmark) costs 0.53 µs
+  there against 0.22 µs, so +0.3 µs a read.
+
+The cleaner's relocation reads are efficient: whole 64 KiB data shards,
+not block by block. What costs is the amount it moves when space is
+plentiful. Pacing it (a relocation budget in relaxed mode, or yielding to
+guest I/O) is the cleaner's call; handed over on the board.
 
 
 ## Daemon allocator: glibc, tuned glibc, mimalloc (widestripe, 2026-12-05)

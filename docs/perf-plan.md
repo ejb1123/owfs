@@ -76,6 +76,7 @@ limited by serialization. That puts one port (~11 GiB/s) within reach of
 | 5 | Registered/zero-copy buffers end to end (ublk → segment → RDMA) | later | removes the remaining copies |
 | 6 | SPDK userspace NVMe | later | the last stretch on the drive side |
 | 7 | qd-1 latency (gap 6): per-stage breakdown done (benchmarks.md "qd-1 latency breakdown"): segments 4k read 181 µs (drive 94), 4k FUA write 178 µs (drive ~33) | `latency` agent → reduce (quorum ack), perf (FUA store put, server/io overhead), rdma (wire RTT, ublk handoff), cleaner (tick-lock stalls up to 0.4 s), stripes (deletes, flush tail) | −45–80 µs per synced write, −20–40 µs per read |
+| 8 | Background cleaning vs guest reads: right after a random-write burst, 4k random reads lose 20–25 % (to 37 % by the third round) because the relaxed-mode cleaner (≥30 % free) relocates 45–83k blocks per 6 s while they run. With it held off, the loss is 15 %, falling to 8 % (benchmarks.md "Reads right after a burst of random writes") | `readpath` measured → `cleaner` (pacing: relocation budget or yield to guest I/O when space is plentiful) | up to +25–40 % reads during cleaning |
 
 ## How to measure
 
