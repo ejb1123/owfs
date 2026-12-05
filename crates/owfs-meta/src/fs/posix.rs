@@ -238,7 +238,7 @@ impl Fs {
 
     pub(super) fn check_posix(&self, op: &Op) -> FsResult<()> {
         match op {
-            Op::MkNode { parent, name, kind, target, layout, .. } => {
+            Op::MkNode { parent, name, kind, target, layout, crypt, .. } => {
                 check_name(name)?;
                 if self.dir(*parent)?.contains_key(name) {
                     return Err(FsError::Exists);
@@ -251,6 +251,17 @@ impl Fs {
                     },
                     _ if target.is_some() => return Err(FsError::Invalid),
                     Kind::File if layout.is_none() => return Err(FsError::Invalid),
+                    _ => {}
+                }
+                // Encryption of new regular files (`LEVEL_FILE_CRYPT`): in a
+                // filesystem that encrypts new files, every regular file is
+                // created with its key, so nothing reaches disk in plaintext.
+                match crypt {
+                    Some(_) if self.level < LEVEL_FILE_CRYPT => return Err(FsError::NotSupported),
+                    Some(c) if *kind != Kind::File || !c.valid() => return Err(FsError::Invalid),
+                    None if *kind == Kind::File && self.level >= LEVEL_FILE_CRYPT && self.fs_encrypts_new(fs_of(*parent)) => {
+                        return Err(FsError::Invalid)
+                    }
                     _ => {}
                 }
             }
@@ -357,7 +368,7 @@ impl Fs {
     pub(super) fn apply_posix(&mut self, op: &Op) -> Vec<FreedStripe> {
         let mut freed = Vec::new();
         match op.clone() {
-            Op::MkNode { parent, name, ino, kind, mode, umask, uid, gid, rdev, target, now, layout } => {
+            Op::MkNode { parent, name, ino, kind, mode, umask, uid, gid, rdev, target, now, layout, crypt } => {
                 let p = &self.inodes[&parent];
                 let mut mode = mode & 0o7777;
                 let mut gid = gid;
@@ -405,7 +416,7 @@ impl Fs {
                         posix: Posix { uid, gid, atime_ns: now, change: 0, gen: now as u64, rdev, target, xattrs },
                         lease_gen: 0,
                         lease_holder: String::new(),
-                        crypt: None,
+                        crypt,
                         tier: None,
                     },
                 );
@@ -606,7 +617,7 @@ mod tests {
         let ino = fs.next_ino();
         let target = (kind == Kind::Symlink).then(|| "somewhere".to_string());
         let layout = (kind == Kind::File).then_some(L);
-        run(fs, Op::MkNode { parent, name: name.into(), ino, kind, mode, umask: 0o022, uid: 1000, gid: 100, rdev: 0, target, now: 10, layout })?;
+        run(fs, Op::MkNode { parent, name: name.into(), ino, kind, mode, umask: 0o022, uid: 1000, gid: 100, rdev: 0, target, now: 10, layout, crypt: None })?;
         Ok(ino)
     }
     fn acl(entries: &[(u16, u16, u32)]) -> Xattr {
@@ -649,7 +660,7 @@ mod tests {
         // A symlink isn't a directory to create in.
         assert_eq!(mk(&mut fs, s, "x", Kind::File, 0o644), Err(FsError::NotDir));
         let long = "x".repeat(MAX_TARGET + 1);
-        let r = run(&mut fs, Op::MkNode { parent: ROOT, name: "l".into(), ino: ALLOCATE, kind: Kind::Symlink, mode: 0, umask: 0, uid: 0, gid: 0, rdev: 0, target: Some(long), now: 1, layout: None });
+        let r = run(&mut fs, Op::MkNode { parent: ROOT, name: "l".into(), ino: ALLOCATE, kind: Kind::Symlink, mode: 0, umask: 0, uid: 0, gid: 0, rdev: 0, target: Some(long), now: 1, layout: None, crypt: None });
         assert_eq!(r, Err(FsError::NameTooLong));
     }
 

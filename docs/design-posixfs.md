@@ -334,12 +334,12 @@ Metadata (`fs/files.rs`, `files_api.rs`), the client file log
   shard is at most one chunk).
 - `owfs-posix`: a file opens packed when it's empty or already packed and
   has no stripes, log, WAL, origin or encryption; otherwise striped, as
-  before (`Options.packed = false`: always striped). An empty file is
-  packed only if its filesystem doesn't encrypt new files (`encrypt_new`):
-  file logs are plaintext and metadata refuses their `FileWrite` there.
-  The client asks once per filesystem (cached 30 s); if a first flush is
-  refused anyway (encryption turned on since), the file converts to
-  stripes before anything of it is packed. Dirty data is
+  before (`Options.packed = false`: always striped). Files with keys,
+  and files of a filesystem that encrypts new files (`encrypt_new`), are
+  packed only into encrypted logs (§3.4b), so only from `LEVEL_FILE_CRYPT`;
+  below it they stay striped. The client asks once per filesystem (cached
+  30 s); if a first flush is refused anyway (encryption turned on since),
+  the file converts to stripes before anything of it is packed. Dirty data is
   buffered in 4 KiB blocks (2048 per file, then written back); partial
   blocks are read-modify-written. Flushes go through one `Packer` per
   client: a caller queues its runs and whoever holds the turn writes
@@ -357,6 +357,41 @@ Metadata (`fs/files.rs`, `files_api.rs`), the client file log
   (W7). Without one, while grants are in use, it re-reads the map before
   each read (otherwise a revoked reader would keep reading old extents);
   with grants off, close-to-open revalidation as for striped files.
+
+### 3.4b Encryption (`LEVEL_FILE_CRYPT` = 21)
+
+In a filesystem with `encrypt_new`, POSIX files are ciphertext on the chunk
+servers, as volumes are.
+- **Keys are derived, not wrapped.** A wrapped volume key is bound to its
+  inode number, which metadata allocates at create, so a client can't send
+  one with the create. A file or file log instead gets
+  `VolKey { provider: "fs-derived", kek: "<fs>/<gen>" }`; its key is
+  `kms::file_key(fs_key[gen], ino)`. That key is still bound to the inode,
+  and the marker can ride on `MkNode.crypt`/`FlogCreate.crypt`, so there's
+  no plaintext window. It needs no KMS call per file and no per-file rewrap.
+- **Striped files** use the stripe cipher path (`Inode.crypt`), unchanged.
+- **Packed files** go into *encrypted file logs*. Each epoch names its key
+  generation; data slots are XTS ciphertext, tweaked like an encrypted
+  segment volume's (log, `SEG_STRIPE|epoch`, segment, slot). Slots are
+  written once, so tweaks never repeat. Summaries stay plaintext. A client
+  keeps plaintext and encrypted logs apart (`Packer` logs per (fs,
+  encrypted)). `read_run` decrypts, so callers see plaintext.
+- **Metadata rules at 21:**
+  - a regular file created in an `encrypt_new` filesystem must carry keys
+  - `FileWrite` of a file with keys, or of any file in such a filesystem,
+    needs an encrypted log
+  - old plaintext files keep reading. Rewritten blocks of old packed files
+    go to an encrypted log.
+- **Rotation:** after a new filesystem key generation, the writer of a log
+  adds a derived generation under it at its next epoch (`SetVolumeKeys`,
+  conditional on the generations it saw). New epochs use it; old epochs read
+  with their own. The cleaner reads (decrypts) and appends (encrypts with the
+  current generation), so cleaning rekeys live data.
+- **Below 21:** files of encrypting filesystems are striped and stay
+  plaintext, as before. A client mounted before the raise re-reads the level
+  when a create is refused.
+- A client without the filesystem key (no `OWFS_KMS`) can't create regular
+  files in an encrypting filesystem at 21: metadata refuses them without keys.
 
 ### 3.5 Big files: own log
 
@@ -494,6 +529,8 @@ revoke still makes the kernel write its dirty pages back first
 - Flog segments use summary version 2 (entries carry a file inode). Only
   written at `LEVEL_FILE_SEGS`; readers that understand v1 only never see
   them because they don't exist below the level.
+- `LEVEL_FILE_CRYPT` (21): `MkNode.crypt`, `FlogCreate.crypt`; encrypted
+  file-log slots (§3.4b).
 - docs/on-disk-formats.md is updated in the commit that adds each.
 
 ## Open questions

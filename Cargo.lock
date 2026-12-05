@@ -2402,10 +2402,12 @@ name = "owfs-posix"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "libc",
  "owfs-blockio",
  "owfs-chunkserver",
  "owfs-client",
+ "owfs-crypt",
  "owfs-meta",
  "tempfile",
  "tokio",

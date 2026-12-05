@@ -18,11 +18,11 @@ pub mod perm;
 pub use caching::{Grant, Invalidator};
 pub use locking::{Lock, LockKind, LockOutcome, LockType, EOF};
 
-use packed::{FileData, Packer};
+use packed::{FileData, FsModes, Packer};
 use owfs_client::meta::{data_client, MetaClient};
 use owfs_client::{Client, ClientError};
 use owfs_meta::acl::{ACL_ACCESS, ACL_DEFAULT};
-use owfs_meta::fs::{FsError, Inode, Kind, Xattr, XattrMode, LEVEL_FILE_SEGS, LEVEL_POSIX, RENAME_EXCHANGE, RENAME_NOREPLACE};
+use owfs_meta::fs::{FsError, Inode, Kind, Xattr, XattrMode, LEVEL_FILE_CRYPT, LEVEL_FILE_SEGS, LEVEL_POSIX, RENAME_EXCHANGE, RENAME_NOREPLACE};
 use owfs_meta::posix_api::PosixReq;
 pub use owfs_meta::posix_api::SetTime;
 use perm::{R, W, X};
@@ -280,6 +280,8 @@ pub struct PosixFs {
     invalidator: StdMutex<Option<Invalidator>>,
     /// File logs for packed files (cluster at `LEVEL_FILE_SEGS`).
     packer: Option<Arc<Packer>>,
+    /// Which filesystems encrypt new files (`LEVEL_FILE_CRYPT`).
+    modes: Arc<FsModes>,
 }
 
 impl PosixFs {
@@ -294,12 +296,14 @@ impl PosixFs {
         let level = meta.level().await?.level;
         let posix = level >= LEVEL_POSIX;
         let session = if posix { Some(locking::Session::open(meta.clone()).await?) } else { None };
+        let modes = FsModes::new(meta.clone(), level >= LEVEL_FILE_CRYPT);
         let packer = match &session {
-            Some(s) if opts.packed && level >= LEVEL_FILE_SEGS => Some(Packer::new(meta.clone(), data.clone(), format!("posix-session-{}", s.id()))),
+            Some(s) if opts.packed && level >= LEVEL_FILE_SEGS => Some(Packer::new(meta.clone(), data.clone(), format!("posix-session-{}", s.id()), modes.clone())),
             _ => None,
         };
         Ok(Self {
             packer,
+            modes,
             session,
             caching: Default::default(),
             invalidator: StdMutex::new(None),
@@ -416,18 +420,40 @@ impl PosixFs {
         check_len(name)?;
         self.check_create(c, parent).await?;
         let i = if self.posix {
-            let req = PosixReq::MkNode {
-                parent,
-                name: name.into(),
-                kind,
-                mode: mode & 0o7777,
-                umask: c.umask.unwrap_or(0),
-                uid: c.uid,
-                gid: c.gid,
-                rdev,
-                target,
-            };
-            self.meta.posix(req).await?.inode
+            // A regular file in a filesystem that encrypts new files gets
+            // its (derived) keys at create (`LEVEL_FILE_CRYPT`).
+            let fs = owfs_meta::tenancy::fs_of(parent);
+            let mut retried = false;
+            loop {
+                let crypt = match kind {
+                    Kind::File => self.modes.new_file_crypt(fs).await,
+                    _ => None,
+                };
+                let plain = crypt.is_none();
+                let req = PosixReq::MkNode {
+                    parent,
+                    name: name.into(),
+                    kind,
+                    mode: mode & 0o7777,
+                    umask: c.umask.unwrap_or(0),
+                    uid: c.uid,
+                    gid: c.gid,
+                    rdev,
+                    target: target.clone(),
+                    crypt,
+                };
+                match self.meta.posix(req).await {
+                    // Refused without keys: the cluster may have reached
+                    // `LEVEL_FILE_CRYPT` (or the filesystem started
+                    // encrypting) since we looked. Once more.
+                    Err(ClientError::Fs(FsError::Invalid)) if kind == Kind::File && plain && !retried => {
+                        retried = true;
+                        self.modes.recheck_level().await;
+                        self.modes.forget(fs);
+                    }
+                    r => break r?.inode,
+                }
+            }
         } else {
             let mode = mode & 0o7777 & !c.umask.unwrap_or(0);
             match kind {

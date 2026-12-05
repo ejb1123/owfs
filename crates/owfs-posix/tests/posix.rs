@@ -488,44 +488,129 @@ async fn packed_files_share_segments() {
     a.shutdown().await;
 }
 
-/// A filesystem that encrypts new files: file logs are plaintext, so its
-/// new files are striped. A file opened packed just before encryption was
-/// turned on becomes striped on its first flush (metadata refuses the
-/// packed write); a client that asks afterwards never packs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn encrypting_filesystem_keeps_new_files_striped() {
-    let c = cluster(LEVEL_POSIX).await;
-    let (a, b) = (fs(&c).await, fs(&c).await);
-    let r = root();
-    let (f0, h0) = a.create(&r, ROOT, "before", 0o644, libc::O_RDWR, true).await.unwrap();
-    a.write(h0, 0, b"packed").await.unwrap();
-    assert_eq!(a.is_packed(f0.ino).await, Some(true));
-    a.release(h0).await.unwrap();
+/// Does any chunk server image hold `needle`?
+fn on_disk(c: &Cluster, needle: &[u8]) -> bool {
+    (0..6).any(|i| {
+        let b = std::fs::read(c._dir.path().join(format!("cs{i}.img"))).unwrap();
+        b.windows(needle.len()).any(|w| w == needle)
+    })
+}
 
+/// A recognisable block pattern: `tag` repeated.
+fn marked(tag: &[u8], len: usize) -> Vec<u8> {
+    tag.iter().copied().cycle().take(len).collect()
+}
+
+/// Give filesystem 0 a key generation wrapped by the KMS master key
+/// (as `owfsctl fs keys enable` / `new-generation` do).
+async fn fs_key_gen(fs: &PosixFs, kms: &owfs_crypt::kms::Kms, gen: u8) {
+    use base64::Engine;
     use owfs_meta::tenancy::{FsCrypt, FsKey, FS_CRYPT_FMT};
-    let key = FsKey { gen: 1, provider: "file".into(), kek: "m1".into(), wrapped: "d3JhcHBlZA==".into(), retired: false };
-    let keys = owfs_meta::access::FsKeysReq { expect_gens: vec![], crypt: Some(FsCrypt { fmt: FS_CRYPT_FMT, keys: vec![key], encrypt_new: true }) };
-    a.meta().fs_set_keys(0, &keys).await.unwrap();
+    let w = kms.wrap(owfs_crypt::kms::fs_key_ino(0), &owfs_crypt::kms::new_fs_key()).await.unwrap();
+    let key = FsKey { gen, provider: w.provider.clone(), kek: w.kek.clone(), wrapped: base64::engine::general_purpose::STANDARD.encode(&w.wrapped), retired: false };
+    let cur = fs.meta().filesystem(0).await.unwrap().fs.crypt;
+    let expect_gens = cur.as_ref().map(|c| c.keys.iter().map(|k| k.gen).collect()).unwrap_or_default();
+    let mut keys = cur.map(|c| c.keys).unwrap_or_default();
+    keys.push(key);
+    let crypt = FsCrypt { fmt: FS_CRYPT_FMT, keys, encrypt_new: true };
+    fs.meta().fs_set_keys(0, &owfs_meta::access::FsKeysReq { expect_gens, crypt: Some(crypt) }).await.unwrap();
+}
 
-    // `a` still believes the filesystem packs (cached): its first flush
-    // is refused and the file turns striped, without an error.
-    let (f1, h1) = a.create(&r, ROOT, "raced", 0o644, libc::O_RDWR, true).await.unwrap();
-    a.write(h1, 0, &pattern(9000, 1)).await.unwrap();
-    a.flush_file(f1.ino).await.unwrap();
-    assert_eq!(a.is_packed(f1.ino).await, Some(false));
-    a.release(h1).await.unwrap();
-    // `b` asks first: striped from the start.
-    let (f2, h2) = b.create(&r, ROOT, "after", 0o644, libc::O_RDWR, true).await.unwrap();
-    assert_eq!(b.is_packed(f2.ino).await, Some(false));
-    b.write(h2, 0, &pattern(5000, 2)).await.unwrap();
-    b.release(h2).await.unwrap();
+/// Encrypted filesystem (`LEVEL_FILE_CRYPT`): new POSIX files, packed and
+/// striped, are ciphertext on the chunk servers; files written before
+/// encryption was turned on stay plaintext and readable next to them;
+/// after the filesystem key is rotated new file-log epochs use the new
+/// generation and old data still reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn encrypted_filesystem_files_are_ciphertext() {
+    let c = cluster(LEVEL_POSIX).await;
+    let kek_dir = c._dir.path().join("kek");
+    owfs_crypt::kms::FileKms::generate(&kek_dir).unwrap();
+    // The client side reads OWFS_KMS once per process; only this test in
+    // this binary uses keys.
+    std::env::set_var("OWFS_KMS", format!("file:{}", kek_dir.display()));
+    let kms = owfs_crypt::kms::Kms::parse(&format!("file:{}", kek_dir.display()), &|_| None).unwrap();
+    let r = root();
+    let striped_opts = || Options { packed: false, ..Options::default() };
 
-    for (ino, want) in [(f0.ino, b"packed".to_vec()), (f1.ino, pattern(9000, 1)), (f2.ino, pattern(5000, 2))] {
-        let h = b.open(&r, ino, libc::O_RDONLY).await.unwrap();
-        assert_eq!(b.read(h, 0, 1 << 20).await.unwrap(), want);
-        b.release(h).await.unwrap();
+    // Before: one packed and one striped plaintext file.
+    let a = fs(&c).await;
+    let s0 = PosixFs::connect(&c.url, striped_opts()).await.unwrap();
+    let old_p = marked(b"OLD-PLAIN-PACKED", 6000);
+    let old_s = marked(b"OLD-PLAIN-STRIPE", 70000);
+    let (fp, h) = a.create(&r, ROOT, "old-packed", 0o644, libc::O_RDWR, true).await.unwrap();
+    a.write(h, 0, &old_p).await.unwrap();
+    a.release(h).await.unwrap();
+    let (fs_, h) = s0.create(&r, ROOT, "old-striped", 0o644, libc::O_RDWR, true).await.unwrap();
+    s0.write(h, 0, &old_s).await.unwrap();
+    s0.release(h).await.unwrap();
+
+    fs_key_gen(&a, &kms, 1).await;
+
+    // After: new clients (fresh caches) write encrypted files.
+    let b = fs(&c).await;
+    let s1 = PosixFs::connect(&c.url, striped_opts()).await.unwrap();
+    let new_p = marked(b"NEW-SECRET-PACKD", 6000);
+    let new_s = marked(b"NEW-SECRET-STRIP", 70000);
+    let (np, h) = b.create(&r, ROOT, "new-packed", 0o644, libc::O_RDWR, true).await.unwrap();
+    b.write(h, 0, &new_p).await.unwrap();
+    assert_eq!(b.is_packed(np.ino).await, Some(true));
+    b.release(h).await.unwrap();
+    let (ns, h) = s1.create(&r, ROOT, "new-striped", 0o644, libc::O_RDWR, true).await.unwrap();
+    s1.write(h, 0, &new_s).await.unwrap();
+    assert_eq!(s1.is_packed(ns.ino).await, Some(false));
+    s1.release(h).await.unwrap();
+
+    // Metadata: both new files have keys; the packed one's log is encrypted.
+    for ino in [np.ino, ns.ino] {
+        assert!(b.meta().inode(ino).await.unwrap().crypt.is_some(), "new file {ino} has keys");
     }
-    for ino in [f1.ino, f2.ino] {
-        assert!(a.meta().file_map(ino).await.unwrap().is_empty(), "no extents");
+    let map = b.meta().file_map(np.ino).await.unwrap();
+    let log = b.meta().inode(map[0].1.log).await.unwrap();
+    assert!(log.crypt.is_some(), "packed into an encrypted log");
+    assert_eq!(log.seg.as_ref().unwrap().key_gen(map[0].1.epoch), Some(1));
+    assert!(b.meta().inode(fp.ino).await.unwrap().crypt.is_none());
+
+    // On disk: old data in the clear (so the scan works), new data never.
+    assert!(on_disk(&c, b"OLD-PLAIN-PACKED") && on_disk(&c, b"OLD-PLAIN-STRIPE"), "plaintext of the old files is on disk");
+    assert!(!on_disk(&c, b"NEW-SECRET-PACKD"), "packed plaintext on disk");
+    assert!(!on_disk(&c, b"NEW-SECRET-STRIP"), "striped plaintext on disk");
+
+    // Mixed filesystem: another client reads all four.
+    let d = fs(&c).await;
+    for (ino, want) in [(fp.ino, &old_p), (fs_.ino, &old_s), (np.ino, &new_p), (ns.ino, &new_s)] {
+        let h = d.open(&r, ino, libc::O_RDONLY).await.unwrap();
+        assert_eq!(&d.read(h, 0, 1 << 20).await.unwrap(), want, "file {ino}");
+        d.release(h).await.unwrap();
+    }
+    // An old plaintext packed file rewritten now goes to an encrypted log.
+    let h = d.open(&r, fp.ino, libc::O_RDWR).await.unwrap();
+    d.write(h, 0, b"rewritten").await.unwrap();
+    d.release(h).await.unwrap();
+    let ext = d.meta().file_map(fp.ino).await.unwrap()[0].1;
+    assert!(d.meta().inode(ext.log).await.unwrap().crypt.is_some());
+
+    // Rotation: a second filesystem key generation. A client that opens
+    // a log now adds a derived generation for it; new epochs use it.
+    fs_key_gen(&a, &kms, 2).await;
+    // Give the logs back so the next client adopts one (its first epoch
+    // then reloads the keys).
+    b.shutdown().await;
+    d.shutdown().await;
+    let e = fs(&c).await;
+    let rot = marked(b"ROTATED-SECRET-X", 5000);
+    let (fr, h) = e.create(&r, ROOT, "rotated", 0o644, libc::O_RDWR, true).await.unwrap();
+    e.write(h, 0, &rot).await.unwrap();
+    e.release(h).await.unwrap();
+    let ext = e.meta().file_map(fr.ino).await.unwrap()[0].1;
+    let log = e.meta().inode(ext.log).await.unwrap();
+    let keys = &log.crypt.as_ref().unwrap().keys;
+    assert_eq!(keys.iter().map(|k| (k.gen, k.kek.as_str())).collect::<Vec<_>>(), vec![(1, "0/1"), (2, "0/2")], "the adopted log picked up the new generation");
+    assert_eq!(log.seg.as_ref().unwrap().key_gen(ext.epoch), Some(2));
+    assert!(!on_disk(&c, b"ROTATED-SECRET-X"));
+    for (ino, want) in [(np.ino, &new_p), (fr.ino, &rot)] {
+        let h = e.open(&r, ino, libc::O_RDONLY).await.unwrap();
+        assert_eq!(&e.read(h, 0, 1 << 20).await.unwrap(), want, "file {ino} after rotation");
+        e.release(h).await.unwrap();
     }
 }

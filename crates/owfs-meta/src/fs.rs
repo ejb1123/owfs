@@ -813,6 +813,11 @@ pub enum Op {
         target: Option<String>,
         now: i64,
         layout: Option<Layout>,
+        /// Encryption of a new regular file (its key wrapped by the
+        /// filesystem key). Required in `encrypt_new` filesystems from
+        /// `LEVEL_FILE_CRYPT`, refused below it.
+        #[serde(default)]
+        crypt: Option<VolCrypt>,
     },
     /// Another name for a non-directory. `LEVEL_POSIX`.
     Link { ino: u64, parent: u64, name: String, now: i64 },
@@ -848,6 +853,10 @@ pub enum Op {
         layout: Layout,
         #[serde(default)]
         fs: u32,
+        /// An encrypted file log (`LEVEL_FILE_CRYPT`): its epochs carry
+        /// a key generation and its data slots are ciphertext.
+        #[serde(default)]
+        crypt: Option<VolCrypt>,
     },
     /// Point blocks of a file at runs in a file log (the commit of a
     /// packed write; the segments are already durable). `size`: the file
@@ -1009,7 +1018,9 @@ pub const LEVEL_ENCRYPTION: u32 = 10;
 /// | 17    | `GlobalSync`, `Group*`, `Move*`, `Bucket*`, `Txn*` (sharded metadata, cross-group transactions; `LEVEL_METASHARD`) |
 /// | 18    | file logs, packed files (`LEVEL_FILE_SEGS`) |
 /// | 19    | `CommitStripes` carrying per-shard CRCs (`LEVEL_STRIPE_CRC`) |
-pub const MAX_LEVEL: u32 = LEVEL_STRIPE_CRC;
+/// | 20    | reduce's packed columns (`LEVEL_REDUCE_COLS`, branch reduce) |
+/// | 21    | encrypted file logs and posix files (`FlogCreate.crypt`, `MkNode.crypt`; `LEVEL_FILE_CRYPT`) |
+pub const MAX_LEVEL: u32 = LEVEL_FILE_CRYPT;
 
 /// Drive awareness and auto-eject (docs/design-drive-health.md).
 pub const LEVEL_DRIVE: u32 = 15;
@@ -2015,10 +2026,10 @@ impl Fs {
             Op::CredCreate { id: ALLOCATE_ID, tenant, name, role, hash, now } => {
                 Op::CredCreate { id: self.tenancy.next_cred, tenant, name, role, hash, now }
             }
-            Op::MkNode { parent, name, ino: ALLOCATE, kind, mode, umask, uid, gid, rdev, target, now, layout } => {
-                Op::MkNode { ino: self.alloc_ino(fs_of(parent), parent), parent, name, kind, mode, umask, uid, gid, rdev, target, now, layout }
+            Op::MkNode { parent, name, ino: ALLOCATE, kind, mode, umask, uid, gid, rdev, target, now, layout, crypt } => {
+                Op::MkNode { ino: self.alloc_ino(fs_of(parent), parent), parent, name, kind, mode, umask, uid, gid, rdev, target, now, layout, crypt }
             }
-            Op::FlogCreate { ino: ALLOCATE, layout, fs } => Op::FlogCreate { ino: self.alloc_ino(fs, fs_root(fs)), layout, fs },
+            Op::FlogCreate { ino: ALLOCATE, layout, fs, crypt } => Op::FlogCreate { ino: self.alloc_ino(fs, fs_root(fs)), layout, fs, crypt },
             op if op.is_shard_op() => self.resolve_shard_ids(op),
             op if op.is_txn_op() => self.resolve_txn_ids(op),
             Op::AddNode { id: ALLOCATE_NODE, url } => Op::AddNode { id: self.next_node_id(), url },
@@ -4065,6 +4076,7 @@ mod tests {
             gid: 0,
             rdev: if kind == Kind::CharDev { 0x0103 } else { 0 },
             target: target.map(String::from),
+            crypt: None,
             now: 1,
             layout: None,
         };
@@ -4392,6 +4404,7 @@ mod tests {
             target: (kind == Kind::Symlink).then(|| "x".into()),
             now: 1,
             layout: Some(L),
+            crypt: None,
         };
         let ino = |op: Op| match op {
             Op::MkNode { ino, .. } => ino,

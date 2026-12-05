@@ -158,6 +158,7 @@ leader, and reports why.
 | 16 (`LEVEL_MEMBERSHIP`) | `ConfChange { members: [{id, url, voter}] }`: a Raft configuration (takes effect when appended). `SnapshotBlob.members` (absent = the `--peer` bootstrap list); `AppendReq.leader_url`, `VoteReq.transfer`, `RaftStatus.members`/`config_index` (all serde default) |
 | 17 (`LEVEL_METASHARD`) | Sharded metadata: `GlobalSync`, `GroupCreate`, `GroupMembers`, `MoveBegin/Commit/Abort/End` (root), `BucketFreeze/Unfreeze/Drop/Import/Activate`, `TxnPrepare/Commit/Abort` (participants), `TxnBegin/Decide/End` (root). `FsSnapshot` gains `group`, `own`, `frozen`, `importing`, `remote`, `bucket_next`, `global`, `txns`, `coord`, `next_txn` (absent = a single group owning everything). Ops on keys a group doesn't serve are refused (`EWRONGGROUP`, or `ECROSSGROUP` when only some are). Clones get a number in their source's bucket. Integer-keyed maps in `ShardMap`/`Ownership` are lists of pairs. See design-metashard.md |
 | 19 (`LEVEL_STRIPE_CRC`) | `CommitStripes` whose `StripeWrite`s carry `crcs` (CRC32C of each shard as written, by shard index); stored per stripe version and returned as `StripeLoc.crcs`; `FsSnapshot.stripe_crcs = [(owner, stripe, version, [crc...])]`. All serde-default, omitted when empty; below the level the leader strips them. Clients treat a shard whose bytes don't match as missing (W1) |
+| 21 (`LEVEL_FILE_CRYPT`) | Encrypted POSIX files and file logs. `MkNode.crypt` and `FlogCreate.crypt` (serde default): the new inode's `Inode.crypt`. In a filesystem with `encrypt_new`, a regular file's `MkNode` without `crypt` is refused, and `FileWrite` of a file with keys (or of any file there) needs a log with keys. Below the level, a `crypt` on either op is refused. Keys are usually **derived**: `VolKey { provider: "fs-derived", kek: "<fs>/<fs gen>", wrapped: "ZGVyaXZlZA==" }`, key = HKDF(`fs key`, ino) (`owfs_crypt::kms::file_key`). An encrypted log's epochs carry `EpochStart.key_gen` and its data slots are AES-XTS ciphertext (below) |
 
 `MAX_LEVEL` in `fs.rs` is the highest level this build supports.
 
@@ -276,6 +277,11 @@ do; no holes, no packing, no tags yet. A file log has no checkpoints and is
 never replayed: the mapping is in metadata (`FsSnapshot.files.maps`: per
 file, `[(file block, {len, log, epoch, seg, slot})]`), and the summary only
 lets repair, scrub and fsck decode the segment and name its owners.
+An encrypted file log (`LEVEL_FILE_CRYPT`) stores its data slots as
+AES-256-XTS ciphertext with the key generation its epoch names
+(`SegLog.epoch_keys`). The tweak is the same as for an encrypted segment
+volume's slots: family (log ino, `SEG_STRIPE | epoch`, segment), block =
+slot. Summaries are plaintext.
 
 Replay: checkpoint (if any), then every later segment in (epoch, segment)
 order, moving to the next epoch at the first segment with fewer than k

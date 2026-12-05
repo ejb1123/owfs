@@ -10,7 +10,10 @@
 //!   client commits; other clients' writes are picked up by revalidation
 //!   (change counter / cache grants), as for striped files.
 //! - [`FileData`]: an open file is striped (the old layout, kept for files
-//!   that already have stripes, encrypted files, volumes) or packed.
+//!   that already have stripes, volumes, and below `LEVEL_FILE_CRYPT`
+//!   encrypted files) or packed.
+//! - [`FsModes`]: which filesystems encrypt new files, and the derived-key
+//!   template new files and file logs get there.
 
 use crate::{Errno, Result};
 use owfs_client::cache::StripeCache;
@@ -18,7 +21,7 @@ use owfs_client::flog::{read_run, EpochCache, FileLog, Run};
 use owfs_client::meta::MetaClient;
 use owfs_client::Client;
 use owfs_meta::files_api::FileWriteReq;
-use owfs_meta::fs::{FExt, Inode};
+use owfs_meta::fs::{FExt, Inode, VolCrypt};
 use owfs_meta::posix_api::PosixReq;
 use owfs_meta::tenancy::fs_of;
 use std::collections::{BTreeMap, HashMap};
@@ -48,8 +51,110 @@ type Placed = (u64, Vec<(u64, FExt)>);
 
 struct Pending {
     ino: u64,
+    /// Goes into an encrypted log.
+    enc: bool,
     runs: Runs,
     tx: oneshot::Sender<Result<Placed>>,
+}
+
+/// What a client needs to know about a filesystem's encryption.
+#[derive(Clone, Default)]
+pub(crate) struct FsKeys {
+    /// New files are encrypted (`FsCrypt.encrypt_new`).
+    pub encrypt_new: bool,
+    /// Derived-key template for new files and file logs (`crypt::derived_crypt`),
+    /// when the filesystem has keys and this client can load them.
+    pub derived: Option<VolCrypt>,
+}
+
+/// Per-filesystem encryption facts, cached (`PACKS_TTL`).
+pub(crate) struct FsModes {
+    meta: MetaClient,
+    /// The cluster is at `LEVEL_FILE_CRYPT`: new files of encrypting
+    /// filesystems are created encrypted and may be packed into encrypted
+    /// file logs. Below it they're striped (and plaintext, as before).
+    file_crypt: std::sync::atomic::AtomicBool,
+    cache: StdMutex<HashMap<u32, (std::time::Instant, Option<FsKeys>)>>,
+}
+
+impl FsModes {
+    pub(crate) fn new(meta: MetaClient, file_crypt: bool) -> Arc<Self> {
+        Arc::new(Self { meta, file_crypt: file_crypt.into(), cache: StdMutex::new(HashMap::new()) })
+    }
+
+    fn file_crypt(&self) -> bool {
+        self.file_crypt.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Re-read the cluster level (raised while we're mounted?). True if
+    /// `LEVEL_FILE_CRYPT` was reached since.
+    pub(crate) async fn recheck_level(&self) -> bool {
+        if self.file_crypt() {
+            return false;
+        }
+        let up = self.meta.level().await.is_ok_and(|l| l.level >= owfs_meta::fs::LEVEL_FILE_CRYPT);
+        if up {
+            self.file_crypt.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        up
+    }
+
+    /// `fs`'s keys; None if unknown (lookup failed: callers stay striped).
+    /// A filesystem without a tenancy entry has no keys, as metadata's
+    /// check says.
+    pub(crate) async fn get(&self, fs: u32) -> Option<FsKeys> {
+        if let Some((at, k)) = self.cache.lock().unwrap().get(&fs) {
+            if at.elapsed() < PACKS_TTL {
+                return k.clone();
+            }
+        }
+        let k = match self.meta.filesystem(fs).await {
+            Ok(f) => match f.fs.crypt {
+                None => Some(FsKeys::default()),
+                Some(fc) => {
+                    let derived = match owfs_client::crypt::derived_crypt(&self.meta, fs, &fc).await {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            tracing::debug!(fs, error = %e, "can't load the filesystem key: no encrypted files from this client");
+                            None
+                        }
+                    };
+                    Some(FsKeys { encrypt_new: fc.encrypt_new, derived })
+                }
+            },
+            Err(owfs_client::ClientError::Fs(owfs_meta::fs::FsError::NotFound)) => Some(FsKeys::default()),
+            Err(e) => {
+                tracing::debug!(fs, error = %e, "filesystem lookup failed: new files stay striped");
+                None
+            }
+        };
+        self.cache.lock().unwrap().insert(fs, (std::time::Instant::now(), k.clone()));
+        k
+    }
+
+    pub(crate) fn forget(&self, fs: u32) {
+        self.cache.lock().unwrap().remove(&fs);
+    }
+
+    /// Keys for a new regular file in `fs`: the derived template where new
+    /// files are encrypted (from `LEVEL_FILE_CRYPT`), else none.
+    pub(crate) async fn new_file_crypt(&self, fs: u32) -> Option<VolCrypt> {
+        if !self.file_crypt() {
+            return None;
+        }
+        self.get(fs).await.filter(|k| k.encrypt_new).and_then(|k| k.derived)
+    }
+
+    /// May a file of `fs` be packed, and into which kind of log? `crypt`:
+    /// the file has keys. Some(true): an encrypted log; Some(false): a
+    /// plaintext one; None: keep it striped.
+    pub(crate) async fn pack_into(&self, fs: u32, crypt: bool) -> Option<bool> {
+        let k = self.get(fs).await?;
+        if !(crypt || k.encrypt_new) {
+            return Some(false);
+        }
+        (self.file_crypt() && k.derived.is_some()).then_some(true)
+    }
 }
 
 pub(crate) struct Packer {
@@ -57,16 +162,16 @@ pub(crate) struct Packer {
     data: Client,
     epochs: Arc<EpochCache>,
     holder: String,
-    logs: Mutex<HashMap<u32, Arc<FileLog>>>,
+    /// Per (filesystem, encrypted): plaintext and encrypted logs never mix.
+    logs: Mutex<HashMap<(u32, bool), Arc<FileLog>>>,
     queue: StdMutex<Vec<Pending>>,
     /// Held while writing a batch: callers queue up behind it.
     turn: Mutex<()>,
-    /// Per filesystem: may its new files be packed, and when we asked.
-    packs_cache: StdMutex<HashMap<u32, (std::time::Instant, bool)>>,
+    pub(crate) modes: Arc<FsModes>,
 }
 
 impl Packer {
-    pub(crate) fn new(meta: MetaClient, data: Client, holder: String) -> Arc<Self> {
+    pub(crate) fn new(meta: MetaClient, data: Client, holder: String, modes: Arc<FsModes>) -> Arc<Self> {
         let p = Arc::new(Self {
             meta,
             data,
@@ -75,7 +180,7 @@ impl Packer {
             logs: Mutex::new(HashMap::new()),
             queue: StdMutex::new(Vec::new()),
             turn: Mutex::new(()),
-            packs_cache: StdMutex::new(HashMap::new()),
+            modes,
         });
         // The cleaner: weak, so it ends when the filesystem is dropped.
         let w = Arc::downgrade(&p);
@@ -99,49 +204,25 @@ impl Packer {
         }
     }
 
-    /// May new files of filesystem `fs` be packed? Not when it encrypts
-    /// new files (`encrypt_new`): file logs are plaintext and metadata
-    /// refuses their `FileWrite`, so those files stay striped. Unknown
-    /// filesystem (no tenancy entry): yes, as metadata's check says.
-    /// Any other error: no (striped always works).
-    pub(crate) async fn packs(&self, fs: u32) -> bool {
-        if let Some(&(at, ok)) = self.packs_cache.lock().unwrap().get(&fs) {
-            if at.elapsed() < PACKS_TTL {
-                return ok;
-            }
-        }
-        let ok = match self.meta.filesystem(fs).await {
-            Ok(f) => !f.fs.crypt.is_some_and(|c| c.encrypt_new),
-            Err(owfs_client::ClientError::Fs(owfs_meta::fs::FsError::NotFound)) => true,
-            Err(e) => {
-                tracing::debug!(fs, error = %e, "filesystem lookup failed: new files stay striped");
-                false
-            }
-        };
-        self.packs_cache.lock().unwrap().insert(fs, (std::time::Instant::now(), ok));
-        ok
-    }
-
-    /// Forget `fs`'s answer (metadata refused a packed write).
-    fn packs_forget(&self, fs: u32) {
-        self.packs_cache.lock().unwrap().remove(&fs);
-    }
-
-    async fn log(&self, fs: u32) -> Result<Arc<FileLog>> {
+    async fn log(&self, fs: u32, enc: bool) -> Result<Arc<FileLog>> {
         let mut logs = self.logs.lock().await;
-        if let Some(l) = logs.get(&fs) {
+        if let Some(l) = logs.get(&(fs, enc)) {
             return Ok(l.clone());
         }
-        let l = Arc::new(FileLog::open(self.meta.clone(), self.data.clone(), fs, &self.holder).await?);
-        logs.insert(fs, l.clone());
+        let crypt = match enc {
+            true => Some(self.modes.get(fs).await.and_then(|k| k.derived).ok_or(Errno::EIO)?),
+            false => None,
+        };
+        let l = Arc::new(FileLog::open(self.meta.clone(), self.data.clone(), fs, &self.holder, crypt).await?);
+        logs.insert((fs, enc), l.clone());
         Ok(l)
     }
 
     /// Store `runs` of file `ino` durably (every shard written). Doesn't
     /// commit them: that's the caller's `FileWrite`.
-    async fn place(&self, ino: u64, runs: Runs) -> Result<Placed> {
+    async fn place(&self, ino: u64, enc: bool, runs: Runs) -> Result<Placed> {
         let (tx, rx) = oneshot::channel();
-        self.queue.lock().unwrap().push(Pending { ino, runs, tx });
+        self.queue.lock().unwrap().push(Pending { ino, enc, runs, tx });
         {
             let _turn = self.turn.lock().await;
             let batch = std::mem::take(&mut *self.queue.lock().unwrap());
@@ -153,12 +234,12 @@ impl Packer {
     }
 
     async fn write_batch(&self, batch: Vec<Pending>) {
-        let mut by_fs: HashMap<u32, Vec<Pending>> = HashMap::new();
+        let mut by_log: HashMap<(u32, bool), Vec<Pending>> = HashMap::new();
         for p in batch {
-            by_fs.entry(fs_of(p.ino)).or_default().push(p);
+            by_log.entry((fs_of(p.ino), p.enc)).or_default().push(p);
         }
-        for (fs, ps) in by_fs {
-            let r = match self.log(fs).await {
+        for ((fs, enc), ps) in by_log {
+            let r = match self.log(fs, enc).await {
                 Ok(log) => write_segments(&log, &ps).await.map(|placed| (log.ino(), placed)),
                 Err(e) => Err(e),
             };
@@ -171,7 +252,7 @@ impl Packer {
                 Err(e) => {
                     // Start over with a (re)opened log next time: the lease
                     // may be gone.
-                    if let Some(l) = self.logs.lock().await.remove(&fs) {
+                    if let Some(l) = self.logs.lock().await.remove(&(fs, enc)) {
                         if let Ok(l) = Arc::try_unwrap(l) {
                             l.close().await;
                         }
@@ -261,14 +342,16 @@ pub(crate) struct PackedFile {
     fresh: bool,
     /// Dirty stripes for the striped cache, if it switches.
     stripe_dirty: usize,
+    /// Writes go into an encrypted file log.
+    enc: bool,
 }
 
 impl PackedFile {
-    async fn open(p: Arc<Packer>, ino: u64, size: u64, stripe_dirty: usize) -> Result<Self> {
+    async fn open(p: Arc<Packer>, ino: u64, size: u64, stripe_dirty: usize, enc: bool) -> Result<Self> {
         // Size 0: no extents (truncate drops them all, every FileWrite sets
         // the size), so no map to fetch: a create costs one round trip less.
         let map = if size == 0 { BTreeMap::new() } else { p.meta.file_map(ino).await?.into_iter().collect() };
-        Ok(Self { p, ino, fresh: size == 0 && map.is_empty(), size, map, dirty: BTreeMap::new(), refetch: false, stripe_dirty })
+        Ok(Self { p, ino, fresh: size == 0 && map.is_empty(), size, map, dirty: BTreeMap::new(), refetch: false, stripe_dirty, enc })
     }
 
     async fn reload_map(&mut self) -> Result<()> {
@@ -374,7 +457,7 @@ impl PackedFile {
         // Keep a copy so a failed write leaves the data buffered.
         let backup = runs.clone();
         let r = async {
-            let (log, exts) = self.p.place(self.ino, runs).await?;
+            let (log, exts) = self.p.place(self.ino, self.enc, runs).await?;
             self.p.meta.file_write(&FileWriteReq { ino: self.ino, log, exts: exts.clone(), size: Some(self.size) }).await?;
             Ok::<_, Errno>(exts)
         }
@@ -468,7 +551,7 @@ pub(crate) enum FileData {
 
 impl FileData {
     /// Open `ino`'s data: packed when `packer` is given and the file can be
-    /// (empty or already packed; not encrypted, no stripes/log/WAL/origin).
+    /// (empty or already packed; no stripes/log/WAL/origin; see `FsModes::pack_into`).
     /// `known`: the inode, if the caller just fetched it (saves a round trip).
     pub(crate) async fn open(meta: &MetaClient, data: &Client, packer: Option<&Arc<Packer>>, ino: u64, max_dirty: usize, known: Option<&Inode>) -> Result<Self> {
         if let Some(p) = packer {
@@ -476,11 +559,13 @@ impl FileData {
                 Some(i) => i.clone(),
                 None => meta.inode(ino).await?,
             };
-            let plain = i.seg.is_none() && i.wal.is_none() && i.origin.is_none() && i.crypt.is_none();
-            // An empty file is packed only where packing is allowed; a
-            // file that already has extents stays packed.
-            if plain && (i.size > 0 || p.packs(fs_of(ino)).await) {
-                let f = PackedFile::open(p.clone(), ino, i.size, max_dirty).await?;
+            // Packable: no stripes of its own, log, WAL or clone origin, and
+            // a log of the right kind (encrypted files and files of
+            // encrypting filesystems: encrypted logs, `LEVEL_FILE_CRYPT`).
+            let own = i.seg.is_none() && i.wal.is_none() && i.origin.is_none();
+            let into = if own { p.modes.pack_into(fs_of(ino), i.crypt.is_some()).await } else { None };
+            if let Some(enc) = into {
+                let f = PackedFile::open(p.clone(), ino, i.size, max_dirty, enc).await?;
                 // An empty map with a size: a striped file (or a sparse one,
                 // which may as well stay striped).
                 if !f.map.is_empty() || i.size == 0 {
@@ -551,7 +636,7 @@ impl FileData {
                 // started encrypting new files since we asked): the file
                 // has nothing packed yet, so it becomes striped instead.
                 Err(Errno::EINVAL) if f.fresh => {
-                    f.p.packs_forget(fs_of(f.ino));
+                    f.p.modes.forget(fs_of(f.ino));
                     let mut sc = f.to_stripes().await?;
                     sc.flush().await?;
                     *self = Self::Stripes(sc);
