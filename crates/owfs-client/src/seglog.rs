@@ -166,6 +166,29 @@ fn straggler_grace(to_quorum: Duration) -> Duration {
     (to_quorum * 2).max(GRACE_FLOOR)
 }
 
+/// A cut with data reduction on is compressed and hashed on the blocking
+/// pool from this size up; below it, inline on the log writer's task,
+/// where a small synced write doesn't pay the pool handoff (4k FUA qd1 with
+/// lz4: +9% IOPS against always offloading; volbench, 2026-12-05).
+const REDUCE_OFFLOAD_BYTES: usize = 64 << 10;
+
+/// A plain cut (EC and CRCs only) goes to the blocking pool from this size
+/// up: `OWFS_SEG_BUILD_OFFLOAD_KB`, default never. Measured with volbench
+/// (2026-12-05), offloading full segments cost a one-worker client 12% of
+/// its 512k write throughput and gained nothing with one worker per core;
+/// the setting is there for runtimes busy with other work (ublk host mode).
+fn plain_offload_bytes() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OWFS_SEG_BUILD_OFFLOAD_KB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(usize::MAX, |kb| kb << 10)
+    })
+}
+
+/// Whether a cut of `bytes` is built on the blocking pool (see above).
+fn build_offloaded(bytes: usize, reduce_on: bool) -> bool {
+    bytes >= if reduce_on { REDUCE_OFFLOAD_BYTES } else { plain_offload_bytes() }
+}
+
 /// Memory for segment summaries (integrity tags) kept for read
 /// verification, per volume: `OWFS_TAG_CACHE_MB` (default 64). A miss
 /// costs one extra summary read, issued alongside the data read, so this
@@ -1361,6 +1384,43 @@ pub struct SegCounters {
     pub clean_passes: std::sync::atomic::AtomicU64,
     /// Wall time inside cleaner passes (microseconds).
     pub clean_us: std::sync::atomic::AtomicU64,
+}
+
+/// Chunks of freed epochs due for deletion (`SegVolume::take_purge`). Needs
+/// no volume: run it without holding any lock on one.
+pub struct Purge {
+    data: Client,
+    ino: u64,
+    /// (epoch, last segment, nodes by shard position).
+    due: Vec<(u64, u64, Vec<u32>)>,
+}
+
+impl Purge {
+    /// Epochs to delete.
+    pub fn epochs(&self) -> usize {
+        self.due.len()
+    }
+
+    /// Delete the chunks, 64 requests in flight (best effort: a failed
+    /// delete leaves an orphan for scrub).
+    pub async fn run(self) {
+        let (data, ino) = (&self.data, self.ino);
+        let mut dels = FuturesUnordered::new();
+        for (e, last, nodes) in &self.due {
+            for seg in 1..=*last {
+                for (i, &n) in nodes.iter().enumerate() {
+                    if n != NO_NODE {
+                        let e = *e;
+                        dels.push(async move { data.delete_shard(n, &seg_chunk(ino, e, seg, i)).await });
+                    }
+                    while dels.len() >= 64 {
+                        dels.next().await;
+                    }
+                }
+            }
+        }
+        while dels.next().await.is_some() {}
+    }
 }
 
 /// A point-in-time copy of `SegCounters` plus space accounting.
@@ -3112,30 +3172,22 @@ impl SegVolume {
     /// Delete the chunks of freed epochs whose grace period is over (best
     /// effort; scrub collects anything left as orphans).
     pub async fn purge(&self, grace: Duration) {
-        let due: Vec<(Instant, u64, u64, Vec<u32>, u64)> = {
-            let mut st = self.st();
-            let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.doomed).into_iter().partition(|d| d.0.elapsed() >= grace);
-            st.doomed = keep;
-            due
-        };
-        for (_, e, last, nodes, _) in due {
-            let (data, ino) = (&self.sh.data, self.sh.ino);
-            let mut dels = FuturesUnordered::new();
-            for seg in 1..=last {
-                for (i, &n) in nodes.iter().enumerate() {
-                    if n != NO_NODE {
-                        dels.push(async move { data.delete_shard(n, &seg_chunk(ino, e, seg, i)).await });
-                    }
-                    while dels.len() >= 64 {
-                        dels.next().await;
-                    }
-                }
-            }
-            while dels.next().await.is_some() {}
-        }
+        self.take_purge(grace).run().await;
     }
 
-    /// Write/cleaner counters since open, and current space accounting.
+    /// The freed epochs whose grace period is over, taken off the doomed
+    /// list, for `Purge::run` to delete. Cheap and synchronous, so callers
+    /// holding a lock on the volume can take the list under it and delete
+    /// outside it: deletes against a silent node each wait for the request
+    /// timeout, and must not hold up guest I/O meanwhile (W4).
+    pub fn take_purge(&self, grace: Duration) -> Purge {
+        let mut st = self.st();
+        let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.doomed).into_iter().partition(|d| d.0.elapsed() >= grace);
+        st.doomed = keep;
+        Purge { data: self.sh.data.clone(), ino: self.sh.ino, due: due.into_iter().map(|(_, e, last, nodes, _)| (e, last, nodes)).collect() }
+    }
+
+    /// Write/cleaner counters since open, and current space accounting.    /// Write/cleaner counters since open, and current space accounting.
     pub fn stats(&self) -> SegStats {
         let c = &self.sh.counters;
         let usage = self.epoch_usage();
@@ -4914,7 +4966,7 @@ async fn log_writer(sh: Arc<Shared>) {
                             let st = sh.st.lock().unwrap();
                             (st.reduce, st.tagged)
                         };
-                        let built = if red.is_off() {
+                        let built = if !build_offloaded(cut.blocks.len() * BLOCK, !red.is_off()) {
                             sh.build(&cut, epoch, seg, red, tagged)
                         } else {
                             // Compression and hashing are CPU work: off the async workers.
@@ -5403,6 +5455,19 @@ mod tests {
     fn straggler_grace_is_twice_the_time_to_quorum_with_a_floor() {
         assert_eq!(straggler_grace(Duration::from_micros(300)), GRACE_FLOOR);
         assert_eq!(straggler_grace(Duration::from_millis(20)), Duration::from_millis(40));
+    }
+
+    #[test]
+    fn small_cuts_build_inline_big_reduced_cuts_offload() {
+        // A 4k synced write never pays the blocking-pool handoff.
+        assert!(!build_offloaded(BLOCK, true));
+        assert!(!build_offloaded(REDUCE_OFFLOAD_BYTES - BLOCK, true));
+        assert!(build_offloaded(REDUCE_OFFLOAD_BYTES, true));
+        assert!(build_offloaded(MAX_GROUP_SLOTS * BLOCK, true));
+        if std::env::var_os("OWFS_SEG_BUILD_OFFLOAD_KB").is_none() {
+            // Plain builds stay inline by default, full segments included.
+            assert!(!build_offloaded(MAX_GROUP_SLOTS * BLOCK, false));
+        }
     }
 
     #[test]
