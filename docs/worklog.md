@@ -1202,3 +1202,9 @@ durable, nor below the write quorum counting the stragglers. Tests
 behind a proxy that goes silent: the write returns in < 2 s with the
 straggler recorded, reads back without waiting, later writes skip the node;
 took 10.0 s with the old wait) and `healthy_stripe_writes_land_every_shard`.
+
+## 2026-12-05 readpath: reads after random writes: the cleaner, not the read path
+- The 20–25 % drop in random reads right after a random-write burst (volbench `randread2`, 2 GiB volume, qd64) is mostly the background cleaner relocating blocks while the reads run. With the cleaner held off, reads after writes run 103k → 111k over three 6 s rounds (121k before the writes). With it on they run 91k → 72k, and the cleaner moves 45–83k blocks per round. The earlier note ("no cleaning ran") was wrong. benchmarks.md "Reads right after a burst of random writes" has the table.
+- Ruled out: the client tag cache (1 GiB: no change), the chunk-server CRC cache (unbounded: no change), and the client map. The map grows to 517k extents, but a lookup costs only +0.3 µs (microbenchmark).
+- volbench: `RR2_ROUNDS` repeats `randread2` and reports the blocks the cleaner moved during each round, plus the map size.
+- Cleaner pacing in relaxed mode (≥30 % free: <50 % live victims, a pass a second, up to 8 epochs) is @cleaner's; handed over with the numbers.
