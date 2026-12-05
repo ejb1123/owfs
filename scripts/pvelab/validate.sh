@@ -134,7 +134,8 @@ MD
 suite_vm() {  # storage base-id
   local S=$1 B=$2 L=$(( $2 + 1 )) C=$(( $2 + 2 )) R=$(( $2 + 3 )) ip
   ip=$(guest_ip "$B")
-  local ublk=0; nssh "${NODES[0]}" "grep -A8 -E '^owfs: $S\$' /etc/pve/storage.cfg | grep -qE '^\s+owfs-attach ublk'" && ublk=1
+  # attach mode from this storage's own stanza in storage.cfg (it ends at the next "type: name" line)
+  local ublk=0; nssh "${NODES[0]}" "awk -v s='$S' '/^[a-z]+: /{on=(\$0==\"owfs: \" s)} on && /^[[:space:]]+owfs-attach ublk/{f=1} END{exit !f}' /etc/pve/storage.cfg" && ublk=1
   # first-run image import holds the shared server lock (I/O on the shared cluster)
   exec 8<"$LOCKF"; flock -s -w 600 8 || log "dev lock busy for 10 min (deadlocked waiter?); continuing without it"
   step "$S-create" "$S: create VM $B, import Debian cloud image to $S" create_vm "$B" "$S" || { flock -u 8; return; }
