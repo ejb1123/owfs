@@ -25,7 +25,10 @@ Not goals (documented limits): integrity against an attacker who can rewrite
 ciphertext on a drive (XTS is not authenticated, as with dm-crypt and WEKA;
 per-block CRC32C catches accidents, not forgeries); hiding metadata (names,
 sizes, stripe maps, segment summaries' LBA lists stay plaintext in the
-metadata service and segment summaries).
+metadata service and segment summaries). Segment summaries' per-block
+integrity tags are not CRCs of plaintext on encrypted volumes: they are
+masked with `VolumeCipher::tag_mask` (on-disk-formats.md), so they don't
+let anyone confirm a guess of a block's contents.
 
 ## Part 1: TLS
 
