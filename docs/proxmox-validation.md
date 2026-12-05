@@ -411,3 +411,32 @@ live` 3/3 and default 1/1, `ct-snap-loop.sh` 5/5 on `owfs` and 5/5 on
 `owfs-seg`. Full matrix **51 PASS + online resize on `owfs` refused as
 designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261205-054939/`.
 
+### Round 22: 2026-12-05 06:10, package rename `owfs` → `owfs-storage` (gateway `5f5da3c`), real upgrade + full matrix
+
+Built from a local merge of pvelab `5a63d76` + gateway `5f5da3c` (phase2
+d62529e + the package rename), not on phase2 yet. Both nodes had the old
+`owfs` + plugin installed, owfs-nbd enabled and running, and an edited
+`/etc/owfs/owfs.env`. Installed with deploy-server.sh's options
+(`DEBIAN_FRONTEND=noninteractive apt-get install -y --force-confdef
+--force-confold`, stdin /dev/null), both debs in one call:
+
+| check | pve1 | pve2 |
+|---|---|---|
+| apt exit code, prompts | 0, none (19 s) | 0, none (20 s) |
+| packages after | `owfs` config-files, `owfs-storage` installed, plugin upgraded | same |
+| owfs-nbd | stopped by the old prerm, started by owfs-storage's postinst after 1.7 s ("owfs-storage: starting owfs-nbd.service ...") | same, 1.9 s |
+| `owfs.env` | byte-identical (OWFS_META kept) | same |
+| both owfs storages | active | active |
+| `apt purge owfs` afterwards | | the old package's conffile is marked obsolete; `owfs.env` and the token stay, owfs-nbd keeps running |
+
+Installing `owfs-storage` alone on a PVE node (as deploy-server.sh does on
+the server, which has no plugin) makes apt remove `libpve-storage-owfs-perl`
+together with the old `owfs` (`apt-get install -s`): on PVE, install both
+debs in one call (install-owfs.sh does). Note that owfs-nbd restarts on
+every package install anyway, so running NBD guests see a ~2 s pause.
+
+Full matrix afterwards: **51 PASS + online resize on `owfs` refused as
+designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261205-061201/`
+(its summary header says "built from d62529e": that marker is written by
+install-owfs.sh, which this manual install bypassed).
+
