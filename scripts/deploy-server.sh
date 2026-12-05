@@ -35,7 +35,7 @@ flock -n -x 9 || { echo "[deploy] waiting for the server lock" >&2;
 cd ~/owfs && source ~/.cargo/env
 cargo build --release -q
 packaging/build-deb.sh >/dev/null
-sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y -qq --reinstall ./target/debian/owfs_*.deb >/dev/null 2>&1
+sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y -qq --reinstall ./target/debian/owfs-storage_*.deb >/dev/null 2>&1
 echo "== installed $DEPLOYED"
 for d in $(systemctl list-units --plain --no-legend 'owfs-chunkserver@*' | awk '{print $1}'); do
   t0=$(date +%s)
