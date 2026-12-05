@@ -1809,6 +1809,9 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         .merge(files_api::routes())
         .merge(access::routes())
         .merge(shardsvc::routes())
+        // Tenants reach only access::TENANT_ROUTES, so a route that forgets
+        // its allow() is cluster-only, not open (docs/design-tenancy.md).
+        .route_layer(axum::middleware::from_fn(access::tenant_gate))
         // Last, so it covers every route above (docs/design-security.md).
         .layer(axum::middleware::from_fn_with_state(svc.clone(), require_features))
         .with_state(svc)

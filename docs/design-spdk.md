@@ -135,8 +135,8 @@ under `io_uring_enter`, `blk_mq_*`, `nvme_*` and the NVMe IRQ handler.
 ## Costs and risks
 
 - **Operational**: the drive disappears from the kernel (no `/dev/nvmeX`,
-  no `nvme smart-log`; SPDK has its own health log pages to expose via
-  `/health`), hugepages must be reserved at boot, and a crashed chunk
+  no `nvme smart-log`; D1's `/drive/health` reads the same SMART and
+  error-log pages through SPDK's admin queue instead, see below), hugepages must be reserved at boot, and a crashed chunk
   server can leave the device bound to vfio (harmless; the next start
   reattaches).
 - **One core per drive when spinning.** Five drives = five polling cores
@@ -193,8 +193,8 @@ above without throughput loss.
    (Small, no behavior change; coordinate with perf.)
 2. `spdk` feature: `-sys` bindings, env init, `SpdkQueue` with bounce
    buffers; tests against an NVMe/TCP target (option 1).
-3. `--device spdk:...` in the chunk server; setup script support;
-   `/health` reports SPDK SMART data.
+3. `--device spdk:...` in the chunk server (done); setup script support;
+   drive health (SMART, error log) for SPDK-owned drives (done).
 4. DMA arena for `AlignedBuf` and the wire receive buffers (zero copy).
 5. Measure on real hardware; decide spin vs adaptive defaults with the
    `poll` work.
@@ -292,3 +292,14 @@ the whole I/O latency in CPU (~60 µs per I/O against the TCP target). On a
 real drive at ~80 µs that is ~80 CPU-µs per qd-1 read, against io_uring's
 sleep-in-the-kernel. Whether to nap between polls at low depth (timer
 slack ~1 µs) is decided on the real drive.
+
+**Drive health on SPDK-owned drives.** With the drive on vfio-pci there is
+no `/dev/nvmeX` for D1's admin-passthrough ioctl, so `owfs_spdk::Admin`
+sends the same NVMe Get Log Page (0x02 SMART, 0x01 error log) on SPDK's
+admin queue, on the controller the I/O engine attached (one attach per
+process). The chunk server's `HealthPoller` uses it for drives of kind
+`spdk` (`drive.rs`, `SpdkAdmin`), so parsing, error-log classification,
+`/drive/health`, metrics and the eject policy are unchanged. A build
+without the feature reports "not an NVMe drive" as before. Tested on the
+NVMe/TCP target (`log_pages_on_the_admin_queue`, and `--drive-info` in
+`scripts/spdk-test.sh`).

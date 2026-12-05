@@ -142,6 +142,64 @@ int owfs_spdk_failed(void *d)
 	return spdk_nvme_ctrlr_is_failed(dev->ctrlr);
 }
 
+/* Get Log Page (SMART 0x02, error log 0x01, ...) on the admin queue, the
+ * same command the kernel's NVME_IOCTL_ADMIN_CMD sends: for drive health
+ * while the drive is on vfio-pci and /dev/nvmeX is gone. The admin poller
+ * thread may reap the completion instead of us (SPDK locks the admin
+ * queue), so the context is on the heap and the flag atomic. On timeout the
+ * context and buffer are leaked on purpose: the command may still finish.
+ * Returns 0, the NVMe status ((sct << 8) | sc), or -errno. */
+struct log_ctx {
+	int done;
+	int status;
+};
+
+static void log_cb(void *arg, const struct spdk_nvme_cpl *cpl)
+{
+	struct log_ctx *c = arg;
+	c->status = spdk_nvme_cpl_is_error(cpl) ? (cpl->status.sct << 8) | cpl->status.sc : 0;
+	__atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+}
+
+int owfs_spdk_get_log_page(void *d, uint8_t lid, void *out, uint32_t len, uint32_t timeout_ms)
+{
+	struct owfs_spdk_dev *dev = d;
+	if (len == 0 || len % 4) {
+		return -EINVAL;
+	}
+	if (spdk_nvme_ctrlr_is_failed(dev->ctrlr)) {
+		return -ENXIO;
+	}
+	struct log_ctx *c = calloc(1, sizeof(*c));
+	void *buf = spdk_dma_zmalloc(len, 4096, NULL);
+	if (!c || !buf) {
+		free(c);
+		spdk_dma_free(buf);
+		return -ENOMEM;
+	}
+	int rc = spdk_nvme_ctrlr_cmd_get_log_page(dev->ctrlr, lid, SPDK_NVME_GLOBAL_NS_TAG, buf, len, 0,
+						  log_cb, c);
+	if (rc) {
+		free(c);
+		spdk_dma_free(buf);
+		return rc;
+	}
+	uint64_t deadline = spdk_get_ticks() + spdk_get_ticks_hz() / 1000 * timeout_ms;
+	while (!__atomic_load_n(&c->done, __ATOMIC_ACQUIRE)) {
+		if (spdk_nvme_ctrlr_process_admin_completions(dev->ctrlr) < 0 ||
+		    spdk_get_ticks() > deadline) {
+			return spdk_nvme_ctrlr_is_failed(dev->ctrlr) ? -ENXIO : -ETIMEDOUT; /* c, buf leak */
+		}
+	}
+	rc = c->status;
+	if (rc == 0) {
+		memcpy(out, buf, len);
+	}
+	free(c);
+	spdk_dma_free(buf);
+	return rc;
+}
+
 void *owfs_spdk_qpair_alloc(void *d, uint32_t depth, uint32_t requests)
 {
 	struct owfs_spdk_dev *dev = d;

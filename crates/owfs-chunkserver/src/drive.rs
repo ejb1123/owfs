@@ -307,6 +307,32 @@ impl LogSource for NvmeAdmin {
     }
 }
 
+/// A drive owned by SPDK (K2): the kernel's /dev/nvmeX is gone, so the same
+/// log pages come from SPDK's admin queue, on the controller the I/O engine
+/// already attached.
+pub struct SpdkAdmin(owfs_spdk::Admin);
+
+impl SpdkAdmin {
+    /// None for specs this build can't open (no `spdk` feature, bad spec,
+    /// controller gone): the poller then reports "not an NVMe drive".
+    pub fn open(spec: &str) -> Option<Self> {
+        let spec = owfs_spdk::Spec::parse(spec).ok()?;
+        match owfs_spdk::Admin::open(&spec) {
+            Ok(a) => Some(Self(a)),
+            Err(e) => {
+                tracing::warn!(%spec, error = %e, "no SMART for this SPDK drive");
+                None
+            }
+        }
+    }
+}
+
+impl LogSource for SpdkAdmin {
+    fn log_page(&self, lid: u8, len: usize) -> Result<Vec<u8>, String> {
+        self.0.log_page(lid, len).map_err(|e| format!("spdk: get log page {lid:#x}: {e}"))
+    }
+}
+
 /// Error-log entries to read each poll (64 bytes each). The log is a ring
 /// of `elpe + 1` entries; the newest come first, so a few pages suffice
 /// between polls.
@@ -326,6 +352,9 @@ impl HealthPoller {
 
     /// The real poller for `info` (None when it isn't an NVMe drive).
     pub fn for_drive(root: &Path, info: &DriveInfo) -> Self {
+        if info.kind == "spdk" {
+            return Self::new(SpdkAdmin::open(&info.dev).map(|a| Box::new(a) as Box<dyn LogSource>));
+        }
         let src = info.controller.as_ref().map(|c| Box::new(NvmeAdmin { dev: root.join("dev").join(c) }) as Box<dyn LogSource>);
         Self::new(src)
     }
