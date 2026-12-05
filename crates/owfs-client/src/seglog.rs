@@ -1363,6 +1363,43 @@ pub struct SegCounters {
     pub clean_us: std::sync::atomic::AtomicU64,
 }
 
+/// Chunks of freed epochs due for deletion (`SegVolume::take_purge`). Needs
+/// no volume: run it without holding any lock on one.
+pub struct Purge {
+    data: Client,
+    ino: u64,
+    /// (epoch, last segment, nodes by shard position).
+    due: Vec<(u64, u64, Vec<u32>)>,
+}
+
+impl Purge {
+    /// Epochs to delete.
+    pub fn epochs(&self) -> usize {
+        self.due.len()
+    }
+
+    /// Delete the chunks, 64 requests in flight (best effort: a failed
+    /// delete leaves an orphan for scrub).
+    pub async fn run(self) {
+        let (data, ino) = (&self.data, self.ino);
+        let mut dels = FuturesUnordered::new();
+        for (e, last, nodes) in &self.due {
+            for seg in 1..=*last {
+                for (i, &n) in nodes.iter().enumerate() {
+                    if n != NO_NODE {
+                        let e = *e;
+                        dels.push(async move { data.delete_shard(n, &seg_chunk(ino, e, seg, i)).await });
+                    }
+                    while dels.len() >= 64 {
+                        dels.next().await;
+                    }
+                }
+            }
+        }
+        while dels.next().await.is_some() {}
+    }
+}
+
 /// A point-in-time copy of `SegCounters` plus space accounting.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SegStats {
@@ -3078,30 +3115,22 @@ impl SegVolume {
     /// Delete the chunks of freed epochs whose grace period is over (best
     /// effort; scrub collects anything left as orphans).
     pub async fn purge(&self, grace: Duration) {
-        let due: Vec<(Instant, u64, u64, Vec<u32>, u64)> = {
-            let mut st = self.st();
-            let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.doomed).into_iter().partition(|d| d.0.elapsed() >= grace);
-            st.doomed = keep;
-            due
-        };
-        for (_, e, last, nodes, _) in due {
-            let (data, ino) = (&self.sh.data, self.sh.ino);
-            let mut dels = FuturesUnordered::new();
-            for seg in 1..=last {
-                for (i, &n) in nodes.iter().enumerate() {
-                    if n != NO_NODE {
-                        dels.push(async move { data.delete_shard(n, &seg_chunk(ino, e, seg, i)).await });
-                    }
-                    while dels.len() >= 64 {
-                        dels.next().await;
-                    }
-                }
-            }
-            while dels.next().await.is_some() {}
-        }
+        self.take_purge(grace).run().await;
     }
 
-    /// Write/cleaner counters since open, and current space accounting.
+    /// The freed epochs whose grace period is over, taken off the doomed
+    /// list, for `Purge::run` to delete. Cheap and synchronous, so callers
+    /// holding a lock on the volume can take the list under it and delete
+    /// outside it: deletes against a silent node each wait for the request
+    /// timeout, and must not hold up guest I/O meanwhile (W4).
+    pub fn take_purge(&self, grace: Duration) -> Purge {
+        let mut st = self.st();
+        let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.doomed).into_iter().partition(|d| d.0.elapsed() >= grace);
+        st.doomed = keep;
+        Purge { data: self.sh.data.clone(), ino: self.sh.ino, due: due.into_iter().map(|(_, e, last, nodes, _)| (e, last, nodes)).collect() }
+    }
+
+    /// Write/cleaner counters since open, and current space accounting.    /// Write/cleaner counters since open, and current space accounting.
     pub fn stats(&self) -> SegStats {
         let c = &self.sh.counters;
         let usage = self.epoch_usage();
