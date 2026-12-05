@@ -1153,3 +1153,11 @@ the lease, so its log can't move under it. Failpoint
 `writeback::reader_whose_log_records_vanish_before_replay_sees_the_write`
 (fails with the recheck disabled). `scripts/stripes/loop-test.sh` loops an
 owfs-volume test under CPU hogs pinned to the test's cores.
+
+## 2026-12-05 poll: hedged reads rerun on 2cac114
+
+bench-poll 8 volumes (null_blk stores, writes before reads), hedging on /
+off alternated twice on phase2 22bcffa: 4k randread qd64 289k / 284k on vs
+298k / 276k off, qd16 equal. Hedging no longer costs anything at depth (it
+was −21%, then −10%, then −5% across readpath's three fixes). Numbers in
+benchmarks.md.

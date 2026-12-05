@@ -982,6 +982,16 @@ owfs CPU instead of 339k at 55 µs in a reads-only run. Hedged reads
 qd64 (177k → 223k when off): queueing pushes most shard reads past the
 hedge threshold, and each hedge adds k shard reads.
 
+Reruns as readpath's hedging fixes landed (8 volumes, writes before reads,
+on / off alternated twice): with the hedge budget (3135a4a) qd64 on 216–223k
+vs off 244k (−10%); hedging only nodes above 1.5× their peers' median
+(a7a045b) 221–228k vs 237–239k (−5%); slow = 4× peers' median in two
+100 ms windows running, budget in shard reads (2cac114, phase2 22bcffa)
+**289k / 284k vs 298k / 276k: no difference**, qd16 209k / 217k vs
+210k / 213k, owfs CPU per read within 2%. The rest of the after-writes
+drop is fragmentation (readpath). Box load 21–36 during the last run, so
+compare on/off pairs, not the absolute numbers with earlier runs.
+
 ## FUSE mount, with and without the kernel writeback cache (posixfs, 2026-12-04)
 
 `scripts/bench-fuse.sh`: private cluster as above (tmpfs chunk stores,
