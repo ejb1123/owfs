@@ -490,9 +490,13 @@ async fn grown_volume_is_served_past_its_old_end() {
 /// snapshot c1 (connected) → write b → rollback c1 → read a → write s →
 /// snapshot c2 → write t → rollback c2 → read must be s.
 async fn snap_after_rollback(first_rollback: bool, nodes: usize, layout: Layout) {
+    snap_after_rollback_on(first_rollback, nodes, layout, owfs_volume::volume::VolumeLayout::Stripes).await
+}
+
+async fn snap_after_rollback_on(first_rollback: bool, nodes: usize, layout: Layout, vol: owfs_volume::volume::VolumeLayout) {
     let dir = tempfile::tempdir().unwrap();
     let (vols, sock) = cluster_with(&dir, nodes, layout).await;
-    vols.create("ct", 4 << 20).await.unwrap();
+    vols.create_with("ct", 4 << 20, vol).await.unwrap();
     let base = pattern(1 << 20, 7);
     const M: u64 = 600_000; // "/root/m": one block inside the filesystem
     let block = |b: u8| vec![b; 4096];
@@ -551,6 +555,17 @@ async fn snapshot_after_rollback_keeps_later_writes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn snapshot_after_rollback_keeps_later_writes_without_wal() {
     snap_after_rollback(true, 5, Layout { data: 3, parity: 2, chunk_size: 16384 }).await;
+}
+
+/// The same on segment volumes (Track A: they become the default).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segments_snapshot_after_rollback_keeps_later_writes() {
+    snap_after_rollback_on(true, 6, Layout { data: 4, parity: 2, chunk_size: 16384 }, owfs_volume::volume::VolumeLayout::Segments).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segments_snapshot_after_rollback_keeps_later_writes_five_nodes() {
+    snap_after_rollback_on(true, 5, Layout { data: 3, parity: 2, chunk_size: 16384 }, owfs_volume::volume::VolumeLayout::Segments).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
