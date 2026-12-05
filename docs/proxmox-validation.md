@@ -78,14 +78,9 @@ loses the lease then sees I/O errors. A production cluster wants a third vote (q
 
 ## Results
 
-**Latest (round 20, 2026-12-05 04:10, phase2 `22bcffa` on both sides):
-all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
-mode). This build has the fix for round 11's stripe snapshot data loss; the
-container snapshot/rollback reproducers pass on both storages. Linked clones on the segments layout now pass too (cluster level 4,
-phase2 `5ef899e`). Both storages, VMs and containers, no leaked devices or
-volumes. Round 6 (08:36, same build) was also 52/52, but its NBD half ran
-the previous owfs-nbd process (see round 6 below); round 7 is the first run
-with both NBD and ublk on the new build. The run held the deploy lock: no redeploy under it.
+**Latest (round 23, 2026-12-05 07:18, pvelab `792f59a` = phase2 `b1f7b9f` + plugin explicit `--layout`; server cluster phase2 `bb65abb` at feature level 19):
+all 78 checks green on three storages: 76 PASS + online resize refused on the two NBD storages** (by design). New since round 22: a third storage
+`owfs-segnbd` (segments over NBD).
 
 Round 4 (phase2 `3ea2680`) was the previous full run: 50 PASS + 2 refusals
 (at the time, linked clones on segments were refused). Its table is below.
@@ -401,4 +396,72 @@ asked). Live migration is the check that exercises it: on `owfs` 20 s
 offline and container migrations pass. **51 PASS + online resize on `owfs`
 refused as designed**, no leaks. Raw logs:
 `/var/lib/pvelab/results/20261205-041053/`.
+
+### Round 21: 2026-12-05 05:36, phase2 `d62529e`, reproducers + full matrix
+
+Packages built from d62529e (stripe writes return at k+1 durable shards,
+seglog and session changes, cleaner purge fix) on both nodes; the server
+cluster stays on 22bcffa. Snapshot reproducers: `nbd-rollback-repro.sh
+live` 3/3 and default 1/1, `ct-snap-loop.sh` 5/5 on `owfs` and 5/5 on
+`owfs-seg`. Full matrix **51 PASS + online resize on `owfs` refused as
+designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261205-054939/`.
+
+### Round 22: 2026-12-05 06:10, package rename `owfs` → `owfs-storage` (gateway `5f5da3c`), real upgrade + full matrix
+
+Built from a local merge of pvelab `5a63d76` + gateway `5f5da3c` (phase2
+d62529e + the package rename), not on phase2 yet. Both nodes had the old
+`owfs` + plugin installed, owfs-nbd enabled and running, and an edited
+`/etc/owfs/owfs.env`. Installed with deploy-server.sh's options
+(`DEBIAN_FRONTEND=noninteractive apt-get install -y --force-confdef
+--force-confold`, stdin /dev/null), both debs in one call:
+
+| check | pve1 | pve2 |
+|---|---|---|
+| apt exit code, prompts | 0, none (19 s) | 0, none (20 s) |
+| packages after | `owfs` config-files, `owfs-storage` installed, plugin upgraded | same |
+| owfs-nbd | stopped by the old prerm, started by owfs-storage's postinst after 1.7 s ("owfs-storage: starting owfs-nbd.service ...") | same, 1.9 s |
+| `owfs.env` | byte-identical (OWFS_META kept) | same |
+| both owfs storages | active | active |
+| `apt purge owfs` afterwards | | the old package's conffile is marked obsolete; `owfs.env` and the token stay, owfs-nbd keeps running |
+
+Installing `owfs-storage` alone on a PVE node (as deploy-server.sh does on
+the server, which has no plugin) makes apt remove `libpve-storage-owfs-perl`
+together with the old `owfs` (`apt-get install -s`): on PVE, install both
+debs in one call (install-owfs.sh does). Note that owfs-nbd restarts on
+every package install anyway, so running NBD guests see a ~2 s pause.
+
+Full matrix afterwards: **51 PASS + online resize on `owfs` refused as
+designed**, no leaks. Raw logs: `/var/lib/pvelab/results/20261205-061201/`
+(its summary header says "built from d62529e": that marker is written by
+install-owfs.sh, which this manual install bypassed).
+
+### Round 23: 2026-12-05 07:18, phase2 `b1f7b9f` on a level-19 cluster, three storages
+
+First run against the shared cluster at its full feature level (19, deployed
+phase2 bb65abb at 07:10). Node packages from pvelab `792f59a`: phase2 b1f7b9f
+(first round on the renamed `owfs-storage` package from phase2 itself) plus
+the plugin change for Track A (disks are always created with an explicit
+`--layout`; an entry without `owfs-layout` is stripes).
+
+New storage **`owfs-segnbd`: segments attached over NBD** (`--owfs-layout
+segments`, default attach). Until now the lab ran segments only over ublk;
+NBD is the plugin's default attach and what a storage created after Track A's
+flip will use. It gets the full VM suite (921x) and an LXC suite (9321).
+
+- Snapshot reproducers: `nbd-rollback-repro.sh live` 3/3 and default 1/1;
+  `ct-snap-loop.sh` 5/5 on each of `owfs`, `owfs-seg`, `owfs-segnbd`.
+- Full matrix, 78 checks: **76 PASS + online resize refused on `owfs` and
+  `owfs-segnbd`** (QEMU's NBD client can't grow a disk; with `owfs-attach
+  ublk` it works). On `owfs-segnbd` everything else passes: boot and guest
+  I/O, snapshots with and without RAM, rollbacks, live migration while the
+  guest writes, offline migration, offline resize, move-disk, vzdump +
+  restore, full clone, template + linked clone, containers incl. snapshot,
+  rollback and migration.
+- New check `storage-default-layout`: a storage entry without `owfs-layout`
+  creates a stripe volume and lists it.
+- The summary marks `owfs-resize-online` as plain FAIL: validate.sh read the
+  attach mode from the next storage entry. Fixed in validate.sh (it now reads
+  the storage's own stanza); the refusal itself is the documented one.
+
+Raw logs: `/var/lib/pvelab/results/20261205-073937/`.
 
