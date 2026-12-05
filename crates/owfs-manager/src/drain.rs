@@ -10,7 +10,8 @@
 //! - A volume's newest segment epoch, or its write-ahead log: a writer may
 //!   be appending, so the move happens under the volume's write lease. If a
 //!   client holds it, asking makes it write back and hand over (as for live
-//!   migration); the drain retries on a later pass.
+//!   migration); the drain waits for the handover (bounded), else retries
+//!   on a later pass.
 
 use crate::{Manager, ShardKey};
 use owfs_client::ClientError;
@@ -351,16 +352,27 @@ impl Manager {
         state: &HashMap<u32, NodeState>,
         report: &mut DrainReport,
     ) -> Result<(), ClientError> {
-        match self.meta.lease_acquire(ino, DRAIN_HOLDER, false).await {
-            Ok(_) => {}
-            Err(ClientError::Fs(FsError::Busy)) => {
-                // Held by a writer (now asked to hand over), or the metadata
-                // leader is in its post-election grace period.
-                report.waiting_for_lease += 1;
-                return Ok(());
+        // Busy: held by a writer (now asked to hand over), or the metadata
+        // leader is in its post-election grace period. A writer lets go at
+        // its next renewal (every LEASE_TTL / 3) and metadata then holds the
+        // lease for us for HANDOVER_HOLD: wait for that rather than leaving
+        // until the next pass, or the hold lapses unclaimed and the writer
+        // stalls for nothing, again every pass (resil found the same in
+        // repair, 0f73082).
+        let deadline = Instant::now() + owfs_meta::LEASE_TTL / 3 + owfs_meta::HANDOVER_HOLD;
+        loop {
+            match self.meta.lease_acquire(ino, DRAIN_HOLDER, false).await {
+                Ok(_) => break,
+                Err(ClientError::Fs(FsError::Busy)) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(ClientError::Fs(FsError::Busy)) => {
+                    report.waiting_for_lease += 1;
+                    return Ok(());
+                }
+                Err(ClientError::Fs(FsError::NotFound)) => return Ok(()), // deleted meanwhile
+                Err(e) => return Err(e),
             }
-            Err(ClientError::Fs(FsError::NotFound)) => return Ok(()), // deleted meanwhile
-            Err(e) => return Err(e),
         }
         let mut lease = Lease { m: self, ino, renewed: Instant::now() };
         let result = self.drain_quiesced(ino, dset, state, &mut lease, report).await;
