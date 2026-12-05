@@ -6,7 +6,7 @@
 
 use super::endpoint::{Authorizer, Endpoint, EndpointConfig, Event, Incoming};
 use crate::rdma::proto::token_digest;
-use crate::{constant_time_eq, dispatch, limits, negotiate, u32_at, u64_at, Backend, Status, PROTO_MAX, PROTO_MIN, REQ_HDR, RESP_HDR};
+use crate::{dispatch, limits, negotiate, u32_at, u64_at, Backend, Status, PROTO_MAX, PROTO_MIN, REQ_HDR, RESP_HDR};
 use owfs_core::{ChunkId, StripeId};
 use std::io;
 use std::sync::Arc;
@@ -39,10 +39,20 @@ impl Server {
     /// aborts every connection's in-flight requests.
     pub async fn serve<B: Backend>(mut self, backend: B, token: Option<Arc<String>>, max_payload: usize) -> io::Result<()> {
         let mut conns = tokio::task::JoinSet::new();
+        let cluster = token.as_ref().map(|t| token_digest(Some(t)));
         while let Some(inc) = self.incoming.recv().await {
             // Cluster token: unlimited; otherwise the capability's limits.
-            let cluster = token.as_ref().is_none_or(|t| constant_time_eq(&token_digest(Some(t)), &inc.req.digest));
-            let limit = if cluster { None } else { limits::for_digest(&inc.req.digest) };
+            // Decided again here (the authorizer ran at CONNECT): a
+            // capability that expired in between gets no connection, never
+            // an unlimited one. The client redoes TCP with a fresh one.
+            let limit = match limits::admit(cluster.as_ref(), &inc.req.digest) {
+                limits::Admission::Cluster => None,
+                limits::Admission::Limited(l) => Some(l),
+                limits::Admission::Refused => {
+                    inc.tx.close();
+                    continue;
+                }
+            };
             conns.spawn(conn(inc, backend.clone(), limit, max_payload));
             while conns.try_join_next().is_some() {}
         }
@@ -55,7 +65,7 @@ impl Server {
 fn authorizer(token: Option<&str>) -> Authorizer {
     let digest = token.map(|t| token_digest(Some(t)));
     Box::new(move |req| {
-        let ok = digest.is_none_or(|d| constant_time_eq(&req.digest, &d)) || limits::for_digest(&req.digest).is_some();
+        let ok = !matches!(limits::admit(digest.as_ref(), &req.digest), limits::Admission::Refused);
         match (ok, negotiate((req.min, req.max), (PROTO_MIN, PROTO_MAX))) {
             (false, _) => Err(Status::Denied),
             (true, None) => Err(Status::Unsupported),

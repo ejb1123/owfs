@@ -234,3 +234,26 @@ async fn target_loss_fails_io_instead_of_hanging() {
     let r = tokio::time::timeout(Duration::from_secs(30), io.read(0, 4096)).await.expect("read hung");
     assert!(r.is_err(), "read after target loss must fail");
 }
+
+/// Drive health on an SPDK-owned drive: SMART (0x02) and the error log
+/// (0x01) through the admin queue, sharing the engine's controller.
+#[tokio::test(flavor = "multi_thread")]
+async fn log_pages_on_the_admin_queue() {
+    need_target!();
+    let spec = target().unwrap().clone();
+    // An engine first, as in the chunk server: Admin reuses its controller.
+    let io = owfs_spdk::engine(&spec, IoOptions::default()).unwrap();
+    let admin = owfs_spdk::Admin::open(&spec).unwrap();
+    let smart = tokio::task::spawn_blocking(move || admin.log_page(0x02, 512)).await.unwrap().unwrap();
+    assert_eq!(smart.len(), 512);
+    let dev = owfs_spdk::open(&spec).unwrap();
+    let errlog = dev.log_page(0x01, 64 * 64).unwrap();
+    assert_eq!(errlog.len(), 64 * 64);
+    // Odd lengths round up on the wire and come back as asked.
+    assert_eq!(dev.log_page(0x02, 510).unwrap().len(), 510);
+    // An unsupported log page is an NVMe status, not a hang or a crash.
+    assert!(dev.log_page(0xbf, 512).is_err());
+    // I/O still works alongside (admin and I/O queues are separate). Read
+    // only: the other tests' windows share this namespace.
+    assert_eq!(io.read(0, 4096).await.unwrap().len(), 4096);
+}
