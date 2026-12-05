@@ -2,6 +2,20 @@
 
 ## 2026-12-04
 
+**readpath: 8 volumes over ublk/RDMA, and reads that cost more requests
+than they should.** First run against phase2 f55270a: qd16/qd64 −4…−6%,
+chunk servers ~4 µs more CPU per read. Mixed builds showed the server
+blameless; per-op request counts from the chunk servers' /metrics (new
+`OPS=1` in `scripts/bench-readpath.sh`) showed 1.18–1.21 shard reads per
+4k read: hedges (budget counted in hedges, each k shard reads) and reads
+around nodes a per-sample moving mean flagged as 4x slow during
+microsecond bursts. Now the budget counts shard reads (≤5%), slow nodes
+are judged on 100 ms windows (two in a row), the hot path reads a flag
+instead of computing a median per read. qd1/16 = base, qd64 1.05 requests
+(the hedge budget). Also: the script's throwaway cluster used port 7300,
+where the installed cluster's metadata server listens; its requests went
+there (401) until moved to 7590+ with a port check.
+
 **readpath: the unexplained half of the multi-block read gap.** Seq 512k
 and random 64k reads in volbench are bound by the client's 4 workers (base
 keeps them ~94% busy, readpath ~98%), so any client CPU per byte shows up as
@@ -1121,3 +1135,21 @@ stale read stuck. Now `consistent_view` reads the log state on both sides of
 the map and retries until they match. Failpoint `cache.view.after_map`; test
 `writeback::reader_opening_during_a_log_commit_sees_the_write` (fails
 without the check).
+
+**Stripes: the same reader race, second half (reduce: nbd
+`snapshot_after_rollback_keeps_later_writes` failed 1 of 2 full-suite runs).**
+`consistent_view` makes the map and the log's `applied` mark agree, but the
+log records were read afterwards. The previous writer's close commits and
+then deletes the applied records in the background, so under load a reader
+could take the old map plus the old mark, find the records already gone,
+and end its replay at the hole as if the log were empty: the write vanished
+for that reader. Records are deleted only after the mark has passed them, so
+`StripeCache::install_view` (open and reload) reads the mark again after
+replaying. If it is still in the same epoch and not past the last record
+found, the view stands; otherwise it takes a fresh one (16 tries, then
+`EBUSY` and the caller keeps its old view or fails to open). A writer holds
+the lease, so its log can't move under it. Failpoint
+`cache.view.before_replay`; test
+`writeback::reader_whose_log_records_vanish_before_replay_sees_the_write`
+(fails with the recheck disabled). `scripts/stripes/loop-test.sh` loops an
+owfs-volume test under CPU hogs pinned to the test's cores.

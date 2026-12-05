@@ -700,6 +700,15 @@ median (at least 1 ms), with 1 in 16 reads still probing it. A uniform
 slowdown (load) never qualifies. Rejected: a fixed hedge delay (it either
 fires under load or misses real stragglers) and per-read random hedging.
 
+Revised (same day, measured on 8 ublk volumes over RDMA): the budget is
+counted in shard reads, not hedges (a hedge costs k of them), so hedges
+add at most 5% to the shard reads. "Slower than its peers" is judged per
+100 ms window and must hold for two windows in a row: a per-sample moving
+mean followed microsecond bursts, so under load some node always looked
+4x slow and reads around it (k - 1 extra shard reads each) added 15%.
+Reads around a confirmed slow node stay outside the budget, because it
+serves about 1 read in k + m, more than any small budget covers.
+
 ### 2026-12-04 — W1 tags: per-volume cache (`OWFS_TAG_CACHE_MB`) now; tags in the block map later
 A read needs its segment's tags. Cached tags (64 MiB per volume by
 default, about 16 GiB of 4 KiB blocks) cost nothing. A miss loads the

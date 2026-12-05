@@ -1225,8 +1225,38 @@ queue depth under the exclusive lock, in both orders; ranges are over
   than the cache's ~16 GiB of tags see that on cold reads. Options: tags in
   the block map (~0.1% of data in RAM), a bigger budget, or verify only
   when cached.
-- The ublk numbers (8 volumes, RDMA, `scripts/bench-readpath.sh`) are not
-  measured yet.
+- The ublk numbers: next section.
+
+### 8 segment volumes through ublk over RDMA (2026-12-04)
+
+`scripts/bench-readpath.sh` (throwaway cluster on tmpfs, 5 chunk servers,
+3+2, 8 volumes of 2 GiB, fio io_uring, 8 s per job; `OPS=1` counts the
+chunk servers' requests). Base = phase2 f55270a. Runs in both orders.
+
+| workload | base | readpath a80effd | readpath, final |
+|---|---|---|---|
+| seq read 1M qd32 | 5.70–5.74 GiB/s, 4.07–4.13 CPU-s/GiB | 5.35–5.40, 4.42–4.47 | 5.56, 4.20 |
+| rand 4k qd1 | 65.2–66.5k, 116–118 CPU-µs/IO | 65.2–65.8k | 65.5k, 117 |
+| rand 4k qd16 | 265–278k | 256–257k (−4%) | 271k (=) |
+| rand 4k qd64 | 335–368k, p99 7.4–9.1 ms | 314–330k (−6%), p99 6.5–7.0 | 335k, p99 8.6–8.8 |
+| chunk-server requests per 4k read, qd64 | 1.00 | 1.18–1.21 | 1.05 |
+
+- The first readpath build cost chunk servers ~4 µs more per read: not
+  the server (base client + readpath chunk server = base), but the client
+  sending 18–21% more requests. Swapping builds and counting requests
+  split it: hedges 0.06 (a budget of 5% of reads, each hedge k = 3 shard
+  reads) and reads around "slow" nodes 0.15 (a per-sample moving mean
+  followed microsecond bursts, so some node always looked 4x slow). With
+  both off: 349k, 1.00 requests, base's p99.
+- Now: the hedge budget counts shard reads (≤5% extra), and a node is slow
+  only after two 100 ms windows at 4x its peers' median. qd1/qd16 match
+  base. qd64 keeps 0.05 extra requests for hedges (the budget, spent under
+  saturation without a p99 gain there; `OWFS_READ_HEDGE_MS=0` turns it
+  off). Seq is −3%: the integrity-tag CRC, as in-process.
+- The script used to start its throwaway metadata server on 7300, where
+  the installed cluster's listens: it failed to bind and the benchmark's
+  requests went to the installed cluster (refused only by the token). It
+  now uses 7590+ and refuses ports in use.
 
 ### Reconciling with poll's qd64 −45% (8 volumes, ublk, RDMA; 2026-12-04)
 
