@@ -727,3 +727,15 @@ a different error (data lost), never retried. Rejected: retrying inside
 every shard read (multiplies the wait by the fan-out) and failing fast
 (a slow CI runner failed reads of data that was all there).
 
+### 2026-12-05 — The deb is `owfs-storage`, not `owfs`
+Ubuntu/Debian ship an unrelated `owfs` (the 1-Wire file system, 3.x). Its
+higher version made unattended-upgrade replace our `owfs` 0.1 on the dev
+server: our units and binaries vanished and 1-Wire daemons (one listening
+on 0.0.0.0) came in. The package is now `owfs-storage` with unversioned
+`Conflicts`/`Replaces: owfs`; a versioned relation could be met by apt
+"upgrading" to the 1-Wire package, and the 1-Wire `owfs` is only a
+metapackage, so nothing a 1-Wire user needs is blocked. Unit, binary and
+path names stay `owfs-*`. Cost: the one upgrade from the old name runs the
+old prerm, which stops every owfs service; `owfs-storage`'s postinst starts
+the enabled units again on that transition only.
+
