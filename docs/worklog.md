@@ -1171,3 +1171,16 @@ durable, nor below the write quorum counting the stragglers. Tests
 behind a proxy that goes silent: the write returns in < 2 s with the
 straggler recorded, reads back without waiting, later writes skip the node;
 took 10.0 s with the old wait) and `healthy_stripe_writes_land_every_shard`.
+
+**Stripes: write-ahead-log appends return at their quorum too (W4).** A
+synced write's log append (`WalJob::run`) joined all 3 copy puts, and a copy
+that failed only avoided its node for the *next* epoch: the current epoch
+kept appending to a silent node, so each synced write could wait out the
+put timeout. Now, once every record has 2 copies, the third gets
+`straggler_grace`, then finishes in the background. If it fails, or is
+still out 500 ms after the append started, the node is reported
+(`AppendState::suspect`). The next flush avoids that node and closes the
+epoch the way a failed append does: retire, write back, and a new epoch on
+other nodes. Test `straggler::log_appends_do_not_wait_out_a_silent_node`
+(the log's epoch includes the proxied node, which goes silent: every flush
+under 2 s, the epoch moves off the node, a fresh reader sees every write).
