@@ -44,7 +44,7 @@ jobs:
       - name: Collect
         run: |
           mkdir -p out
-          cp target/debian/owfs_*_${{ matrix.arch }}.deb out/
+          cp target/debian/owfs-storage_*_${{ matrix.arch }}.deb out/
           # The plugin is architecture-independent: ship it once.
           if [ "${{ matrix.arch }}" = amd64 ]; then cp target/debian/libpve-storage-owfs-perl_*_all.deb out/; fi
           ls -la out

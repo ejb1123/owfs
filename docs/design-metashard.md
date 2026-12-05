@@ -382,7 +382,19 @@ is seen holding a lease (best effort) and warns otherwise.
 - Hard links (posixfs): a cross-group unlink only drops the inode at its
   last link. POSIX `change` counters and quota usage are kept by committed
   transactions like by the single-group ops.
-- Not yet routed per group: posixfs's `/posix`, `/lock`, `/session`, `/open`
-  calls (they go to the root group, correct until a filesystem with POSIX
-  sessions leaves group 0; @posixfs).
-- No automatic bucket rebalancing; moves are operator commands.
+- posixfs's `/posix`, `/lock`, `/unlock`, `/open`, `/close` and
+  `/posix/readdir` go to the inode's group. Sessions are created in the
+  root group and adopted by every other group (`/session/adopt`), so a
+  session id is valid wherever the inodes it touches live.
+- Rebalancing is an operator command, `owfsctl meta rebalance`. Each
+  group's leader counts committed writes per (fs, bucket) in memory
+  (`GET /shard/load`, cluster-only; charged to the directory for entry ops,
+  to the inode otherwise). The command samples for `--window` seconds and
+  plans with `shard::plan_rebalance`. Each round moves about half the gap
+  between the busiest and the idlest group: a whole filesystem if one
+  carries at least a quarter of the gap (it stays unsplit, so its directory
+  ops stay single-group), else the busiest buckets. One bucket hotter than
+  the gap is left alone (moving it only moves the hot spot; that needs
+  splitting a hot directory, which isn't built). `--dry-run` prints the
+  plan. Nothing rebalances automatically; a manager loop could call the
+  same library functions (`MetaClient::rebalance_plan`).

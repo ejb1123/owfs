@@ -62,6 +62,14 @@ Metadata: `owfs_raft_role{role}`, `owfs_raft_is_leader`, `owfs_raft_has_leader`,
 `owfs_meta_halted`, `owfs_meta_nodes{state}`, `owfs_meta_inodes`,
 `owfs_meta_volumes`, `owfs_meta_leases`, `owfs_meta_events_last_seq`.
 
+With metadata sharding (docs/design-metashard.md) a server hosts the root
+group and possibly more groups. The root group's series carry no `group`
+label, as on an unsharded cluster; each other group on that server repeats
+the Raft, proposal, leases, halted and inode/volume/stripe series with
+`group="N"`. Inode counts are each group's part of the namespace (sum over
+groups, max over replicas). HTTP, level, node table and event series are
+server- or root-wide and stay unlabeled. Leader alerts count per group.
+
 Manager: `owfs_manager_pass_runs_total{pass}`, `_pass_failures_total`,
 `_pass_seconds`, `_pass_last_success_timestamp_seconds`,
 `owfs_manager_{stripes_repaired,shards_rebuilt,epochs_repaired,segments_rebuilt,rebalance_moves,scrub_corrupt,scrub_missing,orphans_deleted}_total`,

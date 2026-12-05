@@ -197,6 +197,33 @@ async fn buckets_move_between_groups_and_clients_follow() {
     assert_eq!(map.group_of(2), g, "bucket 2 moved");
     assert_eq!(map.group_of(ROOT), 0, "ROOT (bucket 1) stayed");
 
+    // /metrics on each server: the root group unlabeled, group g with
+    // group="g"; exactly one leader per group across the servers.
+    // A client op in a directory group g owns (removed again, so the walk
+    // below still matches) gives g's leader a labeled proposal.
+    let probe = before.values().find(|v| v.1 == Kind::Dir && map.group_of(v.0) == g).expect("a directory in group g").0;
+    m.create(probe, "metrics-probe", 0o644).await.unwrap();
+    m.unlink(probe, "metrics-probe").await.unwrap();
+    let gl = format!("group=\"{g}\"");
+    let (mut root_leaders, mut g_leaders, mut g_inodes) = (0.0, 0.0, 0.0f64);
+    for s in &c.servers {
+        let text = owfs_metrics::render(&[s.node.as_ref().unwrap().root.metrics().registry()]);
+        let value = |series: &str| -> f64 {
+            text.lines().find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.parse().ok()).unwrap_or_else(|| panic!("no {series} in\n{text}"))
+        };
+        root_leaders += value("owfs_raft_is_leader");
+        let lead = value(&format!("owfs_raft_is_leader{{{gl}}}"));
+        g_leaders += lead;
+        if lead == 1.0 {
+            assert!(text.lines().any(|l| l.starts_with("owfs_meta_proposals_total{") && l.contains(&gl)), "{text}");
+        }
+        g_inodes = g_inodes.max(value(&format!("owfs_meta_inodes{{{gl}}}")));
+        assert_eq!(value(&format!("owfs_raft_peers{{{gl}}}")), 3.0);
+        assert!(!text.lines().any(|l| l.starts_with("owfs_meta_nodes{") && l.contains("group=")), "node table is root-only");
+    }
+    assert_eq!((root_leaders, g_leaders), (1.0, 1.0), "one leader per group");
+    assert!(g_inodes > 0.0, "group {g} owns part of the namespace");
+
     // Same namespace, now spread over two groups.
     let after = walk(&m).await;
     assert_eq!(after, before);
@@ -515,4 +542,78 @@ async fn features_work_on_a_sharded_cluster() {
         .unwrap();
     let page = m.events(0, 100).await.unwrap();
     assert!(page.events.iter().any(|e| e.seq == seq), "{page:?}");
+}
+
+/// `owfsctl meta rebalance`'s library half: with every write landing in
+/// the root group, the plan moves about half of the busy buckets to the
+/// idle group, and afterwards both groups take a fair share of the same
+/// workload. The namespace is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn rebalance_evens_out_write_load() {
+    let c = Cluster::start(3).await;
+    let m = c.client();
+    eventually("a root leader", 10, || async { m.config().await.is_ok() }).await;
+    for i in 0..6 {
+        m.add_node(&format!("http://cs{i}")).await.unwrap();
+    }
+    m.raise_level(None).await.unwrap();
+    let mut files = Vec::new();
+    for d in 0..4 {
+        let dir = m.mkdir(ROOT, &format!("d{d}"), 0o755).await.unwrap().inode.unwrap().ino;
+        for f in 0..16 {
+            files.push(m.create(dir, &format!("f{f}"), 0o644).await.unwrap().inode.unwrap().ino);
+        }
+    }
+    let spread: std::collections::BTreeSet<u16> = files.iter().map(|&i| bucket_of(i)).collect();
+    assert!(spread.len() >= 8, "files spread over buckets: {spread:?}");
+    let g: GroupId = m.group_create(&c.peers).await.unwrap();
+    eventually("group 1 elects a leader", 20, || async { m.group_members_of(g).await.is_ok_and(|i| i.leader.is_some()) }).await;
+    let before = walk(&m).await;
+
+    // The same workload throughout: sizes of every file, round and round.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let load = {
+        let (m, files, stop) = (m.clone(), files.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut n = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for &ino in &files {
+                    n += 1;
+                    // A bucket may be frozen mid-move for a moment.
+                    let _ = m.setattr(SetAttrReq { ino, size: Some(n), ..Default::default() }).await;
+                }
+            }
+        })
+    };
+
+    let (plan, writes) = m.rebalance_plan(Duration::from_secs(2), 8, 0.1).await.unwrap();
+    assert!(writes > 100, "{writes} writes sampled");
+    assert!(!plan.is_empty() && plan.iter().all(|p| p.from == 0 && p.to == g && p.fs == 0), "{plan:?}");
+    let moved: u64 = plan.iter().map(|p| p.load).sum();
+    assert!(moved * 10 >= writes * 3 && moved * 10 <= writes * 7, "about half the load moves: {moved} of {writes}");
+    for p in &plan {
+        m.move_buckets(p.fs, p.buckets.clone(), p.to).await.unwrap();
+    }
+    eventually("the moves to finish", 60, || async { moves_done(&m).await }).await;
+
+    // Both groups now carry a share of the same workload.
+    let share = |l: &[owfs_meta::shardsvc::BucketLoad], g: GroupId| {
+        l.iter().find(|x| x.group == g).map_or(0, |x| x.buckets.iter().map(|b| b.2).sum::<u64>())
+    };
+    let a = m.bucket_load().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let b = m.bucket_load().await.unwrap();
+    let (root, other) = (share(&b, 0).saturating_sub(share(&a, 0)), share(&b, g).saturating_sub(share(&a, g)));
+    assert!(root > 0 && other > 0, "both groups take writes: root {root}, group {g} {other}");
+    let (lo, hi) = (root.min(other), root.max(other));
+    assert!(hi <= lo * 3, "roughly even: root {root}, group {g} {other}");
+    // Balanced now: a second plan has little or nothing left to do.
+    let (again, w2) = m.rebalance_plan(Duration::from_secs(2), 8, 0.5).await.unwrap();
+    assert!(again.iter().map(|p| p.load).sum::<u64>() * 4 <= w2, "{again:?} of {w2}");
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    load.await.unwrap();
+    let after = walk(&m).await;
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+    assert!(after.iter().all(|(k, v)| v.0 == before[k].0), "same inodes");
 }
