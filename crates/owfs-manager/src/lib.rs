@@ -406,7 +406,16 @@ impl Manager {
                         continue;
                     }
                     degraded_newest.insert(*ino, *epoch);
-                    {
+                    // Fewer live positions than the write quorum: no writer
+                    // can append to it (its next write fails the quorum and
+                    // rolls), so the wait protects nothing and only keeps
+                    // the epoch exposed (2-lost for 20 s at m = 2).
+                    let live = (0..nodes.len()).filter(|i| !bad.contains(i) && !avoid.contains(i)).count();
+                    let frozen = match self.file_client(*ino, nodes.len()).await {
+                        Ok(dc) => live < (dc.layout().data_shards() + 1).min(nodes.len()),
+                        Err(_) => false,
+                    };
+                    if !frozen {
                         let mut seen = self.newest_seen.lock().unwrap();
                         let since = seen.entry(*ino).or_insert((*epoch, Instant::now()));
                         if since.0 != *epoch {
@@ -576,11 +585,19 @@ impl Manager {
         }
         // Still the newest, with the same placement? (A writer may have
         // rolled it just before we got the lease.)
-        let current = self.meta.inode(ino).await.ok().and_then(|i| i.seg).and_then(|s| s.epochs.last().cloned());
-        let result = if current.as_ref() != Some(&(epoch, nodes.clone())) {
-            Ok(EpochOutcome::Stale)
-        } else {
+        let seg = self.meta.inode(ino).await.ok().and_then(|i| i.seg);
+        let current = seg.as_ref().and_then(|s| s.epochs.last().cloned());
+        // Handing over usually rolls the writer (it flushes): then the epoch
+        // is sealed with the same placement, and is rebuilt as any sealed
+        // one, now rather than a pass later (it may be one failure from
+        // loss). Holes, if any, are the next pass's.
+        let sealed = seg.as_ref().filter(|s| s.nodes(epoch) == Some(nodes.as_slice())).and_then(|s| s.sealed(epoch));
+        let result = if current.as_ref() == Some(&(epoch, nodes.clone())) {
             self.repair_newest_leased(ino, epoch, nodes, lost, avoid, holes).await
+        } else if let (Some(last), false) = (sealed, lost.is_empty()) {
+            self.repair_epoch(ino, epoch, nodes, lost, avoid, Some(last), None).await
+        } else {
+            Ok(EpochOutcome::Stale)
         };
         if let Err(e) = self.meta.lease_release(ino, REPAIR_HOLDER).await {
             tracing::warn!(ino, error = %e, "repair: lease release failed (it expires on its own)");

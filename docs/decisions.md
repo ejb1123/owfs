@@ -692,6 +692,12 @@ where a segment certainly wasn't written (readpath's rule), never at a
 merely unreadable one. Rejected: repairing the newest epoch while a
 writer appends (unsafe), and a new manager-started epoch to fence the
 writer (needs the writer's cooperation: @reduce's call).
+Later the same day: the idle wait is skipped when the newest epoch has
+fewer live positions than the write quorum (k + 1). No writer can append
+to it then (its next write fails the quorum and rolls), so the wait only
+kept it exposed: 2-lost for 20 s at m = 2 after two nodes died at once.
+On a busy lease repair now waits (up to one renewal + HANDOVER_HOLD) for
+the handover it asked for, rather than leaving an unclaimed hold behind.
 
 ### 2026-12-04 — Hedged reads are budgeted, and only a node slower than its peers is read around
 Hedging a read that is merely queued adds k shard reads to the queue it
