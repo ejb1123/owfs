@@ -72,9 +72,9 @@ The owfs side needs nothing: storage state lives in the owfs cluster, not
 on the node, so a single quorate node maps and allocates as usual.
 `pvecm expected 1` is for a lab or a planned outage only: if both nodes
 ran with it during a network split, each would think it was alone and
-could start the same guest. owfs' write lease keeps two writers off one
-volume (the second gets ESTALE), but the guest that loses it then sees
-I/O errors. A production cluster wants a third vote (qdevice).
+could start the same guest. owfs' write lease and its generation fencing
+keep a volume from taking writes from two hosts at once, but the guest that
+loses the lease then sees I/O errors. A production cluster wants a third vote (qdevice).
 
 ## Results
 
