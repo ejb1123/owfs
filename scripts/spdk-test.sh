@@ -36,5 +36,10 @@ kill -INT $pid; wait $pid || true
 out=$(OWFS_SPDK_MEM_MB=128 $BIN --device "$DEV" --inspect 2>/dev/null)
 echo "$out" | grep -q '"version": 3' || { echo "inspect: $out"; exit 1; }
 echo "$out" | grep -q '"total_bytes"' || exit 1
+# Drive health (D1) on an SPDK-owned drive: SMART through SPDK's admin queue.
+out=$(OWFS_SPDK_MEM_MB=128 $BIN --device "$DEV" --drive-info 2>/dev/null)
+echo "$out" | grep -q '"kind": "spdk"' || { echo "drive-info: $out"; exit 1; }
+echo "$out" | grep -q '"smart": {' || { echo "no SMART on spdk: $out"; exit 1; }
+if echo "$out" | grep -q '"smart_error"'; then echo "drive-info: $out"; exit 1; fi
 rm -f "$LOG"
 echo "== all SPDK tests passed"

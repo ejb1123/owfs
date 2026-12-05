@@ -469,6 +469,50 @@ async fn cleaner_frees_dead_epochs_without_changing_data() {
     assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image);
 }
 
+/// W4: the chunks of freed epochs are deleted from a `Purge` taken off the
+/// volume, which needs no lock on it: guest I/O goes on while the deletes
+/// run, each due epoch is handed out once, and the space comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_runs_without_the_volume() {
+    let c = Cluster::start(8).await;
+    let size: u64 = 2 << 20;
+    let ino = c.volume("p", size).await;
+    let mut image = vec![0u8; size as usize];
+    for (round, frac) in [(1u64, 1.0f64), (2, 0.9), (3, 0.9)] {
+        let v = c.open(ino, true).await;
+        let n = (size as f64 * frac) as usize / 4096 * 4096;
+        let d = pattern(n, round);
+        v.write(0, &d).await.unwrap();
+        v.flush().await.unwrap();
+        image[..n].copy_from_slice(&d);
+    }
+    let mut w = c.open(ino, true).await;
+    // A long grace: cleaning frees epochs but deletes nothing yet.
+    let (freed, _) = w.clean(8, 0.5, std::time::Duration::from_secs(3600)).await.unwrap();
+    assert!(freed >= 1, "freed {freed}");
+    assert_eq!(w.take_purge(std::time::Duration::from_secs(3600)).epochs(), 0, "still in grace");
+    let purge = w.take_purge(std::time::Duration::ZERO);
+    assert_eq!(purge.epochs(), freed, "every freed epoch is due");
+    assert_eq!(w.take_purge(std::time::Duration::ZERO).epochs(), 0, "handed out once");
+    assert_eq!(w.reclaimable_bytes(), 0);
+    let (used_before, _) = w.cluster_usage().await;
+    // The deletes on their own task; the volume keeps writing and reading.
+    let deletes = tokio::spawn(purge.run());
+    for i in 0..16u64 {
+        let d = pattern(4096, 100 + i);
+        w.write(i * 4096, &d).await.unwrap();
+        image[(i * 4096) as usize..((i + 1) * 4096) as usize].copy_from_slice(&d);
+        assert_eq!(w.read(0, 64 << 10).await.unwrap(), image[..64 << 10]);
+    }
+    w.flush().await.unwrap();
+    deletes.await.unwrap();
+    let (used_after, _) = w.cluster_usage().await;
+    assert!(used_after < used_before, "space came back: {used_before} -> {used_after}");
+    assert_eq!(w.read(0, size).await.unwrap(), image);
+    drop(w);
+    assert_eq!(c.open(ino, false).await.read(0, size).await.unwrap(), image, "replay after the deletes");
+}
+
 /// Snapshots pin a map checkpoint: the snapshot keeps reading its data while
 /// the volume is overwritten, the cleaner leaves its epochs alone until it is
 /// deleted, and rollback brings its contents back.

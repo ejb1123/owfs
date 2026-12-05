@@ -10,6 +10,19 @@ inode series with `group="N"`; root series stay unlabeled, so dashboards
 and alerts written before sharding keep working. Leader alerts count per
 group. Tested in metashard's in-process 3-server, 2-group test.
 
+**reduce: segment build placement by size.** The log writer now builds a
+cut under 64 KiB inline whatever the reduce mode (before: every reduced
+cut went through spawn_blocking), and plain cuts stay inline unless
+`OWFS_SEG_BUILD_OFFLOAD_KB` is set. volbench, segments 3+2, lz4, against
+phase2 22bcffa, alternating, 2 runs each: 4k FUA qd1 2542/2574 → 2805/2828
+IOPS with one client worker, 3107/3167 → 3471/3507 with one per core (p50
+−25 µs, −7% client CPU per I/O); FUA qd32 +9% with one worker, equal with
+one per core; 512k writes equal. poll's ask (full segments off the async
+thread) measured worse in volbench: −12% 512k writes with one worker
+(801/796 vs 707/694 MiB/s), noise with one per core, so it is an opt-in
+knob for an A/B in `owfs-ublk host` mode. Full suite 3× on 22bcffa (for
+stripes' rollback fix; runs 2-3 with this change): 552/0 each.
+
 ## 2026-12-04
 
 **readpath: 8 volumes over ublk/RDMA, and reads that cost more requests
@@ -1163,3 +1176,37 @@ the lease, so its log can't move under it. Failpoint
 `writeback::reader_whose_log_records_vanish_before_replay_sees_the_write`
 (fails with the recheck disabled). `scripts/stripes/loop-test.sh` loops an
 owfs-volume test under CPU hogs pinned to the test's cores.
+
+**Cleaner: purge deletes no longer hold the session cache lock (W4;
+reduce and latency's failbench).** With a silent node, guest writes stalled
+for ~9.7 s next to `wire.delete`. The cleaner task called `purge` through
+`with_vol!`, so the cache *read* lock was held while the freed epochs'
+chunks were deleted 64 at a time, and against the silent node each batch
+waited out the request timeout. The session's writer queued behind that
+read lock (tokio's RwLock is fair), and guest writes queued behind the
+writer. `SegVolume::take_purge(grace)` now takes the due list off the doomed
+list (synchronous, under the lock) and returns a `Purge` that holds a
+cloned `Client`. Its `run()` does the deletes with no volume or lock, so
+the cleaner task runs it after dropping the lock. What gets deleted and
+when is unchanged. Test `seglog::purge_runs_without_the_volume`: each due
+epoch is handed out once, I/O continues on the volume while the deletes
+run on another task, the space comes back, and live and replayed data
+match.
+
+**Stripes: stripe writes return at k + 1 (W4: a silent node held every
+stripe write for the 10 s put timeout).** `write_stripe_once` joined every
+shard put. Now, as seglog's `put_segment` does: once k + 1 shards are
+durable the rest get `straggler_grace` (2× the time to k + 1, 5 ms floor).
+A put that fails fast is still re-placed on another candidate before
+returning. One still out after the grace is recorded at its node and
+finishes in the background; if it fails, the shard is missing and scrub
+(node Up) or repair (node Down) rebuilds it from the k + 1 or more that
+landed. Puts own their wire client now (`put_owned`), so a straggler can
+outlive the write. A node that fails a put, or is still out 500 ms after the
+write started, goes to the back of `candidates()` for 30 s (still used when
+needed), so later stripes go around it. Never returns with fewer than k + 1
+durable, nor below the write quorum counting the stragglers. Tests
+`straggler::stripe_write_does_not_wait_out_a_silent_node` (7 nodes, one
+behind a proxy that goes silent: the write returns in < 2 s with the
+straggler recorded, reads back without waiting, later writes skip the node;
+took 10.0 s with the old wait) and `healthy_stripe_writes_land_every_shard`.

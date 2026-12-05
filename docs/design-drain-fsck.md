@@ -67,7 +67,9 @@ once and, for each chunk on it:
   appending, so the manager first takes the volume's **write lease**
   (holder `owfs-manager-drain`). If a client holds it, the request makes the
   holder write back and release (the same cooperative handover live
-  migration uses); the manager retries on later passes. Under the lease
+  migration uses); the drain waits for the handover (up to one renewal
+  interval plus the hold metadata keeps for it, so the hold never lapses
+  unclaimed) and otherwise retries on a later pass. Under the lease
   nobody appends: the manager copies the chunks (WAL records above
   `applied`, or every segment of the epoch shard), commits the new
   placement, deletes the sources and releases. The next writer takes over

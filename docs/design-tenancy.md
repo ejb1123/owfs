@@ -176,6 +176,24 @@ Denied ⇒ **ENOENT** for reads of foreign inodes (no existence oracle),
 `readdir` of filesystem 0's root by a tenant: ENOENT unless the tenant owns
 fs 0 (only tenant 0 does).
 
+**Fail closed by default** (2026-12-05, after the D1 drive routes shipped
+without `allow()`): `access::TENANT_ROUTES` lists the matched-path patterns
+a tenant principal may reach at all, and `access::tenant_gate`, a route
+layer in `router()` after every merge, answers 403 EACCES to a tenant on any
+other route before its handler runs. So a new route that forgets its
+`allow()` is cluster-only, not open. The gate sits in `router()`, not
+`app_with`, so the per-group routers behind metashard's `/g/{g}/...`
+dispatch get it too. To open a route to tenants: add it to the list and
+check its `allow()` calls; a test fails if a listed pattern isn't a real
+route, so renames can't quietly lock tenants out.
+
+**Digest-only connects** (RDMA, owx/AF_XDP) carry just a token digest, so a
+tenant is admitted through the grant its TCP handshake recorded
+(`limits::for_digest`). Decide once per connection with `limits::admit`
+(Cluster / Limited / Refused) and use that result for both the accept and
+the connection's limit: a second lookup can miss (the capability expired in
+between), and "no limit found" must never mean "unlimited".
+
 **Data path (chunk servers)**: tenant clients can't hold the cluster token.
 The metadata service issues **capabilities**: `POST /auth/capability`
 returns `cap1.<tenant>.<fs ids>.<expiry unix s>.<base64url HMAC-SHA256(key,
