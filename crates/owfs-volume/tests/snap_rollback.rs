@@ -45,11 +45,11 @@ fn snapshot<'a>(v: &'a Volumes, snap: &'a str) -> Fut<'a, ()> {
 fn rollback<'a>(v: &'a Volumes, snap: &'a str) -> Fut<'a, ()> {
     Box::pin(async move { v.rollback("ct", snap).await.unwrap() })
 }
-fn setup(dir: &tempfile::TempDir, nodes: usize) -> Fut<'_, Volumes> {
+fn setup(dir: &tempfile::TempDir, nodes: usize, layout: VolumeLayout) -> Fut<'_, Volumes> {
     Box::pin(async move {
         let meta = cluster(dir, nodes).await;
         let vols = Volumes::connect(&meta).await.unwrap();
-        vols.create_with("ct", 4 << 20, VolumeLayout::Stripes).await.unwrap();
+        vols.create_with("ct", 4 << 20, layout).await.unwrap();
         vols
     })
 }
@@ -108,8 +108,12 @@ fn same(got: &[u8], want: &[u8], what: &str, names: &[(&str, &[u8])]) {
 /// ext4 amounts to), so a flush can make them durable in the write-ahead
 /// log without writing them back.
 async fn run(nodes: usize, attached: bool, small: bool) {
+    run_on(nodes, attached, small, VolumeLayout::Stripes).await
+}
+
+async fn run_on(nodes: usize, attached: bool, small: bool, layout: VolumeLayout) {
     let dir = tempfile::tempdir().unwrap();
-    let vols = setup(&dir, nodes).await;
+    let vols = setup(&dir, nodes, layout).await;
     let (a, b) = (fill(N, 1), fill(N, 2));
     let (off, len) = if small { (70_000usize, 3_000usize) } else { (0, N) };
     let (ps, pt) = (fill(len, 3), fill(len, 4));
@@ -189,4 +193,20 @@ async fn snapshot_after_rollback_attached_small_writes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn snapshot_after_rollback_attached_small_writes_five_nodes() {
     Box::pin(run(5, true, true)).await;
+}
+
+/// Segment volumes (Track A: they become the default), same sequences.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segments_snapshot_after_rollback_detached_writers() {
+    Box::pin(run_on(6, false, false, VolumeLayout::Segments)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segments_snapshot_after_rollback_attached_writer() {
+    Box::pin(run_on(6, true, false, VolumeLayout::Segments)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segments_snapshot_after_rollback_attached_small_writes_five_nodes() {
+    Box::pin(run_on(5, true, true, VolumeLayout::Segments)).await;
 }
