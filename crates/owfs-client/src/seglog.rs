@@ -111,17 +111,28 @@ const READ_PATIENCE: Duration = Duration::from_secs(15);
 /// `OWFS_READ_HEDGE_MS` overrides it; 0 turns hedging off.
 const HEDGE_MIN: Duration = Duration::from_millis(2);
 
-/// Hedges are at most 5% of primary shard reads (each earns 50/1000 of a
-/// hedge), with a burst of 32: under load that slows every shard, hedging
-/// would add k shard reads per slow read and feed the queueing it reacts
-/// to (poll: qd64 x 8 volumes went 320k -> 177k IOPS with hedging on).
+/// Hedges add at most 5% to primary shard reads: each primary read earns
+/// 50/1000 of a shard read, a hedge costs k (a rebuild from k other
+/// shards), with a burst of 32 hedges at k = 3. Under load that slows every
+/// shard, extra reads feed the queueing they react to (poll: qd64 x 8
+/// volumes went 320k -> 177k IOPS with unbudgeted hedging; a budget counted
+/// in hedges rather than shard reads still let them add 15%).
 const HEDGE_EARN: i64 = 50;
-const HEDGE_BURST: i64 = 32_000;
-/// A node is slow when its mean shard-read latency is this many times the
-/// median of the other nodes' (and at least `SLOW_NODE_MIN`): its reads are
-/// rebuilt from the other shards up front, without waiting or hedging.
+const HEDGE_BURST: i64 = 96_000;
+/// A node is slow when its mean shard-read latency over a `SLOW_WINDOW` is
+/// this many times the median of the other nodes' (and at least
+/// `SLOW_NODE_MIN`) in `SLOW_WINDOWS` windows in a row: its reads are then
+/// rebuilt from the other shards up front, without waiting or hedging (k - 1
+/// extra shard reads each, outside the hedge budget: a slow node serves
+/// about one read in k + m, more than any small budget covers). Windows,
+/// not a moving mean per sample: at hundreds of thousands of reads a second
+/// a per-sample mean follows bursts of microseconds, and under load some
+/// node always looked 4x slower for a moment (8 volumes, qd64: 15% more
+/// shard reads, -6% IOPS, for nothing a healthy cluster needs).
 const SLOW_NODE_FACTOR: u64 = 4;
 const SLOW_NODE_MIN: Duration = Duration::from_millis(1);
+const SLOW_WINDOW: Duration = Duration::from_millis(100);
+const SLOW_WINDOWS: u8 = 2;
 /// One read in this many still goes to a slow node, so it can recover.
 const SLOW_PROBE_EVERY: u64 = 16;
 // A late read is hedged only if its node's mean latency is above 1.5x its
@@ -1476,9 +1487,13 @@ struct Shared {
     /// abandoned to a hedge (their age when dropped): the slow-node signal.
     /// Every shard read updates it, from every worker: atomics under a
     /// read lock (the write lock only adds a node), never a mutex.
-    node_lat: std::sync::RwLock<HashMap<u32, std::sync::atomic::AtomicU64>>,
-    /// Hedge budget in thousandths of a hedge: each primary shard read earns
-    /// `HEDGE_EARN`, a hedge costs 1000, capped at `HEDGE_BURST`.
+    node_lat: std::sync::RwLock<HashMap<u32, NodeLat>>,
+    /// Start of the current `SLOW_WINDOW` (ns since `lat_base`).
+    lat_window: std::sync::atomic::AtomicU64,
+    lat_base: Instant,
+    /// Budget of extra shard reads, in thousandths of a read: each primary
+    /// shard read earns `HEDGE_EARN`, an extra read costs 1000, capped at
+    /// `HEDGE_BURST`.
     hedge_milli: std::sync::atomic::AtomicI64,
     /// Reads to a slow node: every `SLOW_PROBE_EVERY`th still goes to it.
     slow_probe: std::sync::atomic::AtomicU64,
@@ -1652,6 +1667,8 @@ impl SegVolume {
             patience_ms: std::sync::atomic::AtomicU64::new(write_patience().as_millis() as u64),
             read_lat_ns: Default::default(),
             node_lat: Default::default(),
+            lat_window: Default::default(),
+            lat_base: Instant::now(),
             hedge_milli: std::sync::atomic::AtomicI64::new(HEDGE_BURST),
             slow_probe: Default::default(),
             slow_node_for_test: Default::default(),
@@ -3404,58 +3421,97 @@ impl Shared {
     }
 
     fn note_node_latency(&self, node: u32, d: Duration) {
-        let new = d.as_nanos().min(u64::MAX as u128) as u64;
-        if let Some(e) = self.node_lat.read().unwrap().get(&node) {
-            // Racy on purpose, like `read_lat_ns`.
-            let old = e.load(Relaxed);
-            e.store(old - old / 8 + new / 8, Relaxed);
-            return;
+        let ns = d.as_nanos().min(u64::MAX as u128) as u64;
+        let known = match self.node_lat.read().unwrap().get(&node) {
+            Some(e) => {
+                e.sum.fetch_add(ns, Relaxed);
+                e.n.fetch_add(1, Relaxed);
+                true
+            }
+            None => false,
+        };
+        if !known {
+            let mut m = self.node_lat.write().unwrap();
+            let e = m.entry(node).or_default();
+            e.sum.fetch_add(ns, Relaxed);
+            e.n.fetch_add(1, Relaxed);
         }
-        self.node_lat.write().unwrap().entry(node).or_insert_with(|| new.into());
+        // The first sample after a window ends closes it.
+        let now = self.lat_base.elapsed().as_nanos() as u64;
+        let start = self.lat_window.load(Relaxed);
+        if now.saturating_sub(start) >= SLOW_WINDOW.as_nanos() as u64
+            && self.lat_window.compare_exchange(start, now, Relaxed, Relaxed).is_ok()
+        {
+            self.close_lat_window();
+        }
     }
 
-    /// `node`'s mean shard-read latency against the median of its peers'
-    /// (None: not enough samples to compare).
-    fn node_vs_peers(&self, node: u32) -> Option<(u64, u64)> {
+    /// End a `SLOW_WINDOW`: each node's mean over it (a node without
+    /// samples keeps its last), then which nodes are slower than their peers.
+    fn close_lat_window(&self) {
         let m = self.node_lat.read().unwrap();
-        let mine = m.get(&node)?.load(Relaxed);
-        // On every shard read: no allocation for clusters up to 64 nodes.
+        for e in m.values() {
+            let (sum, n) = (e.sum.swap(0, Relaxed), e.n.swap(0, Relaxed));
+            if let Some(mean) = sum.checked_div(n) {
+                e.mean.store(mean, Relaxed);
+            }
+        }
+        // No allocation for clusters up to 64 nodes.
         let mut buf = [0u64; 64];
         let mut big = Vec::new();
-        let others: &mut [u64] = if m.len() <= buf.len() {
+        // Means of the nodes measured so far.
+        let measured = m.values().map(|e| e.mean.load(Relaxed)).filter(|&x| x > 0);
+        let means: &mut [u64] = if m.len() <= buf.len() {
             let mut n = 0;
-            for (_, v) in m.iter().filter(|(&n, _)| n != node) {
-                buf[n] = v.load(Relaxed);
+            for x in measured {
+                buf[n] = x;
                 n += 1;
             }
             &mut buf[..n]
         } else {
-            big.extend(m.iter().filter(|(&n, _)| n != node).map(|(_, v)| v.load(Relaxed)));
+            big.extend(measured);
             &mut big
         };
-        if others.len() < 2 {
-            return None;
+        for e in m.values() {
+            let mine = e.mean.load(Relaxed);
+            // The median of all measured nodes stands for the peers' (one
+            // slow node doesn't move it; enough for the 4x and 1.5x tests).
+            let median = if means.len() >= 3 {
+                let mid = means.len() / 2;
+                *means.select_nth_unstable(mid).1
+            } else {
+                0
+            };
+            let slow = median > 0 && mine > median.saturating_mul(SLOW_NODE_FACTOR) && mine >= SLOW_NODE_MIN.as_nanos() as u64;
+            let streak = e.slow_streak.load(Relaxed);
+            e.slow_streak.store(if slow { streak.saturating_add(1) } else { 0 }, Relaxed);
+            // Unknown (too few nodes measured, or none of this one) counts
+            // as above: a late read there may be hedged.
+            e.not_above.store(median > 0 && mine > 0 && mine * 2 <= median * 3, Relaxed);
         }
-        let mid = others.len() / 2;
-        Some((mine, *others.select_nth_unstable(mid).1))
     }
 
-    /// Whether `node` is slow compared with its peers (`SLOW_NODE_FACTOR`).
-    /// Load that slows every node keeps them all near the median: no node
-    /// is slow then, and nothing is rebuilt around.
+    /// Whether `node` is slow compared with its peers (`SLOW_NODE_FACTOR`,
+    /// for `SLOW_WINDOWS` windows). Load that slows every node keeps them
+    /// all near the median: no node is slow then, and nothing is rebuilt
+    /// around.
     fn node_is_slow(&self, node: u32) -> bool {
-        self.node_vs_peers(node)
-            .is_some_and(|(mine, median)| mine > median.saturating_mul(SLOW_NODE_FACTOR) && mine >= SLOW_NODE_MIN.as_nanos() as u64)
+        self.node_lat.read().unwrap().get(&node).is_some_and(|e| e.slow_streak.load(Relaxed) >= SLOW_WINDOWS)
+    }
+
+    /// Whether `node`'s mean latency is above 1.5x its peers' median in the
+    /// last window (or unknown).
+    fn above_peers(&self, node: u32) -> bool {
+        self.node_lat.read().unwrap().get(&node).is_none_or(|e| !e.not_above.load(Relaxed))
     }
 
     /// Whether a read that has outlived the hedge delay on `node` is worth
-    /// hedging: the node is slower than its peers (`HEDGE_PEER_FACTOR` of
-    /// their median; unknown counts as yes), and the budget has a hedge.
+    /// hedging: the node was above 1.5x its peers' median in the last
+    /// window (unknown counts as yes), and the budget has the k shard reads.
     /// Under load that slows every node, a late read is queueing, and a
     /// rebuild from k other shards would only add to the queue.
     fn should_hedge(&self, nodes: &[u32]) -> bool {
-        let above = nodes.iter().any(|&n| self.node_vs_peers(n).is_none_or(|(mine, median)| mine * 2 > median * 3));
-        above && self.take_hedge()
+        nodes.iter().any(|&n| self.above_peers(n)) && self.take_extra_reads(self.k)
     }
 
     /// Read around `node` up front (it's slow), except every
@@ -3464,12 +3520,13 @@ impl Shared {
         self.node_is_slow(node) && self.slow_probe.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SLOW_PROBE_EVERY != 0
     }
 
-    /// Take one hedge from the budget, if there is one.
-    fn take_hedge(&self) -> bool {
+    /// Take `reads` extra shard reads from the budget, if it has them.
+    fn take_extra_reads(&self, reads: usize) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
+        let cost = reads as i64 * 1000;
         let mut m = self.hedge_milli.load(Relaxed);
-        while m >= 1000 {
-            match self.hedge_milli.compare_exchange_weak(m, m - 1000, Relaxed, Relaxed) {
+        while m >= cost {
+            match self.hedge_milli.compare_exchange_weak(m, m - cost, Relaxed, Relaxed) {
                 Ok(_) => return true,
                 Err(now) => m = now,
             }
@@ -5030,6 +5087,20 @@ impl<F: std::future::Future> Batch<F> {
         })
         .await
     }
+}
+
+/// One node's shard-read latency (`Shared::node_lat`): this window's sum
+/// and count, the last window's mean, and its standing against its peers.
+#[derive(Default)]
+struct NodeLat {
+    sum: std::sync::atomic::AtomicU64,
+    n: std::sync::atomic::AtomicU64,
+    mean: std::sync::atomic::AtomicU64,
+    /// Windows in a row this node was `SLOW_NODE_FACTOR` behind its peers.
+    slow_streak: std::sync::atomic::AtomicU8,
+    /// At most 1.5x the peers' median in the last window (false while
+    /// unknown): a late read there is queueing, not worth a hedge.
+    not_above: std::sync::atomic::AtomicBool,
 }
 
 fn group_packed<B>(parts: Vec<(B, Target, u64, Vec<u32>)>) -> Vec<(Vec<(B, Target, u64)>, Vec<u32>)> {
