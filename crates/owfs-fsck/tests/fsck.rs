@@ -241,3 +241,54 @@ async fn reports_lost_stripes_with_their_users_and_unchecked_nodes() {
     let r = fsck(&journal, &partial, false).await;
     assert!(r.count("unchecked") == 1, "{:#?}", r.findings);
 }
+
+/// File logs (Track B): a clean file log checks clean (its segments decode
+/// with the volume decoder); a file-log segment past parity is reported
+/// against the packed files whose blocks it held, by path and block range,
+/// and lands in the lost-data file. A file in another segment is fine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_file_log_segments_name_their_files() {
+    use owfs_client::flog::{FileLog, Run};
+    use owfs_meta::files_api::FileWriteReq;
+    let mut c = Cluster::start(6).await;
+    let meta = c.meta();
+    let data = data_client(&meta.config().await.unwrap()).unwrap();
+    let mut files = vec![];
+    for name in ["a", "b", "c"] {
+        files.push(meta.create(ROOT, name, 0o644).await.unwrap().inode.unwrap().ino);
+    }
+    let (a, b, cc) = (files[0], files[1], files[2]);
+    let log = FileLog::open(meta.clone(), data.clone(), 0, "fsck-test").await.unwrap();
+    let blk = |n: usize, seed: u8| -> Vec<u8> { (0..n * 4096).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)).collect() };
+    let (da, db, dc) = (blk(2, 1), blk(1, 2), blk(1, 3));
+    let e1 = log.append(&[Run { ino: a, blk: 0, blocks: &da }, Run { ino: b, blk: 0, blocks: &db }]).await.unwrap();
+    let e2 = log.append(&[Run { ino: cc, blk: 0, blocks: &dc }]).await.unwrap();
+    assert_ne!(e1[0].seg, e2[0].seg);
+    for (f, e, n) in [(a, e1[0], 2u64), (b, e1[1], 1), (cc, e2[0], 1)] {
+        meta.file_write(&FileWriteReq { ino: f, log: log.ino(), exts: vec![(0, e)], size: Some(n * 4096) }).await.unwrap();
+    }
+    let lino = log.ino();
+    let (epoch, nodes) = meta.inode(lino).await.unwrap().seg.unwrap().epochs.last().cloned().unwrap();
+    log.close().await;
+
+    // Clean.
+    let journal = c.journal_copy();
+    let r = fsck(&journal, &c.devices(), false).await;
+    assert_eq!(errors(&r), Vec::<String>::new(), "a healthy file log checks clean: {:?}", r.findings);
+    assert!(r.segments_checked >= 2);
+
+    // Segment e1 loses 3 of 6 shards (4+2 needs 4).
+    for i in 0..3 {
+        let id = ChunkId { stripe: StripeId { inode: lino, stripe: SEG_STRIPE | epoch }, version: e1[0].seg, index: i as u8 };
+        data.delete_shard(nodes[i], &id).await;
+    }
+    let journal = c.stop();
+    let r = fsck(&journal, &c.devices(), false).await;
+    let errs = errors(&r);
+    for want in [format!("lost /a: blocks 0..2 in file log #{lino} segment {epoch}/{}", e1[0].seg), format!("lost /b: blocks 0..1 in file log #{lino}")] {
+        assert!(errs.iter().any(|e| e.starts_with(&want)), "{want:?} not in {errs:#?}");
+    }
+    assert!(!errs.iter().any(|e| e.contains("/c")), "c's segment is fine: {errs:#?}");
+    let lost: Vec<(String, u64, u32)> = r.lost.file_runs.iter().map(|l| (l.path.clone(), l.blk, l.len)).collect();
+    assert_eq!(lost, vec![("/a".to_string(), 0, 2), ("/b".to_string(), 0, 1)]);
+}

@@ -91,6 +91,22 @@ impl OfflineJournal {
 pub struct LostData {
     pub stripes: Vec<LostStripe>,
     pub segments: Vec<LostSegment>,
+    /// Packed files' blocks in file-log segments that no longer decode.
+    #[serde(default)]
+    pub file_runs: Vec<LostFileRun>,
+}
+
+/// Blocks `blk..blk + len` of a packed file, in a file-log segment that
+/// no longer decodes.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LostFileRun {
+    pub ino: u64,
+    pub path: String,
+    pub blk: u64,
+    pub len: u32,
+    pub log: u64,
+    pub epoch: u64,
+    pub seg: u64,
 }
 
 /// A stripe version with too few good shards, and who reads it.

@@ -991,6 +991,17 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
             for s in &lost.segments {
                 println!("{} segment {}/{}: lost (segment volumes: restore from a backup)", s.path, s.epoch, s.seg);
             }
+            for r in &lost.file_runs {
+                println!(
+                    "{} blocks {}..{}: lost (file log #{} segment {}/{}); left as is: rewrite or delete the file, or restore it from a backup",
+                    r.path,
+                    r.blk,
+                    r.blk + r.len as u64,
+                    r.log,
+                    r.epoch,
+                    r.seg
+                );
+            }
         }
         return Ok(());
     }
