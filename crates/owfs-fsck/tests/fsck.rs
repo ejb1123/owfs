@@ -258,7 +258,7 @@ async fn lost_file_log_segments_name_their_files() {
         files.push(meta.create(ROOT, name, 0o644).await.unwrap().inode.unwrap().ino);
     }
     let (a, b, cc) = (files[0], files[1], files[2]);
-    let log = FileLog::open(meta.clone(), data.clone(), 0, "fsck-test").await.unwrap();
+    let log = FileLog::open(meta.clone(), data.clone(), 0, "fsck-test", None).await.unwrap();
     let blk = |n: usize, seed: u8| -> Vec<u8> { (0..n * 4096).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed)).collect() };
     let (da, db, dc) = (blk(2, 1), blk(1, 2), blk(1, 3));
     let e1 = log.append(&[Run { ino: a, blk: 0, blocks: &da }, Run { ino: b, blk: 0, blocks: &db }]).await.unwrap();

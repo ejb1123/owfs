@@ -569,7 +569,7 @@ mod file_log_tests {
             run(&mut fs, Op::AddNode { id, url: format!("http://n{id}") }).unwrap();
         }
         let log = fs.next_ino();
-        run(&mut fs, Op::FlogCreate { ino: ALLOCATE, layout: L, fs: 0 }).unwrap();
+        run(&mut fs, Op::FlogCreate { ino: ALLOCATE, layout: L, fs: 0, crypt: None }).unwrap();
         run(&mut fs, Op::EpochStart { ino: log, nodes: (0..6).collect(), seal: None, fence: None, key_gen: None }).unwrap();
         run(&mut fs, Op::EpochStart { ino: log, nodes: (0..6).collect(), seal: Some((1, 4)), fence: None, key_gen: None }).unwrap();
         let mut files = vec![];
