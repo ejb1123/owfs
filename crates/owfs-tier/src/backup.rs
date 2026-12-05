@@ -9,9 +9,7 @@
 //! ```
 //!
 //! Chunks are content addressed, so identical data is stored once across
-//! pushes and volumes. Pushes from encrypted volumes upload XTS ciphertext
-//! (ids are hashes of the ciphertext) and carry the volume's wrapped keys
-//! in the manifest (`crypt`, manifest version 2); see [`ChunkCipher`]. Every manifest is complete: restoring never needs
+//! pushes and volumes. Every manifest is complete: restoring never needs
 //! its parent. Reading the volume goes through [`Source`] and writing it
 //! through [`Sink`] so any front end (the `owfs-volume` session) can supply
 //! them; [`changed_ranges`] uses metadata to skip unchanged chunks.
@@ -19,8 +17,6 @@
 use crate::TierError;
 use futures::stream::{FuturesUnordered, StreamExt};
 use owfs_client::meta::MetaClient;
-pub use owfs_client::tier::{BackupCrypt, ChunkCipher};
-use owfs_client::tier::{BACKUP_VERSION_ENCRYPTED, BACKUP_VERSION_PLAIN};
 use owfs_client::seglog::{ExtentMap, SegVolume};
 use owfs_client::{Client, ClientError};
 use owfs_meta::fs::FsError;
@@ -33,8 +29,7 @@ use std::future::Future;
 /// Bytes per backup chunk.
 pub const CHUNK: u64 = 4 << 20;
 pub const FORMAT: &str = "owfs-backup";
-/// Highest manifest version this build reads (1 plain, 2 encrypted).
-pub const VERSION: u32 = BACKUP_VERSION_ENCRYPTED;
+pub const VERSION: u32 = 1;
 /// A pending marker younger than this blocks `prune`.
 pub const PENDING_TTL_SECS: u64 = 24 * 3600;
 const PARALLEL: usize = 8;
@@ -65,10 +60,6 @@ pub struct Manifest {
     /// Bytes this push uploaded (new chunks).
     #[serde(default)]
     pub uploaded: u64,
-    /// Pushes from encrypted volumes: chunks are ciphertext under these
-    /// (wrapped) keys. Present exactly when `version` is 2.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crypt: Option<BackupCrypt>,
 }
 
 impl Manifest {
@@ -198,9 +189,6 @@ impl Store {
         if m.format != FORMAT || m.version > VERSION {
             return Err(TierError::Other(format!("backup {volume}/{id}: format {} v{} (this build reads {FORMAT} v{VERSION})", m.format, m.version)));
         }
-        if (m.version == BACKUP_VERSION_ENCRYPTED) != m.crypt.is_some() || m.chunk_size % 4096 != 0 {
-            return Err(TierError::Other(format!("backup {volume}/{id}: inconsistent manifest")));
-        }
         if m.chunk_size == 0 || m.chunks.iter().any(|(i, h)| h.len() != 64 || i * m.chunk_size >= m.size.max(1)) {
             return Err(TierError::Other(format!("backup {volume}/{id}: inconsistent manifest")));
         }
@@ -273,9 +261,7 @@ fn overlaps(ranges: &[(u64, u64)], a: u64, b: u64) -> bool {
 /// Push snapshot `snapshot` of `volume` (read through `src`). With
 /// `parent`, chunks outside `changed` (byte ranges that differ from the
 /// parent's snapshot; None = unknown, read everything) reuse the parent's
-/// hashes without being read. With `enc` (an encrypted volume) every chunk
-/// is encrypted before upload; a parent pushed under other keys (or none)
-/// is not reused, so the push is full.
+/// hashes without being read.
 #[allow(clippy::too_many_arguments)]
 pub async fn push<S: Source>(
     store: &Store,
@@ -286,27 +272,19 @@ pub async fn push<S: Source>(
     layout: &str,
     parent: Option<&Manifest>,
     changed: Option<&[(u64, u64)]>,
-    enc: Option<&ChunkCipher>,
 ) -> Result<(Manifest, PushStats), TierError> {
     check_component("volume", volume)?;
-    let same_keys = |p: &&Manifest| match (&p.crypt, enc) {
-        (None, None) => true,
-        (Some(c), Some(e)) => c.ino == e.crypt().ino && c.gen == e.crypt().gen,
-        _ => false,
-    };
-    let parent = parent.filter(same_keys);
-    let changed = if parent.is_some() { changed } else { None };
     let size = src.size();
     let id = new_id();
     let pending = store.pending_key(&id);
     let marker = serde_json::json!({ "volume": volume, "snapshot": snapshot, "started": owfs_s3::time::now_secs() });
     store.s3.put(&pending, serde_json::to_vec(&marker).unwrap()).await?;
-    let r = push_inner(store, src, size, parent, changed, enc).await;
+    let r = push_inner(store, src, size, parent, changed).await;
     let r = match r {
         Ok((chunks, stats)) => {
             let m = Manifest {
                 format: FORMAT.into(),
-                version: if enc.is_some() { BACKUP_VERSION_ENCRYPTED } else { BACKUP_VERSION_PLAIN },
+                version: VERSION,
                 id: id.clone(),
                 volume: volume.into(),
                 snapshot: snapshot.into(),
@@ -318,7 +296,6 @@ pub async fn push<S: Source>(
                 created: owfs_s3::time::now_secs(),
                 chunks: chunks.into_iter().collect(),
                 uploaded: stats.uploaded,
-                crypt: enc.map(|e| e.crypt().clone()),
             };
             match store.s3.put(&store.manifest_key(volume, &id), serde_json::to_vec_pretty(&m).unwrap()).await {
                 Ok(_) => Ok((m, stats)),
@@ -337,7 +314,6 @@ async fn push_inner<S: Source>(
     size: u64,
     parent: Option<&Manifest>,
     changed: Option<&[(u64, u64)]>,
-    enc: Option<&ChunkCipher>,
 ) -> Result<(BTreeMap<u64, String>, PushStats), TierError> {
     let n = size.div_ceil(CHUNK);
     let mut st = PushStats { chunks: n, ..Default::default() };
@@ -386,9 +362,6 @@ async fn push_inner<S: Source>(
                     return Ok::<_, TierError>((i, None, read, 0u64, false));
                 }
                 d.resize(CHUNK as usize, 0);
-                if let Some(e) = enc {
-                    e.encrypt(i, &mut d)?;
-                }
                 let h = sha_hex(&d);
                 let fresh = known.lock().unwrap().insert(h.clone());
                 let mut up = 0;
@@ -431,12 +404,8 @@ pub struct RestoreStats {
 }
 
 /// Write every chunk of `m` into `sink` (a new, empty volume of at least
-/// `m.size` bytes), verifying each chunk's SHA-256. An encrypted push
-/// needs `dec` (`ChunkCipher::for_backup` of `m.crypt`).
-pub async fn restore<K: Sink>(store: &Store, m: &Manifest, sink: &K, dec: Option<&ChunkCipher>) -> Result<RestoreStats, TierError> {
-    if m.crypt.is_some() && dec.is_none() {
-        return Err(TierError::Other(format!("backup {} is encrypted: its keys are needed to restore it", m.id)));
-    }
+/// `m.size` bytes), verifying each chunk's SHA-256.
+pub async fn restore<K: Sink>(store: &Store, m: &Manifest, sink: &K) -> Result<RestoreStats, TierError> {
     let mut st = RestoreStats::default();
     let mut work = m.chunks.iter();
     let mut inflight = FuturesUnordered::new();
@@ -450,10 +419,6 @@ pub async fn restore<K: Sink>(store: &Store, m: &Manifest, sink: &K, dec: Option
                 })?;
                 if sha_hex(&d) != *h {
                     return Err(TierError::Other(format!("backup {}: chunk {h} is corrupt", m.id)));
-                }
-                let mut d = d.to_vec();
-                if let (Some(c), Some(_)) = (dec, &m.crypt) {
-                    c.decrypt(*i, &mut d)?;
                 }
                 let off = i * m.chunk_size;
                 let len = m.chunk_size.min(m.size - off) as usize;

@@ -246,7 +246,7 @@ pub async fn tier(cmd: TierCmd, meta: &MetaClient, meta_url: &str, json: bool) -
             }
             // A mounted backup: copy every block it still reads from the bucket.
             if let Some(remote) = vols.get(&volume).await?.seg.and_then(|s| s.remote) {
-                let img = owfs_client::tier::RemoteImage::open(&remote, meta).await?;
+                let img = owfs_client::tier::RemoteImage::open(&remote).await?;
                 let s = open(&vols, &volume).await?;
                 let size = s.size().await;
                 let both = SessionSource { s, size };
@@ -319,9 +319,6 @@ async fn open(vols: &Volumes, export: &str) -> Result<Session, VolumeError> {
 
 fn show(m: &Manifest) {
     println!("{}/{}  {}@{}  {} ({} chunks stored, {} uploaded){}", m.volume, m.id, m.volume, m.snapshot, crate::human(m.size), m.chunks.len(), crate::human(m.uploaded), m.parent.as_ref().map(|p| format!("  incremental from {p}")).unwrap_or_default());
-    if let Some(c) = &m.crypt {
-        println!("  encrypted (key generation {} of volume inode {}; restore needs its key provider)", c.gen, c.ino);
-    }
 }
 
 pub async fn backup(cmd: BackupCmd, w: &Where, meta: &MetaClient, meta_url: &str, json: bool) -> Result<(), VolumeError> {
@@ -348,13 +345,8 @@ pub async fn backup(cmd: BackupCmd, w: &Where, meta: &MetaClient, meta_url: &str
             let s = open(&vols, &format!("{volume}@{snapshot}")).await?;
             let size = s.size().await;
             let layout = if inode.seg.is_some() { "segments" } else { "stripes" };
-            // An encrypted volume's chunks leave this host encrypted.
-            let enc = match &inode.crypt {
-                Some(c) => Some(backup::ChunkCipher::for_volume(vols.meta(), inode.ino, c).await?),
-                None => None,
-            };
             let src = SessionSource { s, size };
-            let r = backup::push(&st, &src, &volume, &snapshot, snap.created_ns, layout, parent.as_ref(), changed.as_deref(), enc.as_ref()).await;
+            let r = backup::push(&st, &src, &volume, &snapshot, snap.created_ns, layout, parent.as_ref(), changed.as_deref()).await;
             src.s.close().await;
             let (m, stats) = r.map_err(err)?;
             print(json, &(&m.id, &stats), |_| {
@@ -395,15 +387,9 @@ pub async fn backup(cmd: BackupCmd, w: &Where, meta: &MetaClient, meta_url: &str
             let (v, id) = split(&b)?;
             let m = st.load(v, id).await.map_err(err)?;
             let vols = Volumes::connect(meta_url).await?;
-            // An encrypted push is restored into an encrypted volume (new
-            // keys): its plaintext never lands on the SSDs.
-            let dec = match &m.crypt {
-                Some(c) => Some(backup::ChunkCipher::for_backup(Some(vols.meta()), c).await?),
-                None => None,
-            };
-            vols.create_opts(&new_volume, m.size, owfs_volume::volume::VolumeOptions { layout, ec: None, encrypt: dec.is_some() }).await?;
+            vols.create_with(&new_volume, m.size, layout).await?;
             let s = SessionSink(open(&vols, &new_volume).await?);
-            let r = backup::restore(&st, &m, &s, dec.as_ref()).await;
+            let r = backup::restore(&st, &m, &s).await;
             let flushed = s.0.flush().await;
             s.0.close().await;
             let r = r.map_err(err)?;
@@ -414,12 +400,7 @@ pub async fn backup(cmd: BackupCmd, w: &Where, meta: &MetaClient, meta_url: &str
             let (v, id) = split(&b)?;
             let m = st.load(v, id).await.map_err(err)?;
             let vols = Volumes::connect(meta_url).await?;
-            if let Some(c) = &m.crypt {
-                // Fail before creating anything if this host can't unwrap the keys.
-                backup::ChunkCipher::for_backup(Some(vols.meta()), c).await?;
-            }
-            let opts = owfs_volume::volume::VolumeOptions { layout: VolumeLayout::Segments, ec: None, encrypt: m.crypt.is_some() };
-            let info = vols.create_opts(&new_volume, m.size, opts).await?;
+            let info = vols.create_with(&new_volume, m.size, VolumeLayout::Segments).await?;
             let base = owfs_meta::fs::RemoteBase { store: target.clone(), creds: creds.clone(), manifest: st.manifest_key(v, id), size: m.size };
             if let Err(e) = meta.set_remote_base(info.ino, Some(base)).await {
                 let _ = vols.delete(&new_volume).await;

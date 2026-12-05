@@ -496,76 +496,6 @@ impl TierReader {
 
 // ------------------------------------------------- mounted backups
 
-// ------------------------------------------------ encrypted backups
-
-/// Backup manifest version of a plain push.
-pub const BACKUP_VERSION_PLAIN: u32 = 1;
-/// Backup manifest version of an encrypted push: readers from before
-/// encrypted backups refuse it instead of returning ciphertext.
-pub const BACKUP_VERSION_ENCRYPTED: u32 = 2;
-/// `Family.version` of backup chunks: no live stripe or segment family
-/// uses it, so a backup chunk never shares an XTS tweak with live data.
-pub const BACKUP_FAMILY_VERSION: u64 = u64::MAX;
-
-/// How the chunks of a push from an encrypted volume are encrypted: the
-/// volume's wrapped keys (never a usable key), the inode they are bound
-/// to (file-KMS wraps name it), and the generation every chunk uses.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct BackupCrypt {
-    pub ino: u64,
-    pub gen: u8,
-    pub keys: owfs_meta::fs::VolCrypt,
-}
-
-/// Encrypts and decrypts backup chunks: XTS per 4 KiB block, family
-/// `(ino, chunk index, BACKUP_FAMILY_VERSION)`, block = index in the chunk.
-/// Deterministic, so an unchanged chunk keeps its id (sha256 of the
-/// ciphertext) across incremental pushes.
-pub struct ChunkCipher {
-    cipher: Arc<owfs_crypt::VolumeCipher>,
-    crypt: BackupCrypt,
-}
-
-impl ChunkCipher {
-    /// For a push of volume `ino` (keys `keys`): uses its current generation.
-    pub async fn for_volume(meta: &MetaClient, ino: u64, keys: &owfs_meta::fs::VolCrypt) -> Result<Self, ClientError> {
-        let cipher = crate::crypt::cipher(meta, ino, keys).await?;
-        let gen = cipher.current();
-        Ok(Self { cipher, crypt: BackupCrypt { ino, gen, keys: keys.clone() } })
-    }
-
-    /// For reading a push. `meta` (the cluster the push came from) is
-    /// needed only for volumes whose keys are wrapped by a filesystem key.
-    pub async fn for_backup(meta: Option<&MetaClient>, c: &BackupCrypt) -> Result<Self, ClientError> {
-        let cipher = match meta {
-            Some(m) => crate::crypt::cipher(m, c.ino, &c.keys).await?,
-            None => crate::crypt::cipher_with(crate::crypt::kms()?, c.ino, &c.keys).await?,
-        };
-        if !cipher.has(c.gen) {
-            return Err(ClientError::Crypt(format!("backup keys have no generation {}", c.gen)));
-        }
-        Ok(Self { cipher, crypt: c.clone() })
-    }
-
-    pub fn crypt(&self) -> &BackupCrypt {
-        &self.crypt
-    }
-
-    fn family(&self, index: u64) -> owfs_crypt::Family {
-        owfs_crypt::Family { ino: self.crypt.ino, stripe: index, version: BACKUP_FAMILY_VERSION }
-    }
-
-    /// Encrypt chunk `index` in place (a whole number of 4 KiB blocks).
-    pub fn encrypt(&self, index: u64, buf: &mut [u8]) -> Result<(), ClientError> {
-        self.cipher.encrypt_blocks(self.crypt.gen, self.family(index), 0, buf).map_err(|e| ClientError::Crypt(e.to_string()))
-    }
-
-    /// Inverse of [`encrypt`](Self::encrypt).
-    pub fn decrypt(&self, index: u64, buf: &mut [u8]) -> Result<(), ClientError> {
-        self.cipher.decrypt_blocks(self.crypt.gen, self.family(index), 0, buf).map_err(|e| ClientError::Crypt(e.to_string()))
-    }
-}
-
 /// The parts of a backup manifest (`owfs_tier::backup::Manifest`, JSON)
 /// a mounted volume needs.
 #[derive(serde::Deserialize)]
@@ -575,8 +505,6 @@ struct RemoteManifest {
     size: u64,
     chunk_size: u64,
     chunks: Vec<(u64, String)>,
-    #[serde(default)]
-    crypt: Option<BackupCrypt>,
 }
 
 /// A pushed snapshot read in place (`owfsctl backup mount`): the backing
@@ -591,29 +519,16 @@ pub struct RemoteImage {
     chunks: HashMap<u64, String>,
     cache: Mutex<Lru>,
     inflight: Mutex<HashMap<u64, Arc<tokio::sync::OnceCell<Piece>>>>,
-    /// Pushes from encrypted volumes: chunks are decrypted after the
-    /// SHA-256 check (cached plaintext).
-    cipher: Option<ChunkCipher>,
 }
 
 impl RemoteImage {
-    /// `meta`: this cluster, for unwrapping keys of an encrypted push.
-    pub async fn open(base: &owfs_meta::fs::RemoteBase, meta: &MetaClient) -> Result<Self, ClientError> {
+    pub async fn open(base: &owfs_meta::fs::RemoteBase) -> Result<Self, ClientError> {
         let s3 = s3_for(&base.creds, &base.store)?;
         let b = s3.get(&base.manifest).await.map_err(s3_err)?;
         let m: RemoteManifest = serde_json::from_slice(&b).map_err(|e| ClientError::Meta(format!("backup manifest {}: {e}", base.manifest)))?;
-        let version_ok = match m.version {
-            BACKUP_VERSION_PLAIN => m.crypt.is_none(),
-            BACKUP_VERSION_ENCRYPTED => m.crypt.is_some(),
-            _ => false,
-        };
-        if m.format != "owfs-backup" || !version_ok || m.chunk_size == 0 || m.chunk_size % 4096 != 0 || m.size != base.size {
+        if m.format != "owfs-backup" || m.version > 1 || m.chunk_size == 0 || m.size != base.size {
             return Err(ClientError::Meta(format!("backup manifest {}: unsupported or inconsistent", base.manifest)));
         }
-        let cipher = match &m.crypt {
-            Some(c) => Some(ChunkCipher::for_backup(Some(meta), c).await?),
-            None => None,
-        };
         let mb = std::env::var("OWFS_REMOTE_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
         Ok(Self {
             s3,
@@ -623,13 +538,7 @@ impl RemoteImage {
             chunks: m.chunks.into_iter().collect(),
             cache: Mutex::new(Lru { cap: mb << 20, used: 0, tick: 0, map: HashMap::new() }),
             inflight: Mutex::default(),
-            cipher,
         })
-    }
-
-    /// Whether the push came from an encrypted volume.
-    pub fn encrypted(&self) -> bool {
-        self.cipher.is_some()
     }
 
     pub fn size(&self) -> u64 {
@@ -666,11 +575,7 @@ impl RemoteImage {
                 if owfs_s3::sigv4::hex(&sha2::Sha256::digest(&b)) != *h {
                     return Err(ClientError::Meta(format!("backup chunk {h} is corrupt")));
                 }
-                let mut d = b.to_vec();
-                if let Some(c) = &self.cipher {
-                    c.decrypt(i, &mut d)?;
-                }
-                let p: Piece = Arc::new(d);
+                let p: Piece = Arc::new(b.to_vec());
                 self.cache.lock().unwrap().put(ck.clone(), p.clone());
                 Ok(p)
             })
