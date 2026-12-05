@@ -425,19 +425,16 @@ impl StripeCache {
         max_dirty: usize,
     ) -> Result<Self, ClientError> {
         data.ensure_tier(&meta);
-        let (inode, map) = consistent_view(&meta, ino).await?;
-        let data = data.for_inode(&inode)?; // the file's own layout
-        install_keys(&meta, &data, &inode).await?;
-        let wal = inode.wal.clone();
-        let map = std::sync::Mutex::new(map.into_iter().collect());
+        let view = consistent_view(&meta, ino).await?;
+        let data = data.for_inode(&view.0)?; // the file's own layout
         let mut cache = Self {
             meta,
             data,
             ino,
-            size: inode.size,
+            size: view.0.size,
             size_dirty: false,
             growable,
-            map,
+            map: Default::default(),
             last_refresh: Instant::now(),
             dirty: BTreeMap::new(),
             batches: Default::default(),
@@ -452,7 +449,7 @@ impl StripeCache {
             append: AppendState { ended: std::sync::Arc::new(tokio::sync::watch::channel(0).0), ..Default::default() },
         };
         // A writer may have crashed with acknowledged writes only in its log.
-        cache.replay_wal(false, wal).await?;
+        cache.install_view(false, view).await?;
         Ok(cache)
     }
 
@@ -505,20 +502,56 @@ impl StripeCache {
         if !self.dirty.is_empty() || !self.batches.is_empty() || self.size_dirty || self.snapshot.is_some() {
             return Ok(());
         }
-        let (inode, map) = consistent_view(&self.meta, self.ino).await?;
-        install_keys(&self.meta, &self.data, &inode).await?; // picks up a rekey
-        self.size = inode.size;
-        *self.map.lock().unwrap() = map.into_iter().collect();
-        self.clean.lock().unwrap().clear();
-        self.overlay.clear();
-        self.replay_wal(as_writer, inode.wal).await
+        let view = consistent_view(&self.meta, self.ino).await?;
+        self.install_view(as_writer, view).await
+    }
+
+    /// Take `view` (from `consistent_view`) as ours and replay the log on
+    /// top of it. The log records are read after the view: a writer closing
+    /// meanwhile can commit them and delete them in between, and the replay
+    /// would stop at the hole as if the log ended there, hiding acknowledged
+    /// writes from a reader (metashard's reproducer under load: the next
+    /// connection read the old block). Records are deleted only once the
+    /// log's `applied` mark has passed them, so read the mark again after
+    /// the replay: if it is still in the same epoch and not past the last
+    /// record we found, the hole we stopped at was the real end. Otherwise
+    /// take a fresh view. A writer holds the lease, so its log can't move.
+    async fn install_view(&mut self, as_writer: bool, mut view: (owfs_meta::fs::Inode, Vec<(u64, StripeLoc)>)) -> Result<(), ClientError> {
+        for _ in 0..16 {
+            let (inode, map) = view;
+            install_keys(&self.meta, &self.data, &inode).await?; // picks up a rekey
+            self.size = inode.size;
+            *self.map.lock().unwrap() = map.into_iter().collect();
+            self.clean.lock().unwrap().clear();
+            self.overlay.clear();
+            // Tests: a writer's commit and log cleanup landing right here.
+            let _ = owfs_fault::point_async("cache.view.before_replay").await;
+            let last = self.replay_wal(as_writer, inode.wal.clone()).await?;
+            if as_writer {
+                return Ok(());
+            }
+            let now = self.meta.inode(self.ino).await?;
+            let unmoved = match (&inode.wal, &now.wal) {
+                (None, None) => true,
+                (Some(w), Some(n)) => n.epoch == w.epoch && n.applied <= last,
+                _ => false,
+            };
+            if unmoved {
+                return Ok(());
+            }
+            view = consistent_view(&self.meta, self.ino).await?;
+        }
+        // A writer committing faster than we can read its log: no view we
+        // can vouch for. The caller keeps its old one (or fails to open).
+        Err(ClientError::Fs(owfs_meta::fs::FsError::Busy))
     }
 
     /// Replay log records after the last write-back (see `reload`). `wal`
     /// must be the log state that goes with the map just loaded
-    /// (`consistent_view`).
-    async fn replay_wal(&mut self, as_writer: bool, wal: Option<owfs_meta::fs::Wal>) -> Result<(), ClientError> {
-        let Some(w) = wal else { return Ok(()) };
+    /// (`consistent_view`). Returns the sequence number of the last record
+    /// found (the log's mark when there were none).
+    async fn replay_wal(&mut self, as_writer: bool, wal: Option<owfs_meta::fs::Wal>) -> Result<u64, ClientError> {
+        let Some(w) = wal else { return Ok(0) };
         let mut records = Vec::new();
         let mut seq = w.applied + 1;
         'records: loop {
@@ -548,10 +581,10 @@ impl StripeCache {
             }
             break; // records are contiguous: the first gap is the end
         }
-        if records.is_empty() {
-            return Ok(());
-        }
         let last = seq - 1;
+        if records.is_empty() {
+            return Ok(last);
+        }
         tracing::info!(ino = self.ino, epoch = w.epoch, records = records.len(), as_writer, "replaying write-ahead log");
         let sb = self.sb() as usize;
         for (off, data) in records.into_iter().flatten() {
@@ -581,7 +614,7 @@ impl StripeCache {
                 *cur = WalState::default();
             }
         }
-        Ok(())
+        Ok(last)
     }
 
     pub fn ino(&self) -> u64 {
