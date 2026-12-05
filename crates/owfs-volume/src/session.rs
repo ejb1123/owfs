@@ -1020,8 +1020,13 @@ async fn cleaner_loop(cache: Arc<RwLock<Data>>, holding: Arc<AtomicBool>, space:
                 }
             }
         }
-        if with_vol!(|v| v.purge(clean_grace()).await).is_none() {
-            return;
+        // Take the due list under the cache lock, delete outside it: against
+        // a silent node each delete batch waits for the request timeout, and
+        // a held read lock queues the session's writer (and, behind it, every
+        // guest write) for that long (W4).
+        let Some(purge) = with_vol!(|v| v.take_purge(clean_grace())) else { return };
+        if purge.epochs() > 0 {
+            purge.run().await;
         }
         let wait = if failing || idle {
             Duration::from_secs(1)
