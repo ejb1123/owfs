@@ -11,7 +11,7 @@ use owfs_client::meta::{data_client, MetaClient};
 use owfs_client::seglog::SegVolume;
 use owfs_client::{ClientError, WriteQuorum};
 use owfs_manager::{Manager, ManagerConfig};
-use owfs_meta::fs::{FsError, Layout, ROOT};
+use owfs_meta::fs::{FsError, Layout, NO_NODE, ROOT};
 use owfs_meta::MetaService;
 use std::sync::Arc;
 use std::time::Duration;
@@ -254,4 +254,66 @@ async fn epoch_drain_copies_past_a_gap() {
     for s in (1..=last).filter(|s| *s != 2) {
         assert!(dc.get_raw(dst, &chunk(s)).await.is_some(), "segment {s} of {last} not copied past the gap");
     }
+}
+
+/// The newest epoch of a volume whose writer stays open and renews its
+/// lease sits on the draining node: one drain pass gets the lease handed
+/// over (waiting for the writer's renewal and claiming the hold metadata
+/// keeps for it), moves the epoch and lets go; the writer takes the lease
+/// back and carries on. Before, the drain asked once and left: the hold
+/// lapsed unclaimed, the writer stalled, and the next pass did it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_takes_the_lease_from_an_active_writer() {
+    use owfs_volume::session::{Session, RENEW_EVERY};
+    use owfs_volume::volume::{VolumeLayout, Volumes};
+    let mut c = Cluster::start(8).await;
+    let meta = c.meta();
+    let vols = Volumes::connect(&c.meta_url).await.unwrap();
+    vols.create_with("drain-active", 1 << 20, VolumeLayout::Segments).await.unwrap();
+    let s = Arc::new(Session::open(&vols, "drain-active", 16).await.unwrap());
+    let tick = {
+        let s = s.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(RENEW_EVERY);
+            loop {
+                t.tick().await;
+                s.tick().await;
+            }
+        })
+    };
+    let block = |b: u8| vec![b; 4096];
+    s.write(0, &block(1), true).await.unwrap();
+    s.write(4096, &block(2), true).await.unwrap();
+
+    let logs = meta.seglogs().await.unwrap();
+    assert_eq!(logs.len(), 1);
+    let ino = logs[0].0;
+    let (epoch, nodes) = meta.inode(ino).await.unwrap().seg.unwrap().epochs.last().cloned().unwrap();
+    let victim = nodes[0];
+    meta.set_node_drain(victim, true).await.unwrap();
+
+    let mut m = c.manager().await;
+    let t = std::time::Instant::now();
+    let r = m.drain_pass().await.unwrap();
+    let (e2, n2) = meta.inode(ino).await.unwrap().seg.unwrap().epochs.last().cloned().unwrap();
+    assert_eq!(r.waiting_for_lease, 0, "the drain waited for the handover: {r:?} ({:?})", t.elapsed());
+    assert!(e2 == epoch && !n2.contains(&victim), "one pass moves the writer's newest epoch: {r:?} {n2:?}");
+
+    // The writer carries on, off the drained node, and everything survives
+    // losing it plus one more.
+    s.write(8192, &block(3), true).await.expect("writer gets the lease back");
+    while c.refs(victim).await > 0 {
+        assert!(t.elapsed() < Duration::from_secs(60), "drain doesn't converge: {:?}", m.drain_pass().await.unwrap());
+        m.drain_pass().await.unwrap();
+    }
+    tick.abort();
+    let _ = tick.await;
+    Arc::try_unwrap(s).ok().expect("tick task gone").close().await;
+    c.kill(victim as usize).await;
+    let other = *n2.iter().find(|&&n| n != NO_NODE).unwrap();
+    c.kill(other as usize).await;
+    let r = Session::open(&vols, "drain-active", 16).await.unwrap();
+    let got = r.read(0, 3 * 4096).await.expect("readable without the drained node and one more");
+    assert_eq!(got, [block(1), block(2), block(3)].concat());
+    r.close().await;
 }
