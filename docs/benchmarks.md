@@ -1374,11 +1374,37 @@ reads again after `randwrite`; 2 GiB volume, 3+2, qd64):
 
 The drop is not readpath's: base shows it too, and readpath stays +5%
 ahead after the writes. Hedging is not it either (same drop with it off).
-Nor is the session tick or cleaner: the tick held the cache lock 5 times,
-0.17 s in all, and no cleaning ran. Both client and server pay about 5 µs
-more per read, consistent with fragmentation: ~1.2M single-block extents
-in the client's map, and many more small chunks for the chunk servers to
-index. Not chased further yet.
+
+**Update 2026-12-05: it's mostly the background cleaner.** The note above
+said no cleaning ran; that was wrong. With ≥30 % of the cluster free,
+`clean_policy` cleans epochs under half live, a pass a second, up to 8
+victim epochs a pass. 6 s of qd64 random writes rewrite the 2 GiB volume
+about 2.3×, so half the sealed space is dead and the cleaner relocates
+tens of thousands of blocks while the reads run. Rounds of 6 s (volbench
+`RR2_ROUNDS=3`; the cleaner switch was a temporary diagnostic, not
+committed):
+
+| reads after the writes | round 1 | round 2 | round 3 |
+|---|---|---|---|
+| cleaner on (as shipped) | 90.8k | 87.9k | 72.3k |
+| cleaner off | 103.2k | 109.2k | 111.1k |
+
+Reads before the writes: 121k. With the cleaner on, it moved 45k, 61k and
+83k blocks in rounds 1–3 (a rerun: 109.7k before, 86.4k / 79.2k / 76.0k
+after), and reads fall further each round as it speeds up. With it off,
+the loss is 15 % in round 1 and 8 % by round 3, still closing.
+
+What it isn't:
+- The tag cache (`OWFS_TAG_CACHE_MB=1024`): 91.6k.
+- The chunk servers' CRC cache, made unbounded: 91.3k.
+- The client map: it does go from 11k extents to 517k, one per block.
+  But a lookup (`ExtentMap::runs(lba, 1)`, microbenchmark) costs 0.53 µs
+  there against 0.22 µs, so +0.3 µs a read.
+
+The cleaner's relocation reads are efficient: whole 64 KiB data shards,
+not block by block. What costs is the amount it moves when space is
+plentiful. Pacing it (a relocation budget in relaxed mode, or yielding to
+guest I/O) is the cleaner's call; handed over on the board.
 
 
 ## Daemon allocator: glibc, tuned glibc, mimalloc (widestripe, 2026-12-05)
