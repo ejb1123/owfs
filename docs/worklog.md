@@ -1229,3 +1229,16 @@ cleaner's own amplification is 1.5 and 3.4 on top of 3+2. Cost-benefit
 plus cleaner-only segments already capture most of hot/cold separation;
 splitting guest writes by temperature isn't worth it yet (decisions.md).
 Open: max write latency at 85% uniform (18.6 s).
+
+**Stripes: write-ahead-log appends return at their quorum too (W4).** A
+synced write's log append (`WalJob::run`) joined all 3 copy puts, and a copy
+that failed only avoided its node for the *next* epoch: the current epoch
+kept appending to a silent node, so each synced write could wait out the
+put timeout. Now, once every record has 2 copies, the third gets
+`straggler_grace`, then finishes in the background. If it fails, or is
+still out 500 ms after the append started, the node is reported
+(`AppendState::suspect`). The next flush avoids that node and closes the
+epoch the way a failed append does: retire, write back, and a new epoch on
+other nodes. Test `straggler::log_appends_do_not_wait_out_a_silent_node`
+(the log's epoch includes the proxied node, which goes silent: every flush
+under 2 s, the epoch moves off the node, a fresh reader sees every write).
