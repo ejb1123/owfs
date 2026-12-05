@@ -1,8 +1,8 @@
 # cargo-deny policy (https://embarkstudios.github.io/cargo-deny/).
-# owfs is LGPL-3.0-only: dependencies must be compatible with distributing
-# the combined work under it. Permissive licenses, MPL-2.0 (file-level weak
-# copyleft) and LGPL are fine; GPL-only, AGPL, SSPL and proprietary or
-# unlicensed crates are not. Run: cargo deny check
+# owfs is MIT OR Apache-2.0: dependencies must keep the combined work
+# distributable under permissive terms. Permissive licenses and MPL-2.0
+# (file-level weak copyleft) are fine; LGPL, GPL, AGPL, SSPL and proprietary
+# or unlicensed crates are not. Run: cargo deny check
 # CI: the deny job in .github/workflows/ci.yml; `nix flake check` runs the
 # license/bans/sources part offline.
 
@@ -35,12 +35,11 @@ allow = [
   "BSL-1.0",
   "MPL-2.0",
   "CDLA-Permissive-2.0",
-  "LGPL-3.0-only",
 ]
 # Not allowed (deny is the default for anything not listed above):
-# GPL-2.0-only, GPL-3.0-*, AGPL-*, SSPL-1.0, BUSL-1.1, proprietary.
+# LGPL-*, GPL-2.0-only, GPL-3.0-*, AGPL-*, SSPL-1.0, BUSL-1.1, proprietary.
 
-# The workspace's own crates are LGPL-3.0-only (allowed above).
+# The workspace's own crates are MIT OR Apache-2.0 (allowed above).
 
 [bans]
 multiple-versions = "allow" # duplicates are a size question, not a policy one

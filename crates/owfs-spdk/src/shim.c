@@ -6,7 +6,7 @@
  * between releases, and compiling this file against the installed headers
  * keeps their layouts right without hand-written bindings.
  *
- * SPDK is BSD-3-Clause; this file is part of owfs (LGPL-3.0-only).
+ * SPDK is BSD-3-Clause; this file is part of owfs (MIT OR Apache-2.0).
  */
 #include <errno.h>
 #include <stdio.h>

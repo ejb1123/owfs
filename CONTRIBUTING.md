@@ -40,5 +40,6 @@ they skip cleanly when those aren't available.
   subsystem, a line in [docs/decisions.md](docs/decisions.md) for a design
   choice, and [docs/benchmarks.md](docs/benchmarks.md) for performance claims
   (with how the numbers were taken).
-- Code is licensed LGPL-3.0-only, the same as the project. By submitting a
-  pull request you agree to license your contribution under it.
+- owfs is dual-licensed under MIT or Apache-2.0, at your option. Unless you
+  say otherwise, any contribution you submit for inclusion is dual-licensed
+  the same way, without additional terms or conditions.

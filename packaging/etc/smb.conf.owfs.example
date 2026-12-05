@@ -1,7 +1,7 @@
 # SMB on owfs: Samba with the vfs_owfs module over libowfs_gw.so.
 #
 # vfs_owfs (samba/vfs_owfs.c) is GPLv3, like Samba, so it is not in the
-# owfs package (LGPL-3.0). Build it against the Samba you run, with the
+# owfs package (MIT OR Apache-2.0). Build it against the Samba you run, with the
 # same Samba version (the VFS interface changes between releases):
 #   scripts/gateway/build-samba.sh      # builds Samba + owfs.so under a prefix
 # then copy <prefix>/lib/vfs/owfs.so into that Samba's vfs module directory

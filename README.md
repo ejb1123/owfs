@@ -137,10 +137,17 @@ described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-owfs is free software: you can redistribute it and/or modify it under the
-terms of the GNU Lesser General Public License, version 3, as published by
-the Free Software Foundation (`LGPL-3.0-only`). See [COPYING.LESSER](COPYING.LESSER)
-and [COPYING](COPYING) (the GNU GPL v3, which the LGPL builds on).
+owfs is licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)), or
+- MIT license ([LICENSE-MIT](LICENSE-MIT)),
+
+at your option. Unless you explicitly state otherwise, any contribution
+intentionally submitted for inclusion in owfs, as defined in the Apache-2.0
+license, is dual-licensed as above, without additional terms or conditions.
+
+The Samba VFS module in `samba/` is a separate work under the GPL version 3
+or later, Samba's license, and is not part of the owfs packages.
 
 owfs is an independent project. It is not affiliated with or endorsed by
 WEKA (WekaIO); "WEKA" is used only to describe the kind of system this is.

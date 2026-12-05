@@ -117,7 +117,7 @@
               meta = {
                 description = "owfs servers, clients and tools (owfs-meta, owfs-chunkserver, owfs-manager, owfs-ublk, owfs-nbd, owfs-fuse, owfsctl, ...)";
                 homepage = "https://github.com/ejb1123/owfs";
-                license = lib.licenses.lgpl3Only;
+                license = with lib.licenses; [ mit asl20 ];
                 platforms = lib.platforms.linux;
                 mainProgram = "owfsctl";
               };

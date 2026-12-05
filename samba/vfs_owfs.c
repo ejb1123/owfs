@@ -9,7 +9,7 @@
  *
  * This file is a separate Samba module and is licensed under the GPL
  * version 3 or later (Samba's licence), unlike the rest of owfs
- * (LGPL-3.0-only). It talks to owfs only through the C ABI in
+ * (MIT OR Apache-2.0). It talks to owfs only through the C ABI in
  * crates/owfs-capi/include/owfs_gw.h.
  *
  * This program is free software; you can redistribute it and/or modify

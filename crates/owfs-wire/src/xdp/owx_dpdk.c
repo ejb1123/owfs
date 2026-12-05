@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-3.0-only
+// SPDX-License-Identifier: MIT OR Apache-2.0
 // owx over DPDK (docs/design-afxdp.md "DPDK"): a thin C layer between Rust
 // and DPDK. rx/tx bursts and mbuf helpers are inline functions in DPDK's
 // headers, and this keeps DPDK's struct layouts out of Rust (as owfs-spdk's

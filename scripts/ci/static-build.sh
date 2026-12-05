@@ -28,6 +28,6 @@ for b in "$dir"/*; do
     echo "not static: $b" >&2; exit 1
   fi
 done
-cp README.md COPYING COPYING.LESSER "$dir/"
+cp README.md LICENSE-MIT LICENSE-APACHE "$dir/"
 tar -C target/dist -czf "target/dist/$name.tar.gz" "$name"
 ls -la target/dist

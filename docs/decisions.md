@@ -818,3 +818,14 @@ the request future geometrically: `lat::timed` took a ublk read's future to
 hot paths (timing, admission, metrics) are written as small `Future`
 structs that hold `f` once; ublk's test caps the boxed request future at
 16 KB so a regression shows up as a test failure, not a profile.
+
+### 2026-12-05 — License: MIT OR Apache-2.0 (was LGPL-3.0-only)
+The project owner relicensed owfs from LGPL-3.0-only to dual MIT OR
+Apache-2.0, the usual choice for Rust projects: as permissive as MIT for
+users, with Apache-2.0's explicit patent grant available (this is a
+patent-heavy field). There were no outside contributors at the time (no pull
+requests or forks), so no other permission was needed; copies already
+distributed under LGPL-3.0 keep that license. Dependencies stay permissive or
+MPL-2.0 (`deny.toml` no longer allows LGPL; `r-efi` is used under its MIT /
+Apache-2.0 option). The Samba VFS module (`samba/vfs_owfs.c`) stays GPL-3.0+
+like Samba, and stays out of the owfs packages.
