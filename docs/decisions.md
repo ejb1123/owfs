@@ -727,3 +727,14 @@ a different error (data lost), never retried. Rejected: retrying inside
 every shard read (multiplies the wait by the fan-out) and failing fast
 (a slow CI runner failed reads of data that was all there).
 
+
+## 2026-12-04 Cleaner deletes run outside the volume lock
+
+Deleting freed epochs' chunks talks to every node that held them, so a
+silent node makes it last a request timeout per batch. Nothing in it needs
+the volume: it needs a data client, the inode and the list of (epoch, last
+segment, nodes). So the list is taken under the lock (`take_purge`) and
+deleted outside it (`Purge::run`). If the task is aborted mid-run (session
+close, lease lost), the rest of that list stays as orphans for scrub, as
+failed deletes always have. Freed epochs are never readable again and epoch
+numbers are never reused, so a late delete can't hit live data.

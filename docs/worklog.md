@@ -1153,3 +1153,19 @@ the lease, so its log can't move under it. Failpoint
 `writeback::reader_whose_log_records_vanish_before_replay_sees_the_write`
 (fails with the recheck disabled). `scripts/stripes/loop-test.sh` loops an
 owfs-volume test under CPU hogs pinned to the test's cores.
+
+**Cleaner: purge deletes no longer hold the session cache lock (W4;
+reduce and latency's failbench).** With a silent node, guest writes stalled
+for ~9.7 s next to `wire.delete`. The cleaner task called `purge` through
+`with_vol!`, so the cache *read* lock was held while the freed epochs'
+chunks were deleted 64 at a time, and against the silent node each batch
+waited out the request timeout. The session's writer queued behind that
+read lock (tokio's RwLock is fair), and guest writes queued behind the
+writer. `SegVolume::take_purge(grace)` now takes the due list off the doomed
+list (synchronous, under the lock) and returns a `Purge` that holds a
+cloned `Client`. Its `run()` does the deletes with no volume or lock, so
+the cleaner task runs it after dropping the lock. What gets deleted and
+when is unchanged. Test `seglog::purge_runs_without_the_volume`: each due
+epoch is handed out once, I/O continues on the volume while the deletes
+run on another task, the space comes back, and live and replayed data
+match.
