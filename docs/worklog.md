@@ -1169,13 +1169,6 @@ the lease, so its log can't move under it. Failpoint
 (fails with the recheck disabled). `scripts/stripes/loop-test.sh` loops an
 owfs-volume test under CPU hogs pinned to the test's cores.
 
-## 2026-12-05 poll: hedged reads rerun on 2cac114
-
-bench-poll 8 volumes (null_blk stores, writes before reads), hedging on /
-off alternated twice on phase2 22bcffa: 4k randread qd64 289k / 284k on vs
-298k / 276k off, qd16 equal. Hedging no longer costs anything at depth (it
-was −21%, then −10%, then −5% across readpath's three fixes). Numbers in
-benchmarks.md.
 **Cleaner: purge deletes no longer hold the session cache lock (W4;
 reduce and latency's failbench).** With a silent node, guest writes stalled
 for ~9.7 s next to `wire.delete`. The cleaner task called `purge` through
@@ -1209,3 +1202,11 @@ durable, nor below the write quorum counting the stragglers. Tests
 behind a proxy that goes silent: the write returns in < 2 s with the
 straggler recorded, reads back without waiting, later writes skip the node;
 took 10.0 s with the old wait) and `healthy_stripe_writes_land_every_shard`.
+
+## 2026-12-05 poll: hedged reads rerun on 2cac114
+
+bench-poll 8 volumes (null_blk stores, writes before reads), hedging on /
+off alternated twice on phase2 22bcffa: 4k randread qd64 289k / 284k on vs
+298k / 276k off, qd16 equal. Hedging no longer costs anything at depth (it
+was −21%, then −10%, then −5% across readpath's three fixes). Numbers in
+benchmarks.md.
