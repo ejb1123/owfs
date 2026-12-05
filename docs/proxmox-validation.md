@@ -55,7 +55,7 @@ Notes from building it:
 
 ## Results
 
-**Latest (round 18, 2026-12-05 00:11, phase2 `a07ff2f`):
+**Latest (round 19, 2026-12-05 01:13, phase2 `c8240e7`):
 all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
 mode). This build has the fix for round 11's stripe snapshot data loss; the
 container snapshot/rollback reproducers pass on both storages. Linked clones on the segments layout now pass too (cluster level 4,
@@ -357,4 +357,13 @@ Packages built from pvelab `9b02b8f` (= phase2 a07ff2f: client cache
 degraded small reads, manager newest-epoch repair). **51 PASS + online
 resize on `owfs` refused as designed**, no leaks. Raw logs:
 `/var/lib/pvelab/results/20261205-001157/`.
+
+### Round 19: 2026-12-05 01:13, phase2 `c8240e7`, reproducers + full matrix
+
+Packages built from c8240e7 (stripes: a reader rechecks the log mark after
+replaying, the rollback race fix; seglog read hedging). Snapshot
+reproducers: `nbd-rollback-repro.sh live` 3/3 and default 1/1 PASS,
+`ct-snap-loop.sh` 5/5 on `owfs` and 5/5 on `owfs-seg`. Full matrix
+**51 PASS + online resize on `owfs` refused as designed**, no leaks. Raw
+logs: `/var/lib/pvelab/results/20261205-012644/`.
 
