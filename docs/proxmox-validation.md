@@ -78,7 +78,7 @@ loses the lease then sees I/O errors. A production cluster wants a third vote (q
 
 ## Results
 
-**Latest (round 19, 2026-12-05 01:13, phase2 `c8240e7`):
+**Latest (round 20, 2026-12-05 04:10, phase2 `22bcffa` on both sides):
 all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
 mode). This build has the fix for round 11's stripe snapshot data loss; the
 container snapshot/rollback reproducers pass on both storages. Linked clones on the segments layout now pass too (cluster level 4,
@@ -389,4 +389,16 @@ reproducers: `nbd-rollback-repro.sh live` 3/3 and default 1/1 PASS,
 `ct-snap-loop.sh` 5/5 on `owfs` and 5/5 on `owfs-seg`. Full matrix
 **51 PASS + online resize on `owfs` refused as designed**, no leaks. Raw
 logs: `/var/lib/pvelab/results/20261205-012644/`.
+
+### Round 20: 2026-12-05 04:10, server cluster on phase2 `22bcffa`, full matrix
+
+Same node packages as round 19 (c8240e7, whose client code equals
+22bcffa's); the shared cluster had just been redeployed to phase2 22bcffa
+(03:57), so for the first time its metadata servers carry the lease handover
+fix (`f56b9aa`, a handed-over write lease is reserved for the client that
+asked). Live migration is the check that exercises it: on `owfs` 20 s
+(writer 200 → 236 lines, no gaps), on `owfs-seg` 17 s (151 → 170, no gaps);
+offline and container migrations pass. **51 PASS + online resize on `owfs`
+refused as designed**, no leaks. Raw logs:
+`/var/lib/pvelab/results/20261205-041053/`.
 
