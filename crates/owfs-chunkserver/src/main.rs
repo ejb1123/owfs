@@ -282,10 +282,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     owfs_chunkserver::accept_capabilities(owfs_auth::token());
     let drive = owfs_chunkserver::drive::DriveState::open(Default::default(), &args.device);
-    // Device latency, I/O errors and checksum mismatches for the drive
-    // health policy, over the last minute.
-    let io_window = owfs_chunkserver::store::IoWindow::new(store.clone(), std::time::Duration::from_secs(60));
-    drive.set_io_source(move || io_window.sample());
     tracing::info!(kind = %drive.info.kind, model = ?drive.info.model, serial = ?drive.info.serial, slot = ?drive.info.slot, led = drive.info.locate_led, "drive");
     // Store-side signals (device latency, I/O errors, checksum mismatches)
     // over a 60 s window, read fresh on every /drive/health.

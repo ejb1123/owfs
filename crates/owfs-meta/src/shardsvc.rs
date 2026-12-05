@@ -21,6 +21,18 @@ pub struct BucketsReq {
     pub buckets: Buckets,
 }
 
+/// `GET /shard/load`: writes this group's leader has committed per bucket
+/// since it started. Counters only go up while the same server leads, so
+/// a rate is the difference of two answers from the same `server`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BucketLoad {
+    pub group: GroupId,
+    /// Raft id of the answering leader.
+    pub server: u32,
+    /// (fs, bucket, writes), buckets with no writes left out.
+    pub buckets: Vec<(u32, u16, u64)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupCreateReq {
     /// Server URLs (each must be a member of the root group).
@@ -224,6 +236,20 @@ impl MetaService {
     pub(crate) async fn propose_op(&self, op: Op) -> Result<Mutated, MetaError> {
         self.propose(op).await
     }
+
+    /// A write to `ino`'s bucket committed with this server leading.
+    pub(crate) fn note_write(&self, ino: u64) {
+        let key = (crate::shard::fs_of(ino), crate::shard::bucket_of(ino));
+        *self.load.lock().unwrap().entry(key).or_default() += 1;
+    }
+
+    /// Leader: write counts per bucket (see `BucketLoad`).
+    pub fn bucket_load(&self) -> Result<BucketLoad, MetaError> {
+        self.check_read()?;
+        let mut buckets: Vec<_> = self.load.lock().unwrap().iter().map(|(&(f, b), &n)| (f, b, n)).collect();
+        buckets.sort_unstable();
+        Ok(BucketLoad { group: self.group(), server: self.status().id, buckets })
+    }
 }
 
 /// Inodes per `BucketImport` log entry (keeps entries well below a MiB for
@@ -242,6 +268,10 @@ pub(crate) fn routes() -> Router<Arc<MetaService>> {
         .route("/shard/map", get(|State(s): Svc, c: Caller| async move {
                 s.allow(&c, Cluster).await?;
                 R::Ok(Json(s.shard_map().await?))
+            }))
+        .route("/shard/load", get(|State(s): Svc, c: Caller| async move {
+                s.allow(&c, Cluster).await?;
+                R::Ok(Json(s.bucket_load()?))
             }))
         .route(
             "/shard/group/create",

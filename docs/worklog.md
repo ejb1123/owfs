@@ -2,6 +2,14 @@
 
 ## 2026-12-05
 
+**Daemon allocator measured, glibc stays (widestripe).** The open
+"mallopt vs mimalloc" question (from the EC measurements: glibc trims 64 KiB
+shard buffers in a micro-benchmark) measured end to end: stripe volumes
+(bench-stripes.sh, 8 volumes, ublk, two runs) and segment volumes
+(volbench, 3+2 and 16+2). Tuned glibc changes nothing; mimalloc is +4–5% on
+stripe 4k reads but −68% on 16+2 segment 4k random writes. So no allocator
+change (decisions.md); numbers in benchmarks.md "Daemon allocator".
+
 **reduce: segment build placement by size.** The log writer now builds a
 cut under 64 KiB inline whatever the reduce mode (before: every reduced
 cut went through spawn_blocking), and plain cuts stay inline unless
@@ -1169,6 +1177,17 @@ the lease, so its log can't move under it. Failpoint
 (fails with the recheck disabled). `scripts/stripes/loop-test.sh` loops an
 owfs-volume test under CPU hogs pinned to the test's cores.
 
+**Package rename (agent gateway, main's ask):** the deb is `owfs-storage`
+(`Conflicts`/`Replaces: owfs`), after Ubuntu's 1-Wire `owfs` replaced ours
+through unattended-upgrade. deploy-server.sh, the release workflow, pvelab's
+install/validate scripts, README and the single-node setup use the new name.
+On the transition from the old package the postinst restarts the enabled
+owfs units (the old prerm stops them). `scripts/gateway/package-upgrade-test.sh`
+installs the old then the new deb into a throwaway dpkg root (maintainer
+scripts stripped, so the host's services are never touched): old package
+removed, files taken over, an edited owfs.env kept.
+
+
 **Cleaner: purge deletes no longer hold the session cache lock (W4;
 reduce and latency's failbench).** With a silent node, guest writes stalled
 for ~9.7 s next to `wire.delete`. The cleaner task called `purge` through
@@ -1202,3 +1221,11 @@ durable, nor below the write quorum counting the stragglers. Tests
 behind a proxy that goes silent: the write returns in < 2 s with the
 straggler recorded, reads back without waiting, later writes skip the node;
 took 10.0 s with the old wait) and `healthy_stripe_writes_land_every_shard`.
+
+**Cleaner: skewed overwrites measured (2026-12-05).** steadybench with
+HOT=0.9/0.1 against uniform, 4k, 70/85% full (benchmarks.md "Skewed
+overwrites"): 239.7 vs 50.3 MiB/s at 70%, 86.6 vs 19.9 MiB/s at 85%; the
+cleaner's own amplification is 1.5 and 3.4 on top of 3+2. Cost-benefit
+plus cleaner-only segments already capture most of hot/cold separation;
+splitting guest writes by temperature isn't worth it yet (decisions.md).
+Open: max write latency at 85% uniform (18.6 s).

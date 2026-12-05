@@ -120,6 +120,9 @@ pub struct MetaService {
     /// when): leases held elsewhere may still be live, so only renewals
     /// are granted for one TTL (like after a leader change).
     moved_in: std::sync::Mutex<Vec<(u32, shard::Buckets, Instant)>>,
+    /// Writes committed through this server as leader, per (fs, bucket),
+    /// since it started (soft state, for `GET /shard/load`).
+    load: std::sync::Mutex<HashMap<(u32, u16), u64>>,
 }
 
 /// What replaying a journal yields: the snapshot (if any) and the entries after it.
@@ -366,6 +369,7 @@ impl MetaService {
             replicators: Default::default(),
             conf_lock: Default::default(),
             moved_in: Default::default(),
+            load: Default::default(),
         }
     }
 
@@ -1444,21 +1448,24 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         )
         .route(
             "/nodes/drive",
-            post(|State(s): Svc, Json(r): Json<NodeDriveReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeDriveReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.set_node_drive(r.id, r.drive).await?;
                 R::Ok(Json(()))
             }),
         )
         .route(
             "/nodes/eject",
-            post(|State(s): Svc, Json(r): Json<NodeEjectReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeEjectReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.eject_node(r.id, r.reason).await?;
                 R::Ok(Json(()))
             }),
         )
         .route(
             "/nodes/hold",
-            post(|State(s): Svc, Json(r): Json<NodeHoldReq>| async move {
+            post(|State(s): Svc, c: Caller, Json(r): Json<NodeHoldReq>| async move {
+                s.allow(&c, Cluster).await?;
                 s.set_node_hold(r.id, r.hold).await?;
                 R::Ok(Json(()))
             }),
@@ -1466,7 +1473,10 @@ pub fn router(svc: Arc<MetaService>) -> Router {
         .route(
             "/cluster/eject-policy",
             get(|State(s): Svc| async move { R::Ok(Json(s.eject_policy().await?)) })
-                .post(|State(s): Svc, Json(p): Json<fs::EjectPolicy>| async move { R::Ok(Json(s.set_eject_policy(p).await?)) }),
+                .post(|State(s): Svc, c: Caller, Json(p): Json<fs::EjectPolicy>| async move {
+                    s.allow(&c, Cluster).await?;
+                    R::Ok(Json(s.set_eject_policy(p).await?))
+                }),
         )
         .route(
             "/nodes/drain",

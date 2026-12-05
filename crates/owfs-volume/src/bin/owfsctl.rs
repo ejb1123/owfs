@@ -384,6 +384,29 @@ enum MetaCmd {
         #[arg(long)]
         wait: bool,
     },
+    /// Even out write load across metadata groups: sample each group's
+    /// writes per bucket for `--window` seconds, then move whole filesystems
+    /// (or, failing that, buckets) from the busiest group to the idlest.
+    Rebalance {
+        /// Seconds of load to sample.
+        #[arg(long, default_value_t = 10)]
+        window: u64,
+        /// At most this many planning rounds (each moves load from one
+        /// group to another).
+        #[arg(long, default_value_t = 8)]
+        max_rounds: usize,
+        /// Done when the busiest and idlest group are this close (fraction
+        /// of the mean group load).
+        #[arg(long, default_value_t = 0.1)]
+        tolerance: f64,
+        /// Don't plan on fewer writes than this in the window (too little
+        /// signal).
+        #[arg(long, default_value_t = 1000)]
+        min_writes: u64,
+        /// Print the plan only.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Add a metadata server (start it first with `owfs-meta --join --url URL`).
     /// It catches up as a learner, then becomes a voter.
     Add {
@@ -894,6 +917,33 @@ async fn run(cli: Cli) -> Result<(), VolumeError> {
                 }
                 return Ok(());
             }
+            MetaCmd::Rebalance { window, max_rounds, tolerance, min_writes, dry_run } => {
+                let (plan, writes) = meta.rebalance_plan(std::time::Duration::from_secs(*window), *max_rounds, *tolerance).await?;
+                let plan = if writes < *min_writes { vec![] } else { plan };
+                let mut ids = Vec::new();
+                if !dry_run {
+                    for p in &plan {
+                        ids.extend(meta.move_buckets(p.fs, p.buckets.clone(), p.to).await?);
+                    }
+                    while meta.routing().await?.moves.iter().any(|m| ids.contains(&m.id)) {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                }
+                if cli.json {
+                    println!("{}", serde_json::json!({"writes": writes, "plan": plan, "moves": ids, "dry_run": dry_run}));
+                } else if writes < *min_writes {
+                    println!("{writes} writes in {window} s: too few to judge (--min-writes {min_writes}); nothing moved");
+                } else if plan.is_empty() {
+                    println!("{writes} writes in {window} s: balanced, nothing to move");
+                } else {
+                    println!("{writes} writes in {window} s:");
+                    for p in &plan {
+                        println!("  fs {} buckets {}: group {} -> {} ({} writes)", p.fs, p.buckets.describe(), p.from, p.to, p.load);
+                    }
+                    println!("{}", if *dry_run { "dry run: nothing moved" } else { "moved" });
+                }
+                return Ok(());
+            }
             MetaCmd::Add { url, learner } => meta.add_member(url, *learner).await?,
             MetaCmd::Remove { member } => {
                 let id = match member.parse::<u32>() {
@@ -1301,7 +1351,7 @@ fn keys_text(c: &Option<owfs_meta::tenancy::FsCrypt>) -> String {
                 .iter()
                 .map(|k| format!("gen {} ({}:{}{})", k.gen, k.provider, k.kek, if k.retired { ", retired" } else { "" }))
                 .collect();
-            format!("encrypted{}: {}", if c.encrypt_new { ", new volumes/files encrypted" } else { "" }, gens.join(", "))
+            format!("encrypted{}: {}", if c.encrypt_new { ", new volumes encrypted (files not yet)" } else { "" }, gens.join(", "))
         }
     }
 }
