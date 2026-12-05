@@ -45,6 +45,7 @@ extern "C" {
     fn owfs_spdk_detach(dev: *mut c_void);
     fn owfs_spdk_admin_poll(dev: *mut c_void) -> c_int;
     fn owfs_spdk_failed(dev: *mut c_void) -> c_int;
+    fn owfs_spdk_get_log_page(dev: *mut c_void, lid: u8, out: *mut c_void, len: u32, timeout_ms: u32) -> c_int;
     fn owfs_spdk_qpair_alloc(dev: *mut c_void, depth: u32, requests: u32) -> *mut c_void;
     fn owfs_spdk_qpair_depth(dev: *mut c_void, depth: u32) -> u32;
     fn owfs_spdk_qpair_free(qp: *mut c_void);
@@ -300,6 +301,29 @@ impl SpdkDevice {
         let Some(_a) = Active::enter() else { return true };
         // SAFETY: valid handle.
         unsafe { owfs_spdk_failed(self.raw.as_ptr()) != 0 }
+    }
+
+    /// NVMe Get Log Page `lid` (0x02 SMART/health, 0x01 error log, ...),
+    /// `len` bytes (rounded up to 4), on the admin queue: the same pages
+    /// the kernel's admin passthrough returns, for drive health while the
+    /// drive is on vfio-pci. Blocks (polls) up to 5 s: call it off the
+    /// async workers.
+    pub fn log_page(&self, lid: u8, len: usize) -> io::Result<Vec<u8>> {
+        let _a = Active::enter().ok_or_else(|| io::Error::other("process exiting"))?;
+        let len4 = len.div_ceil(4) * 4;
+        let n = u32::try_from(len4).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "log page too long"))?;
+        let mut out = vec![0u8; len4];
+        // SAFETY: valid handle; out holds len4 bytes and outlives the call
+        // (the shim copies into it only after the command completed).
+        let rc = unsafe { owfs_spdk_get_log_page(self.raw.as_ptr(), lid, out.as_mut_ptr().cast(), n, 5000) };
+        match rc {
+            0 => {
+                out.truncate(len);
+                Ok(out)
+            }
+            r if r < 0 => Err(io::Error::from_raw_os_error(-r)),
+            r => Err(io::Error::other(format!("get log page {lid:#x}: NVMe status {r:#x}"))),
+        }
     }
 
     /// An I/O queue pair on bytes `off..off + len` of the namespace.
