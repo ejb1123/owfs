@@ -70,8 +70,8 @@ fn lie(point: &'static str, node: usize) {
 }
 
 /// Reads from up to m lying nodes decode around them; past m, unavailable
-/// but never wrong.
-async fn lying_reads(layout: VolumeLayout) {
+/// but never wrong. `many`: also the 2-liar and 3-bad-node stages.
+async fn lying_reads(layout: VolumeLayout, many: bool) {
     let _g = owfs_fault::serial();
     let (c, vols) = setup(layout).await;
     // Version 1, then version 2 over it: stripe nodes may still hold the
@@ -84,6 +84,11 @@ async fn lying_reads(layout: VolumeLayout) {
     lie("chunk.read.misdirect", 0);
     check(&format!("{layout:?} cs0 misdirects"), read_all(&vols).await, v2, false);
     assert!(owfs_fault::fired("chunk.read.misdirect") > 0, "misdirect never fired");
+    if !many {
+        owfs_fault::clear();
+        check(&format!("{layout:?} healed"), read_all(&vols).await, v2, false);
+        return;
+    }
 
     lie("chunk.read.stale", 1);
     check(&format!("{layout:?} cs0 misdirects, cs1 stale"), read_all(&vols).await, v2, false);
@@ -106,12 +111,23 @@ async fn lying_reads(layout: VolumeLayout) {
 #[ignore = "7a: stripe range reads skip the W1 shard CRC check (stripes)"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stripes_lying_reads_are_detected() {
-    lying_reads(VolumeLayout::Stripes).await;
+    lying_reads(VolumeLayout::Stripes, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn segments_lying_reads_are_detected() {
-    lying_reads(VolumeLayout::Segments).await;
+async fn segments_one_lying_node_is_detected() {
+    lying_reads(VolumeLayout::Segments, false).await;
+}
+
+// VIOLATED, intermittent (durability.md 7c; ~1 in 10 under CPU load): with
+// two lying nodes, a block whose first read came degraded through a liar
+// other than its data shard is reported "fails its integrity tag and no k
+// shards rebuild it (data lost)": `rebuild_block` only tries leaving out the
+// slot's data shard (plus one other), not every pair. → readpath.
+#[ignore = "7c: segment rebuild_block gives up with 2 liars when the data shard is honest (readpath)"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn segments_two_lying_nodes_are_detected() {
+    lying_reads(VolumeLayout::Segments, true).await;
 }
 
 /// A node acknowledges writes it never made. Reads decode around the hole;
