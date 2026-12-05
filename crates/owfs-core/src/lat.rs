@@ -180,12 +180,38 @@ pub fn record(stage: Stage, t: Stamp) {
     }
 }
 
-/// Await `f`, timing it as `stage`.
-pub async fn timed<F: std::future::Future>(stage: Stage, f: F) -> F::Output {
-    let t = start();
-    let r = f.await;
-    record(stage, t);
-    r
+/// Await `f`, timing it as `stage` (from its first poll to its output).
+///
+/// A plain future rather than an `async fn`: an async fn moves its
+/// argument into a local when it starts and keeps the argument's space as
+/// well, so it would be twice the size of `f`. Nested, that doubling took a
+/// ublk read's future to 45 KB, copied in full at every box and spawn.
+pub fn timed<F: std::future::Future>(stage: Stage, f: F) -> Timed<F> {
+    Timed { f, stage, t: None }
+}
+
+/// The future [`timed`] returns.
+pub struct Timed<F> {
+    f: F,
+    stage: Stage,
+    /// Set at the first poll.
+    t: Option<Stamp>,
+}
+
+impl<F: std::future::Future> std::future::Future for Timed<F> {
+    type Output = F::Output;
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<F::Output> {
+        // SAFETY: `f` is structurally pinned: never moved out of `self`
+        // (no Drop impl moves it, nothing hands out `&mut F` unpinned);
+        // `stage` and `t` are plain data, never pinned.
+        let this = unsafe { self.get_unchecked_mut() };
+        let t = *this.t.get_or_insert_with(start);
+        let r = unsafe { std::pin::Pin::new_unchecked(&mut this.f) }.poll(cx);
+        if r.is_ready() {
+            record(this.stage, t);
+        }
+        r
+    }
 }
 
 /// Record an already measured duration (only while on).
@@ -364,6 +390,42 @@ mod tests {
                 assert!(bucket_low(b + 1) > v, "{v}");
             }
         }
+    }
+
+    #[test]
+    fn timed_adds_almost_nothing_and_passes_through() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        // A future that is pending once, then ready, holding a big buffer
+        // (like a nested request state machine).
+        struct Big {
+            buf: [u8; 4096],
+            polled: bool,
+        }
+        impl Future for Big {
+            type Output = u8;
+            fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u8> {
+                if self.polled {
+                    Poll::Ready(self.buf[7])
+                } else {
+                    self.polled = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+        let mut buf = [0u8; 4096];
+        buf[7] = 42;
+        let inner = std::mem::size_of::<Big>();
+        let mut f = Box::pin(timed(Stage::IoDevFlush, Big { buf, polled: false }));
+        let outer = std::mem::size_of_val(&*f);
+        assert!(outer <= inner + 64, "timed is {outer} bytes around {inner}");
+        // Nested, it still grows by a constant, not by doubling.
+        let nested = std::mem::size_of_val(&timed(Stage::IoDevFlush, timed(Stage::IoDevFlush, async { 0u8 })));
+        assert!(nested <= 160, "{nested}");
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(f.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(f.as_mut().poll(&mut cx), Poll::Ready(42));
     }
 
     #[test]

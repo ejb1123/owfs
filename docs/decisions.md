@@ -775,6 +775,10 @@ So: a reduced cut goes to the blocking pool from 64 KiB up; a plain cut
 stays inline unless `OWFS_SEG_BUILD_OFFLOAD_KB` is set (an A/B knob for
 host mode, where the runtime's core also serves ublk queues; volbench
 can't reproduce that). No format or wire change.
+Host mode A/B (poll, 2026-12-05, per-core `owfs-ublk host`): offloading
+full segments changed nothing (lone volume 1 MiB writes ≈1.5 GiB/s on and
+off; 8 volumes 4k randwrite within noise), so the knob stays unset there
+too.
 
 ## 2026-12-05 No separate hot/cold guest streams in the cleaner (for now)
 
@@ -799,3 +803,12 @@ defaults; volbench keeps its `MIMALLOC=1` switch for A/B work. Revisit if
 a profile shows allocator time on a hot path (readpath saw glibc arena-lock
 waits in the client before its batching fix in `read_slots_with`), or if a
 newer mimalloc doesn't regress the wide write case.
+
+### 2026-12-05 — Future wrappers are plain futures, not async fns (poll)
+An `async fn wrapper(f: F)` that awaits `f` stores `f` twice (rustc keeps
+the argument's slot after moving it into a local), so nested wrappers grow
+the request future geometrically: `lat::timed` took a ublk read's future to
+45 KB, copied at every box and spawn (~10% of owfs-ublk CPU). Wrappers on
+hot paths (timing, admission, metrics) are written as small `Future`
+structs that hold `f` once; ublk's test caps the boxed request future at
+16 KB so a regression shows up as a test failure, not a profile.

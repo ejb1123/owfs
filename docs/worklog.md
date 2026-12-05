@@ -1316,3 +1316,33 @@ are ciphertext like volumes. Built with security's design input
     `file_crypt_needs_its_level`.
 - Replaces ae7fb3c's test (fake keys no longer work at 21). The fallback to
   stripes on a refused first flush stays.
+
+## 2026-12-05 poll: hedged reads rerun on 2cac114
+
+bench-poll 8 volumes (null_blk stores, writes before reads), hedging on /
+off alternated twice on phase2 22bcffa: 4k randread qd64 289k / 284k on vs
+298k / 276k off, qd16 equal. Hedging no longer costs anything at depth (it
+was −21%, then −10%, then −5% across readpath's three fixes). Numbers in
+benchmarks.md.
+
+## 2026-12-05 poll: segment build offload in host mode
+
+reduce's `OWFS_SEG_BUILD_OFFLOAD_KB=512` (15a5474) A/B in the per-core
+`owfs-ublk host`, on / off twice: lone volume 1 MiB write qd16 ≈1.5 GiB/s
+either way, 8 volumes 4k randwrite qd16 within noise. The host-mode 1 MiB
+write loss isn't the segment build (chunk servers ~3.1 ms CPU per 1 MiB
+write vs ~1.1 ms in owfs-ublk); benchmarks.md corrected, knob stays unset.
+
+## 2026-12-05 poll: lat::timed doubled every future it wrapped
+
+owfs-ublk spent ~10% of its CPU in memmove at qd16. `-Zprint-type-sizes`
+(stable, `RUSTC_BOOTSTRAP=1`) traced it to `lat::timed`: as an `async fn`
+it kept both its argument and the moved-to local, so each layer was twice
+its inner future, and ublk's per-request future reached 45 KB (copied into
+its box every request). `Timed<F>` is a hand-written future holding `f`
+once, with the same semantics; 17 call sites unchanged. ublk `handle`
+future 45,096 → 6,528 B; owfs-ublk CPU per I/O −4…−15% (benchmarks.md
+"Request future size"). Tests: `lat` timed_adds_almost_nothing_and_passes_through,
+ublk `spawned_request_future_is_small` caps the boxed future at 16 KB.
+Announced to latency (lat.rs owner); `WireClient::guarded` has the same
+doubling (perf's).

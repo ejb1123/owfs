@@ -922,6 +922,13 @@ mod tests {
         }
         let n = ret_size::<Arc<Session>, Req, _>(run_req);
         assert!(n <= 512, "run_req future is {n} bytes");
+        // The boxed part: copied once per request into its box. It was
+        // 45 KB while every `lat::timed` layer doubled what it wrapped.
+        fn h_size<'a, F>(_: fn(&'a Session, u32, u64, u32, bool, &'a [u8]) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        let h = h_size(super::handle);
+        assert!(h <= 16 << 10, "handle future is {h} bytes (a wrapper doubling its inner future again?)");
     }
     use libublk::sys::{UBLK_IO_OP_DISCARD, UBLK_IO_OP_FLUSH, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE, UBLK_IO_OP_WRITE_ZEROES};
 
