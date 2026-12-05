@@ -96,8 +96,10 @@ linked clones (stripes), rename, `raw+size` export/import (move-volume,
 `owfs-attach ublk`** (QEMU's NBD client can't grow a disk; the ublk device
 grows live).
 With `owfs-layout segments`, new disks use the segment-log layout (4 KiB
-redirect-on-write: ~50× faster random writes; snapshots and rollback work,
-linked clones are not offered yet, so Proxmox makes full clones).
+redirect-on-write: ~50× faster random writes; snapshots, rollback, templates
+and linked clones work, linked clones from cluster feature level 4). Each
+storage entry lists only disks of its own layout; an entry without
+`owfs-layout` is stripes.
 Supported: create/delete/list/resize/rename disks, snapshots (create/rollback/delete,
 read-only `vol@snap` exports), templates + linked clones, move/import (qemu-img),
 status, live migration (write lease handover). Easiest install: the `.deb`s below.

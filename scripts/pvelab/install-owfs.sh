@@ -86,4 +86,5 @@ add() {  # name, extra args
 }
 add owfs
 add owfs-seg --owfs-layout segments --owfs-attach ublk
+add owfs-segnbd --owfs-layout segments   # segments over NBD: what a storage gets once segments are the default
 nssh "$first" pvesm status
