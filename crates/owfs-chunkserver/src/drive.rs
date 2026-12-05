@@ -42,17 +42,21 @@ impl System {
         }
         let resolved = self.resolve(device);
         let name = resolved.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let block = self.p(&format!("sys/block/{name}"));
         let mut d = DriveInfo { dev: resolved.display().to_string(), ..Default::default() };
-        if name.is_empty() || !block.exists() {
+        // A partition (nvme1n1p1) has no /sys/block entry of its own: it
+        // sits under its disk (/sys/block/nvme1n1/nvme1n1p1). The drive's
+        // identity, controller, bay and LED are the disk's; the size is
+        // the partition's.
+        let Some((disk, here)) = (!name.is_empty()).then(|| self.disk_of(&name)).flatten() else {
             d.kind = "file".into();
             d.size_bytes = std::fs::metadata(device).map(|m| m.len()).unwrap_or(0);
             return d;
-        }
-        d.size_bytes = read_trim(&block.join("size")).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 512;
+        };
+        let block = self.p(&format!("sys/block/{disk}"));
+        d.size_bytes = read_trim(&here.join("size")).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) * 512;
         d.wwid = read_trim(&block.join("wwid")).or_else(|| read_trim(&block.join("device/wwid")));
         d.by_id = self.by_id(&name);
-        let ctrl = nvme_controller(&name).filter(|c| self.p(&format!("sys/class/nvme/{c}")).exists());
+        let ctrl = nvme_controller(&disk).filter(|c| self.p(&format!("sys/class/nvme/{c}")).exists());
         let Some(ctrl) = ctrl else {
             d.kind = "block".into();
             d.model = read_trim(&block.join("device/model"));
@@ -93,6 +97,23 @@ impl System {
             }
         }
         Some(d)
+    }
+
+    /// The whole disk block device `name` is, or is a partition of, and
+    /// its own sysfs directory (`sys/block/<disk>` or
+    /// `sys/block/<disk>/<partition>`). None: not a block device.
+    fn disk_of(&self, name: &str) -> Option<(String, PathBuf)> {
+        let block = self.p(&format!("sys/block/{name}"));
+        if block.exists() {
+            return Some((name.to_string(), block));
+        }
+        let mut disks: Vec<String> =
+            std::fs::read_dir(self.p("sys/block")).ok()?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        disks.sort();
+        disks.into_iter().find_map(|disk| {
+            let here = self.p(&format!("sys/block/{disk}/{name}"));
+            here.join("partition").exists().then_some((disk, here))
+        })
     }
 
     fn resolve(&self, device: &Path) -> PathBuf {
@@ -440,6 +461,26 @@ mod tests {
         assert_eq!(sys.locate_state(&d), Some(true));
         sys.set_locate(&d, false).unwrap();
         assert_eq!(sys.locate_state(&d), Some(false));
+    }
+
+    /// The deployed chunk servers run on a partition of each drive
+    /// (`...-part1`): identity, bay and LED are still the drive's.
+    #[test]
+    fn partitions_are_their_drive() {
+        let t = fake_root();
+        let r = t.path();
+        std::fs::create_dir_all(r.join("sys/block/nvme0n1/nvme0n1p1")).unwrap();
+        std::fs::write(r.join("sys/block/nvme0n1/nvme0n1p1/partition"), "1\n").unwrap();
+        std::fs::write(r.join("sys/block/nvme0n1/nvme0n1p1/size"), "15002929152\n").unwrap();
+        std::fs::write(r.join("dev/nvme0n1p1"), "").unwrap();
+        symlink("../../nvme0n1p1", r.join("dev/disk/by-id/nvme-KCD61LUL7T68_31C0A0FYT7C8-part1")).unwrap();
+        let sys = System { root: r.to_path_buf() };
+        let d = sys.inventory(&r.join("dev/disk/by-id/nvme-KCD61LUL7T68_31C0A0FYT7C8-part1"));
+        assert_eq!((d.kind.as_str(), d.dev.as_str()), ("nvme", "/dev/nvme0n1p1"), "{d:?}");
+        assert_eq!((d.model.as_deref(), d.serial.as_deref()), (Some("KCD61LUL7T68"), Some("31C0A0FYT7C8")));
+        assert_eq!((d.controller.as_deref(), d.slot.as_deref(), d.locate_led), (Some("nvme0"), Some("167"), true));
+        assert_eq!(d.size_bytes, 15002929152 * 512, "the partition's size");
+        assert_eq!(d.by_id.as_deref(), Some("nvme-KCD61LUL7T68_31C0A0FYT7C8-part1"));
     }
 
     #[test]
