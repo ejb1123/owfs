@@ -53,9 +53,32 @@ Notes from building it:
 - Binaries built on the Ubuntu 26.04 server need at most GLIBC 2.39, so they
   run on Debian 13 (2.41).
 
+### One node down (`scripts/pvelab/one-node.sh`)
+
+A 2-node cluster without a qdevice has no majority when one node is down.
+`one-node.sh` shuts pve2 down and checks what that means and how to get
+pve1 working again (run 2026-12-05 03:31, phase2 `22bcffa`, all 8 checks
+PASS):
+
+| step | result |
+|---|---|
+| pve2 shut down | pve1 `Quorate: No` within ~20 s |
+| `qm create` on pve1 | refused: `/etc/pve` (pmxcfs) is read-only without quorum, so no guest can be created, started or changed; running guests keep running |
+| `pvecm expected 1` on pve1 | quorate again at once |
+| VM 9395 with a 1 GiB disk on `owfs` and on `owfs-seg` | created, started, stopped, destroyed; no volume left behind |
+| pve2 started | rejoins in ~25 s; expected votes go back to 2 by themselves; both owfs storages active on pve2 |
+
+The owfs side needs nothing: storage state lives in the owfs cluster, not
+on the node, so a single quorate node maps and allocates as usual.
+`pvecm expected 1` is for a lab or a planned outage only: if both nodes
+ran with it during a network split, each would think it was alone and
+could start the same guest. owfs' write lease and its generation fencing
+keep a volume from taking writes from two hosts at once, but the guest that
+loses the lease then sees I/O errors. A production cluster wants a third vote (qdevice).
+
 ## Results
 
-**Latest (round 19, 2026-12-05 01:13, phase2 `c8240e7`):
+**Latest (round 20, 2026-12-05 04:10, phase2 `22bcffa` on both sides):
 all 52 checks green: 51 PASS + 1 refusal by design** (online resize in NBD
 mode). This build has the fix for round 11's stripe snapshot data loss; the
 container snapshot/rollback reproducers pass on both storages. Linked clones on the segments layout now pass too (cluster level 4,
@@ -366,4 +389,16 @@ reproducers: `nbd-rollback-repro.sh live` 3/3 and default 1/1 PASS,
 `ct-snap-loop.sh` 5/5 on `owfs` and 5/5 on `owfs-seg`. Full matrix
 **51 PASS + online resize on `owfs` refused as designed**, no leaks. Raw
 logs: `/var/lib/pvelab/results/20261205-012644/`.
+
+### Round 20: 2026-12-05 04:10, server cluster on phase2 `22bcffa`, full matrix
+
+Same node packages as round 19 (c8240e7, whose client code equals
+22bcffa's); the shared cluster had just been redeployed to phase2 22bcffa
+(03:57), so for the first time its metadata servers carry the lease handover
+fix (`f56b9aa`, a handed-over write lease is reserved for the client that
+asked). Live migration is the check that exercises it: on `owfs` 20 s
+(writer 200 → 236 lines, no gaps), on `owfs-seg` 17 s (151 → 170, no gaps);
+offline and container migrations pass. **51 PASS + online resize on `owfs`
+refused as designed**, no leaks. Raw logs:
+`/var/lib/pvelab/results/20261205-041053/`.
 

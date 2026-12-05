@@ -138,6 +138,32 @@ pub fn for_digest(digest: &[u8; 32]) -> Option<Limit> {
     by_digest().lock().unwrap().get(digest).filter(|l| !l.expired()).cloned()
 }
 
+/// How a digest-only connect (RDMA, owx) is admitted.
+#[derive(Debug, Clone)]
+pub enum Admission {
+    /// The cluster token: unlimited.
+    Cluster,
+    /// A tenant capability verified on this client's TCP handshake.
+    Limited(Limit),
+    Refused,
+}
+
+/// Admit a connect presenting token digest `presented`, given the cluster
+/// token's digest (`None`: the cluster runs without a token, so everyone
+/// is the cluster). Decide once per connection and use the result for both
+/// the accept and the connection's limit: a second `for_digest` can come
+/// back `None` (the capability expired in between), and treating that as
+/// "no limit" would fail open.
+pub fn admit(cluster: Option<&[u8; 32]>, presented: &[u8; 32]) -> Admission {
+    if cluster.is_none_or(|d| crate::constant_time_eq(d, presented)) {
+        return Admission::Cluster;
+    }
+    match for_digest(presented) {
+        Some(l) => Admission::Limited(l),
+        None => Admission::Refused,
+    }
+}
+
 /// Tests: a verifier that trusts capability-shaped tokens without a MAC
 /// (`cap1.<tenant>.<fs-fs|none>.<ro 0/1>.<expires unix s>.x`), and makes them.
 #[cfg(test)]
@@ -191,5 +217,42 @@ mod tests {
         assert_eq!(ro.check(3, (3 << 40) | 9), Verdict::Deny);
         let old = Limit::new(Grant { filesystems: vec![3], read_only: false, ttl: Duration::ZERO });
         assert_eq!(old.check(2, (3 << 40) | 9), Verdict::Expired);
+    }
+
+    fn digest(t: &str) -> [u8; 32] {
+        crate::rdma::proto::token_digest(Some(t))
+    }
+
+    #[test]
+    fn digest_connects_are_admitted_once_and_fail_closed() {
+        test_caps::install();
+        let cluster = digest("the-cluster-token");
+        assert!(matches!(admit(Some(&cluster), &cluster), Admission::Cluster));
+        assert!(matches!(admit(None, &digest("anything")), Admission::Cluster), "no cluster token configured");
+
+        // A capability verified on a TCP handshake: limited to its filesystem.
+        let cap = test_caps::token(3, true, 60);
+        assert!(verify(cap.as_bytes()).is_some());
+        match admit(Some(&cluster), &digest(&cap)) {
+            Admission::Limited(l) => {
+                assert_eq!(l.check(2, (3 << 40) | 1), Verdict::Allow);
+                assert_eq!(l.check(1, (3 << 40) | 1), Verdict::Deny, "read-only");
+                assert_eq!(l.check(2, (4 << 40) | 1), Verdict::Deny, "other filesystem");
+            }
+            a => panic!("capability admitted as {a:?}"),
+        }
+        // Never seen on a TCP handshake.
+        assert!(matches!(admit(Some(&cluster), &digest(&test_caps::token(5, false, 60))), Admission::Refused));
+    }
+
+    #[test]
+    fn a_capability_that_expires_after_its_handshake_is_refused_not_unlimited() {
+        test_caps::install();
+        let cluster = digest("the-cluster-token");
+        let cap = test_caps::token(6, false, 2); // whole seconds: 1-2 s left at verify
+        assert!(verify(cap.as_bytes()).is_some());
+        assert!(matches!(admit(Some(&cluster), &digest(&cap)), Admission::Limited(_)));
+        std::thread::sleep(Duration::from_millis(2100));
+        assert!(matches!(admit(Some(&cluster), &digest(&cap)), Admission::Refused));
     }
 }
