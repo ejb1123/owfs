@@ -7,7 +7,7 @@ use owfs_tier::backup::{self, Manifest, Sink, Source, Store};
 use owfs_tier::mover::{Mover, MoverConfig};
 use owfs_tier::{human_duration, parse_duration, TierError};
 use owfs_volume::session::Session;
-use owfs_volume::volume::{VolumeError, VolumeLayout, Volumes};
+use owfs_volume::volume::{VolumeError, VolumeLayout, VolumeOptions, Volumes};
 
 #[derive(Subcommand)]
 pub enum TierCmd {
@@ -246,7 +246,7 @@ pub async fn tier(cmd: TierCmd, meta: &MetaClient, meta_url: &str, json: bool) -
             }
             // A mounted backup: copy every block it still reads from the bucket.
             if let Some(remote) = vols.get(&volume).await?.seg.and_then(|s| s.remote) {
-                let img = owfs_client::tier::RemoteImage::open(&remote).await?;
+                let img = owfs_client::tier::RemoteImage::open_with(&remote, Some(meta)).await?;
                 let s = open(&vols, &volume).await?;
                 let size = s.size().await;
                 let both = SessionSource { s, size };
@@ -345,8 +345,17 @@ pub async fn backup(cmd: BackupCmd, w: &Where, meta: &MetaClient, meta_url: &str
             let s = open(&vols, &format!("{volume}@{snapshot}")).await?;
             let size = s.size().await;
             let layout = if inode.seg.is_some() { "segments" } else { "stripes" };
+            // An encrypted volume's push is sealed: nothing reaches the
+            // bucket in plaintext.
+            let sealing = match &inode.crypt {
+                Some(c) => {
+                    let seal = owfs_client::crypt::BackupSeal(owfs_client::crypt::cipher(vols.meta(), inode.ino, c).await?);
+                    Some(backup::Sealing { crypt: c.clone(), ino: inode.ino, seal })
+                }
+                None => None,
+            };
             let src = SessionSource { s, size };
-            let r = backup::push(&st, &src, &volume, &snapshot, snap.created_ns, layout, parent.as_ref(), changed.as_deref()).await;
+            let r = backup::push_sealed(&st, &src, &volume, &snapshot, snap.created_ns, layout, parent.as_ref(), changed.as_deref(), sealing.as_ref()).await;
             src.s.close().await;
             let (m, stats) = r.map_err(err)?;
             print(json, &(&m.id, &stats), |_| {
@@ -387,9 +396,15 @@ pub async fn backup(cmd: BackupCmd, w: &Where, meta: &MetaClient, meta_url: &str
             let (v, id) = split(&b)?;
             let m = st.load(v, id).await.map_err(err)?;
             let vols = Volumes::connect(meta_url).await?;
-            vols.create_with(&new_volume, m.size, layout).await?;
+            // An encrypted push: opened with its keys (same key provider),
+            // restored into a volume encrypted with keys of its own.
+            let seal = match &m.crypt {
+                Some(c) => Some(owfs_client::crypt::BackupSeal(owfs_client::crypt::cipher(vols.meta(), m.crypt_ino, c).await?)),
+                None => None,
+            };
+            vols.create_opts(&new_volume, m.size, VolumeOptions { layout, encrypt: m.crypt.is_some(), ..Default::default() }).await?;
             let s = SessionSink(open(&vols, &new_volume).await?);
-            let r = backup::restore(&st, &m, &s).await;
+            let r = backup::restore_sealed(&st, &m, &s, seal.as_ref()).await;
             let flushed = s.0.flush().await;
             s.0.close().await;
             let r = r.map_err(err)?;
@@ -400,7 +415,10 @@ pub async fn backup(cmd: BackupCmd, w: &Where, meta: &MetaClient, meta_url: &str
             let (v, id) = split(&b)?;
             let m = st.load(v, id).await.map_err(err)?;
             let vols = Volumes::connect(meta_url).await?;
-            let info = vols.create_with(&new_volume, m.size, VolumeLayout::Segments).await?;
+            // An encrypted push mounts as an encrypted volume (its own
+            // writes encrypted; the base is opened with the push's keys).
+            let encrypt = m.crypt.is_some();
+            let info = vols.create_opts(&new_volume, m.size, VolumeOptions { layout: VolumeLayout::Segments, encrypt, ..Default::default() }).await?;
             let base = owfs_meta::fs::RemoteBase { store: target.clone(), creds: creds.clone(), manifest: st.manifest_key(v, id), size: m.size };
             if let Err(e) = meta.set_remote_base(info.ino, Some(base)).await {
                 let _ = vols.delete(&new_volume).await;

@@ -1724,7 +1724,7 @@ impl SegVolume {
         let remote = inode.seg.as_ref().and_then(|s| s.remote.clone());
         let base = match (origin, remote) {
             (Some(o), _) => Some(Base::Snapshot(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?))),
-            (None, Some(r)) => Some(Base::Remote(Arc::new(crate::tier::RemoteImage::open(&r).await?))),
+            (None, Some(r)) => Some(Base::Remote(Arc::new(crate::tier::RemoteImage::open_with(&r, Some(&sh.meta)).await?))),
             (None, None) => None,
         };
         let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()), replaying: Default::default(), base };
