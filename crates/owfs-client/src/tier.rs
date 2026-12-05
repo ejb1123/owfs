@@ -505,12 +505,18 @@ struct RemoteManifest {
     size: u64,
     chunk_size: u64,
     chunks: Vec<(u64, String)>,
+    /// An encrypted volume's push (owfs-tier `Manifest::crypt`).
+    #[serde(default)]
+    crypt: Option<owfs_meta::fs::VolCrypt>,
+    #[serde(default)]
+    crypt_ino: u64,
 }
 
 /// A pushed snapshot read in place (`owfsctl backup mount`): the backing
 /// image of a segment volume whose own log hasn't written a block yet.
 /// Chunks are fetched on demand, checked against their SHA-256 (they are
-/// content addressed) and cached (`OWFS_REMOTE_CACHE_MB`, default 64).
+/// content addressed; an encrypted push's are opened and checked against
+/// their keyed id instead) and cached (`OWFS_REMOTE_CACHE_MB`, default 64).
 pub struct RemoteImage {
     s3: S3,
     prefix: String,
@@ -519,16 +525,35 @@ pub struct RemoteImage {
     chunks: HashMap<u64, String>,
     cache: Mutex<Lru>,
     inflight: Mutex<HashMap<u64, Arc<tokio::sync::OnceCell<Piece>>>>,
+    seal: Option<crate::crypt::BackupSeal>,
 }
 
 impl RemoteImage {
+    /// Without a metadata client, an encrypted push opens only if its keys
+    /// aren't wrapped by filesystem keys (W9): use [`Self::open_with`].
     pub async fn open(base: &owfs_meta::fs::RemoteBase) -> Result<Self, ClientError> {
+        Self::open_with(base, None).await
+    }
+
+    /// `meta` loads the filesystem keys an encrypted push's keys may be
+    /// wrapped with.
+    pub async fn open_with(base: &owfs_meta::fs::RemoteBase, meta: Option<&crate::meta::MetaClient>) -> Result<Self, ClientError> {
         let s3 = s3_for(&base.creds, &base.store)?;
         let b = s3.get(&base.manifest).await.map_err(s3_err)?;
         let m: RemoteManifest = serde_json::from_slice(&b).map_err(|e| ClientError::Meta(format!("backup manifest {}: {e}", base.manifest)))?;
         if m.format != "owfs-backup" || m.version > 1 || m.chunk_size == 0 || m.size != base.size {
             return Err(ClientError::Meta(format!("backup manifest {}: unsupported or inconsistent", base.manifest)));
         }
+        let seal = match &m.crypt {
+            None => None,
+            Some(c) => {
+                let cipher = match meta {
+                    Some(meta) => crate::crypt::cipher(meta, m.crypt_ino, c).await?,
+                    None => crate::crypt::cipher_with(crate::crypt::kms()?, m.crypt_ino, c).await?,
+                };
+                Some(crate::crypt::BackupSeal(cipher))
+            }
+        };
         let mb = std::env::var("OWFS_REMOTE_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
         Ok(Self {
             s3,
@@ -538,6 +563,7 @@ impl RemoteImage {
             chunks: m.chunks.into_iter().collect(),
             cache: Mutex::new(Lru { cap: mb << 20, used: 0, tick: 0, map: HashMap::new() }),
             inflight: Mutex::default(),
+            seal,
         })
     }
 
@@ -571,11 +597,16 @@ impl RemoteImage {
             .get_or_try_init(|| async {
                 let key = format!("{}backup/v1/chunks/{}/{h}", self.prefix, &h[..2.min(h.len())]);
                 let b = self.s3.get(&key).await.map_err(s3_err)?;
-                use sha2::Digest;
-                if owfs_s3::sigv4::hex(&sha2::Sha256::digest(&b)) != *h {
-                    return Err(ClientError::Meta(format!("backup chunk {h} is corrupt")));
-                }
-                let p: Piece = Arc::new(b.to_vec());
+                let p: Piece = match &self.seal {
+                    Some(s) => Arc::new(s.open(h, &b)?),
+                    None => {
+                        use sha2::Digest;
+                        if owfs_s3::sigv4::hex(&sha2::Sha256::digest(&b)) != *h {
+                            return Err(ClientError::Meta(format!("backup chunk {h} is corrupt")));
+                        }
+                        Arc::new(b.to_vec())
+                    }
+                };
                 self.cache.lock().unwrap().put(ck.clone(), p.clone());
                 Ok(p)
             })

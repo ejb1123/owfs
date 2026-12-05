@@ -1587,6 +1587,34 @@ impl Shared {
         Ok(Some((c, g)))
     }
 
+    /// Integrity tags of an encrypted segment are stored masked,
+    /// `crc32c(block) ^ tag_mask(gen, family, tag index)` (a one-time pad:
+    /// a segment's place is written once), so plaintext summaries don't
+    /// give away CRCs of plaintext blocks. XOR is its own inverse: this
+    /// masks plain tags and unmasks stored ones. Plaintext volumes: no-op.
+    fn xor_tag_masks(&self, epoch: u64, seg: u64, tags: &mut [u32]) -> Result<(), ClientError> {
+        let Some((c, g)) = self.epoch_cipher(epoch)? else { return Ok(()) };
+        let fam = self.seg_family(epoch, seg);
+        for (i, t) in tags.iter_mut().enumerate() {
+            *t ^= c.tag_mask(g, fam, i as u32).map_err(|e| ClientError::Crypt(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// A summary as read from storage, with plain tags (what reads check
+    /// blocks against). Without the epoch's key the tags can't be checked:
+    /// they are dropped (the segment counts as untagged) rather than
+    /// reported as mismatches.
+    fn unmask_summary(&self, mut s: Summary) -> Summary {
+        if let Some(t) = s.tags.as_mut() {
+            if let Err(e) = self.xor_tag_masks(s.epoch, s.seg, t) {
+                tracing::warn!(ino = self.ino, epoch = s.epoch, seg = s.seg, error = %e, "can't unmask integrity tags");
+                s.tags = None;
+            }
+        }
+        s
+    }
+
     /// The tweak family of segment `seg` of `epoch`: the same identity as
     /// its chunks (`SEG_STRIPE | epoch`, version = segment), so it can't
     /// collide with a stripe's. Blocks are numbered by slot.
@@ -1756,7 +1784,7 @@ impl SegVolume {
         let remote = inode.seg.as_ref().and_then(|s| s.remote.clone());
         let base = match (origin, remote) {
             (Some(o), _) => Some(Base::Snapshot(Arc::new(Self::open_snapshot(sh.meta.clone(), sh.data.clone(), o.ino, &o.snapshot).await?))),
-            (None, Some(r)) => Some(Base::Remote(Arc::new(crate::tier::RemoteImage::open(&r).await?))),
+            (None, Some(r)) => Some(Base::Remote(Arc::new(crate::tier::RemoteImage::open_with(&r, Some(&sh.meta)).await?))),
             (None, None) => None,
         };
         let v = Self { sh: Arc::new(sh), driver: Mutex::new(None), rmw: tokio::sync::Mutex::new(()), replaying: Default::default(), base };
@@ -2027,7 +2055,8 @@ impl SegVolume {
                 match got {
                     Some(d) => {
                         if d.summary.kind == KIND_DATA {
-                            tagged.push(((e, s), d.summary.tags.is_some().then(|| Arc::new(d.summary.clone()))));
+                            let plain = d.summary.tags.is_some().then(|| self.sh.unmask_summary(d.summary.clone()));
+                            tagged.push(((e, s), plain.filter(|p| p.tags.is_some()).map(Arc::new)));
                             found.push(d.summary);
                             if d.present < placed {
                                 partial.push(s);
@@ -2678,6 +2707,7 @@ impl SegVolume {
                         }
                     }
                 }
+                let sum = sum.map(|s| self.sh.unmask_summary(s));
                 sums.insert(key, sum.filter(|s| s.tags.is_some()).map(Arc::new));
             }
             let Some(sum) = sums[&key].clone() else {
@@ -2699,7 +2729,11 @@ impl SegVolume {
                     },
                     _ => {
                         self.sh.read_slots_with(tb, take, &nodes, &mut buf, false).await?;
-                        true
+                        // Tags are of plaintext: decrypt (no-op if plain).
+                        match tb {
+                            Target::At { epoch, seg, slot } => self.sh.open_slots(epoch, seg, slot, &mut buf).is_ok(),
+                            _ => true,
+                        }
                     }
                 };
                 for i in 0..take {
@@ -3253,6 +3287,7 @@ impl Shared {
             Some(s) => s,
             None => self.fetch_segment_counted(epoch, seg, nodes).await.0?.summary,
         };
+        let sum = self.unmask_summary(sum);
         let v = sum.tags.is_some().then(|| Arc::new(sum));
         self.tags.lock().unwrap().insert((epoch, seg), v.clone());
         v
@@ -3263,7 +3298,7 @@ impl Shared {
     /// costs one extra (parallel) summary read, not a second round trip.
     async fn prefetch_tags(&self, t: Target, nodes: &[u32]) {
         let Some((epoch, seg)) = t.segment() else { return };
-        if self.tags.lock().unwrap().get(&(epoch, seg)).is_some() || self.data.cipher(self.ino).is_some() {
+        if self.tags.lock().unwrap().get(&(epoch, seg)).is_some() {
             return;
         }
         Box::pin(self.seg_summary(epoch, seg, nodes)).await;
@@ -3279,11 +3314,6 @@ impl Shared {
     async fn verify_run(&self, lba: u64, t: Target, len: u64, nodes: &[u32], data: &mut [u8]) -> Result<(), ClientError> {
         use std::sync::atomic::Ordering::Relaxed;
         let Some((epoch, seg)) = t.segment() else { return Ok(()) };
-        if self.data.cipher(self.ino).is_some() {
-            // No tags on encrypted volumes yet (they'd be plaintext CRCs in
-            // plaintext summaries, design-security.md); chunk CRCs apply.
-            return Ok(());
-        }
         // Cold paths (summary load, rebuild, repair) are boxed so the hot
         // read future stays small.
         let cached = self.tags.lock().unwrap().get(&(epoch, seg)).cloned();
@@ -3756,18 +3786,25 @@ impl Shared {
     /// `rebuild_shard` does) and put it back on its node.
     async fn repair_shard(&self, epoch: u64, seg: u64, nodes: &[u32], shard: usize) -> bool {
         let Some(d) = fetch_segment_on(&self.data, self.ino, self.k, self.m, epoch, seg, nodes, Some(shard)).await else { return false };
-        if let Some(tags) = &d.summary.tags {
-            let sum = &d.summary;
+        // Tags (unmasked) are of plaintext; the slots are checked decrypted
+        // and written back as stored.
+        let sum = self.unmask_summary(d.summary.clone());
+        if let Some(tags) = &sum.tags {
+            let mut bytes: Vec<u8> = (0..sum.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
+            let data_at = sum.sum_blocks as usize * BLOCK;
+            if bytes.len() < data_at || self.open_slots(epoch, seg, sum.sum_blocks, &mut bytes[data_at..]).is_err() {
+                return false;
+            }
             let plain = sum.plain_slots() as usize;
             for i in 0..plain {
-                if crc32c::crc32c(d.slot(sum.sum_blocks as usize + i)) != tags[i] {
+                let at = data_at + i * BLOCK;
+                if bytes.get(at..at + BLOCK).is_none_or(|b| crc32c::crc32c(b) != tags[i]) {
                     return false;
                 }
             }
             // Packed units: decompress and check each block.
-            let mut pos = (sum.sum_blocks as usize + plain) * BLOCK;
+            let mut pos = data_at + plain * BLOCK;
             let mut n = plain;
-            let bytes: Vec<u8> = (0..sum.slots as usize).flat_map(|s| d.slot(s).to_vec()).collect();
             for e in &sum.entries {
                 if let Kind::Packed { alg, clen } = e.kind {
                     let mut unit = vec![0u8; e.count as usize * BLOCK];
@@ -4149,10 +4186,8 @@ impl Shared {
         // A reduced segment is never bigger than the unreduced one, except
         // for rounding (summary and packed area): one slot of slack.
         let limit = self.max_slots - usize::from(!st.reduce.is_off());
-        // Integrity tags are CRCs of plaintext blocks, kept in plaintext
-        // summaries: an encrypted volume writes none until they're masked
-        // (design-security.md, round 2 step 5). Chunk CRCs still apply.
-        let tagged = st.tagged && self.data.cipher(self.ino).is_none();
+        // Encrypted volumes too: `put_segment` stores their tags masked.
+        let tagged = st.tagged;
         let pend_holes: Vec<(u64, u64)> = st.pend_holes.iter().map(|(s, l, _)| (s, l)).collect();
         'holes: for (s, l) in pend_holes {
             // A huge hole is split into runs of u32 blocks.
@@ -4564,6 +4599,16 @@ impl Shared {
             panic!("injected segment put failure (test hook)");
         }
         let sum_blocks = summary_blocks(words(entries), tags.as_ref().map_or(0, |t| t.len()));
+        // Encrypted volume: tags stored masked (`xor_tag_masks`). The only
+        // place summaries are written, so every writer (cuts, relocations)
+        // masks.
+        let mut tags = tags;
+        if let Some(t) = tags.as_mut() {
+            if let Err(e) = self.xor_tag_masks(epoch, seg, t) {
+                tracing::error!(ino = self.ino, epoch, seg, error = %e, "can't mask a segment's integrity tags");
+                return (0, nodes.iter().copied().filter(|&n| n != NO_NODE).collect());
+            }
+        }
         let summary = Summary {
             kind,
             epoch,

@@ -874,8 +874,17 @@ mod tests {
         api.ok(&b, "POST", "/open", json!({"session": sb, "ino": g})).await;
         assert_eq!(api.ok(&b, "POST", "/lock", lock(g, sb)).await["granted"], true);
         // Cluster routes added by other features are cluster-only too.
-        for (m, path) in [("GET", "/nodes/refs"), ("POST", "/nodes/drain"), ("POST", "/nodes/remove"), ("POST", "/wal/placement")] {
-            let body = json!({"id": 0, "drain": true, "ino": g, "epoch": 1, "old": [], "nodes": []});
+        for (m, path) in [
+            ("GET", "/nodes/refs"),
+            ("POST", "/nodes/drain"),
+            ("POST", "/nodes/remove"),
+            ("POST", "/wal/placement"),
+            ("POST", "/nodes/drive"),
+            ("POST", "/nodes/eject"),
+            ("POST", "/nodes/hold"),
+            ("POST", "/cluster/eject-policy"),
+        ] {
+            let body = json!({"id": 0, "drain": true, "hold": true, "drive": null, "reason": null, "faulty": false, "slow": false, "ino": g, "epoch": 1, "old": [], "nodes": []});
             assert_eq!(api.call(&b, m, path, body).await.0, 403, "{m} {path}");
         }
     }

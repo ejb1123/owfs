@@ -19,7 +19,7 @@ if [ "${SKIP_BUILD:-0}" != 1 ]; then
 fi
 # the synced tree has no .git: the caller passes the commit (OWFS_COMMIT)
 echo "${OWFS_COMMIT:-unknown}" | $SUDO tee "$LAB_DIR/owfs-commit" >/dev/null
-DEBS=(target/debian/owfs_*_amd64.deb target/debian/libpve-storage-owfs-perl_*_all.deb)
+DEBS=(target/debian/owfs-storage_*_amd64.deb target/debian/libpve-storage-owfs-perl_*_all.deb)
 ls "${DEBS[@]}" >/dev/null
 
 # root-only files on the server (read, never modified)
@@ -71,7 +71,7 @@ SH
 ) || { printf '%s\n' "$out" >&2; exit 1; }
   printf '%s\n' "$out" | grep -v '^INSTALL_OK$' || true
   [[ $out == *INSTALL_OK* ]] || { log "$n: install script did not run to the end"; exit 1; }
-  log "$n: owfs $(nssh "$n" "dpkg-query -W -f='\${Version}' owfs"), owfs-nbd active, 172.16.1.12:7000-7002,7100-7104 reachable"
+  log "$n: owfs $(nssh "$n" "dpkg-query -W -f='\${Version}' owfs-storage"), owfs-nbd active, 172.16.1.12:7000-7002,7100-7104 reachable"
 done
 
 first=${NODES[0]}
